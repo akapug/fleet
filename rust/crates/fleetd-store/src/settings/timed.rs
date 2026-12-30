@@ -15,6 +15,7 @@ pub struct TimedView {
     pub until: Option<String>,
     pub expired: bool,
     pub malformed: bool,
+    /// The deadline a lapsed timed write ended at (`expired`), so a reader names it ([`ended_words`]).
     pub ended: Option<String>,
 }
 
@@ -160,8 +161,17 @@ pub fn edit_live(doc: &mut [(String, Value)], key: &str, value: &Value, after: O
     }
 }
 
-pub fn expired_note(doc: &Value, key: &str, now: f64) -> Option<String> {
-    view(doc, key, now).ended.map(|u| format!(" (until {u} expired)"))
+/// Where the note of an ended timed write begins in a source; what stands before it names the layer.
+pub(super) const ENDED: &str = "; its timed words ended ";
+
+/// The note itself.
+pub(super) fn ended_words(until: &str) -> String {
+    format!("{ENDED}{until}, these stand")
+}
+
+/// [`ended_words`] for a lapsed timed write of `key` in `doc`. None while no lapsed record matches.
+pub fn ended_note(doc: &Value, key: &str, now: f64) -> Option<String> {
+    view(doc, key, now).ended.map(|u| ended_words(&u))
 }
 
 /// The standing baseline `prior` that [`record`] keeps for `key` from `doc` alone

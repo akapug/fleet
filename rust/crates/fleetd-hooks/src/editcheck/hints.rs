@@ -1,13 +1,15 @@
 use super::*;
 use super::deliver::owe_parent;
-use fleetd_infra::twice::Told;
+use crate::twice::Told;
 
 pub(super) const CHECKED_LEDGER_DIR: &str = "editcheck-checked";
 const CHECKED_LEDGER_LOCK: &str = "editcheck-checked.lock";
 const CHECKED_LEDGER_CAPPED: &str = "editcheck-checked-capped";
 /// Daily append-only checked-edit ledger limits (14-day retention by filename, 16 MiB/day cap).
 const CHECKED_LEDGER_KEEP_DAYS: i64 = 14;
-const CHECKED_LEDGER_DAY_MAX_BYTES: u64 = 16 << 20;
+const CHECKED_LEDGER_DAY_MAX_BYTES: u64 = 64 << 20;
+/// The most other-lane rows one clean check considers and diffs, so a busy ledger never stacks git calls inside an edit check.
+const OTHER_LANE_MAX: usize = 8;
 
 /// A stopped text an earlier daemon left in the day files.
 pub(super) struct Lost {
@@ -56,6 +58,89 @@ pub(super) fn lost_rows(global_dir: &Path) -> Vec<Lost> {
 
 pub(super) fn is_build_rs(path: &Path) -> bool {
     path.file_name().and_then(|n| n.to_str()) == Some("build.rs")
+}
+
+/// Rows of yesterday's and today's ledger at most `window` old whose seat edited a file in another checkout of the
+/// same repository that still differs from origin/main: the other hand of a file two lanes both write. One git call
+/// per row that matched the checkout test, only for that row.
+/// The other-lane rows of `path` worth a note: rows at most `window` old of ANOTHER seat, in ANOTHER checkout of the
+/// same repository, at the SAME relative path below its top, whose file still differs from origin/main there (only a
+/// `git diff --quiet` exit code of 1 counts; a timeout or error is not "differs"). Capped at [`OTHER_LANE_MAX`] so a
+/// busy ledger never stacks git calls inside one edit check. Returns `(seat, path, at, branch)`.
+pub(super) fn other_lane_rows(global_dir: &Path, snap: &Snap, path: &Path, window: u64) -> Vec<(String, PathBuf, u64, String)> {
+    let dir = global_dir.join(".state").join(CHECKED_LEDGER_DIR);
+    let today = (now_epoch().max(0.0) as i64).div_euclid(86_400);
+    let now = now_epoch().max(0.0) as u64;
+    let Some(own_top) = raw_checkout(path) else { return Vec::new() };
+    let Some(own_rel) = path.strip_prefix(own_top).ok() else { return Vec::new() };
+    let common = crate::facts::git::find_git_dir(own_top.to_str().unwrap_or(""))
+        .map(|gitdir| crate::facts::git::git_common_dir(&gitdir));
+    let Some(common) = common else { return Vec::new() };
+    let mut rows = Vec::new();
+    for day in [today - 1, today] {
+        // fail-open-allow: no day file or an unread one owes nobody an ask
+        let Ok(text) = std::fs::read_to_string(dir.join(format!("{}.jsonl", checked_day_str(day)))) else { continue };
+        for row in text.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+            if rows.len() >= OTHER_LANE_MAX {
+                break;
+            }
+            let (Some(seat), Some(row_path)) = (row["seat"].as_str(), row["path"].as_str()) else { continue };
+            let at = row["at"].as_u64().unwrap_or(0);
+            if at + window < now {
+                continue;
+            }
+            // Skip own seat and own checkout before any git call.
+            if seat == snap.seat.as_str() {
+                continue;
+            }
+            let row_path_buf = PathBuf::from(row_path);
+            let Some(top) = raw_checkout(&row_path_buf) else { continue };
+            if top == own_top {
+                continue;
+            }
+            let Some(rel) = row_path_buf.strip_prefix(top).ok() else { continue };
+            if rel != own_rel {
+                continue;
+            }
+            let Some(gitdir) = crate::facts::git::find_git_dir(top.to_str().unwrap_or("")) else { continue };
+            if crate::facts::git::git_common_dir(&gitdir) != common {
+                continue;
+            }
+            // One git call, only for a row that passed every test above: the file must still differ from origin/main.
+            // git diff --quiet exits 0 when identical (landed) and 1 when it differs; a timeout, error or other code is
+            // not "differs", so only exit code 1 keeps the row.
+            let rel_str = rel.to_str().unwrap_or("");
+            let Some((rc, _)) = crate::facts::git::run_git_bounded(top.to_str().unwrap_or(""), &["diff", "--quiet", "origin/main", "--", rel_str], 2.0) else { continue };
+            if rc != 1 {
+                continue;
+            }
+            let Some(branch) = crate::facts::git::head_branch(&gitdir) else { continue };
+            rows.push((seat.to_string(), row_path_buf, at, branch));
+        }
+    }
+    rows
+}
+
+pub(super) fn other_lane_note(global_dir: &Path, snap: &Snap, path: &Path, window: u64) {
+    let canon = path.to_string_lossy().into_owned();
+    let seen = load_hint_state(&snap.sd).seen;
+    let text = text_of(path);
+    for (seat, row_path, at, branch) in other_lane_rows(global_dir, snap, path, window) {
+        let row_path_str = row_path.to_string_lossy();
+        let words = format!("seat {seat} edited {row_path_str} on {branch} {} min ago", minutes_ago(now_epoch(), at as f64));
+        let hint: Hint = (canon.clone(), 1, "lane".into(), words);
+        // The subject is fixed (file and branch), never the minutes, so heard() dedups once per file and lane.
+        let subject = format!("lane:{branch}");
+        if heard(&seen, &hint, &subject) {
+            continue;
+        }
+        append_hint(&snap.sd, &snap.seat, &hint, &subject, snap.content_sha256.as_deref(), text.as_deref().as_ref().and_then(|t| t.lines().next()));
+        break;
+    }
+}
+
+fn minutes_ago(now: f64, then: f64) -> u64 {
+    (now - then).max(0.0).div_euclid(60.0) as u64
 }
 
 /// Lines of a file as they stood: found again where they moved to, gone once their text changed.
@@ -717,9 +802,9 @@ pub fn case_window(counters: &Path, window_s: f64, min_runs: usize, now_s: f64) 
     if let Some(seats) = doc.get("seats").and_then(Value::as_object) {
         for row in seats.values() {
             let ran = row.get("ran").and_then(Value::as_u64).unwrap_or(0);
-            let elsewhere = row.get("elsewhere").and_then(Value::as_u64).unwrap_or(0);
+            let unchecked = row.get("unchecked").and_then(Value::as_u64).unwrap_or(0);
             seen = seen.saturating_add(ran);
-            acted = acted.saturating_add(ran.saturating_sub(elsewhere));
+            acted = acted.saturating_add(ran.saturating_sub(unchecked));
         }
     }
     let row = &doc["command"];

@@ -46,7 +46,7 @@ pub fn configured_kinds(settings: &BTreeMap<String, Value>) -> BTreeSet<String> 
 ///
 /// `verdict_name` takes precedence for multi-verdict rules (`file-write` emitting `destructive-path` /
 /// `destructive-git` vs `protected-write` / `shared-write` / `home-write`, and `public-push` emitting
-/// `no-such-remote`). Unmapped guards (e.g. spawn/brief gates, `hub-kept`: what no setting opens, and a bare `file-write`: a
+/// `no-such-remote` / `kept-main`). Unmapped guards (e.g. spawn/brief gates, `hub-kept`: what no setting opens, and a bare `file-write`: a
 /// call it could not judge) return `None` and stay refused.
 pub fn guard_kind(rule_id: &str, verdict_name: Option<&str>) -> Option<&'static str> {
     let rung = verdict_name.filter(|s| !s.is_empty()).unwrap_or(rule_id);
@@ -55,7 +55,7 @@ pub fn guard_kind(rule_id: &str, verdict_name: Option<&str>) -> Option<&'static 
         "credential-read" | "owner-door" => Some("login"),
         "public-push" | "post-guard" => Some("public"),
         "actions" | "fable-spawn" => Some("money"),
-        "force-push" | "no-such-remote" => Some("landing"),
+        "force-push" | "no-such-remote" | "kept-main" => Some("landing"),
         "hub-cost" | "hub-load-guard" | "max-command-chars" => Some("cost"),
         "shared-checkout" | "stash-lane" | "seat-attribution" => Some("git"),
         "protected-write"
@@ -128,6 +128,9 @@ impl<'a> TurnPass<'a> {
         let kinds = if call.event() == Event::PreToolUse { configured_kinds(settings) } else { BTreeSet::new() };
         Self { call, environ, global_dir, settings, kinds, record_id: OnceCell::new(), asked_past: BTreeSet::new(), passes: Vec::new() }
     }
+
+    /// Nothing passes: somebody from outside asked in this turn too (crate::outside_turn), and the narrower holds.
+    pub fn shut(&mut self) { self.kinds.clear(); }
 
     /// Whether the refusal `name` of `rule` passes; a pass is noted once.
     pub fn passes(&mut self, rule: &str, name: Option<&str>) -> bool {

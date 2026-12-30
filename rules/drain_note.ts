@@ -8,7 +8,7 @@ export const descriptor: RungDescriptor = {
   events: ["PreToolUse:TaskStop"],
   phase: "judge",
   cost: "cheap",
-  facts: ["setting:lane_ledger.drain_note", "payload:tool_input", "lane.rows", "lane.dirty"],
+  facts: ["payload:tool_input", "lane.rows", "lane.dirty"],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
@@ -64,9 +64,6 @@ function noteText(row: LaneRow, dirty: number, dirtyFiles: readonly string[] | n
 }
 
 export function judge(_facts: Facts, host: Host): Verdict {
-  const on = host.fact("setting", "lane_ledger.drain_note");
-  // settings.or_default: a setting that reads None is the named default, True.
-  if (!truthy(on === null ? true : on)) return ABSTAIN;
   const task = taskOf(host.fact("payload", "tool_input"));
   if (task === null) return ABSTAIN;
   const rows = host.fact("lane.rows");

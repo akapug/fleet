@@ -1,5 +1,16 @@
     use super::*;
 
+    /// danger: secret: a file's name in a checkout is run as a command by the check of its edit, with all the seat can read
+    #[test]
+    fn a_files_name_is_one_word_of_the_checks_command() {
+        for name in ["/r/p.$project.tsx", "/r/a b.rs", "/r/$(echo ran)`echo ran`.go", "/r/it's \"$HOME\" \\.py", "/r/{file}.ts"] {
+            for form in ["printf %s \"{file}\"", "printf %s '{file}'", "printf %s {file}", "X=; case \"${X:-}:{file}\" in :*) printf %s \"$(printf %s \"{file}\")\";; esac"] {
+                let ran = std::process::Command::new("sh").args(["-c", &runner::with_file(form, name)]).output().unwrap();
+                assert_eq!(String::from_utf8_lossy(&ran.stdout), name, "{form}: {}", String::from_utf8_lossy(&ran.stderr));
+            }
+        }
+    }
+
     #[test]
     fn content_cache_evicts_lru_and_respects_byte_cap() {
         let mut cache: ContentCache<Vec<Finding>> = ContentCache::new(2, 4096);
@@ -104,7 +115,7 @@
             assert_eq!(cut_suite(&work.join(name)), cut.then(|| (work.clone(), name.to_string(), 2)), "{name}: {line}");
         }
         assert!(cut_suite(&work.join("node_modules/../x-test")).is_none(), "parent traversal rejected");
-        assert!(knobs(&BTreeMap::from([(SUITE_HINT_KEY.into(), serde_json::json!("cmd"))]), EditCheckOverrides::default()).is_some(), "suite_hint alone activates knobs");
+        assert!(knobs(&BTreeMap::from([(COMMAND_KEY.into(), serde_json::json!("auto"))]), EditCheckOverrides::default()).is_some(), "command activates knobs");
         assert!(knobs(&BTreeMap::new(), EditCheckOverrides::default()).is_none(), "all off stays None");
 
         // TypeScript: tsconfig.json upward, node on PATH, the project's own node_modules/.bin/tsc before PATH's.
@@ -1171,11 +1182,10 @@ not an anchor line
         let mut settings = BTreeMap::new();
         settings.insert("edit_check.command".into(), serde_json::json!(format!("printf '%s\\n' \"{{file}}\" >> '{}'", log.display())));
         settings.insert("edit_check.extensions".into(), serde_json::json!(["rs"]));
-        settings.insert("edit_check.quiet_s".into(), serde_json::json!(0.01));
         settings.insert("edit_check.max_running".into(), serde_json::json!(2));
-        settings.insert("edit_check.timeout_s".into(), serde_json::json!(10.0));
         settings.insert("edit_check.ask_again_max".into(), serde_json::json!(0));
         settings.insert("fleetd.check_slice".into(), serde_json::json!(""));
+        let ov = EditCheckOverrides { quiet: Some(0.01), timeout: Some(10.0), ..Default::default() };
 
         let mut environ = BTreeMap::new();
         environ.insert("FLEET_CHAT_NAME".into(), "Sweep-Helper-Stop-Seat".into());
@@ -1189,7 +1199,7 @@ not an anchor line
         write_payload.insert("cwd".into(), Value::from(seat_dir.to_string_lossy().into_owned()));
         write_payload.insert("tool_name".into(), Value::from("Write"));
         write_payload.insert("tool_input".into(), serde_json::json!({"file_path": file_a.to_string_lossy()}));
-        observe(&global, &global, &settings, &environ, &write_payload);
+        observe_with(&global, &global, &settings, &environ, &write_payload, ov);
         assert!(
             wait_until(Duration::from_secs(3), || {
                 std::fs::read_to_string(&log).unwrap_or_default().contains("a.rs")
@@ -1208,7 +1218,7 @@ not an anchor line
         let mut stop_payload = Map::new();
         stop_payload.insert("session_id".into(), Value::from(sid));
         stop_payload.insert("cwd".into(), Value::from(seat_dir.to_string_lossy().into_owned()));
-        sweep(&global, &global, &settings, &environ, &stop_payload, true);
+        sweep_with(&global, &global, &settings, &environ, &stop_payload, true, ov);
         flush(&global, &stop_payload);
 
         let ran = wait_until(Duration::from_secs(2), || {
@@ -1473,7 +1483,7 @@ not an anchor line
         ec_drain(&mut state, &rx);
         assert!(state.in_flight.is_empty());
         let ck = (cmd.clone(), file.clone());
-        state.in_flight.insert(ck.clone(), InFlight { id: 77, mtime, len, sha256: None, leader: (dir.clone(), "other".into()), waiters: vec![(key.clone(), mk())] });
+        state.in_flight.insert(ck.clone(), InFlight { id: 77, mtime, len, sha256: None, leader: (dir.clone(), "other".into()), asked: (Attempts::default(), mk()), waiters: vec![(key.clone(), mk())] });
         assert!(std::thread::spawn(move || { let _g = FlightGuard { flights: vec![(ck.0, ck.1, 77)], tx }; panic!("boom"); }).join().is_err());
         handle_msg(&mut state, rx.recv_timeout(Duration::from_secs(30)).expect("FlightEnded"));
         assert!(state.in_flight.is_empty() && state.pending.contains_key(&key));
@@ -1515,6 +1525,89 @@ not an anchor line
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_lane_on_a_file_hears_of_the_first_once_and_nothing_after_it_landed() {
+        let dir = ec_tmp("other-lane");
+        let (main, a, b) = (dir.join("main"), dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("f.rs"), "fn f() {}\n").unwrap();
+        git_in(&main, &["add", "f.rs"]);
+        git_in(&main, &["commit", "-qm", "one"]);
+        git_in(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_in(&main, &["worktree", "add", "-q", "-b", "lane/a", a.to_str().unwrap()]);
+        git_in(&main, &["worktree", "add", "-q", "-b", "lane/b", b.to_str().unwrap()]);
+        std::fs::write(a.join("f.rs"), "fn f() { a() }\n").unwrap();
+        record_checked_at(&dir, "seat-a", &a.join("f.rs"), None, "clean", None, None, None, now_epoch() as u64, 14, 1 << 20);
+
+        let (tx, rx) = channel::<Msg>();
+        let mut state = idle_state(tx);
+        let mut edit = |sid: &str, text: &str| {
+            let file = b.join("f.rs");
+            std::fs::write(&file, text).unwrap();
+            let meta = std::fs::metadata(&file).unwrap();
+            let mut snap = snap_in(&dir);
+            (snap.sd, snap.seat) = (session_dir(&dir, sid), "seat-b".into());
+            let key = Key { global_dir: dir.clone(), session: sid.into(), path: file.to_string_lossy().into_owned() };
+            state.pending.insert(key.clone(), Pending { mtime: meta.modified().unwrap(), len: meta.len(), not_before: Instant::now(), forced: false, attempts: Attempts::default(), queued: None, blocked_on: None, snap });
+            fire(&mut state, &key);
+            ec_drain(&mut state, &rx);
+            let (notes, after) = ec_notes(&dir, sid);
+            // The production harness applies the delivery effects after a read; do the same so `seen` records the
+            // told hint and the next edit of the same file and lane is silent.
+            for eff in after.iter().filter(|e| e.op == "editcheck_hint_spend") {
+                spend_hint(&dir, eff.args["session"].as_str().unwrap_or(sid), eff.args["offset"].as_str().unwrap_or("0"), eff.args.get("told").unwrap_or(&serde_json::Value::Null));
+            }
+            notes.join("\n")
+        };
+        let first = edit("sb", "fn f() { b() }\n");
+        assert!(first.contains("seat-a") && first.contains("lane/a"), "who and which lane: {first:?}");
+        let again = edit("sb", "fn f() { bb() }\n");
+        assert!(!again.contains("seat-a"), "once per file and lane: {again:?}");
+        git_in(&a, &["commit", "-qam", "two"]);
+        git_in(&main, &["update-ref", "refs/remotes/origin/main", "lane/a"]);
+        let landed = edit("sc", "fn f() { c() }\n");
+        assert!(!landed.contains("seat-a"), "a landed lane is no other hand: {landed:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The other lane's row is for a DIFFERENT file than the one being edited: the relative paths differ, so no note.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_second_lane_on_a_different_file_hears_nothing() {
+        let dir = ec_tmp("other-lane-different");
+        let (main, a, b) = (dir.join("main"), dir.join("a"), dir.join("b"));
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("f.rs"), "fn f() {}\n").unwrap();
+        std::fs::write(main.join("g.rs"), "fn g() {}\n").unwrap();
+        git_in(&main, &["add", "f.rs", "g.rs"]);
+        git_in(&main, &["commit", "-qm", "one"]);
+        git_in(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_in(&main, &["worktree", "add", "-q", "-b", "lane/a", a.to_str().unwrap()]);
+        git_in(&main, &["worktree", "add", "-q", "-b", "lane/b", b.to_str().unwrap()]);
+        // seat-a's unlanded edit is on g.rs, NOT f.rs.
+        std::fs::write(a.join("g.rs"), "fn g() { a() }\n").unwrap();
+        record_checked_at(&dir, "seat-a", &a.join("g.rs"), None, "clean", None, None, None, now_epoch() as u64, 14, 1 << 20);
+
+        let (tx, rx) = channel::<Msg>();
+        let mut state = idle_state(tx);
+        // seat-b edits f.rs; seat-a's row is for g.rs, so the relative paths differ and no note is owed.
+        let file = b.join("f.rs");
+        std::fs::write(&file, "fn f() { b() }\n").unwrap();
+        let meta = std::fs::metadata(&file).unwrap();
+        let mut snap = snap_in(&dir);
+        (snap.sd, snap.seat) = (session_dir(&dir, "sd"), "seat-b".into());
+        let key = Key { global_dir: dir.clone(), session: "sd".into(), path: file.to_string_lossy().into_owned() };
+        state.pending.insert(key.clone(), Pending { mtime: meta.modified().unwrap(), len: meta.len(), not_before: Instant::now(), forced: false, attempts: Attempts::default(), queued: None, blocked_on: None, snap });
+        fire(&mut state, &key);
+        ec_drain(&mut state, &rx);
+        let heard = ec_notes(&dir, "sd").0.join("\n");
+        assert!(!heard.contains("seat-a"), "a different file is no other hand: {heard:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // danger: lost-data: a waiting same-file twin hint survives both copies shifting down together and drops when one copy is removed.
     #[test]
     fn waiting_same_file_twin_survives_shifted_lines_and_drops_when_deduplicated() {
@@ -1528,7 +1621,7 @@ not an anchor line
         let pad = "// pad\n".repeat(10);
         std::fs::write(&dup, format!("{pad}{block}\n{block}")).unwrap();
         let told = tell_hint(&snap, &[], &dup, &dir, None);
-        let parsed = fleetd_infra::twice::Told::read(&told[0].3).expect("twin wording");
+        let parsed = crate::twice::Told::read(&told[0].3).expect("twin wording");
         std::fs::write(&dup, format!("{pad}{block}")).unwrap();
         let after = tell_hint(&snap, &[], &dup, &dir, None);
         let _ = std::fs::remove_dir_all(&dir);

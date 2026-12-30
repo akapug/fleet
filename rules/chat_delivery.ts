@@ -23,7 +23,6 @@ export const descriptor: RungDescriptor = {
     "payload:transcript_path",
     "payload:agent_transcript_path",
     "payload:tool_response",
-    "setting:pull_delivery.hook_shown",
     "path.stat",
   ],
   effects: ["touch_seen", "saecho_sweep"],
@@ -197,7 +196,6 @@ function discharges(host: Host, command: string, chatDir: string, seat: string):
   }
   if (typeof text !== "string" || typeof stderr !== "string") return false;
   if ([text, stderr].some((part) => HIDDEN.some((mark) => part.includes(mark)))) return false;
-  if (host.fact("setting", "pull_delivery.hook_shown") === false) return false;
   if (utf8Bytes(text) + utf8Bytes(stderr) > 10240) return false;
   if (!SHOWN_ID.test(text)) return false;
   // `_named_rooms`: a read of another seat's lane shows this seat nothing.

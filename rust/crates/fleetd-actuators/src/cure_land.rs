@@ -11,6 +11,7 @@
 use crate::cure_rules::{against, may, times, Against, Class, Look};
 use crate::fire::FireHome;
 use crate::fire_cure::{brought, cap, cured_at, git, made, made_as, on_main, patched, reds_alone, run_name, text_at, EnterAsk, Fab, LandRed, ProofAsk};
+use crate::cure_up::taken_out;
 use crate::resident::{fast_speed, id_of, main_now, text_setting, Setting, MAIN, OUT};
 use fleetd_land::desk::branch_of;
 use fleetd_land::heads::told;
@@ -214,6 +215,10 @@ pub(crate) fn cured_without(case: &Case<'_>) -> Option<String> {
     let repo = PathBuf::from(text_setting(setting, "fire.repo"));
     let (store, head) = main_now(logs)?;
     brought(&repo, &head, &[store]).then_some(())?;
+    // A take-out changes the files of the CHANGE, not those of the patch, so it stands before the patch's own files are asked of.
+    if let Some(out) = logs.iter().filter_map(|path| told(path, None).ok().flatten()).find_map(|log| taken_out(&log.rows, red)) {
+        return Some(out);
+    }
     let patch = std::fs::read_to_string(home.traj_dir(id).join("files/patch.diff")).ok()?; // fail-open-allow: without the patch nothing says that main is cured, and he is told of the refusal
     let files: Vec<&str> = patch.lines().filter_map(|l| l.strip_prefix("+++ b/").or_else(|| l.strip_prefix("--- a/"))).collect();
     let range = format!("{}..{head}", red.tip);
@@ -266,6 +271,8 @@ pub(crate) struct Finding {
     pub author: String,
     /// How the row begins.
     pub head: String,
+    /// It keeps every line of the change and writes one in another way.
+    pub rewrites: bool,
 }
 
 /// None: it takes nothing of the change, and does not only make a list longer.
@@ -273,13 +280,13 @@ pub(crate) fn finding(repo: &Path, red: &LandRed, patch: &str) -> Option<Finding
     let (from, to) = (before_it(red), cured_at(repo, red));
     if !is_there(repo, &from) {
         let why = "what stood there before the change does not read, so nobody has looked whether the patch takes a part of it back".to_owned();
-        return Some(Finding { why, change: String::new(), author: String::new(), head: String::new() });
+        return Some(Finding { why, change: String::new(), author: String::new(), head: String::new(), rewrites: false });
     }
     let compiler = !red.ids.is_empty() && red.ids.iter().all(|id| id.starts_with("types:"));
     let what = against(patch, compiler, &|path| text_at(repo, &from, path), &|path| text_at(repo, to, path))?;
     let Some((path, line)) = what.takes() else {
         let why = format!("{}. A green run does not prove that it belongs there: read it against what it names", what.says());
-        return Some(Finding { why, change: String::new(), author: String::new(), head: "ONLY MAKES A LIST LONGER. ".into() });
+        return Some(Finding { why, change: String::new(), author: String::new(), head: "ONLY MAKES A LIST LONGER. ".into(), rewrites: false });
     };
     let known = red.lane.strip_prefix(OUT).or_else(|| red.lane.strip_prefix(MAIN)?.strip_prefix("broken by ")).or((!red.lane.starts_with(MAIN)).then_some(&red.lane));
     let (change, author) = match known {
@@ -289,7 +296,9 @@ pub(crate) fn finding(repo: &Path, red: &LandRed, patch: &str) -> Option<Finding
     };
     let part = if change.is_empty() { "the change" } else { &change };
     let why = format!("{}. The change was made on purpose: look first for what it forgot", what.says());
-    Some(Finding { why, head: format!("TAKES PART OF {part} BACK: green, and its author says first whether that part may go. "), change, author })
+    let rewrites = matches!(what, Against::Alters(..));
+    let head = if rewrites { format!("WRITES A LINE OF {part} IN ANOTHER WAY: green, and its author says whether it still says what it is for. ") } else { format!("TAKES PART OF {part} BACK: green, and its author says first whether that part may go. ") };
+    Some(Finding { why, head, change, author, rewrites })
 }
 
 /// The newest landing between two commits of main that brought this line, or took it out, and who handed it in.

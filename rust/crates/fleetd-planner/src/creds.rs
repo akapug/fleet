@@ -22,6 +22,8 @@ pub struct Account {
     pub windows: Vec<(String, Option<f64>, Option<f64>)>,
     pub read_at: Option<f64>,
     pub why: Option<String>,
+    /// The numbers came from an agent's status line, the pane host's reading being past its limit (crate::statusreading).
+    pub from_status_line: bool,
     pub seats: Option<Vec<String>>,
     pub state: Option<String>,
 }
@@ -32,6 +34,7 @@ impl Account {
             .map(|(label, left, reset)| json!({"label": label, "left_pct": left, "reset_at": reset})).collect();
         json!({"account": self.account, "short": short(&self.account), "plan": self.plan, "windows": windows,
                "read_at": self.read_at, "why": self.why, "seats": self.seats, "state": self.state,
+               "from_status_line": self.from_status_line,
                "seats_why": self.seats.is_none().then_some(SEATS_UNREAD_WHY)})
     }
 }
@@ -90,6 +93,7 @@ pub fn read_accounts(path: &Path) -> Result<(Vec<Account>, Value), String> {
         )).collect(),
         read_at: fnum(&e["ok_at"]),
         why: e["why"].as_str().map(str::to_owned),
+        from_status_line: e["source"] == crate::statusreading::SOURCE,
         seats: None,
         state: None,
     }).collect();
@@ -210,8 +214,7 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
         "pane host usage reader rests: no seat here stands in Orca (seats.pane_host)".into()
     };
     let held_out = orcaread::held_out(longtail_rec.as_ref(), call.now);
-    let status_dir = crate::statusreading::dir(call.state_root, &s);
-    let status_line = crate::statusreading::shadow(&crate::statusreading::load(&status_dir), longtail_rec.as_ref(), &s, call.now);
+    let status_line = crate::statusreading::shadow(&fleetd_infra::statusline_readings(call.state_root), longtail_rec.as_ref(), call.now);
     // The planner's own reading (reading::modes_at: the board's pools, the fresh seats and the modes ledger's holds), never
     // a second judgement here with no ledger: that one restamped its `since` at every call and, with no hold, could say
     // SIP with 0 lanes while the resident held MIDDLE with 1.
@@ -260,6 +263,9 @@ pub(crate) fn serve_in(call: &Verb, args: &[String], usage_slot: Option<&UsageSl
         for a in &accounts {
             out.push(account_row(a, call.now));
             if let Some(why) = &a.why { out.push(format!("    {}: last read failed: {why}", short(&a.account))); }
+            if let Some(at) = a.read_at.filter(|_| a.why.is_none() && a.from_status_line) {
+                out.push(format!("    {}: {}", short(&a.account), crate::statusreading::said(call.now - at)));
+            }
         }
     }
     out.extend(held_out.iter().map(|h| held_out_line(h, call.now)));
@@ -300,7 +306,7 @@ fn account_row(a: &Account, now: f64) -> String {
     )
 }
 
-fn used(v: f64) -> String {
+pub(crate) fn used(v: f64) -> String {
     if (v - v.round()).abs() < 0.05 { format!("{}%", v.round() as i64) } else { format!("{v:.1}%") }
 }
 

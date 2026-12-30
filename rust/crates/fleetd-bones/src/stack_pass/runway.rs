@@ -14,7 +14,7 @@ pub struct Runway {
     pub hours: Option<f64>,
 }
 
-/// Where the trash pass keeps its history under the fleet's state dir, unless `trash.manifest_dir` moves it.
+/// Where the trash pass keeps its history under the fleet's state dir.
 const HISTORY: &str = ".state/trash-reap/disk-fill.json";
 /// The shortest history a rate is read from: the same day's first three hours alone said 28 h, and the next five took it back.
 const MIN_SPAN_S: f64 = 6.0 * 3600.0;

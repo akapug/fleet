@@ -164,34 +164,27 @@ fn mk_proof(check: Check, place: &Place, answer: Answer, runner: &str, job: Stri
     Proof { check, place: place.clone(), answer, inputs: None, runner: runner.into(), job, started_ms, ended_ms, core_ms: 1, tests_ms: 0 }
 }
 
-/// danger: revert: a change goes out without both greens on `last_green` and a look at main, or for a test main has cured.
+/// danger: revert: a change goes out without both greens on `last_green`.
 ///
-/// One look that says red is enough.
+/// The proof is enough, and nobody waits for a look that is still out.
 #[test]
-fn one_look_after_the_proof_and_the_change_goes() {
-    /// Three more that can reach the test land while c2 is looked at, and c2 is red.
+fn a_proven_change_goes_whatever_landed_behind_the_proof() {
+    /// Three more that can reach the test land behind c2 while c2 is looked at, and c2 is red.
     #[derive(Clone, Copy, Debug, PartialEq)]
-    enum Busy {
-        No,
-        /// The look answers before the proof ends, and they land behind it before that.
+    enum Look {
+        /// It answers before the proof ends.
         Answered,
-        /// They land before the proof ends, and the look is still out then.
-        Before,
-        /// They land after the proof has ended, and the look is still out.
-        After,
+        /// It is out until c1 has gone.
+        Out,
     }
     struct W {
-        log: Rows, cured: bool, second_fails: bool, c2_landed: AtomicBool,
-        jobs: AtomicU64, out: Mutex<Vec<String>>,
+        log: Rows, second_fails: bool, jobs: AtomicU64, out: Mutex<Vec<String>>,
         // And the heads that were looked at.
-        busy: Busy, on: Mutex<Vec<Oid>>, proof_over: AtomicBool,
+        look: Look, on: Mutex<Vec<Oid>>,
     }
     impl Time for W { fn now_ms(&self) -> u64 { NOW } }
     impl Shop for W { fn list(&self, _: &Place) -> Result<Vec<Listed>, Fault> { Ok(vec![]) } }
-    impl Reach for W {
-        // Asked first when the round that proves is over, whether what landed meanwhile can reach the test.
-        fn reaches(&self, _: &TestId, _: &crate::kinds::Touched) -> Option<bool> { self.proof_over.store(true, Ordering::SeqCst); Some(true) }
-    }
+    impl Reach for W { fn reaches(&self, _: &TestId, _: &crate::kinds::Touched) -> Option<bool> { Some(true) } }
     impl Trees for W {
         fn place(&self, c: &Oid) -> Result<Place, Fault> { Ok(Place { commit: c.clone(), tree: c.clone(), parent: c.clone() }) }
         fn without(&self, _: &Place, out: &[&Landed]) -> Result<Made, Fault> {
@@ -215,49 +208,35 @@ fn one_look_after_the_proof_and_the_change_goes() {
             let r = |a: &Ask| if not_on.contains("b1") || !not_on.contains("b2") && !std::ptr::eq(a, &asks[0]) { "b2" } else { "b1" };
             let at = &asks[0].place.commit;
             let p = |a: &Ask, ans| mk_proof(a.check.clone(), &a.place, ans, r(a), format!("j{}", self.jobs.fetch_add(1, Ordering::SeqCst)), NOW, NOW);
-            if *at == oid(900) {
-                if !self.c2_landed.swap(true, Ordering::SeqCst) { self.log.append(NOW, Event::Landed(land(2, None))).unwrap(); }
-                return asks.iter().map(|a| p(a, Answer::Passed)).collect();
-            }
             if (2..=5).any(|n| *at == oid(n)) {
                 let first = { let mut on = held(&self.on); on.push(at.clone()); on.len() == 1 };
-                let behind = self.busy != Busy::No && *at == oid(2);
-                let proof_ends = || assert!(crate::testwait::seen(|| self.proof_over.load(Ordering::SeqCst)).is_some(), "the proof has no end");
-                if behind && self.busy == Busy::After { proof_ends(); }
                 for n in 3..=5 {
-                    if behind && first { self.log.append(NOW, Event::Landed(land(n, None))).unwrap(); }
+                    if first { self.log.append(NOW, Event::Landed(land(n, None))).unwrap(); }
                 }
-                if behind && self.busy == Busy::Before { proof_ends(); }
-                let ans = if self.cured && !behind { Answer::Passed } else { Answer::Failed };
-                return asks.iter().map(|a| p(a, ans.clone())).collect();
+                if self.look == Look::Out { assert!(crate::testwait::seen(|| !held(&self.out).is_empty()).is_some(), "the take-out waits for the look"); }
+                return asks.iter().map(|a| p(a, Answer::Failed)).collect();
             }
             if *at == oid(0) {
                 let came = || self.log.after(0, usize::MAX).unwrap().iter().any(|e| match &e.event {
-                    Event::Beat { part, .. } => self.busy == Busy::Answered && part == LOOK,
-                    Event::Landed(l) => self.busy == Busy::Before && l.place.commit == oid(5),
+                    Event::Beat { part, .. } => self.look == Look::Answered && part == LOOK,
+                    Event::Landed(l) => self.look == Look::Out && l.place.commit == oid(5),
                     _ => false,
                 });
-                let ready = || self.busy == Busy::No || came() || self.busy == Busy::After && !held(&self.on).is_empty();
-                assert!(crate::testwait::seen(ready).is_some(), "c2 was not looked at beside the proof");
+                assert!(crate::testwait::seen(came).is_some(), "c2 was not looked at beside the proof");
                 return asks.iter().enumerate().map(|(i, a)| p(a, if i > 0 && self.second_fails { Answer::Failed } else { Answer::Passed })).collect();
             }
-            asks.iter().map(|a| p(a, Answer::Failed)).collect()
+            asks.iter().map(|a| p(a, if *at == oid(900) { Answer::Passed } else { Answer::Failed })).collect()
         }
     }
 
-    for (cured, second_fails, busy, want_end, want_out, want_on) in [
-        (true, false, Busy::Before, Ending::Cured, vec![], vec![oid(2), oid(5)]),
-        (false, false, Busy::After, Ending::TookOut, vec!["c1".to_owned()], vec![oid(2)]),
-        (true, false, Busy::Answered, Ending::Cured, vec![], vec![oid(2), oid(5)]),
-        (false, false, Busy::No, Ending::TookOut, vec!["c1".to_owned()], vec![oid(2)]),
-        (true, false, Busy::No, Ending::Cured, vec![], vec![oid(2)]),
-        (false, true, Busy::No, Ending::Unsteady, vec![], vec![]),
+    for (look, second_fails, want_end, want_out) in [
+        (Look::Answered, false, Ending::TookOut, vec!["c1".to_owned()]),
+        (Look::Out, false, Ending::TookOut, vec!["c1".to_owned()]),
+        (Look::Answered, true, Ending::Unsteady, vec![]),
     ] {
         let test = TestId::try_from(["pkg", "suite", "t1"].map(String::from)).unwrap();
-        let w = W { log: Rows::default(), cured, second_fails, c2_landed: false.into(), jobs: 0.into(), out: Mutex::default(), busy, on: Mutex::default(), proof_over: false.into() };
-        // On a busy main c2 is there before the round that proves on c1, and the look beside that round reads it.
-        w.c2_landed.store(busy != Busy::No, Ordering::SeqCst);
-        for n in 0..=1 + usize::from(busy != Busy::No) { w.log.append(n as u64, Event::Landed(land(n, None))).unwrap(); }
+        let w = W { log: Rows::default(), second_fails, jobs: 0.into(), out: Mutex::default(), look, on: Mutex::default() };
+        for n in 0..=2 { w.log.append(n as u64, Event::Landed(land(n, None))).unwrap(); }
         w.log.append(2, Event::Listed { place: place(1), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] }).unwrap();
         let mut conf = test_conf();
         (conf.out.red_runs, conf.out.green_runs, conf.out.cure_runs) = (2, 2, 2);
@@ -273,11 +252,9 @@ fn one_look_after_the_proof_and_the_change_goes() {
             drop(part); broker.stop(); r
         }).unwrap();
         let end = w.log.after(0, usize::MAX).unwrap().iter().rev().find_map(|e| if let Event::Hunted { end, .. } = &e.event { Some(*end) } else { None }).unwrap();
-        let mut on = held(&w.on).clone();
-        on.dedup();
+        assert_eq!((held(&w.out).clone(), end), (want_out, want_end), "{look:?} second_fails={second_fails}");
         // An unsteady red is searched again alone, and what is looked at then is not asked here.
-        if second_fails { on.clear(); }
-        assert_eq!((held(&w.out).clone(), end, on), (want_out, want_end, want_on), "cured={cured} second_fails={second_fails} busy={busy:?}");
+        if !second_fails { assert_eq!(*held(&w.on), vec![oid(2)], "{look:?}: the looks"); }
     }
 }
 

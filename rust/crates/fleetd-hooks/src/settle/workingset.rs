@@ -23,12 +23,12 @@ const TRIM_TAIL_MAX_BYTES: u64 = 2 * 1024 * 1024;
 const TRIM_BYTES: u64 = 163_840;
 /// `workingset.SCAN_CHARS`: how much of the output is searched for ids.
 const SCAN_CHARS: usize = 4000;
-/// `workingset.PROGS`: fleet's own CLIs, git and cv; the pane hosts' programs, `judge.forge_clis` and the configured
+/// `workingset.PROGS`: fleet's own CLIs, git and cv; the pane hosts' programs, `gh`, and the configured
 /// assistant call's binary (`assistant.command`) join them in [`progs`].
 const BASE_PROGS: &[&str] = &["fleet", "fab", "git", "cv"];
 const GIT_SUBVERBS: &[&str] =
     &["worktree", "stash", "remote", "submodule", "notes", "bisect", "sparse-checkout", "reflog", "maintenance"];
-const BG_KEYS: &[&str] = &["backgroundTaskId", "taskId", "task_id", "shellId", "monitorId"];
+pub(crate) const BG_KEYS: &[&str] = &["backgroundTaskId", "taskId", "task_id", "shellId", "monitorId"];
 const USAGE: &[&str] = &[
     "unknown verb",
     "unknown subverb",
@@ -75,10 +75,6 @@ fn is_flag(s: &str) -> bool {
 
 fn is_num(s: &str) -> bool {
     (1..=6).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
-}
-
-fn is_hex12(s: &str) -> bool {
-    s.len() == 12 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn is_safe_id(s: &str) -> bool {
@@ -133,13 +129,15 @@ fn progs(env: &Env<'_>) -> Vec<String> {
     let mut progs: Vec<String> = BASE_PROGS.iter().map(|p| (*p).to_string()).collect();
     progs.extend(fleetd_seats::host::slots().programs.iter().map(|p| (*p).to_string()));
     progs.extend(env.settings.get("judge.forge_clis").and_then(Value::as_array).into_iter().flatten().map(py_str));
-    // `assistant.command`'s binary, so its calls' verbs land in `v` spellings.
-    if let Some(bin) = env
+    // `assistant.command`'s binary, so its calls' verbs land in `v` spellings (`["none"]` opts out).
+    let assistant_raw: Vec<String> = env
         .settings
         .get("assistant.command")
         .and_then(Value::as_array)
-        .and_then(|a| a.first())
-        .and_then(Value::as_str)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+        .unwrap_or_default();
+    if let Some(bin) = fleetd_infra::assistant::effective_command(&assistant_raw)
+        .first()
         .map(|w| basename(w).to_string())
         .filter(|w| !w.is_empty())
     {
@@ -248,7 +246,7 @@ fn row_ids(s: &str, out: &mut Vec<String>) {
         }
         let hit = |from: usize| {
             let cand = s.get(from..from + 12)?;
-            (is_hex12(cand) && (from + 12 == b.len() || !word_byte(b[from + 12]))).then(|| cand.to_string())
+            (fleetd_infra::crypto::is_lower_hex(cand, 12) && (from + 12 == b.len() || !word_byte(b[from + 12]))).then(|| cand.to_string())
         };
         let found = if s[at + 4..].starts_with("id ") { hit(at + 7).or_else(|| hit(at + 4)) } else { hit(at + 4) };
         if let Some(id) = found {
@@ -270,7 +268,7 @@ fn argv_ids(argv: &[&str], out: &mut Vec<String>) {
         out.push(format!("task/{}", pos[2]));
     }
     if pos.first() == Some(&"dispatch") {
-        out.extend(pos.iter().skip(2).filter(|w| is_hex12(w)).map(|w| format!("row {w}")));
+        out.extend(pos.iter().skip(2).filter(|w| fleetd_infra::crypto::is_lower_hex(w, 12)).map(|w| format!("row {w}")));
     }
 }
 
@@ -491,7 +489,7 @@ fn row(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn note(
     env: &Env<'_>,
-    sd: &Path,
+    session: &str,
     tool: &str,
     tin: &Map<String, Value>,
     resp: Option<&Value>,
@@ -505,13 +503,13 @@ pub(super) fn note(
         "{}\n",
         pyjson::dumps(&row(env, tool, tin, resp, payload, failed, cmd, cmd_cache, rtext_cache))
     );
-    if fs::create_dir_all(sd).is_err() {
+    let sd = super::session_dir(env.global_dir, session);
+    if fs::create_dir_all(&sd).is_err() {
         return;
     }
     let path = sd.join(RING_FILE);
-    let mut opts = OpenOptions::new();
-    opts.append(true).create(true).mode(0o600);
-    let Ok(mut f) = fleetd_infra::fs::open_no_follow(&path, &mut opts, true) else {
+    // The options stand in the call: the state census reads an open as a write by them.
+    let Ok(mut f) = fleetd_infra::fs::open_no_follow(&path, OpenOptions::new().append(true).create(true).mode(0o600), true) else {
         return;
     };
     if !f.metadata().is_ok_and(|m| m.is_file()) || f.write_all(line.as_bytes()).is_err() {
@@ -521,6 +519,20 @@ pub(super) fn note(
     if size > TRIM_BYTES {
         trim_ring(&path);
     }
+}
+
+/// The commands the ring says started `session`'s background task `task`, as [`spelling`] kept them; none where no row
+/// names it, or the ring does not read.
+pub(crate) fn started_in_background(global_dir: &Path, session: &str, task: &str) -> Vec<String> {
+    let path = super::session_dir(global_dir, session).join(RING_FILE);
+    if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+        return Vec::new();
+    }
+    let Ok(ring) = fs::read_to_string(path) else { return Vec::new() }; // fail-open-allow: no record names no command, and the row is said again
+    let row = ring.lines().rev().filter(|l| l.contains(task)).filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .find(|row| row.get("bg").and_then(Value::as_str) == Some(task));
+    let ran = row.as_ref().and_then(|row| row.get("v")).and_then(Value::as_array);
+    ran.into_iter().flatten().filter_map(|c| c.as_str().map(str::to_owned)).collect()
 }
 
 /// `workingset.trim`: keep the newest `RING_ROWS` rows.
@@ -570,8 +582,9 @@ mod hardening_w4_tests {
     fn note_does_not_hang_on_fifo() {
         let dir = std::env::temp_dir().join(format!("g5-workingset-w4-fifo-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let fifo = dir.join(RING_FILE);
+        let ring_dir = crate::settle::session_dir(&dir, "s1");
+        fs::create_dir_all(&ring_dir).unwrap();
+        let fifo = ring_dir.join(RING_FILE);
         assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
 
         let (tx, rx) = mpsc::channel();
@@ -583,7 +596,7 @@ mod hardening_w4_tests {
             let payload = Map::new();
             let mut cmd_cache = None;
             let mut rtext_cache = None;
-            note(&env, &d_bg, "Read", &tin, None, &payload, false, "", &mut cmd_cache, &mut rtext_cache);
+            note(&env, "s1", "Read", &tin, None, &payload, false, "", &mut cmd_cache, &mut rtext_cache);
             let _ = tx.send(());
         });
         match rx.recv_timeout(Duration::from_secs(2)) {

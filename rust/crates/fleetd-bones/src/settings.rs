@@ -37,8 +37,6 @@ enum Kind {
     Number { default: f64, min: f64, max: f64 },
     Bool { default: bool },
     Words { default: &'static [&'static str] },
-    /// A whole number stored as text in the catalog (e.g. `servicetier.slice_cpu_weight`: `"100"`) or JSON integer.
-    TextCount { default: u64, min: u64, max: u64 },
     Text { default: &'static str },
 }
 
@@ -48,17 +46,10 @@ struct Spec {
 }
 
 const SPECS: &[Spec] = &[
-    Spec {
-        key: "bones.job_budget_s",
-        kind: Kind::Number {
-            default: 30.0,
-            min: 0.0,
-            max: 3600.0,
-        },
-    },
     Spec { key: "stack.hub.births_per_s_bar", kind: Kind::Number { default: 150.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_storm_per_s", kind: Kind::Number { default: 400.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_slice_s", kind: Kind::Number { default: 1.0, min: 0.0, max: 10.0 } },
+    Spec { key: "stack.hub.births_seat_bar_per_s", kind: Kind::Number { default: 100.0, min: 0.0, max: 1_000_000.0 } },
     Spec { key: "stack.hub.births_seat_stop", kind: Kind::Bool { default: true } },
     Spec {
         key: "stack.hub.births_seat_spare",
@@ -75,11 +66,6 @@ const SPECS: &[Spec] = &[
     },
     Spec { key: "heal.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.look_s", kind: Kind::Count { default: 30, min: 5, max: 3600 } },
-    Spec { key: "servicetier.slice_cpu_weight", kind: Kind::TextCount { default: 100, min: 1, max: 10_000 } },
-    Spec { key: "stack.hub.resident_read_mbps", kind: Kind::Number { default: 2.0, min: 0.0, max: 100_000.0 } },
-    Spec { key: "front.attempt_age_max_s", kind: Kind::Number { default: 1800.0, min: 1.0, max: 86_400.0 } },
-    Spec { key: "bones.cost.share_pct", kind: Kind::Number { default: 5.0, min: 0.1, max: 100.0 } },
-    Spec { key: "stack.hub.psi_cpu_pct", kind: Kind::Number { default: 40.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.disk_free_min_pct", kind: Kind::Number { default: 8.0, min: 0.0, max: 100.0 } },
     Spec { key: "stack.hub.disk_paths", kind: Kind::Words { default: &["/", "~"] } },
     Spec { key: "hub.dead_trigger_ignore", kind: Kind::Words { default: &[] } },
@@ -94,7 +80,6 @@ const SPECS: &[Spec] = &[
     Spec { key: "stack.andon.exempt_seats", kind: Kind::Words { default: &[] } },
     Spec { key: "seats.integrator_seat", kind: Kind::Text { default: "" } },
     Spec { key: "box_weight.pane_slices", kind: Kind::Words { default: &["orca_ptys_*.slice=1"] } },
-    Spec { key: "box_weight.tool_scopes", kind: Kind::Words { default: &["fleet-call-*.scope", "fleet-escape-run-*.scope"] } },
     Spec { key: "box_weight.tool_memory_high_mb", kind: Kind::Count { default: 2048, min: 0, max: 1_048_576 } },
     Spec { key: "box_weight.tool_io_weight", kind: Kind::Count { default: 1, min: 0, max: 10_000 } },
     Spec { key: "bones.afteronly.page_seat", kind: Kind::Text { default: "" } },
@@ -103,12 +88,9 @@ const SPECS: &[Spec] = &[
     Spec { key: "sensors.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "sensors.lead_seat", kind: Kind::Text { default: "" } },
     Spec { key: "stack.lead_seat", kind: Kind::Text { default: "" } },
-    Spec { key: "stack.fab.probe_cwd", kind: Kind::Text { default: "" } },
-    Spec { key: "sensors.log_file", kind: Kind::Text { default: "sensor-guidance.jsonl" } },
     Spec { key: "bones.desktop_wake.enabled", kind: Kind::Bool { default: true } },
     Spec { key: "bones.desktop_wake.orca_runtime_file", kind: Kind::Text { default: "~/.config/orca/orca-runtime.json" } },
     Spec { key: "bones.desktop_wake.pane_folder", kind: Kind::Text { default: "" } },
-    Spec { key: "bones.latch.outcome_window", kind: Kind::Count { default: 6, min: 0, max: 20 } },
     Spec { key: "bones.latch.page_seat", kind: Kind::Text { default: "" } },
     // Bounded LRU file-count and heap-byte caps for the `/trace` incremental transcript Shape cache
     // (`trace.rs:TRACE_SHAPE_CACHE`); setting either to 0 turns the cache off and clears it on the next read. Read at
@@ -300,8 +282,6 @@ impl Settings {
             )
         };
         let count = |key: &str| get(key).map(|v| v.as_u64().expect("checked as a count"));
-        let num = |key: &str| get(key).map(|v| v.as_f64().expect("checked as a number"));
-        let secs = |key: &str| num(key).map(crate::clock::safe_duration_secs);
         // Every heal.* key refuses the start here, though `fleet q heal` and the heal mount read them (heal::HealSettings);
         // so does every key read through `Settings::value` (the sensors, the file watch), which panics on an unchecked one.
         for spec in SPECS.iter().filter(|s| s.key.starts_with("heal.") || s.key.starts_with("sensors.") || s.key == "stack.lead_seat") {
@@ -310,7 +290,7 @@ impl Settings {
         Ok(Settings {
             ring_events: RING_EVENTS,
             retain: Duration::from_secs(RETAIN_DAYS * 86_400),
-            job_budget: secs("bones.job_budget_s")?,
+            job_budget: Duration::from_secs(30),
             offload_slow: Duration::from_secs(2),
             start_pass_workers: {
                 const START_PASS_WORKERS: usize = 1;
@@ -397,15 +377,6 @@ fn checked(spec: &Spec, given: Option<&Value>) -> Result<Value, String> {
         (Kind::Text { default }, None) => Ok(Value::from(default)),
         (Kind::Text { .. }, Some(Value::String(text))) => Ok(Value::from(text.as_str())),
         (Kind::Text { .. }, Some(_)) => bad("a text".into()),
-        (Kind::TextCount { default, .. }, None) => Ok(Value::from(default)),
-        (Kind::TextCount { min, max, .. }, Some(Value::String(text))) => match text.trim().parse::<u64>() {
-            Ok(n) if (min..=max).contains(&n) => Ok(Value::from(n)),
-            _ => bad(format!("a whole number from {min} to {max}")),
-        },
-        (Kind::TextCount { min, max, .. }, Some(v)) => match v.as_u64() {
-            Some(n) if (min..=max).contains(&n) => Ok(Value::from(n)),
-            _ => bad(format!("a whole number from {min} to {max}")),
-        },
     }
 }
 
@@ -446,20 +417,6 @@ mod tests {
             missing.is_empty(),
             "SPECS keys no catalog row names (a setting no door could set): {missing:?}"
         );
-    }
-
-    #[test]
-    fn front_attempt_age_max_s_setting_is_declared_with_default_and_override() {
-        let empty = Map::new();
-        let default_v = value(&empty, "front.attempt_age_max_s")
-            .expect("front.attempt_age_max_s must be declared in bones settings");
-        assert_eq!(default_v.as_f64(), Some(1800.0), "unexpected default: {default_v}");
-
-        let mut overridden = Map::new();
-        overridden.insert("front.attempt_age_max_s".into(), json!(120));
-        let got = value(&overridden, "front.attempt_age_max_s")
-            .expect("front.attempt_age_max_s override must parse");
-        assert_eq!(got.as_f64(), Some(120.0), "unexpected override: {got}");
     }
 
     #[test]

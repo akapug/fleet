@@ -69,7 +69,7 @@ impl ReplaceRule {
 pub struct EstateAllowed { pub name: String, pub why: String }
 
 fn is_lower_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    fleetd_infra::crypto::is_lower_hex(s, 64)
 }
 
 /// Source-only review request. Lines are one-based; byte ranges are zero-based and half-open.

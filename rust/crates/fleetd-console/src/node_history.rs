@@ -70,14 +70,52 @@ pub(crate) struct Job {
     pub end: f64,
     /// What admission held for it (the grant where the meter never read it).
     pub claimed: f32,
+    pub granted: f32,
     pub mem_gb: f32,
     /// Indexes into `History::kinds` and `History::projects`.
     pub kind: u16,
     pub project: u16,
+    pub is_push_proof: bool,
     pub used_cores: Option<f32>,
     pub used_mem_gb: Option<f32>,
     pub capacity: Option<f32>,
     pub limit: Option<f32>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct EnergySpan {
+    pub kwh: Option<f64>,
+    pub cards_kwh: Option<f64>,
+    pub not_fab_kwh: Option<f64>,
+    pub measured: Option<f64>,
+    pub kwh_per_landed_ticket: Option<f64>,
+    pub ticket_err: Option<f64>,
+    pub landed_core_h_per_kwh: Option<f64>,
+    pub landed_tickets: Option<u64>,
+    pub where_kwh: BTreeMap<String, f64>,
+    pub unpriced_boxes: Vec<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct EnergyDay {
+    pub from: f64,
+    pub to: f64,
+    pub kwh: Option<f64>,
+    pub kwh_per_landed_ticket: Option<f64>,
+    pub landed_core_h_per_kwh: Option<f64>,
+    pub landed_tickets: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub(crate) struct WorkPerKwh {
+    pub at: Option<f64>,
+    pub errors: Vec<String>,
+    pub h24: Option<EnergySpan>,
+    pub d7: Option<EnergySpan>,
+    pub days: Vec<EnergyDay>,
 }
 
 /// One vitals pass over one box.
@@ -103,6 +141,7 @@ pub(crate) struct History {
     pub samples: BTreeMap<String, Vec<Sample>>,
     pub holds: Vec<Hold>,
     pub held_idle: Vec<Hold>,
+    pub work_per_kwh: Option<WorkPerKwh>,
 }
 
 /// A string borrowed from the document where it holds no escape.
@@ -131,11 +170,12 @@ impl<'de: 'a, 'a> Deserialize<'de> for JobRow<'a> {
                 let project: Text = cell(&mut r)?.unwrap_or_default();
                 for _ in 0..2 { r.next_element::<IgnoredAny>()?; } // exit and running, which no page reads
                 let (used_cores, used_mem_gb, held): (Option<f32>, Option<f32>, Option<f32>) = (cell(&mut r)?, cell(&mut r)?, cell(&mut r)?);
-                r.next_element::<IgnoredAny>()?; // the claim class, which no page reads
+                let claim_class: Option<Text> = cell(&mut r)?;
                 let (capacity, limit) = (cell(&mut r)?, cell(&mut r)?);
                 while r.next_element::<IgnoredAny>()?.is_some() {}
                 let job = Job {
-                    start, end, mem_gb, capacity, limit, kind: 0, project: 0,
+                    start, end, granted, mem_gb, capacity, limit, kind: 0, project: 0,
+                    is_push_proof: claim_class.as_ref().is_some_and(|c| c.0 == "push-proof"),
                     claimed: held.unwrap_or(granted),
                     used_cores: used_cores.filter(|v| *v > 0.0), used_mem_gb: used_mem_gb.filter(|v| *v > 0.0),
                 };
@@ -188,6 +228,8 @@ struct Document<'a> {
     holds: Vec<Vec<Value>>,
     #[serde(default)]
     held_idle: Vec<Vec<Value>>,
+    #[serde(default)]
+    work_per_kwh: Option<WorkPerKwh>,
 }
 
 fn hold(row: &[Value]) -> Option<Hold> {
@@ -229,6 +271,7 @@ fn parse(bytes: &[u8]) -> Result<History, String> {
         error: doc.source.get("error").and_then(Value::as_str).map(str::to_owned),
         nodes: doc.nodes, kinds, projects, jobs, samples,
         holds: doc.holds.iter().filter_map(|r| hold(r)).collect(), held_idle: doc.held_idle.iter().filter_map(|r| hold(r)).collect(),
+        work_per_kwh: doc.work_per_kwh,
     })
 }
 
@@ -238,6 +281,8 @@ static HELD: Mutex<Option<Held>> = Mutex::new(None);
 
 /// A history written longer ago than this says so; its collector runs every couple of minutes.
 pub(crate) const STALE_S: f64 = 900.0;
+const NOT_KEPT: &str = "No history of the machines is kept here yet, so there are no charts.";
+const DID_NOT_READ: &str = "The history of the machines did not read, so there are no charts. Reload the page in a minute.";
 /// A newer file is being read beside: one at a time.
 static RENEWING: AtomicBool = AtomicBool::new(false);
 
@@ -250,14 +295,13 @@ fn read_doc(path: &Path, cap: u64) -> Result<Arc<History>, String> {
 pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<History>, String> {
     let path = data_path(settings);
     let meta = std::fs::symlink_metadata(&path).map_err(|e| match e.kind() {
-        // The words say it is not kept, and still name the file whose absence that is, so the why says its path.
-        std::io::ErrorKind::NotFound => format!("no history of the machines has been kept here yet ({})", path.display()),
-        _ => format!("{}: {e}", path.display()),
+        std::io::ErrorKind::NotFound => NOT_KEPT.to_owned(),
+        _ => DID_NOT_READ.to_owned(),
     })?;
     let (at, len) = (meta.modified().unwrap_or(SystemTime::UNIX_EPOCH), meta.len());
     let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((p, t, n, doc)) = held.as_ref() {
-        if *p == path && *t == at && *n == len { return doc.clone(); }
+        if *p == path && *t == at && *n == len { return doc.clone().map_err(|_| DID_NOT_READ.to_owned()); }
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).map_or(f64::MAX, |d| d.as_secs_f64());
         if let Some(last) = doc.as_ref().ok().filter(|h| *p == path && now - h.generated < STALE_S) {
             let last = Arc::clone(last);
@@ -276,7 +320,7 @@ pub(crate) fn load(settings: &ConsoleSettings) -> Result<Arc<History>, String> {
         }
     }
     *held = None;
-    let doc = read_doc(&path, settings.node_history_max_bytes as u64);
+    let doc = read_doc(&path, settings.node_history_max_bytes as u64).map_err(|_| DID_NOT_READ.to_owned());
     *held = Some((path, at, len, doc.clone()));
     doc
 }
@@ -408,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn a_document_that_does_not_read_says_why_with_its_path() {
+    fn a_document_that_does_not_read_is_said_in_words() {
         let d = scratch("missing");
         let mut s = settings(&d);
         let data = serve("/node-history/history.json", &Map::new(), &s, false).unwrap();
@@ -417,18 +461,18 @@ mod tests {
         assert!(v["why"].as_str().unwrap().contains("history.json"));
 
         let why = |s: &ConsoleSettings| load(s).err().expect("no history");
-        assert!(why(&s).contains("history.json"));
+        assert_eq!(why(&s), NOT_KEPT, "a missing file says none is kept yet");
         let mut moved = document();
         moved["fields"]["jobs"] = json!(["start", "node"]);
-        for (body, says) in [("{".to_owned(), "EOF"), (json!({"schema": SCHEMA}).to_string(), "missing field"), (moved.to_string(), "columns are start node")] {
+        for body in ["{".to_owned(), json!({"schema": SCHEMA}).to_string(), moved.to_string()] {
             std::fs::write(d.join("history.json"), &body).unwrap();
-            assert!(why(&s).contains(says), "{body}: {}", why(&s));
+            assert_eq!(why(&s), DID_NOT_READ, "{body}");
         }
         std::fs::write(d.join("history.json"), document().to_string()).unwrap();
         assert!(load(&s).is_ok());
         s.node_history_max_bytes = 10;
         std::fs::write(d.join("history.json"), document().to_string() + " ").unwrap();
-        assert!(why(&s).contains("10-byte bound"), "{}", why(&s));
+        assert_eq!(why(&s), DID_NOT_READ, "over the byte bound says the same words");
         let _ = std::fs::remove_dir_all(&d);
     }
 

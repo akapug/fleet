@@ -20,20 +20,6 @@ pub(crate) fn py_repr_value(v: &Value) -> String {
     }
 }
 
-/// `os.path.expanduser`: a leading `~` or `~/` becomes the account home (`$HOME`, else passwd).
-pub(crate) fn expanduser(path: &str) -> String {
-    if path == "~" {
-        return home_dir().unwrap_or_else(|| path.to_string());
-    }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return match home_dir() {
-            Some(home) => format!("{}/{}", home.trim_end_matches('/'), rest),
-            None => path.to_string(),
-        };
-    }
-    path.to_string()
-}
-
 /// The account home: `$HOME` when set and non-empty, else the passwd entry for this uid.
 pub(crate) fn home_dir() -> Option<String> {
     std::env::var_os("HOME")

@@ -120,16 +120,21 @@ func SubmitRetrying(b *Binding, fields map[string]any, key string) (map[string]a
 
 var HubPortWaitDelays = [2]time.Duration{5 * time.Second, 60 * time.Second}
 
-func HubPortPreview(b *Binding, fields map[string]any, key string, wallMS int64, quiet bool) (string, error) {
-	bound, named := time.Duration(wallMS)*time.Millisecond, "its --wall"
-	if wallMS <= 0 {
-		var door *Door
-		if b != nil {
-			door = b.Gateway
-		}
-		bound, named = seconds(doorSetting(door, "hub_port_place_wait_s")), "client.hub_port_place_wait_s"
+// HubPortBound is how long one submit may look for its box, waits and refused forwards together, and what names it.
+func HubPortBound(b *Binding, wallMS int64) (time.Duration, string) {
+	if wallMS > 0 {
+		return time.Duration(wallMS) * time.Millisecond, "its --wall"
 	}
-	began, delay, said := time.Now(), HubPortWaitDelays[0], false
+	var door *Door
+	if b != nil {
+		door = b.Gateway
+	}
+	return seconds(doorSetting(door, "hub_port_place_wait_s")), "client.hub_port_place_wait_s"
+}
+
+func HubPortPreview(b *Binding, fields map[string]any, key string, began time.Time, wallMS int64, quiet bool) (string, error) {
+	bound, named := HubPortBound(b, wallMS)
+	delay, said := HubPortWaitDelays[0], false
 	for {
 		reply, err := CallRetrying(b, proto.Request{Op: "job.preview", Fields: fields}, key)
 		if err == nil {
@@ -200,16 +205,14 @@ type JobListOptions struct {
 	SubmittedBy string
 	Tree        string
 	Lane        string
+	Seat        string
 	Compact     bool
 }
 
-// JobList calls job.list with optional live, limit, before cursor, and submitted_by (FLEET/NAME).
-// When submittedBy is non-empty, refuses any reply whose filters.submitted_by does not echo it
-// (an older fabd ignores submitted_by and would return every submitter's jobs).
-func JobList(b *Binding, project string, live bool, limit int, before *int64, submittedBy string) (map[string]any, error) {
-	return JobListWithState(b, project, live, "", limit, before, submittedBy)
-}
-
+// JobListWithState calls job.list with optional live, state, limit, before cursor, and
+// submitted_by (FLEET/NAME). When submittedBy is non-empty, refuses any reply whose
+// filters.submitted_by does not echo it (an older fabd ignores submitted_by and would
+// return every submitter's jobs).
 func JobListWithState(b *Binding, project string, live bool, state string, limit int, before *int64, submittedBy string) (map[string]any, error) {
 	return JobListWithOptions(b, JobListOptions{
 		Project:     project,
@@ -244,6 +247,9 @@ func JobListWithOptions(b *Binding, opts JobListOptions) (map[string]any, error)
 	if opts.Lane != "" {
 		fields["lane"] = opts.Lane
 	}
+	if opts.Seat != "" {
+		fields["seat"] = opts.Seat
+	}
 	if opts.Compact {
 		fields["compact"] = true
 	}
@@ -271,6 +277,12 @@ func JobListWithOptions(b *Binding, opts JobListOptions) (map[string]any, error)
 		wantLane, _, _ := strings.Cut(strings.TrimSpace(opts.Lane), "~")
 		if got, _ := filters["lane"].(string); got != wantLane {
 			return nil, fmt.Errorf("fab job list: this fabd did not apply lane %s (its reply names filters %v); it predates the lane filter", opts.Lane, reply["filters"])
+		}
+	}
+	if opts.Seat != "" {
+		filters, _ := reply["filters"].(map[string]any)
+		if got, _ := filters["seat"].(string); got != opts.Seat {
+			return nil, fmt.Errorf("fab job list: this fabd did not apply seat %s (its reply names filters %v); it predates the seat filter", opts.Seat, reply["filters"])
 		}
 	}
 	return reply, nil

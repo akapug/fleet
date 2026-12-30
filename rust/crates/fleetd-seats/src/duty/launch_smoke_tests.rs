@@ -95,7 +95,7 @@ impl Estate {
         fs::create_dir_all(cultures.join("plain")).unwrap();
         fs::write(cultures.join("plain/rules.md"), "# plain\n").unwrap();
         fs::write(global.join("settings.json"), json!({"fleet.culture": culture,
-            "seats.blocking_prompt_watch_s": 0, "ram.work_tmp": ""}).to_string()).unwrap();
+            "ram.work_tmp": ""}).to_string()).unwrap();
 
         let (w, dcfg, acfg) = (wt.to_string_lossy().into_owned(), devin_cli.join("config"), agy.join(".config"));
         let seats = [
@@ -109,6 +109,7 @@ impl Estate {
         let census = crate::census::Census::default();
         let mut duty = SeatsDuty::new(&global, &state, None).with_runtime(user.join("proc"), Arc::new(move |_| census.clone()), Arc::new(|| Ok(vec![])));
         duty.timings.start_confirm_s = Some(0.0);
+        duty.timings.blocking_prompt_watch_s = Some(0.0);
         let host = Recorder::default();
         let built = host.clone();
         duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn PaneHost>)));
@@ -394,7 +395,8 @@ fn a_start_goes_on_only_where_the_table_answers_the_folder_trust_page() {
         ("the home said no to the linked worktree of a repository it has no word on", all(), 1, "authored", "linked-no", false),
     ] {
         for verb in ["start", "resume"] {
-            let e = Estate::new("arc");
+            let mut e = Estate::new("arc");
+            e.duty.timings.blocking_prompt_watch_s = Some(f64::from(watch_s));
             let case = format!("{verb}, {case}");
             let base = fs::canonicalize(&e.wt).unwrap();
             fs::create_dir_all(base.join(".git/worktrees/room")).unwrap();
@@ -422,7 +424,6 @@ fn a_start_goes_on_only_where_the_table_answers_the_folder_trust_page() {
             let settings_at = e.global.join("settings.json");
             let mut settings: Value = serde_json::from_slice(&fs::read(&settings_at).unwrap()).unwrap();
             settings["seats.blocking_prompts"] = rows.clone();
-            settings["seats.blocking_prompt_watch_s"] = json!(watch_s);
             fs::write(&settings_at, settings.to_string()).unwrap();
             let entry = json!({"projects": {"acme": {"path": base}}}).to_string();
             fs::write(e.global.join("registry.json"), &entry).unwrap();
@@ -749,12 +750,12 @@ fn spawn_of_a_hookless_seat_with_no_key_refuses_before_launching_or_writing() {
     let (rc, text) = e.words(&["seat", "spawn", "vendor-devin-a", "--no-first-turn"]);
     assert_eq!(rc, 1, "a hookless seat with no key of its own must be refused: {text}");
     assert!(!text.contains("scripts/"), "the refusal names no dead legacy door: {text}");
-    // The pass is named by the command line its timer runs (seats.key_check_argv, bounded by seats.key_check_timeout_s).
+    // The pass is named by the command line its timer runs (CHECK_ARGV, bounded by 600 s).
     let word = crate::duty::fleetd_word();
     let release = std::path::Path::new(&word).parent().and_then(std::path::Path::parent).unwrap().display().to_string();
     assert!(text.contains(&format!("`timeout 600 {release}/bin/fleetd tick seat_keys --enrol-missing --apply`")),
         "the refusal names the pass that makes the key: {text}");
-    let every = super::settings::shipped_defaults().get("seats.key_check_every").and_then(Value::as_str).expect("seats.key_check_every is a shipped setting").to_owned();
+    let every = crate::keycheck::CHECK_EVERY;
     assert!(text.contains(&format!("within {every}")), "the refusal says when the check makes it ({every}): {text}");
     assert!(e.host.starts.lock().unwrap().is_empty(), "no pane was started: {text}");
     assert_eq!(tree(&e.user), before, "a refused spawn writes nothing");
@@ -764,19 +765,6 @@ fn spawn_of_a_hookless_seat_with_no_key_refuses_before_launching_or_writing() {
     assert_eq!(rc, 0, "--print shows the plan of a seat with no key: {text}");
     assert!(text.contains("a real spawn now is refused") && text.contains("--enrol-missing --apply"), "the plan names the missing key: {text}");
     assert!(e.host.starts.lock().unwrap().is_empty(), "a plan starts no pane: {text}");
-
-    // An override of the check's command line is the line the refusal names: the words the timer runs, never a copy.
-    let path = e.global.join("settings.json");
-    let mut site: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    site["seats.key_check_argv"] = json!(["{release}/bin/fleetd", "tick", "seat_keys", "--enrol-missing", "--fleet-home", "{fleet_home}", "--apply"]);
-    site["seats.key_check_timeout_s"] = json!(90);
-    fs::write(&path, site.to_string()).unwrap();
-    let (rc, text) = e.words(&["seat", "spawn", "vendor-devin-a", "--no-first-turn"]);
-    assert_eq!(rc, 1, "still refused: {text}");
-    let home = e.global.parent().unwrap().display();
-    assert!(text.contains(&format!("`timeout 90 {release}/bin/fleetd tick seat_keys --enrol-missing --fleet-home {home} --apply`")),
-        "the refusal follows the setting the timer runs: {text}");
-    assert!(e.host.starts.lock().unwrap().is_empty(), "no pane was started: {text}");
 
     // The same seat with its own key spawns as today.
     fs::create_dir_all(e.global.join("keys")).unwrap();
@@ -920,7 +908,6 @@ fn paid_refusal_gates_served_seat_start_paths() {
     };
     write_settings(json!({
         "fleet.culture": "plain",
-        "seats.blocking_prompt_watch_s": 0,
         "ram.work_tmp": "",
         "seat.metered_families": ["vendor-devin-a", "claude"],
         "seat.paid_families_allowed": []
@@ -974,7 +961,6 @@ fn paid_refusal_gates_served_seat_start_paths() {
     // 6. Once the owner admits `vendor-devin-a` in `seat.paid_families_allowed`, it starts.
     write_settings(json!({
         "fleet.culture": "plain",
-        "seats.blocking_prompt_watch_s": 0,
         "ram.work_tmp": "",
         "seat.metered_families": ["vendor-devin-a", "claude"],
         "seat.paid_families_allowed": ["vendor-devin-a"]
@@ -986,7 +972,6 @@ fn paid_refusal_gates_served_seat_start_paths() {
     // 7. A corrupt `seat.metered_families` fails closed instead of silently admitting starts.
     write_settings(json!({
         "fleet.culture": "plain",
-        "seats.blocking_prompt_watch_s": 0,
         "ram.work_tmp": "",
         "seat.metered_families": 42
     }));

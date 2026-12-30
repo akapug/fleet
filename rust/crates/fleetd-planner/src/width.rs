@@ -105,6 +105,7 @@ pub struct Reading {
     pub load: Option<String>,
     pub load_why: Option<String>,
     pub deficit: Option<String>,
+    pub finish_first: Option<String>,
     pub nowork: Option<NoWork>,
     /// The oldest own ready, not-running row behind the deficit.
     pub owing: Option<lanes::OwingRef>,
@@ -129,7 +130,7 @@ impl Reading {
                 Some(NoWork::Proven(rows)) => lanes::nowork_clause(&width, "proven", None, rows),
                 None => None,
             })
-            .or_else(|| lanes::deficit_clause(&width, self.deficit.as_deref()));
+            .or_else(|| lanes::deficit_clause(&width, self.finish_first.as_deref()));
         self.reported.iter().map(|(id, label)| {
             let named = if label.is_empty() { String::new() } else { format!(" ({label})") };
             format!("helper {id}{named} has reported, nothing of its own runs any more, and it still counts as open: TaskStop {id}")
@@ -239,7 +240,7 @@ impl<'a> Holds<'a> {
     }
 
     pub(crate) fn reason(&self, id: &str, row: &Row, seat: &str) -> Option<(String, bool)> {
-        reason_in(row, seat, Some(self.root))
+        reason_in_at(row, seat, Some(self.root), self.now)
             .or_else(|| {
                 (fleetd_tasks::close_proposal::proposal_unanswered(row, Some(self.root), &self.seat_aliases)
                     || fleetd_bones::seat_passes::awaiting_close_confirmation(
@@ -317,6 +318,9 @@ struct HeldLead {
     lead: Result<Option<String>, String>,
 }
 
+/// Default path of the box-booking hardware plan advisory snapshot (`~/` expands to HOME).
+pub const HARDWARE_SNAPSHOT_DEFAULT: &str = "~/.local/state/box-booking/plan.json";
+
 /// The reader: the state root, duty 8's union, and the owner walk it keeps.
 pub struct Reader {
     root: PathBuf,
@@ -324,6 +328,8 @@ pub struct Reader {
     hook_tasks: Option<HookTasks>,
     owned: Mutex<Owned>,
     lead_cache: Mutex<Vec<HeldLead>>,
+    /// Test-only override for [`HARDWARE_SNAPSHOT_DEFAULT`].
+    hardware_snapshot: Option<PathBuf>,
 }
 
 /// One pass's view of the union: read once for every seat the pass reads.
@@ -337,7 +343,15 @@ impl Reader {
             hook_tasks: None,
             owned: Mutex::new(Owned::default()),
             lead_cache: Mutex::new(Vec::new()),
+            hardware_snapshot: None,
         }
+        .with_hardware_snapshot(None)
+    }
+
+    /// Override the box-booking hardware snapshot path (`None` uses [`HARDWARE_SNAPSHOT_DEFAULT`]).
+    pub fn with_hardware_snapshot(mut self, path: Option<PathBuf>) -> Reader {
+        self.hardware_snapshot = path;
+        self
     }
 
     /// The union, or why it did not read (no reader bound is UNKNOWN, said).
@@ -485,9 +499,8 @@ impl Reader {
         let queue = vec!["open".to_owned()];
         let held = held_row_list(pass, &union.routed.homes, &rows, seat, &project, is_lead, &queue);
         doc.held = Some(held.len() as i64);
-        // A seat whose helpers mostly wait owes no lane and is under no width: every line that asks for one more is silent.
         if let Some(said) = crate::board::finish_first(doc.running, doc.helpers_waiting, s) {
-            (doc.load, doc.load_why, doc.deficit, doc.under) = (Some("OK".into()), Some(said.clone()), Some(said), Some(false));
+            (doc.load, doc.load_why, doc.finish_first, doc.under) = (Some("OK".into()), Some(said.clone()), Some(said), Some(false));
             doc.could = Some(0);
             return doc;
         }
@@ -620,16 +633,16 @@ impl Reader {
                 }
                 none("no fresh takeable credit headroom for this seat provider")
             }
-            Some(src) if src.starts_with("hardware:") || src.starts_with("gpu:") => self.hardware(src, now, s),
+            Some(src) if src.starts_with("hardware:") || src.starts_with("gpu:") => self.hardware(src, now),
             _ => none("no recognized binding resource setting for this seat"),
         }
     }
 
     /// widthresource `idle_resource`'s hardware leg: the first free device of the binding pattern in the fresh box-booking plan.
-    fn hardware(&self, source: &str, now: f64, s: &Settings) -> (Option<String>, Option<f64>, Option<String>) {
+    fn hardware(&self, source: &str, now: f64) -> (Option<String>, Option<f64>, Option<String>) {
         let none = |why: &str| (None, None, Some(why.to_owned()));
         let (kind, pattern) = source.split_once(':').unwrap_or((source, ""));
-        let path = crate::meters::expand(&s.text("capacity.width_hardware_snapshot"));
+        let path = self.hardware_snapshot.clone().unwrap_or_else(|| crate::meters::expand(HARDWARE_SNAPSHOT_DEFAULT));
         let bound = 1_048_576_u64;
         let held: Option<Value> = fleetd_infra::filecache::read_bounded(&path, bound).ok()
             .and_then(|bytes| fleetd_infra::json::decode(&bytes).ok());
@@ -727,8 +740,8 @@ pub(crate) fn lane_claims(root: &Path, now: f64) -> BTreeSet<String> {
     ids
 }
 
-fn reason_in(row: &Row, seat: &str, global: Option<&Path>) -> Option<(String, bool)> {
-    match fleetd_tasks::actuator::row_reason_map_in(row, seat, global) {
+fn reason_in_at(row: &Row, seat: &str, global: Option<&Path>, now: f64) -> Option<(String, bool)> {
+    match fleetd_tasks::actuator::row_reason_map_in_at(row, seat, global, now) {
         Ok(got) => got,
         Err(why) => Some((why.into(), true)),
     }
@@ -924,12 +937,19 @@ impl Width {
                 posted: Mutex::new(BTreeSet::new()), told: Mutex::new(BTreeMap::new()), said: Mutex::new(BTreeMap::new()), poster,
                 tell, asks: None, old_lanes: None, worked: None, old: Mutex::default(), once: None, waiting: Mutex::default(),
                 under_width_obligation_s: None, owing_resurface_s: None }
+            .with_hardware_snapshot(None)
     }
 
     /// Each seat's waiting work at `now`, from the width's own last pass: nothing is read here. None before a first pass
     /// and once its reading is stale.
     pub fn waiting(&self, now: f64) -> Option<BTreeMap<String, SeatWaiting>> {
         hold(&self.waiting).as_ref().filter(|(until, _)| now < *until).map(|(_, seats)| seats.clone())
+    }
+
+    /// Override the box-booking hardware snapshot path (`None` uses [`HARDWARE_SNAPSHOT_DEFAULT`]).
+    pub fn with_hardware_snapshot(mut self, path: Option<PathBuf>) -> Width {
+        self.reader = self.reader.with_hardware_snapshot(path);
+        self
     }
 
     /// Wire the reader of a seat's open asks, which `room` names before the ready rows.
@@ -1248,12 +1268,12 @@ fn words_seat_on(value: &Value, seat: &str) -> bool {
 /// How `seat` rests, or None when it works: a standing rest record or one that will not read, a standing archive or one
 /// that will not read (each holds, as every waker reads it), or the desired-down mark on its register record (`fleet seat
 /// down`). The seat domain's one law, the one chat's rest route reads (fleetd-seats `wake::read::rest_record_in`,
-/// `wake::rest::over` and `wake::rest::down_of`), never a copy. `seats.rest_dir` comes from `s` and the record through the
+/// `wake::rest::over` and `wake::rest::down_of`), never a copy. The rest directory is `.state/seat-rest` and the record goes through the
 /// register's stat-checked cache, so a turn's state line rereads neither the settings file nor an unchanged record.
 fn rests(root: &Path, s: &Settings, seat: &str, now: f64) -> Option<String> {
-    use fleetd_seats::lifecycle::{rest_dir_at, REST_DIR_KEY};
+    use fleetd_seats::lifecycle::rest_dir;
     use fleetd_seats::wake::{read::rest_record_in, rest, Reader};
-    match rest_record_in(&rest_dir_at(root, s.get(REST_DIR_KEY).as_str()), seat) {
+    match rest_record_in(&rest_dir(root), seat) {
         Reader::Read(rec) if !rest::over(&rec, now) => return Some(rest::phrase_named(&rec, &rest::owner_names(root))),
         Reader::Unknown(why) => return Some(format!("a rest record that will not read ({why})")),
         Reader::Read(_) | Reader::Absent => {}
@@ -1264,8 +1284,7 @@ fn rests(root: &Path, s: &Settings, seat: &str, now: f64) -> Option<String> {
         Ok((None, Some(err))) | Err(err) => return Some(format!("an archive record that will not read ({err})")),
     }
     let front_seats = s.path(root, "planner.front_seats_dir");
-    let drain_h = s.number(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_H)
-        .unwrap_or(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H);
+    let drain_h = fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H;
     match fleetd_seats::relaunchqueue::fresh_start_drain(&front_seats, seat, now, drain_h) {
         Some(fleetd_seats::relaunchqueue::FreshStartDrain::Draining { why, .. }) => return Some(why),
         Some(fleetd_seats::relaunchqueue::FreshStartDrain::Expired { .. }) => {}
@@ -1298,6 +1317,9 @@ fn after(at: f64, now: f64) -> Duration {
     safe_duration(at - now, 86_400.0 * 365.0)
 }
 
+/// Seconds between idle-seat width passes.
+const IDLESEAT_LOOK_S: f64 = 60.0;
+
 struct Tick(Arc<Width>);
 
 impl Body for Tick {
@@ -1310,11 +1332,11 @@ pub fn produce(w: &Width, ctx: &mut Ctx) -> Outcome {
         let s = match Settings::load(&w.root) {
             Ok(s) => s,
             Err(why) => {
-                ctx.wake_in(after(Settings::empty().number("bones.idleseat.look_s").unwrap_or_default(), 0.0));
+                ctx.wake_in(after(IDLESEAT_LOOK_S, 0.0));
                 return Outcome::Failed(format!("settings unread ({why}); no seat read"));
             }
         };
-        ctx.wake_in(after(s.number("bones.idleseat.look_s").unwrap_or_default(), 0.0));
+        ctx.wake_in(after(IDLESEAT_LOOK_S, 0.0));
         if !s.flag("bones.idleseat.enabled") {
             return Outcome::Unchanged;
         }

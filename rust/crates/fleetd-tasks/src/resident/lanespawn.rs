@@ -1,3 +1,5 @@
+//! `bones.snapshot_publish.enabled` off writes nothing and the file ages out; a census
+//! that does not read publishes nothing this pass.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,7 +36,7 @@ const DEFAULT_LOOK_S: f64 = 30.0;
 
 struct Pace {
     look_s: f64,
-    spawn_note: bool,
+    publish_enabled: bool,
 }
 
 impl Pace {
@@ -42,7 +44,7 @@ impl Pace {
         use crate::settings::{number, switch};
         Ok(Pace {
             look_s: number(v, "stack.look_s", DEFAULT_LOOK_S, 1.0, 3600.0)?.max(5.0),
-            spawn_note: switch(v, "lane_ledger.spawn_note", true)?,
+            publish_enabled: switch(v, "bones.snapshot_publish.enabled", true)?,
         })
     }
 }
@@ -70,7 +72,7 @@ impl Body for Tick {
             }
         };
         ctx.wake_in(fleetd_infra::time::safe_duration_secs(pace.look_s));
-        if !pace.spawn_note {
+        if !pace.publish_enabled {
             return Outcome::Unchanged;
         }
         let k = match Knobs::of(&settings) {

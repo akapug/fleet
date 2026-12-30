@@ -4,12 +4,16 @@
 //! counts once per `(seat, lane, tip)`: landed when it came to main, not landed when it was sent back. A second answer for
 //! a tip already counted is a re-submission, counted apart.
 //!
+//! One setting steers it (shipped_fleet.json): [`READ_FIRST_BELOW_KEY`].
 //! The card shows the share; `fleet seat land-rate <seat>` prints the one line.
 
 use crate::backing::BackingStore;
 use crate::estate_readers::{read_land_runs, EstateSettings, LandRun};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
+
+/// The share under which the queue-time line asks a seat for another family's read first (default 0.5).
+pub const READ_FIRST_BELOW_KEY: &str = "land.seat_rate.read_first_below";
 
 /// One seat's decided tickets over the window.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,8 +47,14 @@ impl Policy {
     /// The shipped defaults: the values shipped_fleet.json carries for the three keys.
     pub const SHIPPED: Policy = Policy { window_s: 43_200, read_first_below: 0.5, min_decided: 3 };
 
-    fn read(_settings: &EstateSettings) -> Policy {
-        Policy::SHIPPED
+    fn read(settings: &EstateSettings) -> Policy {
+        let d = Policy::SHIPPED;
+        Policy {
+            window_s: d.window_s,
+            read_first_below: settings.get(READ_FIRST_BELOW_KEY).and_then(Value::as_f64)
+                .filter(|f| (0.0..=1.0).contains(f)).unwrap_or(d.read_first_below),
+            min_decided: d.min_decided,
+        }
     }
 
     /// The window as the card names it: `12h`, `90m`, `45s`.
@@ -103,7 +113,7 @@ pub fn queue_line(seat: &str, share: Option<&LandShare>, policy: &Policy) -> Str
     let decided = share.map_or(0, LandShare::decided);
     if asks_read(share, policy) {
         let bar = (policy.read_first_below * 100.0).round();
-        format!("{seat} {card}, under {bar}%: have another model family read this tip before it lands (a nudge, not a block)")
+        format!("{seat} {card}, under {bar}%: have another model family read this tip before it lands (a nudge, not a block; {READ_FIRST_BELOW_KEY})")
     } else if decided > 0 && decided < policy.min_decided {
         format!("{seat} {card}; fewer than {} decided, no read asked", policy.min_decided)
     } else {
@@ -203,7 +213,7 @@ mod tests {
         let under = LandShare { landed: 1, not_landed: 3, resubmitted: 0 };
         let line = queue_line("seat-a", Some(&under), &p);
         assert!(line.starts_with("seat-a lands 12h: 1 of 4 (25%), under 50%: have another model family read this tip"), "{line}");
-        assert!(line.contains("a nudge, not a block"), "{line}");
+        assert!(line.contains(READ_FIRST_BELOW_KEY), "{line}");
         // At the bar is not under it.
         let at = LandShare { landed: 2, not_landed: 2, resubmitted: 0 };
         assert_eq!(queue_line("seat-a", Some(&at), &p), "seat-a lands 12h: 2 of 4 (50%)");

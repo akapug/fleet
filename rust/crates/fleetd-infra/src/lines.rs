@@ -1,6 +1,6 @@
 //! An append-only ledger read line by line through one bounded buffer, never whole.
 //!
-//! The bound is `fleetd.ledger_line_max_bytes` (default [`LINE_MAX_BYTES`]): a line longer than it is consumed through its
+//! The bound defaults to [`LINE_MAX_BYTES`] (16 MiB): a line longer than it is consumed through its
 //! newline but not held, and yielded as over long with no bytes, so a caller counts it as the torn or unreadable row it
 //! would have been to a strict reader of that size, and the offsets after it stay exact.
 
@@ -22,7 +22,7 @@ thread_local! {
     static THREAD_LINE_MAX: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Set the process's line bound (`fleetd.ledger_line_max_bytes`, read by the front at start); 0 is taken as 1.
+/// Set the process's line bound (default [`LINE_MAX_BYTES`]); 0 is taken as 1.
 pub fn set_line_max(bytes: usize) {
     let bound = bytes.max(1);
     #[cfg(any(test, feature = "test-support"))]
@@ -221,7 +221,7 @@ impl<R: Read> Iterator for TextLines<R> {
         let got = match self.lines.next_line() {
             Ok(None) => None,
             Err(e) => Some(Err(e)),
-            Ok(Some(line)) if line.over_long => Some(Err(bad("a line past fleetd.ledger_line_max_bytes"))),
+            Ok(Some(line)) if line.over_long => Some(Err(bad("a line past the ledger line byte bound"))),
             Ok(Some(line)) => {
                 let bytes = if line.terminated { line.bytes().strip_suffix(b"\r").unwrap_or(line.bytes()) } else { line.bytes() };
                 Some(std::str::from_utf8(bytes).map(str::to_string).map_err(|_| bad("stream did not contain valid UTF-8")))

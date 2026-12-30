@@ -13,8 +13,6 @@ const SPELLING: &str = "fleet plan";
 const HOLD_MAX: usize = 2;
 /// How long one project's `fleet plan` answer is held in memory before re-reading (seconds).
 const HOLD_SHIPPED_S: f64 = 15.0;
-/// The declared divergence that owns the sections this duty has no reader for (ledger/divergences.jsonl).
-const DIVERGENCE: &str = "ledger/divergences.jsonl fleet-plan-sections-unbound";
 const GOAL_UNREAD: &str = "the goal loop's gates and big asks have no reader in fleet 0.1 yet";
 
 #[derive(Debug, Default, PartialEq)]
@@ -100,7 +98,6 @@ impl Plan {
                 .cloned().collect();
             doc.insert("items".into(), Value::Array(kept));
         }
-        doc.insert("planner".into(), json!({"state": "UNKNOWN", "why": format!("no planner is bound to this fleetd ({DIVERGENCE})")}));
         doc
     }
 
@@ -464,8 +461,7 @@ fn far_date_lines(far: &Value) -> Vec<String> {
 
 pub fn lines(doc: &Map<String, Value>) -> Vec<String> {
     let section = |k: &str| doc.get(k).cloned().unwrap_or_else(|| json!({"state": "UNKNOWN", "why": "not read"}));
-    let planner = section("planner");
-    let mut out = vec![format!("Planner (main's read-out): {}: {}", say(planner.get("state")), say(planner.get("why")))];
+    let mut out = Vec::new();
     out.extend(pick_lines(&section("picks")));
     out.extend(far_date_lines(&section("far_dates")));
     out.extend(pool_lines(&section("headroom")));

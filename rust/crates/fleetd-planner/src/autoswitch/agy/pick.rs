@@ -34,17 +34,18 @@ impl Terms {
         self.pace.is_some_and(|p| w.reset - self.now - ahead <= (self.margin * w.left / p + 1.0) * PACE_DAY_S)
     }
 
-    /// Why a seat on `cur` goes to `x`, or why it stays.
-    fn judge(&self, cur: Week, x: Week) -> Result<String, String> {
+    /// Why a seat on `cur` goes to `x`, or why it stays. `on` names the login the seat is on: a stay is read beside the
+    /// other login's name, so it says which of the two it means.
+    fn judge(&self, on: &str, cur: Week, x: Week) -> Result<String, String> {
         let per_day = |r: f64| format!("{:.1}%/day", 100.0 * r);
         let (mine, other) = (self.rate(cur), self.rate(x));
         let rates = format!("{} left against {}", per_day(other), per_day(mine));
         let at = self.pace.map_or_else(String::new, |p| format!(" at the measured {}", per_day(p)));
         if self.pace.is_some_and(|p| cur.left / p * PACE_DAY_S <= self.stay) {
-            return Err(format!("its own {:.1}% is used up inside one minimum stay{at}", 100.0 * cur.left));
+            return Err(format!("{on}, where it is, has {:.1}% left, used up inside one minimum stay{at}", 100.0 * cur.left));
         }
         if x.reset - cur.reset > self.stay && self.due(cur, self.stay) {
-            return Err(format!("its own {:.1}% goes first: it resets sooner and is only just used up by then{at}", 100.0 * cur.left));
+            return Err(format!("{on}, where it is, has {:.1}% left and goes first: it resets sooner and is only just used up by then{at}", 100.0 * cur.left));
         }
         if cur.reset - x.reset > self.stay && self.due(x, 0.0) {
             return Ok(format!("its remainder goes first: it resets sooner and is only just used up by then{at} ({rates})"));
@@ -99,7 +100,7 @@ pub(super) fn unhomed(p: &Pass, seat: &str, on: &str, reading: &Reading, name: &
     }
     let judged = other.as_ref().map_err(Clone::clone).and_then(|r| {
         let (cur, w) = week_of(reading, floor, p.now).zip(week_of(r, floor, p.now)).ok_or("one of the two names no weekly reset ahead")?;
-        Ok((r.resets_at, left(r), terms_of(p).judge(cur, w)))
+        Ok((r.resets_at, left(r), terms_of(p).judge(on, cur, w)))
     });
     match judged {
         Ok((reset, room, why)) => format!("agy {seat} choice: {name} not taken: {:.1}% of its week is left until {}, {}; no home of its own holds it, so it is used at {on}'s wall",
@@ -132,7 +133,7 @@ pub(super) fn pick(p: &mut Pass, accts: &[Account], seat: &Seat, metered: bool, 
     let Some(cur) = week(seat.reading) else { return hold("its own login names no weekly reset ahead".into()) };
     // A login taken because it resets sooner is used to its end: the pace it was judged by is a day's mean, and a busy hour
     // under it would read as time to spare.
-    let finishing = held["finish"].as_f64().is_some_and(|at| (at - cur.reset).abs() <= p.num("autoswitch.agy_same_account_reset_s"));
+    let finishing = held["finish"].as_f64().is_some_and(|at| (at - cur.reset).abs() <= crate::agymeter::AGY_SAME_ACCOUNT_RESET_S);
     if finishing && held["home"].as_str() == Some(&seat.on.home.name) && cur.left > 0.0 {
         return hold(format!("it was moved here to use this login up before {}", rule::short(Some(cur.reset))));
     }
@@ -158,7 +159,7 @@ pub(super) fn pick(p: &mut Pass, accts: &[Account], seat: &Seat, metered: bool, 
                 return Err("it is at its weekly floor".into());
             }
             match five_hour_spent(&r) {
-                Some(false) => terms.judge(cur, w).map(|why| (r, w, why)),
+                Some(false) => terms.judge(seat.on.name, cur, w).map(|why| (r, w, why)),
                 Some(true) => Err("its 5-hour bucket is spent".into()),
                 None => Err("its 5-hour bucket is UNKNOWN".into()),
             }
@@ -201,12 +202,14 @@ mod tests {
     fn a_remainder_goes_first_once_the_pace_only_just_uses_it_up() {
         let at = |pace| Terms { now: 0.0, pace, margin: 1.25, stay: 21_600.0 };
         let (part, full) = (week(0.147, 3.8), week(1.0, 7.0));
-        assert!(at(None).judge(part, full).is_ok() && at(Some(0.143)).judge(part, full).is_ok());
-        assert!(at(Some(0.05)).judge(part, full).is_err(), "at 5%/day the remainder lasts until its reset: it goes first");
+        assert!(at(None).judge("acct1", part, full).is_ok() && at(Some(0.143)).judge("acct1", part, full).is_ok());
+        assert!(at(Some(0.05)).judge("acct1", part, full).is_err(), "at 5%/day the remainder lasts until its reset: it goes first");
         // On the full login, the same remainder a day and a half before its reset.
         let (part, full) = (week(0.147, 1.5), week(0.6, 4.7));
-        assert!(at(Some(0.143)).judge(full, part).is_ok(), "due");
-        assert!(at(None).judge(full, part).is_err(), "9.8%/day is no clear gain over 12.8%/day");
-        assert!(at(Some(0.143)).judge(part, full).is_err(), "and it is not left again");
+        assert!(at(Some(0.143)).judge("acct1", full, part).is_ok(), "due");
+        assert!(at(None).judge("acct1", full, part).is_err(), "9.8%/day is no clear gain over 12.8%/day");
+        assert!(at(Some(0.143)).judge("acct1", part, full).is_err(), "and it is not left again");
+        assert!(at(Some(0.05)).judge("acct1", week(0.01, 3.8), full).unwrap_err().starts_with("acct1, where it is, has 1.0% left"), "the login used up inside one minimum stay");
+        assert!(at(Some(0.05)).judge("acct1", part, full).unwrap_err().starts_with("acct1, where it is, has 14.7% left and goes first"), "the login that goes first");
     }
 }

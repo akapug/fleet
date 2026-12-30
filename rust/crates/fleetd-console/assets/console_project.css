@@ -1,0 +1,8 @@
+/* One project's own page (/projects?project=NAME): how it stands and the box to its lead; what is set once is folded. */
+.proj{max-width:52rem}.proj h1 .pill{vertical-align:middle}.proj h2 small{margin-left:4px}
+.proj .say{margin:0;font-size:var(--t-md);overflow-wrap:anywhere}.proj .say+.sub{margin:2px 0 0}
+.proj ul{margin:0;padding-left:18px}.proj h2+p,.proj ul+p{margin:0}
+.proj #write textarea{display:block;width:100%;min-height:4rem;field-sizing:content;max-height:40dvh;margin-bottom:6px;padding:8px;font:inherit;color:inherit;background:var(--card);border:1px solid var(--line2);border-radius:6px}
+.proj .button{background:none;font:inherit;cursor:pointer}
+.proj>details{margin-top:24px;padding-top:12px;border-top:1px solid var(--line)}.proj .asked-form{margin:12px 0;border-color:var(--line2)}.proj dd{text-align:left}
+@media (max-width:760px){.proj #write textarea{font-size:16px}}

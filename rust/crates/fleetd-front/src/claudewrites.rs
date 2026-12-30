@@ -276,12 +276,10 @@ fn read_window(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
     }
 }
 
-fn read_subagent_cache_ttl(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
+fn read_subagent_cache_ttl(cdir: &str, _ctx: &Ctx<'_>) -> (String, String) {
     let Some(doc) = settings_doc(cdir) else { return ("UNKNOWN".into(), "UNKNOWN".into()) };
     let held = doc.get("subagentPromptCacheTtl").filter(|v| !matches!(v, Py::Null));
-    let raw_want = ctx.setting_str("seatconfig.subagent_prompt_cache_ttl").unwrap_or_default();
-    let trimmed = raw_want.trim();
-    let want = SUBAGENT_CACHE_TTLS.contains(&trimmed).then_some(trimmed);
+    let want = Some(fleetd_seats::harnesskeys::SUBAGENT_CACHE_TTL_DEFAULT);
     let shown = match held {
         None => "absent".to_string(),
         Some(v) => match v.as_str() {
@@ -289,11 +287,7 @@ fn read_subagent_cache_ttl(cdir: &str, ctx: &Ctx<'_>) -> (String, String) {
             _ => "other".to_string(),
         },
     };
-    let matched = match (held.and_then(Py::as_str), want) {
-        (None, None) => held.is_none(),
-        (Some(h), Some(w)) => h == w,
-        _ => false,
-    };
+    let matched = held.and_then(Py::as_str) == want;
     (shown, if matched { "observed match" } else { "observed different" }.into())
 }
 
@@ -809,7 +803,7 @@ const WRITERS: &[WriterDef] = &[
         key: "subagentPromptCacheTtl",
         file: "settings.json",
         homes: Some("seatconfig.claude_homes"),
-        setting: Some("seatconfig.subagent_prompt_cache_ttl"),
+        setting: None,
         why: "Subagent requests get the one-hour prompt cache a subscription's main conversation has, so a subagent waiting past five minutes does not rewrite its whole context.",
         reader: ReaderKind::PerHome(read_subagent_cache_ttl),
     },
@@ -881,7 +875,7 @@ const WRITERS: &[WriterDef] = &[
         key: "idleCompaction",
         file: "settings.json",
         homes: Some("seatconfig.claude_homes"),
-        setting: Some("seat.idle_compaction_off_roles"),
+        setting: None, // lead role (inlined constant)
         why: "A lead's home gets idle compaction off, so a seat sitting idle is not compacted unprecomputed.",
         reader: ReaderKind::PerHome(read_idle),
     },

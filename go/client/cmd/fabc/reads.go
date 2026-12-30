@@ -38,6 +38,79 @@ func readUsage(domain string) string {
 var taskVerbs = []string{"show", "list", "priorities", "history", "handoff", "add", "claim", "comment", "close",
 	"observed", "update", "report", "place", "reopen", "health", "burn"}
 
+// taskVerbExamples is one line per task verb: the example that `fab task VERB --help` prints after the verb's own
+// segment. Words are taken from the page; no flag is invented.
+var taskVerbExamples = map[string]string{
+	"show":       "fab task show ID [--json]",
+	"list":       "fab task list [--all] [--json]",
+	"priorities": "fab task priorities [--json]",
+	"history":    "fab task history ID [--json]",
+	"handoff":    "fab task handoff ID SEAT [--because TEXT]",
+	"add":        "fab task add TITLE --act TEXT --due WHEN",
+	"claim":      "fab task claim ID [--because TEXT]",
+	"comment":    "fab task comment ID TEXT",
+	"close":      "fab task close ID SHA 'SEEN: ...'",
+	"observed":   "fab task observed ID --evidence TEXT",
+	"update":     "fab task update ID --priority P0-P3 --because TEXT",
+	"report":     "fab task report --producer --cause REF --event-id ID --priority P0-P3 --project NAME",
+	"place":      "fab task place ID --on SEAT --role ROLE --brief REV",
+	"reopen":     "fab task reopen ID [--because TEXT]",
+	"health":     "fab task health [--json]",
+	"burn":       "fab task burn [--json]",
+}
+
+// taskVerbSegment returns the verb's own segment from the first "usage:" line of commandhelp.TaskPage, or "" when the
+// verb has no segment there (place and standdown have their own pages). The line is split by " | " at bracket-depth 0;
+// the segment that starts with the verb is returned, ready to write as "usage: fab task VERB ...".
+func taskVerbSegment(verb string) string {
+	page := commandhelp.TaskPage
+	at := strings.Index(page, "usage:")
+	if at < 0 {
+		return ""
+	}
+	line := page[at:]
+	if end := strings.IndexByte(line, '\n'); end >= 0 {
+		line = line[:end]
+	}
+	// Split by " | " only at bracket-depth 0: `[--comments | --all]` and
+	// `(--due WHEN | --recheck DUR)` are one option each, not two segments.
+	var segs []string
+	depth := 0
+	start := 0
+	for i := 0; i < len(line)-2; i++ {
+		switch line[i] {
+		case '[', '(':
+			depth++
+		case ']', ')':
+			if depth > 0 {
+				depth--
+			}
+		case '|':
+			// Check for " | " at bracket-depth 0: space before, space after.
+			if depth == 0 && i > 0 && line[i-1] == ' ' && line[i+1] == ' ' {
+				segs = append(segs, line[start:i-1])
+				i += 1 // skip past the space after '|'
+				start = i + 1
+			}
+		}
+	}
+	segs = append(segs, line[start:])
+	var matches []string
+	for _, seg := range segs {
+		seg = strings.TrimSpace(seg)
+		// The first segment starts with "usage: fab task ", strip that prefix.
+		if strings.HasPrefix(seg, "usage: fab task ") {
+			seg = strings.TrimPrefix(seg, "usage: fab task ")
+		}
+		if seg == verb || strings.HasPrefix(seg, verb+" ") {
+			matches = append(matches, seg)
+		}
+	}
+	// A verb may have more than one segment (`list` also has `list --mine --moved [--since ...]`); every served
+	// form goes, joined by " | " the way the usage line itself separates them.
+	return strings.Join(matches, " | ")
+}
+
 func supportedReadVerb(domain, verb string) bool {
 	return domain == "task" && slices.Contains(taskVerbs, verb) ||
 		domain == "work" && (verb == "list" || verb == "claim" || verb == "release" || verb == "stash" || verb == "gc" ||

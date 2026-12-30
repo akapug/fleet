@@ -41,7 +41,6 @@ impl StaticLoaded {
         }
         // Populate shipped defaults for guide target keys when the caller's settings map omits them.
         for key in [
-            fleetd_seats::guide::RULES_IMPORTS_KEY,
             fleetd_seats::guide::VENDOR_GUIDE_KEY,
             fleetd_seats::seathooks::HOOK_HOMES_KEY,
             "seats.native_family",
@@ -297,7 +296,6 @@ pub(crate) fn agent_omits_claude_md(
         settings_map.insert(k.clone(), v.clone());
     }
     for key in [
-        fleetd_seats::guide::RULES_IMPORTS_KEY,
         fleetd_seats::guide::VENDOR_GUIDE_KEY,
         fleetd_seats::seathooks::HOOK_HOMES_KEY,
         "seats.native_family",

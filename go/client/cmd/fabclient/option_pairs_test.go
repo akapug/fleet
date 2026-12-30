@@ -26,7 +26,8 @@ func TestFabTestReadsOrRefusesEveryOptionPair(t *testing.T) {
 			return map[string]any{"ok": true, "held": true, "tree": tree}, true
 		case "job.submit":
 			return map[string]any{"ok": true, "job": "job_pair", "project_id": "demo", "state": "ACCEPTED",
-				"receipt": string(receipt), "replayed": false}, true
+				"receipt": string(receipt), "replayed": false,
+				"job_record": map[string]any{"job_id": "job_pair", "land_priority": false, "kind": "TEST"}}, true
 		case "job.wait":
 			return map[string]any{"ok": true, "job": map[string]any{"job_id": "job_pair", "terminal": true, "revision": 2,
 				"state": "SUCCEEDED", "node": "n001", "exit_code": 0}}, true

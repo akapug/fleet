@@ -39,6 +39,7 @@ export const descriptor: RungDescriptor = {
     "fab.node",
     "setting:judge.protected_write_paths",
     "setting:judge.authorized_write_paths",
+    "setting:judge.task_grant_scope",
     "setting:chat.join_temporary_roots",
     "setting:judge.staging_write_overrides",
     "setting:judge.node_host_writes",
@@ -63,6 +64,7 @@ export const descriptor: RungDescriptor = {
     "friction.bypass_prefix",
     "payload:session_id",
     "clock.time",
+    "setting:judge.stale_git_lock_min_age_s",
     "git.lock_held",
     "disk.held",
     "git.worktree",
@@ -767,6 +769,12 @@ function claimedTask(host: Host, common: string, branch: string | null): { reado
 }
 
 const ASK_GRANT = "Ask the operator to authorize this specific repository path for the task (judge.authorized_write_paths).";
+/** `file_write._authorized`: whether a `judge.authorized_write_paths` word covers this path of `root`. A bare word covers
+ * the caller's own checkout (`scope`). A `task=path` word covers a checkout whose live claim names that task: by default
+ * (`judge.task_grant_scope = "same-repo"`) only a checkout of the caller's own repository (the same common git directory);
+ * once the owner presses `"claimed-lane"` on the Guards page, the target lane's own live claim decides regardless of which
+ * repository `scope` stands in, and nothing wider opens. `next` is what the refusal says to do: ask for a grant, make the
+ * claim a grant waits for, or why the lane's claim does not open its own. */
 function authorized(host: Host, relative: string, root: string, scope: string): { readonly covers: boolean; readonly next: string } {
   let claim: { readonly task: string; readonly shut: string } | null = null, next = ASK_GRANT, ours = false;
   for (const word of words(setting(host, "judge.authorized_write_paths"), "judge.authorized_write_paths")) {
@@ -778,7 +786,7 @@ function authorized(host: Host, relative: string, root: string, scope: string): 
     }
     if (claim === null) {
       const held = checkoutOf(host, root);
-      ours = held !== null && (root === scope || checkoutOf(host, scope)?.common === held.common);
+      ours = held !== null && (root === scope || checkoutOf(host, scope)?.common === held.common || setting(host, "judge.task_grant_scope") === "claimed-lane");
       claim = held !== null && ours ? claimedTask(host, held.common, held.branch) : { task: "", shut: "" };
     }
     if (!ours) continue;
@@ -1124,20 +1132,24 @@ function saysItsPaths(facts: Facts, read: ShellRead, command: ShellCommand): boo
   return true;
 }
 
-/** The refusal of a removal of `target` that takes along what no setting opens: a path of it, a folder above it, or a glob
- *  of either, by its spelled or its real name. A link that only leads there goes alone. */
-function takesKept(host: Host, target: string, cwd: string | null, glob = false): Verdict | null {
-  const home = CALL_MEMO?.envHome ?? ""; // `isProtected` read it for this very path
+/** The refusal of a removal of one of `targets` that takes along what no setting opens: a path of it, a folder above it, or a
+ *  glob of either, by its spelled or its real name. A link that only leads there goes alone. */
+function takesKept(host: Host, targets: readonly string[], cwd: string | null, glob = false): Verdict | null {
+  if (targets.length === 0) return null;
+  const home = CALL_MEMO?.envHome ?? host.fact("env", "HOME") ?? "";
   const names = (path: string): readonly string[] => segments(casefold(path));
   const at = (path: string): string => path.startsWith("~/") ? join(home, path.slice(2)) : path;
-  const kept = HUB_KEPT.map((p) => ({ shown: p.replace(/\/\*\*$/, ""), real: hostPattern(host, p, home, () => []).replace(/\/\*\*$/, ""), why: HUB_KEPT_WHY }));
-  kept.push({ shown: DEFAULT_BOOK, real: join(dirname(kept[1].real), "chat/" + LEASE_BOOK), why: LEASE_BOOK_WHY });
-  for (const word of glob ? braceWords(target) : [target]) {
-    const spelled = join(cwdOf(host, cwd), at(word));
-    for (const { shown, real, why } of kept) {
-      const takes = (path: string): boolean => [at(shown), real].some((form) => takesWhole(names(path), names(form), glob));
-      if (takes(normpath(spelled)) ||
-        (takes(realpath(host, spelled)) && (spelled.endsWith("/") || stat(host, spelled, false).kind !== "symlink"))) {
+  const listed = HUB_KEPT.map((p) => ({ shown: p.replace(/\/\*\*$/, ""), real: hostPattern(host, p, home, () => []).replace(/\/\*\*$/, ""), why: HUB_KEPT_WHY }));
+  listed.push({ shown: DEFAULT_BOOK, real: join(dirname(listed[1].real), "chat/" + LEASE_BOOK), why: LEASE_BOOK_WHY });
+  const kept = listed.map(({ shown, real, why }) => ({ shown, why, forms: [at(shown), real].map(names) }));
+  const base = cwdOf(host, cwd);
+  for (const target of targets) {
+    const spelled = join(base, at(target));
+    const said = names(normpath(spelled));
+    const real = names(realpath(host, spelled));
+    for (const { shown, why, forms } of kept) {
+      const takes = (path: readonly string[]): boolean => forms.some((form) => takesWhole(path, form, glob));
+      if (takes(said) || (takes(real) && (spelled.endsWith("/") || stat(host, spelled, false).kind !== "symlink"))) {
         return stands({
           kind: "refuse",
           reason: "Protected write: " + target + " would take away " + shown + ", which" + why + " What lies beside it may go: name that alone.",
@@ -1161,17 +1173,21 @@ function linkNames(host: Host, args: readonly Word[], cwd: string | null): reado
 }
 
 /** `file_write.protected(path, cwd, environ, hub)`: a host path is never granted; a repository path only for its own repo;
- *  on the hub a system host pattern is `HUB_SYSTEM` while `judge.hub_host_writes` is allow; `HUB_KEPT` never opens. `plain`: the call says
- *  outright which path it writes on this host, so a throwaway repository's own `.git` may pass (`scratchGitPath`). */
+ *  on the hub a system host pattern is `HUB_SYSTEM` while `judge.hub_host_writes` is allow, and on a machine the owner `"opened"`
+ *  it always is; `HUB_KEPT` never opens. `plain`: the call says
+ *  outright which path it writes on this host, so a throwaway repository's own `.git` may pass (`scratchGitPath`).
+ *  `openedMachine`: the name of the machine the owner opened, so a removal of its system files says that writing them is
+ *  open there and removing is not. It opens nothing and refuses nothing more. */
 function isProtected(
   host: Host,
   target: string,
   cwd: string | null,
-  hub: boolean,
+  hub: boolean | "opened",
   followFinal = true,
   plain = false,
   removal = false,
   shellCtx: { readonly read: ShellRead; readonly command: ShellCommand } | null = null,
+  openedMachine: string | null = null,
 ): Verdict | null {
   if (!target) return null;
   let said: string | null;
@@ -1225,22 +1241,26 @@ function isProtected(
   for (const spelled of patterns) {
     if (spelled.startsWith("!")) continue;
     const isHost = spelled.startsWith("~/") || spelled.startsWith("/");
-    const system = hub && systemPattern(spelled);
+    const system = hub !== false && systemPattern(spelled);
     const pattern = isHost ? hostPattern(host, spelled, home, getAbsParts) : spelled;
     if (!coversFolded(isHost ? getAbsFold() : relFold, pattern)) continue;
-    if (system && setting(host, "judge.hub_host_writes") === "allow") return HUB_SYSTEM;
+    if (system && (hub === "opened" || setting(host, "judge.hub_host_writes") === "allow")) return HUB_SYSTEM;
     if (isHost) {
+      const onOpened = removal && openedMachine !== null && systemPattern(spelled);
       return stands({
         kind: "refuse",
-        reason: "Protected write: " + path + " is host configuration, which no task grant covers. Ask the operator " +
-          "to make this change." + (system ? " The hub's system configuration is locked while judge.hub_host_writes is refuse." : ""),
+        reason: "Protected write: " + path + " is host configuration, which no task grant covers. " +
+          (onOpened
+            ? "Removing system files on " + openedMachine + " stays with the owner; writing them is open to you there (Guards page)."
+            : "Ask the operator to make this change.") +
+          (system ? " The hub's system configuration is locked while judge.hub_host_writes is refuse." : ""),
         name: "protected-write",
       });
     }
     const grant = authorized(host, relative, root, scope);
     if (grant.covers) continue;
     const inGit = relFold === ".git" || relFold.startsWith(".git/");
-    if (inGit && hub && plain && scratchGitPath(host, target, joined, absolute, root, home, removal, shellCtx)) continue;
+    if (inGit && hub === true && plain && scratchGitPath(host, target, joined, absolute, root, home, removal, shellCtx)) continue;
     return stands({
       kind: "refuse",
       reason: "Protected write: " + path + ". " + grant.next + (inGit ? SCRATCH_NEXT : ""),
@@ -1432,12 +1452,15 @@ function writesShared(host: Host, paths: readonly string[]): Verdict | null {
   return admitShared(host, found.top, found.path);
 }
 
+const cdJoinWhy = "Join the cd with &&: without it a failed cd leaves this command in your home. ";
+
 /** `shared_checkout.home_projects` for files: a write of one git tracks in a registered seat's home refuses, naming the
- * command that gives a room (rules/shared_checkout.ts `laneIntoHome` is the same rule for a lane). `paths` are resolved. */
-function editsHome(host: Host, paths: readonly string[]): Verdict | null {
+ * command that gives a room (rules/shared_checkout.ts `laneIntoHome` is the same rule for a lane). `paths` are resolved.
+ * `stay`: the paths of them written there only if a `cd` fails; one of those is refused with `&&` as the way on. */
+function editsHome(host: Host, paths: readonly string[], stay: ReadonlySet<string> = new Set()): Verdict | null {
   const found = host.fact("seat.home", { act: "edit", paths });
   if (found === null || found.path === null) return null;
-  const homeWhy = found.path + " is tracked code in " + found.home + ", " + found.seat + "'s home. A home is no workplace: with work " +
+  const homeWhy = (stay.has(found.path) ? cdJoinWhy : "") + found.path + " is tracked code in " + found.home + ", " + found.seat + "'s home. A home is no workplace: with work " +
     "in it the home can never move to fresh main, and the next work there starts from old code. Take a room: " +
     "`fab work claim <name>`, then edit in the folder it prints. (What is already changed here stays: git add, commit " +
     "and push pass, and so do files git does not track: shared_checkout.home_projects.)";
@@ -1596,12 +1619,13 @@ function destructiveGit(host: Host, facts: Facts, read: ShellRead, notes: string
     if (call.help) continue;
     const said: string[] = [];
     for (const w of call.rest) said.push(w.text);
-    if (
-      (call.verb === "reset" && resetIsHard(said)) ||
-      (call.verb === "clean" && cleanIsDestructive(said)) ||
-      (call.verb === "stash" && said.length > 0 && said[0] === "clear")
-    ) {
-      const kept = call.verb === "stash" ? "" : keptBack(host, facts, read, call, said);
+    const opened = call.rest.flatMap((w: ShellReadWord) => (barelyBraced(w) ? braceWords(w.text, BRACE_CAP).words : [w.text]));
+    const hit = [said, opened].find((words) =>
+      (call.verb === "reset" && resetIsHard(words)) ||
+      (call.verb === "clean" && cleanIsDestructive(words)) ||
+      (call.verb === "stash" && words.length > 0 && words[0] === "clear"));
+    if (hit !== undefined) {
+      const kept = call.verb === "stash" ? "" : keptBack(host, facts, read, call, hit);
       if (kept === null) {
         notes.push("[fleet argv-guard] NOTE: `git " + call.verb + "` runs in your own lane, whose tree holds no uncommitted work, so it is let " +
           "through. `git reset --hard ORIG_HEAD` (or `git reflog`) brings a moved tip back.");
@@ -2132,9 +2156,8 @@ function moveWrites(host: Host, program: string, args: readonly Word[], cwd: str
 
 /** `file_write.stale_git_lock(path, cwd)`: null where the path is no stale-lock candidate (the ordinary protected-write
  *  refusal is the right one: not a `*.lock` in a repository's `.git/`, not a regular 0-byte file, or touched within
- *  600 s), "" for a stale lock nothing holds (the removal passes), else why it may still be
+ *  `judge.stale_git_lock_min_age_s`), "" for a stale lock nothing holds (the removal passes), else why it may still be
  *  held (`git.lock_held`, Python's `_unheld`: the process table, each process's open files and each git's git dir). */
-const STALE_GIT_LOCK_MIN_AGE_S = 600;
 function staleGitLock(host: Host, path: string, cwd: string | null): string | null {
   if (!path.endsWith(".lock")) return null;
   const joined = join(cwdOf(host, cwd), path);
@@ -2146,7 +2169,8 @@ function staleGitLock(host: Host, path: string, cwd: string | null): string | nu
   if (!held.exists) return null;
   if (held.kind !== "file" || held.size) return null;
   const now = host.fact("clock.time");
-  if (held.mtime_ns === null || now - held.mtime_ns / 1e9 < STALE_GIT_LOCK_MIN_AGE_S) return null;
+  const minAge = Math.trunc(Number(host.fact("setting", "judge.stale_git_lock_min_age_s")));
+  if (held.mtime_ns === null || now - held.mtime_ns / 1e9 < minAge) return null;
   return host.fact("git.lock_held", absolute, gitdir);
 }
 
@@ -2914,8 +2938,7 @@ function isAnchoredPath(path: string): boolean {
   return path.startsWith("/") || path.startsWith("~/") || path === "~" || path.startsWith("$HOME/") || path.startsWith("${HOME}/");
 }
 
-/** A path a command writes when it runs in `cwd`. */
-type Written = { readonly path: string; readonly command: ShellCommand; readonly cwd: string | null };
+type Written = { readonly path: string; readonly command: ShellCommand; readonly cwd: string | null; readonly stays?: boolean };
 
 /** Drop fallback `cwd` entries whose preceding `cd` targets (or `mktemp -d` parent dirs in `cwd_need`) all exist on disk. */
 function realWritten(host: Host, written: readonly Written[]): readonly Written[] {
@@ -2966,7 +2989,10 @@ function shellWritesShared(host: Host, written: readonly Written[]): Verdict | n
 /** `editsHome` for a shell call, in every folder a command may run in. A cd whose folder exists is taken to have run:
  *  `cd ROOM` on a line of its own, then an edit, is work in the room, though the reader also names the home. */
 function shellEditsHome(host: Host, written: readonly Written[]): Verdict | null {
-  return overWritten(host, written, editsHome);
+  // A path the cd's own target leads to as well is refused with `&&` too, so it is no way on there.
+  const moved = new Set(written.filter((w) => !w.stays).map((w) => w.path));
+  const stay = new Set(written.filter((w) => w.stays && !moved.has(w.path)).map((w) => w.path));
+  return overWritten(host, written, (host, paths) => editsHome(host, paths, stay));
 }
 
 /** A path as its names, "/" being none. */
@@ -2988,15 +3014,161 @@ function keptWhole(host: Host, listed: readonly string[], home: string): readonl
   });
 }
 
-/** `a{b,c}` as the words the shell makes of it. Past 256 the rest stays unexpanded. */
-function braceWords(text: string): readonly string[] {
-  const out = [text];
-  for (let i = 0; i < out.length && out.length < 256; ) {
-    const m = /^(.*?)\{([^{}]*,[^{}]*)\}(.*)$/s.exec(out[i]);
-    if (m === null) i += 1;
-    else out.splice(i, 1, ...m[2].split(",").map((one) => m[1] + one + m[3]));
+/** How many words one braced word may become, and how many the ranges of one call may add. */
+const BRACE_CAP = 256;
+
+/** `{1..3}`, `{a..e..2}`: the words of a brace's range; null when it is none, its size when that is more than `room`. */
+function braceRange(inner: string, room: number): readonly string[] | number | null {
+  const m = /^(?:([-+]?\d+)\.\.([-+]?\d+)|([A-Za-z])\.\.([A-Za-z]))(?:\.\.([-+]?\d+))?$/.exec(inner);
+  if (m === null) return null;
+  const letters = m[3] !== undefined;
+  const from = letters ? m[3].charCodeAt(0) : Number(m[1]);
+  const to = letters ? m[4].charCodeAt(0) : Number(m[2]);
+  const step = Math.abs(Number(m[5] ?? 1)) || 1;
+  const count = Math.floor(Math.abs(to - from) / step) + 1;
+  if (!(count <= room)) return count;
+  const wide = !letters && [m[1], m[2]].some((n) => /^[-+]?0\d/.test(n)) ? Math.max(m[1].length, m[2].length) : 0;
+  return Array.from({ length: count }, (_, i) => {
+    const at = from + (to < from ? -i : i) * step;
+    return letters ? String.fromCharCode(at) : at < 0 ? "-" + String(-at).padStart(wide - 1, "0") : String(at).padStart(wide, "0");
+  });
+}
+
+/** The words bash makes of `a{b,c}/d` and `a{1..3}`: this rule's one reading of braces. `whole` false: some were left out or as typed (a
+ *  range of more than `room`, a product past BRACE_CAP, more than 64 braces). A plain list is always opened to its end. */
+function braceWords(text: string, room: number): { readonly words: readonly string[]; readonly whole: boolean } {
+  if (text.split("{").length > 65) return { words: [text], whole: false };
+  let whole = true;
+  for (let open = text.indexOf("{", text.startsWith("{}") ? 1 : 0); open >= 0; open = text.indexOf("{", open + 1)) {
+    let cuts = [open];
+    let range: readonly string[] | number | null = null;
+    let close = -1;
+    for (let i = open + 1, depth = 1; i < text.length && close < 0; i++) {
+      if (text[i] === "{") depth += 1;
+      else if (text[i] === "," && depth === 1) cuts.push(i);
+      else if (text[i] === "}" && depth > 1) depth -= 1;
+      else if (text[i] === "}") {
+        // With neither a comma nor a valid range before it, bash reads this brace as a letter and looks for the next: {a}b,c} is a}b and c.
+        if (cuts.length === 1) range = braceRange(text.slice(open + 1, i), room);
+        if (cuts.length > 1 || range !== null) close = i;
+      }
+    }
+    if (close < 0 || (cuts.length === 1 && range === null)) continue;
+    if (typeof range === "number") {
+      whole = false;
+      continue;
+    }
+    cuts = [...cuts, close];
+    const inner = range !== null ? [{ words: range, whole }] : cuts.slice(1).map((cut, i) => braceWords(text.slice(cuts[i] + 1, cut), room));
+    const tail = braceWords(text.slice(close + 1), room);
+    const words: string[] = [];
+    for (const one of inner.flatMap((part) => part.words)) {
+      if (words.length >= BRACE_CAP && tail.words.length > 1) return { words, whole: false };
+      for (const end of tail.words) words.push(text.slice(0, open) + one + end);
+    }
+    return { words, whole: whole && tail.whole && inner.every((part) => part.whole) };
   }
-  return out;
+  return { words: [text], whole };
+}
+
+/** Whether the shell opens the braces of `w`. The reader marks a word whose bare `{` has a comma within 80 chars before `}`;
+ *  a short list with no mark was quoted. It does not mark a range (`{a..z}`), a nested/unbalanced list (`{{a},b}`, `{..},b}`),
+ *  or a first arm of 80+ chars, any of which may follow an earlier quoted segment containing spaces (e.g. `'a b'/../.flee{s..t}`). */
+function barelyBraced(w: ShellReadWord): boolean {
+  if (!w.text.includes("{") || !/,|\.\./.test(w.text)) return false;
+  if (w.glob) return true;
+  return /\{(?:[-+]?\d+\.\.[-+]?\d+|[A-Za-z]\.\.[A-Za-z])(?:\.\.[-+]?\d+)?\}|\{[^\s}]*\}[^\s]*,|\{[^}]*\}[^}]*,[^\s}]*\}|\{[^\s},]{61,},/.test(w.text);
+}
+
+/** What a word whose braces are not all opened may still name: each path this rule keeps that goes on from the word's fixed
+ *  beginning, in every folder the command may run in. */
+function mayReach(host: Host, text: string, folders: readonly (string | null)[]): readonly string[] {
+  const home = host.fact("env", "HOME");
+  if (!home) return [];
+  const fixed = text.split(/[{$`*?[]/, 1)[0];
+  const rest = text.slice(fixed.length);
+  const roots = setting(host, "judge.whole_delete_roots");
+  const protectedPaths = words(setting(host, "judge.protected_write_paths"), "judge.protected_write_paths");
+  const hostKept = [...HUB_KEPT, DEFAULT_BOOK, ...protectedPaths,
+    ...(roots === null ? [] : words(roots, "judge.whole_delete_roots"))]
+    .filter((p) => p.startsWith("~/") || p.startsWith("/"))
+    .map((p) => (p.startsWith("~/") ? join(home, p.slice(2)) : p).replace(/\*+|\?/g, "x"));
+  const relPatterns = protectedPaths.filter((p) => !p.startsWith("!") && !p.startsWith("~/") && !p.startsWith("/"));
+  const repoBases: Set<string> = new Set();
+  const repoRoots: Set<string> = new Set();
+  for (const folder of folders) {
+    if (folder === null) continue;
+    const repo = repositoryRoot(host, folder);
+    if (repo !== null) {
+      repoBases.add(repo);
+      repoRoots.add(repo);
+    } else {
+      repoBases.add(folder);
+    }
+  }
+  const fixedExp = fixed.startsWith("~/") ? join(home, fixed.slice(2)) : fixed === "~" ? home : fixed;
+  if (isAnchoredPath(fixed)) {
+    const dir = fixedExp.slice(0, fixedExp.lastIndexOf("/") + 1) || "/";
+    const repo = repositoryRoot(host, dir);
+    if (repo !== null) {
+      repoBases.add(repo);
+      repoRoots.add(repo);
+    }
+  }
+  const relKept: string[] = [];
+  for (const base of repoBases) {
+    for (const p of relPatterns) relKept.push(join(base, p).replace(/\*+|\?/g, "x"));
+  }
+  for (const repo of repoRoots) relKept.push(join(repo, ".git"));
+  const kept = Array.from(new Set([...hostKept, ...relKept]));
+  // A word that climbs, or names a folder in its braces with nothing fixed before it, may go anywhere.
+  if (rest.includes("../") || /(?:^|\/)\.\.(?:$|[,}])/.test(rest) || (fixed === "" && /[{,][~/]/.test(rest))) return kept;
+  const starts = folders.flatMap((folder) => {
+    if (folder === null && !isAnchoredPath(fixed)) return [];
+    const said = join(folder ?? "/", fixedExp);
+    const cut = said.lastIndexOf("/") + 1;
+    return [said.slice(0, cut), realpath(host, said.slice(0, cut) || "/")].map((dir) => casefold(rstripSlash(normpath(dir)) + "/" + said.slice(cut)));
+  });
+  return kept.filter((p) => [p, realpath(host, p)].some((form) => starts.some((s) => casefold(form).startsWith(s))));
+}
+
+/** `read` with every braced word of its commands as the words the shell makes of it, so that each verb below reads the paths it
+ *  is given; null when no word holds a brace the shell opens. */
+function bracesOpened(host: Host, read: ShellRead, callCwd: string | null): ShellRead | null {
+  let found = false;
+  let room = BRACE_CAP;
+  const commands = read.commands.map((command): ShellCommand => {
+    const opened = (w: ShellReadWord): readonly ShellReadWord[] => {
+      if (!barelyBraced(w)) return [w];
+      const { words, whole } = braceWords(w.text, room);
+      const odd = words.some((one) => (one.match(/\{/g) ?? []).length !== (one.match(/\}/g) ?? []).length);
+      if (whole && !odd && words.length === 1 && words[0] === w.text) return [w];
+      found = true;
+      room = Math.max(0, room - words.length);
+      const reached = whole && !odd ? [] : mayReach(host, w.text, foldersOf(command, callCwd));
+      return [...words, ...reached].filter((text) => text !== "").map((text) => {
+        const dynamic = w.dynamic && /[$`]|[<>]\(/.test(text);
+        return {
+          text,
+          dynamic,
+          glob: w.glob && GLOB_META.test(text),
+          literal_prefix: w.literal_prefix === null ? null : text.split(/[$`]/, 1)[0],
+          split: w.split,
+        };
+      });
+    };
+    const args = command.args.flatMap(opened);
+    const [first, ...more] = (command.words ?? []).slice(0, 1).flatMap(opened);
+    const renamed = first !== undefined && first.text !== command.words[0].text;
+    return {
+      ...command,
+      program: renamed ? basename(first.text) : command.program,
+      words: first === undefined ? command.words : [first, ...more, ...args],
+      args: [...more, ...args],
+      redirects: command.redirects.flatMap(([op, to]) => (op === "<<" || op === "<<<" ? [[op, to] as const] : opened(to).map((w) => [op, w] as const))),
+    };
+  });
+  return found ? { ...read, commands } : null;
 }
 
 /** Whether a removal of `target` takes `root` whole: it is the root, a folder above it, or (a glob) every name in it. */
@@ -3022,28 +3194,206 @@ function wholeDelete(host: Host, command: ShellCommand, cwd: string | null): Ver
   const roots = keptWhole(host, words(listed, "judge.whole_delete_roots"), home);
   for (const word of operands) {
     const glob = word.glob === true;
-    for (const spelled of glob ? braceWords(word.text) : [word.text]) {
-      const path = join(cwdOf(host, cwd), spelled.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
-      // What the glob's first name hangs from is a real folder; without a glob, all but the last name is.
-      const names = path.split("/");
-      const wild = glob ? names.findIndex((s) => GLOB_META.test(s)) : -1;
-      const bare = /\/\.{0,2}$/.test(path);
-      const at = wild >= 0 ? wild : bare ? names.length : names.length - 1;
-      const real = [...segments(realpath(host, names.slice(0, at).join("/") || "/")), ...names.slice(at).filter((s) => s !== "" && s !== ".")];
-      const targets = [real, segments(normpath(path))];
-      const lost = roots.find((r) => r.forms.some((root) => targets.some((t) => takesWhole(t, root, wild >= 0))));
-      if (lost !== undefined) {
-        return stands({
-          kind: "refuse",
-          reason: "Destructive removal of a record folder: `" + command.program + " " + word.text + "` takes away all of " + lost.spelled +
-            ", which cannot be made again. Name the one file or folder inside it that may go, or ask the operator " +
-            "(judge.whole_delete_roots).",
-          name: "destructive-path",
-        });
-      }
+    const path = join(cwdOf(host, cwd), word.text.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
+    // What the glob's first name hangs from is a real folder; without a glob, all but the last name is.
+    const names = path.split("/");
+    const wild = glob ? names.findIndex((s) => GLOB_META.test(s)) : -1;
+    const bare = /\/\.{0,2}$/.test(path);
+    const at = wild >= 0 ? wild : bare ? names.length : names.length - 1;
+    const real = [...segments(realpath(host, names.slice(0, at).join("/") || "/")), ...names.slice(at).filter((s) => s !== "" && s !== ".")];
+    const targets = [real, segments(normpath(path))];
+    const lost = roots.find((r) => r.forms.some((root) => targets.some((t) => takesWhole(t, root, wild >= 0))));
+    if (lost !== undefined) {
+      return stands({
+        kind: "refuse",
+        reason: "Destructive removal of a record folder: `" + command.program + " " + word.text + "` takes away all of " + lost.spelled +
+          ", which cannot be made again. Name the one file or folder inside it that may go, or ask the operator " +
+          "(judge.whole_delete_roots).",
+        name: "destructive-path",
+      });
     }
   }
   return null;
+}
+
+/** ssh's options that cannot change which machine it reaches: flags, options with a value, and `-o` keys. */
+const SSH_PLAIN_FLAGS = /^-[46aACnqtTvxX]+$/;
+const SSH_PLAIN_VALUED = /^-[il]$/;
+const SSH_PLAIN_KEYS =
+  /^(?:batchmode|connecttimeout|connectionattempts|serveraliveinterval|serveralivecountmax|loglevel|requesttty|user|identityfile|identitiesonly|forwardagent|stricthostkeychecking(?=\s*[=\s]\s*(?:yes|ask|accept-new)$))\s*[=\s]/i;
+
+/** Whether every `ssh` of the call goes from this machine to the one it names: a `-F`, `-J`, `-p`, `-S`, a HostName, a proxy, an
+ *  option not known here, a function of that name or a second ssh behind the first may lead a listed name elsewhere. */
+function sshNamesItsMachine(facts: Facts, read: ShellRead): boolean {
+  if (REDEFINES.test(facts.command ?? "")) return false;
+  const calls = read.commands.filter((c) => c.program === "ssh");
+  return calls.length > 0 && calls.every(({ origin, args }) => {
+    let at = 0;
+    const plain = (w: Word | undefined): w is Word => w !== undefined && !w.dynamic && !w.glob;
+    while (plain(args[at]) && args[at].text.startsWith("-")) {
+      const text = args[at].text;
+      const keyed = text.startsWith("-o");
+      const valued = text === "-o" || SSH_PLAIN_VALUED.test(text);
+      const value = valued ? args[at + 1] : args[at];
+      if (!plain(value)) return false;
+      if (keyed ? !SSH_PLAIN_KEYS.test(valued ? value.text : text.slice(2)) : !valued && !SSH_PLAIN_FLAGS.test(text)) return false;
+      at += valued ? 2 : 1;
+    }
+    // ssh reads options behind the machine's name too.
+    return origin !== "remote" && plain(args[at]) && !args[at].text.includes(":") && !args[at + 1]?.text.startsWith("-");
+  });
+}
+
+/** Boolean short flags of GNU/POSIX `chmod` and `chown` (disjoint from dash-starting modes like `-x`, `-w`, `-r`, `-0`). */
+const CHMOD_CHOWN_SHORTS = "cfvRHLPhV";
+/** Boolean long flags of GNU `chmod` and `chown`. */
+const CHMOD_CHOWN_LONGS: readonly string[] = [
+  "--changes", "--silent", "--quiet", "--verbose", "--no-preserve-root", "--preserve-root",
+  "--recursive", "--dereference", "--no-dereference", "--help", "--version",
+];
+
+/*
+ * Drops the leading MODE or OWNER:GROUP operand when option parsing is unambiguous, no `--reference`
+ * is present, and at least one path operand follows it. Otherwise (one operand, `--reference`, a
+ * dash-starting mode like `-x`/`-w`, an unknown flag, or a word before `--` that may expand into an
+ * option or multiple words), every operand stays judged.
+*/
+function chmodChownTargets(program: "chmod" | "chown", args: readonly ShellReadWord[]): readonly string[] {
+  const operands: ShellReadWord[] = [];
+  let hasReference = false;
+  let uncertain = false;
+  let i = 0;
+  while (i < args.length) {
+    const word = args[i];
+    const text = word.text;
+    if (word.split) {
+      uncertain = true;
+      if (!text.startsWith("-")) operands.push(word);
+      i += 1;
+      continue;
+    }
+    if (word.dynamic) {
+      // A dynamic word before `--` without a non-dash literal prefix (e.g. `"$LATER"`, `"-$F"`)
+      // could expand to `--reference=X` or `-x` that GNU getopt permutes before operands.
+      if (!word.literal_prefix || word.literal_prefix.startsWith("-")) uncertain = true;
+      if (!text.startsWith("-")) operands.push(word);
+      i += 1;
+      continue;
+    }
+    if (word.glob) {
+      // A leading glob (`*`, `?*`, `[-x]*`, `{--reference=x,a}`) before `--` could match an option-like name.
+      if (/^[-*?[{]/.test(text)) uncertain = true;
+      if (!text.startsWith("-")) operands.push(word);
+      i += 1;
+      continue;
+    }
+    if (text === "--") {
+      operands.push(...args.slice(i + 1));
+      break;
+    }
+    if (text.startsWith("--")) {
+      const cut = text.indexOf("=");
+      const name = cut < 0 ? text : text.slice(0, cut);
+      if (longPrefix(name, "--reference", 5)) {
+        hasReference = true;
+        if (cut < 0 && i + 1 < args.length && !args[i + 1].split) i += 1;
+      } else if (program === "chown" && longPrefix(name, "--from", 4)) {
+        if (cut < 0) {
+          if (i + 1 < args.length && !args[i + 1].split) i += 1;
+          else uncertain = true;
+        }
+      } else if (cut < 0 && CHMOD_CHOWN_LONGS.includes(name)) {
+        // known boolean long flag
+      } else {
+        uncertain = true;
+      }
+      i += 1;
+      continue;
+    }
+    if (text.startsWith("-")) {
+      if (text === "-" || ![...text.slice(1)].every((ch) => CHMOD_CHOWN_SHORTS.includes(ch))) {
+        uncertain = true;
+      }
+      i += 1;
+      continue;
+    }
+    operands.push(word);
+    i += 1;
+  }
+  const paths = operands.map((w) => w.text);
+  if (hasReference || uncertain || paths.length < 2) return paths;
+  return paths.slice(1);
+}
+
+/** The refusal of an `rm`, `rmdir` or `mv` with an empty name among its braces (`{a,}`) in a folder that is kept whole. The shell
+ *  drops that name, but a slip of the hand reads the same, and it was always judged as the folder the command runs in. */
+function emptyWord(host: Host, read: ShellRead, opened: ShellRead, callCwd: string | null): Verdict | null {
+  for (let idx = 0; idx < read.commands.length; idx += 1) {
+    const command = read.commands[idx];
+    const program = opened.commands[idx]?.program ?? command.program;
+    if (!["rm", "rmdir", "mv"].includes(program)) continue;
+    if (command.origin === "remote" && command.host) {
+      const looked = host.fact("fab.node", command.host);
+      if (looked !== null && typeof looked === "object" && "not_moved" in looked) defer(looked.not_moved);
+      if (typeof looked === "string" && host.fact("setting", "judge.node_host_writes") === "allow") continue;
+    }
+    const first = (command.words ?? [])[0];
+    const extra: ShellReadWord[] = [];
+    const fromHead: Set<ShellReadWord> = new Set();
+    if (first !== undefined && barelyBraced(first)) {
+      const expanded = braceWords(first.text, BRACE_CAP).words;
+      const head = expanded.findIndex((t) => t !== "");
+      if (head >= 0) {
+        for (const text of expanded.slice(head + 1)) {
+          const item: ShellReadWord = { text, dynamic: first.dynamic, glob: false, literal_prefix: null, split: first.split };
+          extra.push(item);
+          if (text === "") fromHead.add(item);
+        }
+      }
+    }
+    const rawArgs: readonly ShellReadWord[] = [...extra, ...command.args];
+    let gone: readonly ShellReadWord[];
+    if (program === "mv") {
+      const moved = moveOperands(rawArgs);
+      gone = (moved.target !== null ? moved.operands : moved.operands.slice(0, -1)) as readonly ShellReadWord[];
+      if (moved.target === null && moved.operands.length > 0) {
+        const last = moved.operands[moved.operands.length - 1] as ShellReadWord;
+        if (barelyBraced(last)) {
+          const ws = braceWords(last.text, BRACE_CAP).words;
+          if (ws.includes("") && ws.filter((t) => t !== "").length >= 2) gone = [...gone, last];
+        }
+      }
+    } else {
+      const ops: ShellReadWord[] = [];
+      let afterDash = false;
+      for (const w of rawArgs) {
+        if (!afterDash && w.text === "--") { afterDash = true; continue; }
+        if (!afterDash && w.text.startsWith("-") && w.text !== "-") continue;
+        ops.push(w);
+      }
+      gone = ops;
+    }
+    if (!gone.some((w) => fromHead.has(w) || (barelyBraced(w) && braceWords(w.text, BRACE_CAP).words.includes("")))) continue;
+    const here: ShellReadWord = { text: "./", dynamic: false, glob: false, literal_prefix: null, split: false };
+    for (const cwd of foldersOf(command, callCwd)) {
+      if (cwd === null) continue;
+      const lost = (program === "rmdir" ? null : wholeDelete(host, { ...command, program: "rm", args: [here] }, cwd)) ?? takesKept(host, ["./"], cwd);
+      if (lost !== null) return lost;
+    }
+  }
+  return null;
+}
+
+/** `shellWrite` over the call as typed, then over it with its braces opened. The second reading only adds refusals: what the
+ *  first refuses stays refused, and what both let through is answered in the first one's words. */
+function bracedWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script: string[] | null = null): Verdict | null {
+  const typed = shellWrite(facts, host, read, depth, script);
+  if (typed !== null && typed.kind === "refuse") return typed;
+  const opened = bracesOpened(host, read, facts.cwd);
+  const found = opened === null ? null : emptyWord(host, read, opened, facts.cwd) ?? shellWrite(facts, host, opened, depth, script);
+  if (found === null || found.kind !== "refuse") return typed;
+  return { ...found, reason: found.reason + " (Braces are read as the words the shell makes of them. A word that makes more than " +
+    BRACE_CAP + " is judged by its fixed beginning: every protected path that goes on from there counts.)" };
 }
 
 /** `file_write.shell_write(call)`: the destructive git verbs, then every path each command writes, judged in order.
@@ -3054,23 +3404,36 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
   if (git) return git;
   const nodes: [string, string][] = [];
   const hub: string[] = [];
+  const machines: [string, string][] = [];
   const unsettled: Unsettled[] = [];
   const written: Written[] = [];
   const runs = read.commands.flatMap((command) => foldersOf(command, facts.cwd).map((cwd) => ({ command, cwd })));
   for (const { command, cwd } of runs) {
     const unknownCd = cwd === null && command.cwd_unknown_cd ? command.cwd_unknown_cd : null;
     const mayStay = command.cwd_unknown_may_stay === true;
+    // A folder reached only if a cd before this command fails (not the one every cd succeeding reaches, `cwd_reached[0]`),
+    // or a cd whose target cannot be said without `&&`.
+    const reached = command.cwd_reached?.[0] ?? null;
+    const cwds = command.cwds;
+    const stays = cwd === null ? mayStay : reached !== null && cwds !== undefined && cwds.length > 1 && cwds.includes(reached) && cwd !== reached;
     const evalCwd = unknownCd !== null ? (facts.cwd ?? "/") : cwd;
     const args = command.args.filter((w) => !w.text.startsWith("-")).map((w) => w.text);
     let node: string | null = null;
+    // A machine the owner opened (judge.administered_hosts). It is no node: every check below reads its paths as before,
+    // and only a write of its system configuration passes. A removal there is judged as if he had opened nothing.
+    let opened: string | null = null;
     if (command.origin === "remote" && command.host) {
       const looked = host.fact("fab.node", command.host);
-      if (looked !== null && typeof looked === "object") {
-        defer(looked.not_moved);
-      }
-      node = looked;
+      if (looked === null || typeof looked === "string") node = looked;
+      else if ("not_moved" in looked) defer(looked.not_moved);
+      else if (host.fact("setting", "judge.node_host_writes") === "allow" && sshNamesItsMachine(facts, read)) opened = looked.opened;
     }
     const here = command.origin !== "remote";
+    const sideOf = (removal: boolean): boolean | "opened" => (opened !== null && !removal ? "opened" : here);
+    const systemPasses = (): void => {
+      if (opened !== null) machines.push([opened, command.program || "a redirect"]);
+      else hub.push(command.program || "a redirect");
+    };
     const writes: Write[] = [];
     for (const [op, target] of command.redirects) if (op !== "<" && op !== "<<" && op !== "<<<") writes.push([target.text, null, false]);
     const program = command.program;
@@ -3139,11 +3502,13 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
     } else if (program === "ln" && here) {
       // Only what no setting opens is safe from a link laid over it; any other link is as free as ever.
       for (const text of linkNames(host, command.args, evalCwd)) {
-        const laid = unknownCd !== null && !isAnchoredPath(text) ? null : isProtected(host, text, evalCwd, here, false) ?? takesKept(host, text, evalCwd);
+        const laid = unknownCd !== null && !isAnchoredPath(text) ? null : isProtected(host, text, evalCwd, here, false) ?? takesKept(host, [text], evalCwd);
         if (laid !== null && laid.kind === "refuse" && laid.name === KEPT) return laid;
       }
     } else if (program === "rm" || program === "rmdir") {
       for (const text of args) writes.push([text, null, true]);
+    } else if (program === "chmod" || program === "chown") {
+      for (const text of chmodChownTargets(program, command.args)) writes.push([text, null, false]);
     } else if (WRITERS.slice(5).includes(program)) {
       for (const text of args) writes.push([text, null, false]);
     }
@@ -3238,7 +3603,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
       }
       if (spawned.length > 0) {
         const inner: string[] = [];
-        const subVerdict = shellWrite(facts, host, { commands: spawned, scripts: [] } as unknown as ShellRead, depth + 1, inner);
+        const subVerdict = bracedWrite(facts, host, { commands: spawned, scripts: [] } as unknown as ShellRead, depth + 1, inner);
         if (subVerdict !== null && subVerdict.kind === "refuse") return subVerdict;
         for (const path of inner) written.push({ path, command, cwd: evalCwd });
       }
@@ -3247,9 +3612,9 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
     if (unknownCd !== null) {
       for (const [path, , removal, noFollow] of writes) {
         if (isAnchoredPath(path)) continue;
-        const refused = isProtected(host, path, "/", here, !noFollow, false);
+        const refused = isProtected(host, path, "/", sideOf(removal), !noFollow, false);
         if (refused === HUB_SYSTEM) {
-          hub.push(program || "a redirect");
+          systemPasses();
         } else if (refused) {
           if (node && refused.kind === "refuse") {
             return {
@@ -3282,6 +3647,17 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
       if (source !== null) ahead.push(source.startsWith("/") ? source : join(base, source));
     }
     prefetchRealpaths(host, ahead);
+    // Of a long list the cheap question first, for every name: judging each whole may take longer than a rule is given, and a
+    // rule out of time refuses nothing.
+    const globbed = new Set(command.args.filter((w) => w.glob).map((w) => w.text));
+    const asked = writes.length > 8;
+    if (asked) {
+      const gone = writes.filter(([, , removal]) => removal);
+      const opens = ([path, , , , fromScript]: Write): boolean => !fromScript && globbed.has(path);
+      const lost = takesKept(host, gone.filter(opens).map(([path]) => path), evalCwd, true) ??
+        takesKept(host, gone.filter((w) => !opens(w)).map(([path]) => path), evalCwd);
+      if (lost !== null) return lost;
+    }
     const plain = depth === 0 && writes.length > 0 && saysItsPaths(facts, read, command);
     const shellCtx = plain ? { read, command } : null;
     for (const [path, source, removal, noFollow, fromScript] of writes) {
@@ -3297,10 +3673,10 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
         if (held !== null) return held;
       }
       const isPlain = plain && !fromScript && !(removal && path.endsWith(".lock"));
-      const refused = isProtected(host, path, evalCwd, here, !noFollow, isPlain, removal, shellCtx) ??
-        (removal ? takesKept(host, path, evalCwd, !fromScript && command.args.some((w) => w.glob && w.text === path)) : null);
+      const refused = isProtected(host, path, evalCwd, sideOf(removal), !noFollow, isPlain, removal, shellCtx, opened) ??
+        (removal && !asked ? takesKept(host, [path], evalCwd, !fromScript && globbed.has(path)) : null);
       if (refused === HUB_SYSTEM) {
-        hub.push(program || "a redirect");
+        systemPasses();
       } else if (refused) {
         if (node && refused.kind === "refuse") {
           return {
@@ -3323,7 +3699,8 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
         // dump or an instruction file. Reading both for an ordinary tree was the rest of the 50 ms wall.
         const at = cwdOf(host, evalCwd);
         const resolved = realpath(host, join(at, path));
-        if (here) written.push({ path: resolved, command, cwd: evalCwd });
+        // A word that names its own folder cannot be moved by the cd, so the way-on would be false advice there.
+        if (here) written.push({ path: resolved, command, cwd: evalCwd, stays: stays && !isAnchoredPath(path) });
         const scope = repositoryRoot(host, at) ?? realpath(host, at);
         const root = repositoryRoot(host, dirname(resolved)) ?? scope;
         const stagingLeaf = casefold(relpath(resolved, root)).split("/")[0] === "staging";
@@ -3346,11 +3723,11 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
       }
       if (removal && program !== "rm") {
         const resolved = realpath(host, join(cwdOf(host, evalCwd), path));
-        if (here) written.push({ path: resolved, command, cwd: evalCwd });
+        if (here) written.push({ path: resolved, command, cwd: evalCwd, stays: stays && !isAnchoredPath(path) });
       }
       if (program === "rm") {
         const resolved = realpath(host, join(evalCwd ? evalCwd : "/", path));
-        if (here) written.push({ path: resolved, command, cwd: evalCwd });
+        if (here) written.push({ path: resolved, command, cwd: evalCwd, stays: stays && !isAnchoredPath(path) });
         const home = host.fact("env", "HOME");
         const roots = ["/", realpath(host, home ? home : "/"), realpath(host, facts.cwd ? facts.cwd : "/")];
         const scratchDotGit =
@@ -3388,6 +3765,13 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
         " passes: a node is not the hub, and judge.node_host_writes is allow (set it to refuse to judge node writes as the hub's).",
     );
   }
+  if (machines.length > 0) {
+    const sorted = (of: readonly string[]): string => Array.from(new Set(of)).sort().join(", ");
+    said.push(
+      "[fleet file-write] " + sorted(machines.map(([, p]) => p)) + " on " + sorted(machines.map(([m]) => m)) +
+        " passes: the owner opened this machine's system configuration to the agents on the Guards page (judge.administered_hosts).",
+    );
+  }
   if (hub.length > 0) said.push(hubNote(hub));
   if (unsettled.length > 0) {
     const loose = unsettledNote(host, unsettled);
@@ -3401,7 +3785,7 @@ function shellWrite(facts: Facts, host: Host, read: ShellRead, depth = 0, script
 function judgeShell(facts: Facts, host: Host): Verdict {
   const tool = facts.tool ?? "";
   const read = host.fact("shell.parse");
-  for (const command of read.commands) {
+  for (const command of [...read.commands, ...(bracesOpened(host, read, facts.cwd)?.commands ?? [])]) {
     if (command.origin === "remote") continue; // call.local(): a remote shell's text is not this machine's local write.
     const targets: { readonly text: string; readonly dynamic: boolean }[] = [];
     for (const [op, word] of command.redirects) if (WRITE_OPS.includes(op)) targets.push(word);
@@ -3421,7 +3805,7 @@ function judgeShell(facts: Facts, host: Host): Verdict {
       if (owners !== null) return owners;
     }
   }
-  return shellWrite(facts, host, read) ?? ABSTAIN;
+  return bracedWrite(facts, host, read) ?? ABSTAIN;
 }
 
 /** The file-tool entry point: `_target`, then the pipeline in Python's EXACT order, short-circuiting on the first refusal. */
@@ -3501,7 +3885,7 @@ function judgeMcp(facts: Facts, host: Host): Verdict {
     const bodyWritten: string[] = [];
     for (const body of bodies) {
       for (const [target, removal] of programTextWrites(body)) {
-        const boundary = isProtected(host, target, mcpCwd, true) ?? (removal ? takesKept(host, target, mcpCwd) : null);
+        const boundary = isProtected(host, target, mcpCwd, true) ?? (removal ? takesKept(host, [target], mcpCwd) : null);
         if (boundary === HUB_SYSTEM) {
           bodyHubSystem = true;
         } else if (boundary) {
@@ -3532,7 +3916,7 @@ function judgeMcp(facts: Facts, host: Host): Verdict {
       }
       for (const command of read) commands.push(command as unknown as ShellCommand);
     }
-    if (commands.length > 0) code = shellWrite(facts, host, { commands, scripts: [] } as unknown as ShellRead, 1);
+    if (commands.length > 0) code = bracedWrite(facts, host, { commands, scripts: [] } as unknown as ShellRead, 1);
     if (code !== null && code.kind === "refuse") return code;
     if (settled.length > 0) {
       // The code could not be read: an MCP tool that runs code is a write vector, so its unread body is unsettled,
@@ -3551,7 +3935,7 @@ function judgeMcp(facts: Facts, host: Host): Verdict {
   // `delete`/`remove`/`unlink` takes the path away.
   const removal = typeof inputs[MCP_REMOVAL_KEY] === "string" && MCP_REMOVALS.includes(casefold(inputs[MCP_REMOVAL_KEY] as string));
   if (text === null && !removal) return code ?? (bodyHubSystem ? { kind: "note", text: hubNote([tool]) } : ABSTAIN);
-  const boundary = isProtected(host, path, mcpCwd, true) ?? (removal ? takesKept(host, path, mcpCwd) : null);
+  const boundary = isProtected(host, path, mcpCwd, true) ?? (removal ? takesKept(host, [path], mcpCwd) : null);
   const system = boundary === HUB_SYSTEM;
   if (boundary && !system) return boundary;
   if (text !== null) {

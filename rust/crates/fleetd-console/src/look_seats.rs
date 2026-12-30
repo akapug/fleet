@@ -48,9 +48,9 @@ pub(crate) struct Line<'a> {
 }
 
 /// An agent's helpers in words, as the signed-in reader has them: "5 of 8 helpers", "1 helper", "helpers not read".
-fn helpers_said(numbers: &str) -> String {
+pub(crate) fn helpers_said(numbers: &str) -> String {
     if numbers == "not read" { return "helpers not read".into(); }
-    if let Some((run, limit)) = numbers.split_once(", limit ") { return format!("{run} helper{}, limit {limit}", if run == "1" { "" } else { "s" }); }
+    if let Some((run, limit)) = numbers.split_once(", over the limit of ") { return format!("{run} helper{}, over the limit of {limit}", if run == "1" { "" } else { "s" }); }
     format!("{numbers} helper{}", if numbers == "1" || numbers.ends_with("of 1") { "" } else { "s" })
 }
 
@@ -258,11 +258,12 @@ fn lane_row(row: &str) -> (&str, &str) {
     parts.unwrap_or(("", row))
 }
 
-/// The box he writes to one agent in, on its own page and on its card of the Team tab: one a page (assets/console_box.js).
+/// The box he writes to one agent in, on its own page, on its card of the Team tab and in its opened row on Home: one a page
+/// (assets/console_box.js, which keeps his words under the lane's name, where Chat keeps them).
 pub(crate) fn write_box(seat: &str, hand: Hand<'_>) -> String {
     format!(
-        r#"<form id="write" data-write="dm" data-seat="{0}"><textarea name="text" rows="3" placeholder="Write to {0}" aria-label="Write to {0}"></textarea><button type="button" class="button" data-act="dm">Send</button>{1} <span id="said" role="status"></span></form>"#,
-        esc(seat), if hand.can_picture { PICTURE } else { "" },
+        r#"<form id="write" data-write="dm" data-seat="{0}" data-lane="{2}"><textarea name="text" rows="3" placeholder="Write to {0}" aria-label="Write to {0}"></textarea><button type="button" class="button" data-act="dm">Send</button>{1} <span id="said" role="status"></span></form>"#,
+        esc(seat), if hand.can_picture { PICTURE } else { "" }, qenc(&fleetd_chat::store::dm_room(seat)),
     )
 }
 
@@ -277,9 +278,13 @@ pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &
         Some(why) => format!(r#"<b class="bad">{}</b>"#, esc(&crate::pages_people_trace::stuck_said(l.word, why))),
         None => state_words(l),
     };
+    // Stop stands under Rest and Resume, on its own page alone: an opened row takes "about". As those two, it is not offered
+    // for one that was never started or is on another computer.
+    let stops = hand.press && !crate::pages_people_trace::is_left_out(l.state) && ![fleetd_seats::state::ELSEWHERE, fleetd_seats::state::NOT_STARTED].contains(&l.state);
     let mut out = format!(
-        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {}</small></h2><span class="ag-act">{}</span></div>{about}<div class="pg"><div><h3>{}{}</h3>"#,
+        r#"<div class="pane" data-seat="{}"><div class="ph"><h2>{face}{} <small>{state} {} · last turn {}</small></h2><span class="ag-act">{}</span></div>{about}<div class="pg"><div>{}<h3>{}{}</h3>"#,
         esc(l.seat), esc(l.seat), if l.model.is_empty() { String::new() } else { format!(" · {}", esc(l.model)) }, esc(&l.last), if l.state == fleetd_seats::state::ELSEWHERE { String::new() } else { model_act(l.seat, l.model, hand) },
+        if stops { crate::stop_press::HERE } else { "" },
         if posts.is_empty() { "Last words" } else { "What it last posted" }, if age.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&age)) },
     );
     if posts.is_empty() {
@@ -307,13 +312,18 @@ pub(crate) fn pane(l: &Line<'_>, about: &str, work: &str, lane: &Value, setup: &
         // A lane nobody has written in has no page yet, so it gets no link.
         let whole = if rows.is_empty() && !not_read { String::new() } else { format!(r#" <small><a class="lone" href="/chat/{}">open it</a></small>"#, qenc(&fleetd_chat::store::dm_room(l.seat))) };
         let _ = write!(out, "<h3>Your chat with it{whole}</h3>");
-        for (i, row) in rows.iter().filter_map(Value::as_str).enumerate() {
+        let owners: Vec<String> = lane["owner_names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
+        // A service's own line to the agent is no part of his talk with it; Chat folds it away (needs_act::sender_is_machine).
+        let said: Vec<(usize, &str)> = rows.iter().filter_map(Value::as_str).enumerate().filter(|(_, row)| !fleetd_chat::store::is_machine(lane_row(row).0)).collect();
+        for &(i, row) in &said {
             let at = lane.get("ts").and_then(|t| t.get(i)).and_then(crate::roster::epoch_secs);
             let age = at.map_or_else(String::new, |at| format!(" <small>{} ago</small>", ago_words((now - at).max(0.0) as u64)));
-            let (who, text) = lane_row(row);
+            // A row the console wrote after his press reads as Chat reads it, without a name.
+            let note = crate::chat::split_line(row).and_then(|(_, _, who, text)| crate::chat::console_note(who, text, &owners));
+            let (who, text) = note.as_deref().map_or_else(|| lane_row(row), |note| ("", note));
             let _ = write!(out, r#"<p class="lane"><b>{}</b> {}{age}</p>"#, esc(who), esc(text));
         }
-        if rows.is_empty() {
+        if said.is_empty() {
             let empty = if lane.get("not_read").and_then(Value::as_bool) == Some(true) { "The chat could not be read." } else { "Nothing written in it yet." };
             let why = lane.get("why").and_then(Value::as_str).unwrap_or(empty);
             let _ = write!(out, r#"<p class="sub">{}</p>"#, esc(why));

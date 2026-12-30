@@ -4,12 +4,12 @@ use super::ports::RoomPost;
 use super::shared::{checkout_root, common_gitdir, now, over, project_identity, realpath};
 use crate::escalation::seat_ok;
 use fleetd_chat::store::dm_room;
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::fs::read_regular;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io::ErrorKind;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 /// The seat told when no lead on the project's roster is at work; empty by default.
@@ -18,7 +18,6 @@ const LEAD_KEY: &str = "land.red_cap.lead";
 const ROOM_KEY: &str = "land.red_cap.room";
 const ARCHIVE_DIR: &str = ".state/seat-archive";
 const REST_DIR_DEFAULT: &str = ".state/seat-rest";
-const REST_DIR_KEY: &str = "seats.rest_dir";
 
 const LEAD_SETTINGS_CAP: usize = 32;
 const LEAD_SETTINGS_MAX_BYTES: usize = 4 << 20;
@@ -29,87 +28,17 @@ const LEAD_AUTHORED_MAX_BYTES: usize = 2 << 20;
 const LEAD_SEATS_CAP: usize = 512;
 const LEAD_SEATS_MAX_BYTES: usize = 2 << 20;
 
-fn json_value_heap_bytes(v: &Value) -> usize {
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(s) => s.capacity(),
-        Value::Array(items) => items
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Value>())
-            .saturating_add(items.iter().map(json_value_heap_bytes).fold(0usize, usize::saturating_add)),
-        Value::Object(map) => json_map_heap_bytes(map),
-    }
-}
-
-fn json_map_heap_bytes(map: &Map<String, Value>) -> usize {
-    map.iter().fold(0usize, |acc, (k, v)| {
-        acc.saturating_add(std::mem::size_of::<(String, Value)>() + 32)
-            .saturating_add(k.capacity())
-            .saturating_add(json_value_heap_bytes(v))
-    })
-}
-
-struct SettledEntry<T> {
-    path: PathBuf,
-    stamp: FileStamp,
-    value: T,
-    bytes: usize,
-}
-
-struct SettledLru<T> {
-    cap: usize,
-    max_bytes: usize,
-    entries: Vec<SettledEntry<T>>,
-    total_bytes: usize,
-}
-
-impl<T: Clone> SettledLru<T> {
-    fn new(cap: usize, max_bytes: usize) -> Self {
-        Self { cap, max_bytes, entries: Vec::new(), total_bytes: 0 }
-    }
-
-    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<T> {
-        let pos = self.entries.iter().position(|e| e.path == path && e.stamp == stamp)?;
-        let value = self.entries[pos].value.clone();
-        fleetd_infra::filecache::touch(&mut self.entries, pos);
-        Some(value)
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some(pos) = self.entries.iter().position(|e| e.path == path) {
-            let old = self.entries.remove(pos);
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
-    }
-
-    fn put(&mut self, path: PathBuf, stamp: FileStamp, value: T, payload_bytes: usize) {
-        self.remove(&path);
-        let bytes = std::mem::size_of::<SettledEntry<T>>()
-            .saturating_add(path.as_os_str().len())
-            .saturating_add(payload_bytes);
-        if bytes > self.max_bytes {
-            return;
-        }
-        while self.entries.len() >= self.cap || self.total_bytes.saturating_add(bytes) > self.max_bytes {
-            let evicted = self.entries.remove(0);
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.push(SettledEntry { path, stamp, value, bytes });
-    }
-}
-
 fn empty_settings_doc() -> Arc<Map<String, Value>> {
     static EMPTY: OnceLock<Arc<Map<String, Value>>> = OnceLock::new();
     Arc::clone(EMPTY.get_or_init(|| Arc::new(Map::new())))
 }
 
-type Shared<T> = Arc<Mutex<SettledLru<T>>>;
+type SettingsCache = StatCache<PathBuf, Arc<Map<String, Value>>>;
 
-fn settings_cache() -> &'static Shared<Arc<Map<String, Value>>> {
-    static CACHE: OnceLock<Shared<Arc<Map<String, Value>>>> = OnceLock::new();
+fn settings_cache() -> &'static Mutex<SettingsCache> {
+    static CACHE: OnceLock<Mutex<SettingsCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Arc::new(Mutex::new(SettledLru::new(LEAD_SETTINGS_CAP, LEAD_SETTINGS_MAX_BYTES)))
+        Mutex::new(StatCache::new(LEAD_SETTINGS_CAP).with_max_bytes(LEAD_SETTINGS_MAX_BYTES))
     })
 }
 
@@ -118,7 +47,7 @@ pub(super) fn cached_settings_doc(home: &Path) -> Arc<Map<String, Value>> {
     let path = home.join("_global").join("settings.json");
     let pre = FileStamp::of_file(&path);
     if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(doc) = settings_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&path, stamp) {
+        if let Some(doc) = settings_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(&path, &stamp).cloned() {
             return doc;
         }
     }
@@ -133,7 +62,7 @@ pub(super) fn cached_settings_doc(home: &Path) -> Arc<Map<String, Value>> {
     let doc = Arc::new(map);
     if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(&path)) {
         if pre_stamp == post_stamp && post_stamp.settled() {
-            let payload = std::mem::size_of::<Map<String, Value>>().saturating_add(json_map_heap_bytes(&doc));
+            let payload = std::mem::size_of::<Map<String, Value>>().saturating_add(fleetd_infra::filecache::json_map_heap_bytes(&doc));
             settings_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -150,10 +79,12 @@ struct RegistryProject {
     room: Option<String>,
 }
 
-fn registry_cache() -> &'static Shared<Arc<[RegistryProject]>> {
-    static CACHE: OnceLock<Shared<Arc<[RegistryProject]>>> = OnceLock::new();
+type RegistryCache = StatCache<PathBuf, Arc<[RegistryProject]>>;
+
+fn registry_cache() -> &'static Mutex<RegistryCache> {
+    static CACHE: OnceLock<Mutex<RegistryCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Arc::new(Mutex::new(SettledLru::new(LEAD_REGISTRY_CAP, LEAD_REGISTRY_MAX_BYTES)))
+        Mutex::new(StatCache::new(LEAD_REGISTRY_CAP).with_max_bytes(LEAD_REGISTRY_MAX_BYTES))
     })
 }
 
@@ -161,7 +92,7 @@ fn cached_registry_projects(fleet_home: &Path) -> Option<Arc<[RegistryProject]>>
     let path = fleet_home.join("_global/registry.json");
     let pre = FileStamp::of_file(&path);
     if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(rows) = registry_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&path, stamp) {
+        if let Some(rows) = registry_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(&path, &stamp).cloned() {
             return Some(rows);
         }
     }
@@ -202,17 +133,19 @@ fn cached_registry_projects(fleet_home: &Path) -> Option<Arc<[RegistryProject]>>
 
 type AuthoredLeads = BTreeMap<String, Vec<String>>;
 
-fn authored_cache() -> &'static Arc<Mutex<SettledLru<Arc<AuthoredLeads>>>> {
-    static CACHE: OnceLock<Arc<Mutex<SettledLru<Arc<AuthoredLeads>>>>> = OnceLock::new();
+type AuthoredCache = StatCache<PathBuf, Arc<AuthoredLeads>>;
+
+fn authored_cache() -> &'static Mutex<AuthoredCache> {
+    static CACHE: OnceLock<Mutex<AuthoredCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Arc::new(Mutex::new(SettledLru::new(LEAD_AUTHORED_CAP, LEAD_AUTHORED_MAX_BYTES)))
+        Mutex::new(StatCache::new(LEAD_AUTHORED_CAP).with_max_bytes(LEAD_AUTHORED_MAX_BYTES))
     })
 }
 
 fn cached_authored_leads(auth_path: &Path) -> Option<Arc<AuthoredLeads>> {
     let pre = FileStamp::of_file(auth_path);
     if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(map) = authored_cache().lock().unwrap_or_else(|e| e.into_inner()).get(auth_path, stamp) {
+        if let Some(map) = authored_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(auth_path, &stamp).cloned() {
             return Some(map);
         }
     }
@@ -270,17 +203,19 @@ fn seat_lead_info_bytes(info: &SeatLeadInfo) -> usize {
         .saturating_add(info.room.as_ref().map_or(0, String::capacity))
 }
 
-fn seats_cache() -> &'static Arc<Mutex<SettledLru<SeatLeadInfo>>> {
-    static CACHE: OnceLock<Arc<Mutex<SettledLru<SeatLeadInfo>>>> = OnceLock::new();
+type SeatsCache = StatCache<PathBuf, SeatLeadInfo>;
+
+fn seats_cache() -> &'static Mutex<SeatsCache> {
+    static CACHE: OnceLock<Mutex<SeatsCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Arc::new(Mutex::new(SettledLru::new(LEAD_SEATS_CAP, LEAD_SEATS_MAX_BYTES)))
+        Mutex::new(StatCache::new(LEAD_SEATS_CAP).with_max_bytes(LEAD_SEATS_MAX_BYTES))
     })
 }
 
 fn cached_seat_lead_info(path: &Path) -> Option<SeatLeadInfo> {
     let pre = FileStamp::of_file(path);
     if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(info) = seats_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, stamp) {
+        if let Some(info) = seats_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp).cloned() {
             return Some(info);
         }
     }
@@ -321,12 +256,8 @@ fn read_settings_doc(home: &Path) -> Arc<Map<String, Value>> {
     cached_settings_doc(home)
 }
 
-fn rest_dir(fleet_home: &Path, fleet_settings: &Map<String, Value>, at: f64) -> PathBuf {
-    let global = fleet_home.join("_global");
-    let custom = over(fleet_settings, REST_DIR_KEY, at)
-        .and_then(Value::as_str)
-        .filter(|raw| !raw.is_empty() && Path::new(raw).components().all(|c| matches!(c, Component::Normal(_))));
-    global.join(custom.unwrap_or(REST_DIR_DEFAULT))
+fn rest_dir(fleet_home: &Path, _fleet_settings: &Map<String, Value>, _at: f64) -> PathBuf {
+    fleet_home.join("_global").join(REST_DIR_DEFAULT)
 }
 
 fn is_inactive_state(word: &str) -> bool {
@@ -653,7 +584,6 @@ mod live_register_tests {
         }
         // Pad settings.json (~120 KiB), registry.json (~80 KiB), registry-authored.json (~90 KiB), and 120 seat records (~240 KiB).
         let mut settings = serde_json::Map::new();
-        settings.insert("shared_ff.branch".into(), serde_json::json!("main"));
         for i in 0..400u32 {
             settings.insert(format!("pad.key.{i:03}"), serde_json::json!("s".repeat(250)));
         }
@@ -688,18 +618,18 @@ mod live_register_tests {
 
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
         assert_eq!(room_of(&home, &home, &root).unwrap(), "shop-room");
-        assert_eq!(cached_settings_doc(&home).get("shared_ff.branch"), Some(&serde_json::json!("main")));
+        assert!(crate::land::shared_ff::follow_detached(&home));
 
         let mark = fleetd_infra::proc::thread_read_mark();
         for _ in 0..10 {
             assert_eq!(room_of(&home, &home, &root).unwrap(), "shop-room");
             assert_eq!(land_lead(&home, &home, &root, 1_000.0), Some(("shop-lead".to_owned(), Some("shop-room".to_owned()))));
-            assert_eq!(cached_settings_doc(&home).get("shared_ff.branch"), Some(&serde_json::json!("main")));
+            assert!(crate::land::shared_ff::follow_detached(&home));
         }
         let warm_rchar = fleetd_infra::proc::thread_read_delta(mark).unwrap_or(0);
         assert!(
             warm_rchar < 16 * 1024,
-            "10 warm room_of/land_lead/cached_settings_doc iterations over ~530 KiB config+seats read {warm_rchar} B (must be < 16 KiB)"
+            "10 warm room_of/land_lead/follow_detached iterations over ~530 KiB config+seats read {warm_rchar} B (must be < 16 KiB)"
         );
 
         // Mutating a seat record or registry invalidates immediately.
@@ -709,8 +639,6 @@ mod live_register_tests {
         )
         .unwrap();
         assert_eq!(land_lead(&home, &home, &root, 1_000.0), None);
-        std::fs::write(global.join("settings.json"), serde_json::json!({"shared_ff.branch": "trunk"}).to_string()).unwrap();
-        assert_eq!(cached_settings_doc(&home).get("shared_ff.branch"), Some(&serde_json::json!("trunk")));
 
         let _ = std::fs::remove_dir_all(&home);
     }

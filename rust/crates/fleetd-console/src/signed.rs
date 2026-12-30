@@ -22,7 +22,7 @@ const SAFE: &[&str] = &[
 const WORDS_IN: &[(&str, &str)] = &[("agents", "task"), ("agents", "title"), ("also", "holder"), ("card_booking", "holder"), ("options", "label"), ("parts", "host"), ("record", "line"), ("record", "values"), ("regions", "name"), ("rows", "home"), ("rows", "path"), ("projects", "home"), ("projects", "path"), ("sent", "label"), ("task_health", "why"), ("verdict", "label")];
 
 /// State lines the console makes itself, under a name that holds somebody's words elsewhere.
-const STATES: &[(&str, &str)] = &[("bar", "text"), ("can_work", "text"), ("lands", "text"), ("record", "command"), ("signals", "signal"), ("task_health", "line"), ("task_health", "lines"), ("task_health", "scope")];
+const STATES: &[(&str, &str)] = &[("", "constitution_md"), ("bar", "text"), ("can_work", "text"), ("hours", "when"), ("lands", "text"), ("record", "command"), ("signals", "signal"), ("task_health", "line"), ("task_health", "lines"), ("task_health", "old"), ("task_health", "old_lines"), ("task_health", "scope")];
 
 /// Byte counts and file paths in the rows a session was fed, which a visitor does not read.
 const COUNTS: &[(&str, &str)] = &[("chat", "bytes"), ("feed", "read_bytes"), ("feed", "tail_bytes"), ("hooks", "bytes"), ("items", "bytes"), ("items", "elided"), ("items", "parts"), ("notices", "bytes"), ("prompts", "bytes"), ("value", "read_bytes")];
@@ -43,7 +43,7 @@ const WORDS: &[&str] = &[
 ];
 
 /// Whether a value is text: more than one word, or a word in no ASCII. An id, a time, a path or a one-word state is none.
-fn is_text(s: &str) -> bool {
+pub(crate) fn is_text(s: &str) -> bool {
     let s = s.trim();
     s.chars().any(|c| c.is_whitespace() || (!c.is_ascii() && c.is_alphanumeric()))
 }
@@ -167,10 +167,17 @@ fn family_of(o: &Map<String, Value>) -> Option<&str> {
 /// names, OpenCode's own plan, and the two words the console writes where a family goes. Any other family is one somebody made up and named,
 /// and it can be named for a person. The estate's own settings are not asked: a word added there is such a word.
 fn known_family(word: &str) -> bool {
+    const ANGLE_FAMILIES: &[&str] = &[
+        "claude=claude", "opus=claude", "sonnet=claude", "haiku=claude", "fable=claude",
+        "codex=openai", "gpt=openai", "openai=openai", "gemini=google", "agy=google",
+        "grok=xai", "devin=devin", "morph=morph", "kimi=moonshot", "qwen=qwen",
+        "deepseek=deepseek", "glm=zhipu", "mistral=mistral", "llama=meta",
+    ];
     static KNOWN: LazyLock<BTreeSet<String>> = LazyLock::new(|| {
         let catalog = fleetd_infra::json::compiled_in(fleetd_store::settings::catalog::shipped_fleet_json());
-        let listed = ["angles.families", "capacity.provider_families", "seats.name_families"].iter()
+        let listed = ["capacity.provider_families", "seats.name_families"].iter()
             .flat_map(|key| catalog["keys"][*key]["default"].as_array().into_iter().flatten().filter_map(Value::as_str))
+            .chain(ANGLE_FAMILIES.iter().copied())
             .flat_map(|pair| pair.split('='));
         let adapters = fleetd_seats::recipe::FAMILIES.iter().map(|row| row.name);
         listed.chain(adapters).chain(["fleet", "opencode-go", "pool", fleetd_infra::seatfamily::UNKNOWN_WORD, "?"]).map(str::to_ascii_lowercase).collect()
@@ -489,12 +496,12 @@ pub(crate) fn hide(data: &mut PageData) -> bool {
         *list = list.as_array().map_or_else(|| Value::from("project count unavailable"), |rows| Value::from(rows.len()));
         hid = true;
     }
-    // The Guards page's pending owner-gated store edits: a visitor reads how many, never rule ids or text.
-    if let Some(list) = data.facts.get_mut("document").and_then(|d| d.get_mut("store_edits")) {
-        let count = list.as_array().map_or(0, Vec::len);
-        *list = Value::from(count);
-        if count > 0 {
-            hid = true;
+    // The Guards page's pending owner-gated store edits, and his machines: a visitor reads how many, never ids, names or text.
+    for key in ["store_edits", "machines"] {
+        if let Some(list) = data.facts.get_mut("document").and_then(|d| d.get_mut(key)) {
+            let count = list.as_array().map_or(0, Vec::len);
+            *list = Value::from(count);
+            hid |= count > 0;
         }
     }
     if let Some(st) = data.facts.get_mut("said_twice").and_then(Value::as_object_mut) {
@@ -776,7 +783,7 @@ mod tests {
             m
         });
         assert!(!hide(&mut data), "ok task_health carries only aggregate counts and should not mark hidden: {:?}", data.facts);
-        let work_html = crate::work_page::draw(&data, None, &Map::new(), "");
+        let work_html = crate::work_page::draw(&data, None, &Map::new(), &crate::settings::ConsoleSettings::default(), false);
         assert!(work_html.contains(r#"class="sub task-health""#), "unsigned /work must draw task-health: {work_html}");
         assert!(work_html.contains(&crate::render::esc(&want_all)), "unsigned /work must keep aggregate line: {work_html}");
         let burn_html = crate::work_page::burndown_health_html(&data.facts, "");

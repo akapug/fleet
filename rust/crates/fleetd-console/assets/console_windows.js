@@ -7,7 +7,7 @@ const kept=()=>{try{return localStorage.getItem(slot)}catch{return null}};
 // An end time, or the word the server writes where only he ends it.
 const signOut="sign-out", when=until=>until===signOut?"you sign out":new Date(until*1000).toLocaleString();
 const lives=until=>until===signOut||+until>Date.now()/1000;
-let token, timer, busy=false;
+let token, timer, busy=false, failed="";
 
 async function post(action,headers,data={}){
   const response=await fetch("/api/window/"+action,{method:"POST",mode:"same-origin",redirect:"error",
@@ -139,12 +139,14 @@ async function approvedPage(){
     win={refresh:approvedPage,headers,follow};
     hub.closest(".signin")?.remove();
     swap(page);
+    if(failed)unsure(failed);
     // The line says until when; nothing ticks in front of the reader. The time is checked again before every request.
     endAt(line.dataset.until);
     // Chat already has its read listeners. Its swapped handler installs writes once.
     if(key&&main.dataset.page==="on-you")await import("/console_decide.js");
   }catch{
-    unsure();
+    // The page asks again by itself: what the line says of his own press stays.
+    if(!byId("approved-window")?.querySelector('[role="status"]').textContent)unsure();
   }
 }
 
@@ -174,7 +176,7 @@ export async function open(b){
   if(panel){if(panel.open)await list(panel);return}
   if(busy)return;
   busy=true;
-  if(b)b.disabled=true;
+  if(b){b.disabled=true;failed=""}
   try{
     token=sessionStorage.getItem(slot);
     if(!b&&!token&&kept()){
@@ -206,6 +208,8 @@ export async function open(b){
     else forget();
   }catch{
     if(b===ask&&!token)hub.querySelector("p").textContent="Could not ask for approval. Try again.";
-    else unsure(b?.id==="end-window"?"Could not sign out. Try again, or end it on your phone.":undefined);
+    // Until his next press, whatever the page reads of itself meanwhile.
+    else if(b?.id==="end-window")unsure(failed="Could not sign out. Try again, or end it on your phone.");
+    else unsure();
   }finally{busy=false;if(b)b.disabled=false}
 }

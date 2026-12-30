@@ -26,12 +26,15 @@ const MAX_STOP_GRACE_S: f64 = 3600.0;
 const DEFAULT_PENDING_MAX: usize = 4096;
 const MIN_PENDING_MAX: usize = 16;
 const HUB_ONLY_CPU_S: f64 = 120.0;
+const WALK_CPU_S: f64 = 20.0;
 const TOOL_STALL_STOP_S: f64 = 900.0;
 const RATE_WINDOW_S: f64 = 300.0;
 const SEAT_RATE_CORES: f64 = 4.0;
 const RUNAWAY_CORES: f64 = 0.8;
 const RUNAWAY_QUIET_S: f64 = 180.0;
 const WATCH_S: f64 = 2.0;
+const STOP_GRACE_S: f64 = 3.0;
+const SWEEP_S: f64 = 30.0;
 
 /// Default `/proc` root for quiet-spin I/O reads; tests pass a fake root via [`pass_with_state`].
 pub const PROC_ROOT: &str = "/proc";
@@ -110,7 +113,7 @@ struct CachedPending {
     keys: Vec<Value>,
     /// The rule read the whole call as commands `hub_cost.hub_only` names: their bound is `hub_cost.hub_only_cpu_s`.
     hub_only: bool,
-    /// The rule let a tree walk run whose size it could not prove: the call is stopped at `hub_cost.walk_cpu_s`, however long it runs.
+    /// The rule let a tree walk run whose size it could not prove: the call is stopped at `WALK_CPU_S` (20 s), however long it runs.
     walk: bool,
 }
 
@@ -179,6 +182,7 @@ pub struct WatchCache {
     pub pending_max: Option<usize>,
     pub seat_rate_cores: Option<f64>,
     pub runaway_quiet_s: Option<f64>,
+    pub stop_grace_s: Option<f64>,
 }
 
 impl WatchCache {
@@ -445,23 +449,28 @@ fn reclaim(state_root: &Path, id: &str, pend: &Path) {
     forget(state_root, id);
 }
 
+const WAY_ON: &str = "What already ran is done and stays. Run many items in one process: one file of statements \
+                      for one call, not one `npx` per item. Run it on a build machine: \
+                      `fab test --repo DIR [--input FILE] -- COMMAND`; --input takes along what the job would lack.\n";
+
 fn stop_note(cpu: f64, key: &str, bound: f64) -> String {
     format!(
-        "[fleet] stopped: this call spent {cpu:.0} s of CPU on the machine every seat shares, over {key} ({bound:.0}).\n"
+        "[fleet] stopped: this call spent {cpu:.0} s of CPU on the machine every seat shares, over {key} ({bound:.0}). {WAY_ON}"
     )
 }
 
-/// The stop of a call let run for a tree walk of unproven size: what was stopped, why, and the forms that need no stop.
+/// The stop of a call let run for a tree walk of unproven size: what was stopped, why, and the walk's own forms. The
+/// way on is `stop_note`'s and is named here once, not again beside it.
 fn walk_stop_note(cpu: f64, bound: f64) -> String {
     format!(
-        "{} It walks a tree whose size could not be proven small, and ran under that stop instead of being refused. Name a smaller folder, or inside a repo use `git grep -n PATTERN -- PATH`, which reads the index; a heavy read runs on a node: `fab test --repo <path> -- <cmd>`.\n",
-        stop_note(cpu, "hub_cost.walk_cpu_s", bound).trim_end()
+        "{} It walks a tree whose size could not be proven small, and ran under that stop instead of being refused. Name a smaller folder, or inside a repo use `git grep -n PATTERN -- PATH`, which reads the index.\n",
+        stop_note(cpu, "the walk CPU limit", bound).trim_end()
     )
 }
 
 fn rate_stop_note(rate: f64, rate_window_s: f64, rate_cores: f64) -> String {
     format!(
-        "[fleet] stopped: this call averaged {rate:.2} CPU cores over an observed window of at least {rate_window_s:.0} s, over the limit of {rate_cores:.2} cores.\n"
+        "[fleet] stopped: this call averaged {rate:.2} CPU cores over an observed window of at least {rate_window_s:.0} s, over the limit of {rate_cores:.2} cores. {WAY_ON}"
     )
 }
 
@@ -818,7 +827,7 @@ pub fn pass_with_state(
     let cap = flag(settings, "hub_cost.cap", true);
     let heavy_cpu_s = num(settings, "hub_cost.heavy_cpu_s", 180.0);
     let hub_only_cpu_s = HUB_ONLY_CPU_S;
-    let walk_cpu_s = num(settings, "hub_cost.walk_cpu_s", 20.0);
+    let walk_cpu_s = WALK_CPU_S;
     let background_wall_s = super::BACKGROUND_WALL_S;
     let rate_cores = super::RATE_CORES;
     let rate_window_s = RATE_WINDOW_S;
@@ -826,11 +835,11 @@ pub fn pass_with_state(
     let runaway_cores = RUNAWAY_CORES;
     let runaway_quiet_s = cache.as_deref().and_then(|c| c.runaway_quiet_s).unwrap_or(RUNAWAY_QUIET_S).clamp(0.0, 86400.0);
     let watch_s = WATCH_S;
-    let stop_grace_s = num(settings, "hub_cost.stop_grace_s", 3.0);
+    let stop_grace_s = cache.as_deref().and_then(|c| c.stop_grace_s).unwrap_or(STOP_GRACE_S);
     let stall_pct = TOOL_STALL_PCT;
     let stall_stop_s = TOOL_STALL_STOP_S;
     let call_file_age_s = super::CALL_FILE_AGE_S;
-    let sweep_s = num(settings, "hub_cost.sweep_s", 30.0).clamp(1.0, 3600.0);
+    let sweep_s = SWEEP_S;
     let mut seen_pending: HashSet<PathBuf> = HashSet::new();
     let mut seen_traps: HashSet<PathBuf> = HashSet::new();
     let mut seen_open: HashSet<String> = HashSet::new();
@@ -842,7 +851,7 @@ pub fn pass_with_state(
             continue;
         }
         report.examined += 1;
-        // A clock set back must not leave a row at rest past one `hub_cost.sweep_s`.
+        // A clock set back must not leave a row at rest past one 30 s sweep window.
         if cache.as_deref().and_then(|c| c.resting.get(&pend)).is_some_and(|next| (0.0..=sweep_s).contains(&(next - now))) {
             seen_pending.insert(pend);
             continue;
@@ -990,13 +999,13 @@ pub fn pass_with_state(
         } else if let Some(r) = last_rate {
             rate_stop_note(r, rate_window_s, rate_cores)
         } else {
-            format!("{} Run it on a build machine: `fab test --repo DIR [--input FILE] -- COMMAND`; --input takes along what the job would lack.\n", stop_note(cpu, bound_key, bound).trim_end())
+            stop_note(cpu, bound_key, bound)
         };
         if write_no_follow(&stop_path, &note).is_err() {
             continue;
         }
         if walked {
-            eprintln!("hub-cost: walk stopped: {id} spent {cpu:.0} s of CPU, over hub_cost.walk_cpu_s ({walk_cpu_s:.0})");
+            eprintln!("hub-cost: walk stopped: {id} spent {cpu:.0} s of CPU, over walk CPU limit ({walk_cpu_s:.0})");
         }
         if !parsed_pend.keys.is_empty() {
             let _ = super::book::append_native_row(
@@ -1116,7 +1125,7 @@ fn spawn_tracked_with_period(
     let flag = Arc::clone(&stop);
     let root = state_root.clone();
     let period = period_s.clamp(0.1, 3600.0);
-    let sweep_s = num(&settings, "hub_cost.sweep_s", 30.0).clamp(1.0, 3600.0);
+    let sweep_s = SWEEP_S;
     let cgroup_root = PathBuf::from(CGROUP_ROOT);
     let thread = thread::Builder::new()
         .name("hub-cost-watch".into())

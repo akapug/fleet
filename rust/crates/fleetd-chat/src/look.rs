@@ -58,14 +58,16 @@ fn wants_nothing(text: &str, lead: &str) -> bool {
 }
 
 /// Whether a bundling watch still brings `row` at once: the owner's, one in the seat's own DM lane that does not say it
-/// [`wants_nothing`], an ask of it, or a row tagged `[P0]`. Read from its sender, its room and its form, never from its prose.
+/// [`wants_nothing`], an ask of it, a question put to it in a room elsewhere, or a row tagged `[P0]`.
+/// Read from its sender, its room and its form, never from its prose.
 pub(crate) fn never_bundled(settings: &crate::settings::Settings, seat: &str, room: &str, row: &Row, names: &[String]) -> bool {
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
     let lead = crate::address::lead_tokens(text);
     crate::needs_act::owner_message(row, settings)
         || crate::needs_act::bears_owner_name(row, &crate::needs_act::owner_names(settings))
         || (room == crate::store::dm_room(seat) && !wants_nothing(text, &lead))
         || crate::address::has_tag(&lead, "P0")
+        || (crate::post::from_a_room_elsewhere(row) && crate::pending::names_seat(row, text, names))
         || (!crate::wait::is_service_sender(settings, row) && (crate::pending::waits_for_answer(row, names)
             || crate::pending::read_first_tag(&lead) && crate::pending::names_seat(row, text, names)))
 }
@@ -82,13 +84,10 @@ pub fn wall_reset_at(store: &ChatStore, seat: &str, _session: Option<&str>, now:
 }
 
 /// `seat`'s rest record through the seat domain's one reader (fleetd-seats `wake::read::rest_record_in`: path, parse,
-/// shape law), at `<fleet global>/<seats.rest_dir>/<seat>.json`. The fleet global dir is this store's settings root (the
-/// front builds its chat store over `<global>/fleetd-front` with `<global>` as that root), and `seats.rest_dir` is read
-/// from chat's cached settings, never from `settings.json` whole per call (`wait_reads_o_change`).
-pub fn rest_record(store: &ChatStore, settings: &crate::settings::Settings, seat: &str) -> fleetd_seats::wake::Reader<fleetd_seats::wake::rest::RestRecord> {
-    use fleetd_seats::lifecycle::{rest_dir_at, REST_DIR_KEY};
-    let setting = settings.foreign(REST_DIR_KEY);
-    fleetd_seats::wake::read::rest_record_in(&rest_dir_at(store.settings_root(), setting.as_ref().and_then(Value::as_str)), seat)
+/// shape law), at `<fleet global>/.state/seat-rest/<seat>.json`. The fleet global dir is this store's settings root (the
+/// front builds its chat store over `<global>/fleetd-front` with `<global>` as that root).
+pub fn rest_record(store: &ChatStore, _settings: &crate::settings::Settings, seat: &str) -> fleetd_seats::wake::Reader<fleetd_seats::wake::rest::RestRecord> {
+    fleetd_seats::wake::read::rest_record_in(&fleetd_seats::lifecycle::rest_dir(store.settings_root()), seat)
 }
 
 pub fn rest_of(store: &ChatStore, seat: &str, now: f64) -> (bool, Option<f64>) {
@@ -171,7 +170,7 @@ pub fn moving(store: &ChatStore, seat: &str) -> Option<String> {
 /// Whether `row` asks its reader to stop or take something back: such a row is never held for a move. HOLD or STOP as a
 /// word, "take back" or "call off" in any case; the owner's own row also when it opens with "stop" or "hold".
 fn asks_stop(settings: &crate::settings::Settings, row: &Row) -> bool {
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
     let words = || text.split(|c: char| !(c.is_alphanumeric() || c == '_')).filter(|w| !w.is_empty());
     let low = text.to_lowercase();
     words().any(|w| matches!(w, "HOLD" | "STOP"))
@@ -245,7 +244,7 @@ impl<'a> ForAfterMove<'a> {
 /// Whether `row` is fleet's own notice telling a long-running turn to end for its queued restart (`tell_long_turn`).
 fn restart_tell(row: &Row) -> bool {
     let from = row.get("from").and_then(Value::as_str).unwrap_or("");
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
     from == "bones" && crate::address::declared_act(text) && text.contains("waits for the end of this turn")
 }
 
@@ -266,7 +265,7 @@ pub fn turn_running(store: &ChatStore, session: Option<&str>, now: f64) -> bool 
     session
         .filter(|s| !s.is_empty())
         .and_then(|s| fleetd_seats::gather::hook_edges(&store.global_dir, s, now))
-        .is_some_and(|edges| edges_running(edges, now, store.settings().number("beacon_doorbell.busy_hook_s")))
+        .is_some_and(|edges| edges_running(edges, now, doorbell::BUSY_HOOK_S))
 }
 
 /// The turn a hook record's (call, opened, ended) edges describe is running: a call or a turn start after its last turn

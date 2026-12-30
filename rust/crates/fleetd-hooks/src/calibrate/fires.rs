@@ -35,7 +35,7 @@ fn gen_each(path: &Path, mut each: impl FnMut(usize, &[u8])) {
 }
 
 fn read_fire_logs(cfg: &Cfg) -> FireLogs {
-    let dir = cfg.expand(&cfg.str("inject.fire_log_dir", "{global}/.state/whisper-fires"));
+    let dir = cfg.expand("{global}/.state/whisper-fires");
     let entries = match std::fs::read_dir(&dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return FireLogs { seats: BTreeMap::new() },

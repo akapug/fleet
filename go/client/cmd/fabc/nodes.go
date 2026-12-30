@@ -90,6 +90,11 @@ const jobFlags = `job flags:
                                       a job gets it only this way, unless its project sets fab.docker_requires_ask false
                                       a browser (Chromium) started in an ordinary job ends at once: its own sandbox needs
                                       user namespaces; --require probe=own-kernel runs the command in a small machine that has them
+                                      a Playwright test needs none: --require browser=chromium_headless_shell-1217 places the
+                                      job where that build is installed (the number is in Playwright's "Executable doesn't
+                                      exist" path); the job uses it and installs nothing
+  --require probe=quiet-sync          the job's fsync and sync return at once and write nothing (a whole project:
+                                      ci.quiet_sync true); not for a job that tests saving. Default: real saves
   --isolated-network none             no network of its own (private network and pid namespaces), whatever the
                                       node's job.sandbox_network; the job reads FAB_JOB_NETWORK and FAB_JOB_PID
   --isolated-sockets fleet-unittest-v1         historical source-owned FOURarg socket handoff
@@ -121,7 +126,7 @@ Accepted so a command line moves over: --slots --independent-of-key.
 Not served, and refused by name before anything runs: --secret --state --volume --role --isolated-toolchain --steps
   --only --focus --plan --push-qualification-json --isolated-limits.
 What bounds a job instead, read from the engine, not guessed: a job that names no cores grows to at most
-  dispatch.unasked_max_cores; one job's memory is held under the node's job_memory_gb_max (capabilities.light);
+  16 cores; one job's memory is held under the node's job_memory_gb_max (capabilities.light);
   a job's task count is held under job.tasks_max (the per-job cgroup pids.max ceiling; 0 is no bound). Nothing
   bounds a job's task count beyond that ceiling, so --isolated-limits' TASKS ask has no served counterpart.
 `

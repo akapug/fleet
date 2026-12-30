@@ -12,9 +12,6 @@ pub(super) struct EventStats {
     pub(super) over_limit: u64,
 }
 
-pub const TOKEN_BUDGET_KEY: &str = "fleetd.hook_token_budget";
-pub const TOKEN_CHARS_KEY: &str = "fleetd.hook_token_chars_per_token";
-
 pub const CLIENT_MAX_BIRTHS_KEY: &str = "hooks.client_max_births_per_call";
 /// Default shipped bound for [`CLIENT_MAX_BIRTHS_KEY`] (matches `shipped_fleet.json`).
 pub const DEFAULT_CLIENT_MAX_BIRTHS: u64 = 4;
@@ -91,18 +88,14 @@ pub(super) fn answer_tokens(stdout: &str, stderr: &str, chars_per_token: i64) ->
     estimate_tokens(stdout, chars_per_token) + estimate_tokens(stderr, chars_per_token)
 }
 
-pub(crate) fn token_budget(rows: Option<&Value>, event: &str) -> Option<i64> {
-    rows.and_then(Value::as_array)?
-        .iter()
-        .filter_map(|row| {
-            let text = match row {
-                Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            let (name, rest) = text.split_once('=')?;
-            (!name.is_empty() && name == event).then(|| rest.trim().parse::<i64>().ok()).flatten()
-        })
-        .next_back()
+pub(crate) fn token_budget(event: &str) -> Option<i64> {
+    match event {
+        "UserPromptSubmit" => Some(2000),
+        "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "Stop" => Some(500),
+        "SubagentStart" => Some(2500),
+        "SessionStart" => Some(1500),
+        _ => None,
+    }
 }
 
 #[derive(Default)]

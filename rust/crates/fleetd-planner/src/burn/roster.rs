@@ -24,11 +24,11 @@ fn session_key(session: Option<&str>) -> Option<String> {
     Some(fleetd_infra::text::pk_slug(s, 60).chars().take(8).collect())
 }
 
-/// Delegate the duration-or-instant grammar (`Ns`, `Nm`, `Nh`, `Nd`, or ISO-8601 UTC instant,
-/// plus future-only and epoch overflow checks) to the single parser
+/// Delegate the duration-or-instant grammar (`Ns`, `Nm`, `Nh`, `Nd`, a bare `YYYY-MM-DD` day in `zone`,
+/// or ISO-8601 UTC instant, plus future-only and epoch overflow checks) to the single parser
 /// `fleetd_seats::lifecycle::parse_until`, then enforce certification's 24h ceiling on top.
-pub(super) fn parse_until_instant(until: &str, now: f64) -> Result<f64, String> {
-    let stamp = match fleetd_seats::lifecycle::parse_until(until, now) {
+pub(super) fn parse_until_instant(until: &str, now: f64, zone: &fleetd_infra::time::Zone) -> Result<f64, String> {
+    let stamp = match fleetd_seats::lifecycle::parse_until(until, now, zone) {
         (Some(t), None) => t,
         (_, Some(why)) => return Err(why),
         (None, None) => return Err(format!("--until {} could not be parsed", py_repr(until))),
@@ -303,7 +303,7 @@ pub(super) fn serve_certify(call: &Verb, args: &[String], now: f64) -> Read {
     }
     let mine = register.get(by).and_then(registered_family);
     let theirs = register.get(seat.as_str()).and_then(registered_family);
-    // Two words can name one trainer (`demolb`, `demonb`): the naming canon's own table says which.
+    // Two words can name one trainer (`demomb`, `demopb`): the naming canon's own table says which.
     // A keyed setting: its override names the words it changes, the shipped ones stay under it.
     let mut words = fleetd_seats::record::name_families_of(None);
     words.extend(fleetd_seats::record::name_families_of(Some(&settings.get(fleetd_seats::record::NAME_FAMILIES_KEY))));
@@ -376,7 +376,10 @@ pub(super) fn serve_certify(call: &Verb, args: &[String], now: f64) -> Read {
     }
 
     let until_raw = until.as_deref().unwrap_or("");
-    let stamp = match parse_until_instant(until_raw, now) {
+    let zone = fleetd_infra::settings_until::owner_zone(&|key| {
+        settings.get(key).as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+    });
+    let stamp = match parse_until_instant(until_raw, now, &zone) {
         Ok(t) => t,
         Err(why) => return refuse(&format!("fleet burn certify: {why}")),
     };
@@ -831,12 +834,18 @@ mod hardening_tests {
         assert_eq!(doc["seats"]["fixture-b"], before["seats"]["fixture-b"]);
     }
 
+    /// The owner zone the certify path resolves with no `clock.zone` override: the shipped default.
+    fn owner_zone() -> fleetd_infra::time::Zone {
+        fleetd_infra::settings_until::owner_zone(&|_| None)
+    }
+
     #[test]
     fn parse_until_instant_rejects_multibyte_utf8_without_panicking() {
         let now = 1_800_000_000.0;
-        assert!(parse_until_instant("2é", now).is_err());
-        assert!(parse_until_instant("€", now).is_err());
-        assert!(parse_until_instant("2026-12-10—", now).is_err());
+        let zone = owner_zone();
+        assert!(parse_until_instant("2é", now, &zone).is_err());
+        assert!(parse_until_instant("€", now, &zone).is_err());
+        assert!(parse_until_instant("2026-12-10—", now, &zone).is_err());
     }
 
     #[test]
@@ -884,18 +893,26 @@ mod hardening_tests {
     #[test]
     fn parse_until_instant_matches_seats_parse_until_for_durations_and_instants() {
         let now = 1_800_000_000.0;
-        for valid in ["45s", "30m", "2h", "2H", "1d", "2027-01-15T10:00:00Z", "2027-01-15T10:00Z"] {
-            let (want, why) = fleetd_seats::lifecycle::parse_until(valid, now);
+        let zone = owner_zone();
+        for valid in ["45s", "30m", "2h", "2H", "1d", "2027-01-15", "2027-01-15T10:00:00Z", "2027-01-15T10:00Z"] {
+            let (want, why) = fleetd_seats::lifecycle::parse_until(valid, now, &zone);
             assert!(why.is_none(), "seats::parse_until failed on {valid}: {why:?}");
-            let got = parse_until_instant(valid, now)
+            let got = parse_until_instant(valid, now, &zone)
                 .unwrap_or_else(|e| panic!("parse_until_instant({valid:?}) failed: {e}"));
             assert_eq!(got, want.unwrap(), "duration/instant mismatch for {valid:?}");
         }
+        if let Some(day_end) = zone.day_end(2027, 1, 15) {
+            assert_eq!(
+                parse_until_instant("2027-01-15", now, &zone).unwrap(),
+                day_end as f64,
+                "a bare --until day ends at the owner zone's next midnight, not 00:00 UTC"
+            );
+        }
         // Grammar refusals, past instants, and overflowing durations must come from the one parser.
         for bad in ["bogus", "0s", "2027-01-15T08:00:00Z", "9999999999999999999999d"] {
-            let (epoch, want_why) = fleetd_seats::lifecycle::parse_until(bad, now);
+            let (epoch, want_why) = fleetd_seats::lifecycle::parse_until(bad, now, &zone);
             assert!(epoch.is_none(), "seats::parse_until unexpectedly accepted {bad:?}");
-            let got_err = match parse_until_instant(bad, now) {
+            let got_err = match parse_until_instant(bad, now, &zone) {
                 Err(e) => e,
                 Ok(v) => panic!("parse_until_instant({bad:?}) must fail, got {v}"),
             };
@@ -906,9 +923,9 @@ mod hardening_tests {
             );
         }
         // Certification still enforces its 24h ceiling above parse_until.
-        let over_dur = parse_until_instant("25h", now).expect_err("25h exceeds 24h ceiling");
+        let over_dur = parse_until_instant("25h", now, &zone).expect_err("25h exceeds 24h ceiling");
         assert!(over_dur.contains("ceiling"), "{over_dur}");
-        let over_iso = parse_until_instant("2027-01-16T09:00:00Z", now).expect_err("25h ISO exceeds 24h ceiling");
+        let over_iso = parse_until_instant("2027-01-16T09:00:00Z", now, &zone).expect_err("25h ISO exceeds 24h ceiling");
         assert!(over_iso.contains("ceiling"), "{over_iso}");
     }
 
@@ -916,6 +933,7 @@ mod hardening_tests {
     fn serve_certify_accepts_duration_and_iso_instant_via_single_parser() {
         let root = temp_dir("certify-single-parser");
         let now = 1_800_000_000.0;
+        let zone = owner_zone();
         fs::create_dir_all(root.join("seats")).unwrap();
         fs::write(root.join("settings.json"), r#"{"planner.seats_dir": "seats"}"#).unwrap();
         fs::write(root.join("seats/codex-1.json"), r#"{"family":"codex"}"#).unwrap();
@@ -942,19 +960,19 @@ mod hardening_tests {
         let a_dur = run(&["kimi-1", "--until", "2h", "smoke", "passed"]);
         assert_eq!(a_dur.rc, 0, "{:?} {:?}", a_dur.lines, a_dur.notes);
         let doc: Value = serde_json::from_slice(&fs::read(root.join(CERT_STORE_NAME)).unwrap()).unwrap();
-        assert_eq!(doc["seats"]["kimi-1"]["until"].as_f64(), fleetd_seats::lifecycle::parse_until("2h", now).0);
+        assert_eq!(doc["seats"]["kimi-1"]["until"].as_f64(), fleetd_seats::lifecycle::parse_until("2h", now, &zone).0);
 
         let a_iso = run(&["kimi-1", "--until", "2027-01-15T12:00:00Z", "iso", "passed"]);
         assert_eq!(a_iso.rc, 0, "{:?} {:?}", a_iso.lines, a_iso.notes);
         let doc: Value = serde_json::from_slice(&fs::read(root.join(CERT_STORE_NAME)).unwrap()).unwrap();
         assert_eq!(
             doc["seats"]["kimi-1"]["until"].as_f64(),
-            fleetd_seats::lifecycle::parse_until("2027-01-15T12:00:00Z", now).0
+            fleetd_seats::lifecycle::parse_until("2027-01-15T12:00:00Z", now, &zone).0
         );
 
         let a_bad = run(&["kimi-1", "--until", "9999999999999999999999d"]);
         assert_eq!(a_bad.rc, 2, "{:?} {:?}", a_bad.lines, a_bad.notes);
-        let expected_why = fleetd_seats::lifecycle::parse_until("9999999999999999999999d", now).1.unwrap();
+        let expected_why = fleetd_seats::lifecycle::parse_until("9999999999999999999999d", now, &zone).1.unwrap();
         assert!(a_bad.notes.join("\n").contains(&expected_why), "{:?}", a_bad.notes);
 
         let _ = fs::remove_dir_all(&root);

@@ -43,8 +43,8 @@ const FORWARD: &[&str] = &[
     "TaskUpdateTODO",
 ];
 const DIRTYING: &[&str] = &["Edit", "Write", "NotebookEdit", "MultiEdit", "Bash"];
-pub(super) const GIT_OPT_WITH_ARG: &[&str] =
-    &["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"];
+pub(super) use fleetd_infra::child::GIT_OPT_WITH_ARG;
+use fleetd_infra::child::READONLY_GIT_SUBS;
 /// `record.STUCK_RE`'s literal alternatives, matched case-blind (`rate.?limit` is read apart).
 const STUCK: &[&str] = &[
     "api error",
@@ -192,12 +192,13 @@ fn trap_commands(env: &Env<'_>, commands: &[shell::Command], depth: usize) -> Ve
 }
 
 fn mix(env: &Env<'_>, tool: &str, cmd: &str, cache: &mut Option<Vec<shell::Command>>) -> Mix {
-    // `assistant.command`: the configured call's words — binary first, its counted subcommand second.
-    let assistant: Vec<String> = env
+    // `assistant.command`: the configured call's words — binary first, its counted subcommand second (`["none"]` opts out).
+    let raw_assistant: Vec<String> = env
         .setting("assistant.command")
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())
         .unwrap_or_default();
+    let assistant = fleetd_infra::assistant::effective_command(&raw_assistant);
     let program = assistant.first().map(String::as_str);
     let sub = assistant.get(1).map(String::as_str);
     if let Some(program) = program {
@@ -334,12 +335,6 @@ const READONLY_PROGRAMS: &[&str] = &[
     "basename", "dirname", "cut", "tr", "uniq", "diff", "cmp", "comm", "jq", "ps", "pgrep", "df", "du", "free",
     "uptime", "uname", "id", "whoami", "date", "printenv", "ss", "journalctl", "lsblk", "lscpu", "nproc",
     "sha256sum", "sha1sum", "md5sum", "nl", "tac", "rev", "seq", "strings", "nm", "readelf", "ldd", "sleep",
-];
-const READONLY_GIT_SUBS: &[&str] = &[
-    "status", "log", "diff", "show", "rev-parse", "rev-list", "grep", "ls-files", "ls-tree", "cat-file",
-    "for-each-ref", "show-ref", "merge-base", "merge-tree", "symbolic-ref", "describe", "shortlog", "blame",
-    "reflog", "check-ignore", "check-attr", "diff-tree", "diff-index", "diff-files", "count-objects", "name-rev",
-    "version", "ls-remote",
 ];
 const READONLY_FLEET_SUBS: &[&str] = &[
     "q", "chat", "dm", "task", "hooks", "status", "now", "capacity", "settings", "store", "decide", "meld", "health",
@@ -737,6 +732,9 @@ fn assistant_words(settings: &BTreeMap<String, Value>) -> (Option<&str>, Option<
         .and_then(Value::as_array)
         .map(|a| a.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
+    if assistant.len() == 1 && assistant[0].trim().eq_ignore_ascii_case("none") {
+        return (None, None);
+    }
     (assistant.first().copied(), assistant.get(1).copied())
 }
 
@@ -1104,19 +1102,8 @@ fn loop_event(env: &Env<'_>, c: &mut PyJson, command: &str, kind: &str) {
     c.set("loop-events", PyJson::Array(events));
 }
 
-/// `record._append`: one stat (rotation past `LOG_MAX` to `.1`) and one append.
 fn append_rotating(path: &Path, line: &str) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if fs::metadata(path).is_ok_and(|m| m.len() > LOG_MAX) {
-        let mut rotated = path.as_os_str().to_os_string();
-        rotated.push(".1");
-        let _ = fs::rename(path, rotated);
-    }
-    if let Some(mut f) = super::append_to(path, &mut OpenOptions::new()) {
-        let _ = f.write_all(line.as_bytes());
-    }
+    let _ = super::append_log(path, line.as_bytes(), Some(super::Roll::After(LOG_MAX)), None);
 }
 
 /// `os.path.abspath(os.path.expanduser(p))` with `home` as `~`.
@@ -1365,7 +1352,7 @@ pub fn record(env: &Env<'_>, payload: &Map<String, Value>, at: f64, key: Option<
         }
     }
     if !sidechain {
-        super::workingset::note(env, &sd, tool, tin, resp, payload, failed, &cmd, &mut cmd_cache, &mut rtext_cache);
+        super::workingset::note(env, &sid, tool, tin, resp, payload, failed, &cmd, &mut cmd_cache, &mut rtext_cache);
     }
     toolsignal(&sd, tool, &cmd, resp, failed);
     Ok(Some(mix(env, tool, &cmd, &mut cmd_cache)))

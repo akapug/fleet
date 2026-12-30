@@ -7,15 +7,19 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/proto"
@@ -24,6 +28,16 @@ import (
 // ------------------------------------------------------------- status
 
 func cmdStatus(argv []string) int {
+	argv = expandEquals(argv, "--client-root", "--project", "--job", "--window-min", "--until")
+	waits, argv := flag(argv, "--waits")
+	passOvers, argv := flag(argv, "--pass-overs")
+	asJSON, argv := flag(argv, "--json")
+	if passOvers {
+		if waits {
+			return die("fab status: --pass-overs takes only --job, --window-min, --project and --json, not --waits")
+		}
+		return cmdStatusPassOvers(argv, asJSON)
+	}
 	clientRoot, _, argv, err := take(argv, "--client-root")
 	if err != nil {
 		return die(err.Error())
@@ -31,6 +45,35 @@ func cmdStatus(argv []string) int {
 	projectFlag, _, argv, err := take(argv, "--project")
 	if err != nil {
 		return die(err.Error())
+	}
+	if waits {
+		if _, jobFound, _, jerr := take(argv, "--job"); jerr != nil {
+			return die(jerr.Error())
+		} else if jobFound {
+			return die("fab status: --waits does not take HOST, JOB, --job, --live, --history, or --limit")
+		}
+		windowMin, windowFound, argv, err := take(argv, "--window-min")
+		if err != nil {
+			return die(err.Error())
+		}
+		until, untilFound, argv, err := take(argv, "--until")
+		if err != nil {
+			return die(err.Error())
+		}
+		if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
+			return die("fab status: --waits does not take HOST, JOB, --job, --live, --history, or --limit")
+		}
+		for _, bad := range []string{"--live", "--history", "--limit"} {
+			if slices.Contains(argv, bad) {
+				return die("fab status: --waits does not take HOST, JOB, --job, --live, --history, or --limit")
+			}
+		}
+		// A flag this arm does not take is refused here, never dropped: "fab status --waits --window-mins 1440"
+		// (and any unknown flag) must not answer for the default window with exit 0.
+		if len(argv) > 0 {
+			return die("fab status: --waits does not take HOST, JOB, --job, --live, --history, or --limit")
+		}
+		return cmdStatusWaits(clientRoot, projectFlag, windowMin, until, windowFound, untilFound, asJSON)
 	}
 	job, _, argv, err := take(argv, "--job")
 	if err != nil {
@@ -49,9 +92,11 @@ func cmdStatus(argv []string) int {
 	if err != nil {
 		return die(err.Error())
 	}
+	if slices.Contains(argv, "--window-min") || slices.Contains(argv, "--until") {
+		return die("fab status: --window-min and --until go with --waits")
+	}
 	live, argv := flag(argv, "--live") // the engine's own state IS the live answer
 	history, argv := flag(argv, "--history")
-	asJSON, argv := flag(argv, "--json")
 	host := ""
 	if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
 		host = argv[0]
@@ -112,6 +157,238 @@ func cmdStatus(argv []string) int {
 		return 0
 	}
 	return printStatus(reply, host != "")
+}
+
+// windowSeconds puts --window-min into the request as window_s, or says why it cannot.
+func windowSeconds(fields map[string]any, windowMin string) bool {
+	minutes, err := strconv.ParseFloat(strings.TrimSpace(windowMin), 64)
+	secs := math.Round(minutes * 60)
+	if err != nil || minutes <= 0 || math.IsInf(minutes, 0) || math.IsNaN(minutes) || secs < 1 || secs >= math.MaxInt64 {
+		fmt.Fprintln(os.Stderr, "fab status: --window-min needs a positive number of minutes, at least one second and within an int64 of seconds")
+		return false
+	}
+	fields["window_s"] = int64(secs)
+	return true
+}
+
+// cmdStatusWaits prints fabd's submit-time window (status.read waits): every job the caller may read submitted in the
+// window, by priority, with its wait by priority and each row's times.
+func cmdStatusWaits(clientRoot, projectFlag, windowMin, until string, windowFound, untilFound, asJSON bool) int {
+	fields := map[string]any{"waits": true}
+	if projectFlag != "" {
+		fields["project"] = projectFlag
+	}
+	if windowFound && !windowSeconds(fields, windowMin) {
+		return 1
+	}
+	if untilFound {
+		at, err := strconv.ParseInt(strings.TrimSpace(until), 10, 64)
+		if err != nil {
+			stamp, perr := time.Parse(time.RFC3339, strings.TrimSpace(until))
+			if perr != nil {
+				return die("fab status: --until needs epoch seconds or an RFC 3339 time (2026-12-08T17:00:00Z)")
+			}
+			at = stamp.Unix()
+		}
+		fields["until"] = at
+	}
+	b, err := fabd.Bind(clientRoot)
+	if err != nil {
+		return die(err.Error())
+	}
+	reply, err := fabd.CallRetrying(b, proto.Request{Op: "status.read", Fields: fields}, "")
+	if err != nil {
+		return classifyJobErr(err)
+	}
+	doc, ok := reply["waits"].(map[string]any)
+	if !ok {
+		return die("fab status --waits: this fabd's status.read carried no waits; it predates the read (queue_waits)")
+	}
+	if held, cut := fabd.NumIntOK(doc["held_since"]); cut {
+		fmt.Fprintf(os.Stderr, "fab status --waits: cut: fabd's record lists finished jobs submitted since %s, and this window starts at %s\n",
+			dayClockZ(held+1), dayClockZ(fabd.NumInt(doc["since"])))
+	}
+	if asJSON {
+		fmt.Println(pyJSON(map[string]any{"v": 1, "now": reply["now"], "scope": reply["scope"], "waits": doc}, 0))
+		return 0
+	}
+	rows, _ := doc["rows"].([]any)
+	fmt.Printf("fab status --waits: %s .. %s, %d jobs by submit time (scope %s); wait = started - submitted\n",
+		clockZ(doc["since"]), clockZ(doc["until"]), len(rows), fabd.Str(reply["scope"]))
+	summary, _ := doc["summary"].(map[string]any)
+	for _, name := range slices.Sorted(maps.Keys(summary)) {
+		slot, _ := summary[name].(map[string]any)
+		line := fmt.Sprintf("  %-10s jobs=%d started=%d p50=%s p95=%s max=%s unstarted=%d", name,
+			fabd.NumInt(slot["jobs"]), fabd.NumInt(slot["started"]), seconds(slot["wait_p50_s"]),
+			seconds(slot["wait_p95_s"]), seconds(slot["wait_max_s"]), fabd.NumInt(slot["unstarted"]))
+		if fabd.NumInt(slot["unstarted"]) > 0 {
+			line += " (oldest " + seconds(slot["unstarted_oldest_s"]) + ")"
+		}
+		fmt.Println(line)
+	}
+	printKindUse(doc["by_kind"])
+	printOutsideView(doc["outside_view"])
+	for _, rowAny := range rows {
+		row, _ := rowAny.(map[string]any)
+		started := row["started_at"]
+		if started == nil {
+			started = row["admitted_at"]
+		}
+		fmt.Printf("  %s %-10s %-5s %-9s %-8s submitted=%s started=%s finished=%s wait=%s serves=%s\n",
+			fabd.Str(row["job_id"]), fabd.Str(row["priority"]), dash(row["kind"]), fabd.Str(row["state"]),
+			dash(row["node"]), clockZ(row["submitted_at"]), clockZ(started), clockZ(row["finished_at"]), seconds(row["wait_s"]),
+			fabd.ServedBy(row))
+	}
+	return 0
+}
+
+// cmdStatusPassOvers prints fabd's placement pass-over table (status.read pass_overs): one line a rule and node, the
+// longest waits first, or one job's own stretches.
+func cmdStatusPassOvers(argv []string, asJSON bool) int {
+	clientRoot, _, argv, err := take(argv, "--client-root")
+	if err != nil {
+		return die(err.Error())
+	}
+	projectFlag, _, argv, err := take(argv, "--project")
+	if err != nil {
+		return die(err.Error())
+	}
+	job, _, argv, err := take(argv, "--job")
+	if err != nil {
+		return die(err.Error())
+	}
+	windowMin, windowFound, argv, err := take(argv, "--window-min")
+	if err != nil {
+		return die(err.Error())
+	}
+	var stray []string
+	if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
+		stray = append(stray, strconv.Quote(argv[0]))
+	}
+	for _, bad := range []string{"--live", "--history", "--limit", "--until"} {
+		if slices.Contains(argv, bad) {
+			stray = append(stray, bad)
+		}
+	}
+	if len(stray) > 0 {
+		return die("fab status: --pass-overs takes only --job, --window-min, --project and --json, not " + strings.Join(stray, ", "))
+	}
+	if len(argv) > 0 {
+		return die("fab status: --pass-overs takes only --job, --window-min, --project and --json")
+	}
+	fields := map[string]any{"pass_overs": true}
+	if projectFlag != "" {
+		fields["project"] = projectFlag
+	}
+	if windowFound && !windowSeconds(fields, windowMin) {
+		return 1
+	}
+	b, err := fabd.Bind(clientRoot)
+	if err != nil {
+		return die(err.Error())
+	}
+	reply, err := fabd.CallRetrying(b, proto.Request{Op: "status.read", Fields: fields}, "")
+	if err != nil {
+		return classifyJobErr(err)
+	}
+	doc, ok := reply["pass_overs"].(map[string]any)
+	if !ok {
+		return die("fab status --pass-overs: this fabd's status.read carried no pass-overs")
+	}
+	rows, _ := doc["rows"].([]any)
+	if job != "" {
+		rows = slices.DeleteFunc(rows, func(v any) bool { r, _ := v.(map[string]any); return fabd.Str(r["job"]) != job })
+		doc = map[string]any{"rows": rows}
+	}
+	if asJSON {
+		fmt.Println(pyJSON(map[string]any{"v": 1, "now": reply["now"], "window_s": reply["window_s"], "scope": reply["scope"], "pass_overs": doc}, 0))
+		return 0
+	}
+	type line struct {
+		rule, node string
+		minutes    float64
+		jobs       map[string]bool
+	}
+	by := map[[2]string]*line{}
+	for _, rowAny := range rows {
+		row, _ := rowAny.(map[string]any)
+		at := [2]string{fabd.Str(row["rule"]), dash(row["host"])}
+		if by[at] == nil {
+			by[at] = &line{rule: at[0], node: at[1], jobs: map[string]bool{}}
+		}
+		by[at].minutes += float64(fabd.NumInt(row["last_ms"])-fabd.NumInt(row["first_ms"])) / 60000
+		by[at].jobs[fabd.Str(row["job"])] = true
+	}
+	lines := slices.SortedFunc(maps.Values(by), func(a, b *line) int {
+		return cmp.Or(cmp.Compare(b.minutes, a.minutes), strings.Compare(a.rule+a.node, b.rule+b.node))
+	})
+	fmt.Printf("fab status --pass-overs: %d stretches of waiting in the last %d s (scope %s); a job waits on several nodes at once\n",
+		len(rows), fabd.NumInt(reply["window_s"]), fabd.Str(reply["scope"]))
+	for _, l := range lines {
+		fmt.Printf("  %7.1f min  %-28s %-10s %d jobs\n", l.minutes, l.rule, l.node, len(l.jobs))
+	}
+	return 0
+}
+
+// clockZ prints an epoch second as HH:MM:SSZ, "-" when absent or not a time.
+func clockZ(v any) string {
+	at, ok := fabd.Number(v)
+	if !ok || at <= 0 || at >= 0x1p63 {
+		return "-"
+	}
+	return time.Unix(int64(at), 0).UTC().Format("15:04:05Z")
+}
+
+// dayClockZ prints an epoch second with its day, for a moment that may lie on another one.
+func dayClockZ(at int64) string { return time.Unix(at, 0).UTC().Format(time.RFC3339) }
+
+// seconds prints a duration in whole seconds ("14s"), "-" when absent.
+func seconds(v any) string {
+	s, ok := fabd.Number(v)
+	if !ok {
+		return "-"
+	}
+	return strconv.FormatFloat(math.Round(s), 'f', 0, 64) + "s"
+}
+
+// dash prints a string field, "-" when absent or empty.
+func dash(v any) string {
+	if s := fabd.Str(v); s != "" {
+		return s
+	}
+	return "-"
+}
+
+// printOutsideView names each path the window's jobs used outside their list (fabd's job_view by_path): what job.view
+// enforce would hide from them. A fabd that watches none prints none.
+func printOutsideView(view any) {
+	doc, _ := view.(map[string]any)
+	paths, _ := doc["paths"].(map[string]any)
+	for _, path := range slices.Sorted(maps.Keys(paths)) {
+		row, _ := paths[path].(map[string]any)
+		fmt.Printf("  outside job.view %s jobs=%d of %d last=%s\n", path, fabd.NumInt(row["jobs"]), fabd.NumInt(doc["jobs"]), fabd.Str(row["last_job"]))
+	}
+}
+
+// printKindUse prints what each kind of work that ended in the window held, used and left idle, in core-hours, and the
+// same of the steps inside those jobs (fabd's queue_waits by_kind). A fabd without the table answers none and prints none.
+func printKindUse(byKind any) {
+	doc, _ := byKind.(map[string]any)
+	hours := func(v any) string {
+		s, ok := v.(float64)
+		if !ok {
+			return "-"
+		}
+		return fmt.Sprintf("%.2f", s/3600)
+	}
+	for _, part := range []struct{ key, name, count string }{{"jobs", "kind", "jobs"}, {"steps", "step", "steps"}} {
+		rows, _ := doc[part.key].(map[string]any)
+		for _, kind := range slices.Sorted(maps.Keys(rows)) {
+			row, _ := rows[kind].(map[string]any)
+			fmt.Printf("  %s %-22s %s=%d held=%s used=%s idle=%s core-h\n", part.name, kind, part.count,
+				fabd.NumInt(row[part.count]), hours(row["held_core_s"]), hours(row["used_core_s"]), hours(row["idle_core_s"]))
+		}
+	}
 }
 
 // exitWord renders a finished row's tail: "exit=N" when the record has a
@@ -368,6 +645,7 @@ All three names read the same authorized job.log. A finished job prints its
 stored log and returns its exit status; a running job follows to completion.
 With -n N, print the last N lines now and return 0. fab status lists job IDs.
 To search a whole log: fab job log JOB --offset 0 | grep -n PATTERN
+example: fab log job_8f2c -n 40
 `
 
 func cmdTail(argv []string) int {
@@ -718,12 +996,17 @@ const capacityLegend = "(RUNNING jobs/cores: jobs and held cores; FREE-CORES: co
 func probeFigures(probe map[string]any) string {
 	read, unread := "", []string{}
 	for _, f := range []struct{ key, name, unit, words string }{
-		{"load", "load", "", "load"}, {"mem_mb", "mem", "MB", "memory"}, {"disk_mb", "disk", "MB", "disk"},
+		{"load", "load", "", "load"}, {"memory_available_bytes", "mem", "MB", "memory"}, {"disk_mb", "disk", "MB", "disk"},
 		{"live_jobs", "live", "", ""}, {"stale_s", "age", "s", ""},
 	} {
 		said := pyNum(probe[f.key])
-		if age, err := strconv.ParseFloat(said, 64); err == nil && f.key == "stale_s" {
-			said = fmt.Sprintf("%.0f", age)
+		switch f.key {
+		case "memory_available_bytes":
+			said = fabd.MemoryMBWord(probe)
+		case "stale_s":
+			if age, err := strconv.ParseFloat(said, 64); err == nil {
+				said = fmt.Sprintf("%.0f", age)
+			}
 		}
 		if !strings.HasPrefix(said, "-") {
 			if f.key != "stale_s" || fabd.Truthy(probe[f.key]) {

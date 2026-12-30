@@ -251,8 +251,13 @@ fn ship_modes(settings: &Map<String, Value>, now: f64) -> Map<String, Value> {
 struct Work {
     state: Value,
     counts: BTreeMap<String, BTreeMap<String, u64>>,
+    /// What is under way in each project, by title: what is being built before what is in review, the newest first.
+    doing: BTreeMap<String, Vec<Value>>,
     notes: Vec<String>,
 }
+
+/// How many titles of the work under way a project's row carries.
+const DOING: usize = 3;
 
 fn open_work(tasks: Option<&TaskRows>, live: &LiveSources) -> Option<Work> {
     let read: Result<(Vec<Value>, Vec<String>), String> = if tasks.is_some() {
@@ -262,7 +267,7 @@ fn open_work(tasks: Option<&TaskRows>, live: &LiveSources) -> Option<Work> {
         crate::live::tasks(op)
     };
     Some(match read {
-        Err(why) => Work { state: json!({"state": "refused", "why": why}), counts: BTreeMap::new(), notes: Vec::new() },
+        Err(why) => Work { state: json!({"state": "refused", "why": why}), counts: BTreeMap::new(), doing: BTreeMap::new(), notes: Vec::new() },
         Ok((rows, notes)) => {
             let mut counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
             for r in &rows {
@@ -274,7 +279,14 @@ fn open_work(tasks: Option<&TaskRows>, live: &LiveSources) -> Option<Work> {
                 });
                 *entry.entry(stage).or_default() += 1;
             }
-            Work { state: json!({"state": "ok", "why": Value::Null}), counts, notes }
+            let mut under: Vec<&Value> = rows.iter().filter(|r| matches!(str_of(r, "stage"), "building" | "review")).collect();
+            under.sort_by(|a, b| str_of(a, "stage").cmp(str_of(b, "stage")).then(b["updated_at"].as_f64().unwrap_or(0.0).total_cmp(&a["updated_at"].as_f64().unwrap_or(0.0))));
+            let mut doing: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+            for r in under {
+                let named = doing.entry(str_of(r, "project").to_owned()).or_default();
+                if named.len() < DOING { named.push(json!({"id": str_of(r, "id"), "title": str_of(r, "title")})); }
+            }
+            Work { state: json!({"state": "ok", "why": Value::Null}), counts, doing, notes }
         }
     })
 }
@@ -369,9 +381,17 @@ pub(crate) fn read(
                 row.insert("work".into(), Value::Object(c.iter().map(|(k, n)| (k.clone(), json!(n))).collect()));
             }
         }
+        if let Some(doing) = work.as_ref().and_then(|w| w.doing.get(key.as_str())).filter(|_| !row.contains_key("doing")) {
+            row.insert("doing".into(), json!(doing));
+        }
+        // What its lead says of it (`fleet projects say`), as it stands in the authored entry.
+        if let Some(said) = entry.and_then(|e| e.get("said")).filter(|said| said.is_object() && !row.contains_key("said")) {
+            row.insert("said".into(), said.clone());
+        }
         if !row.contains_key("lanes") {
             // The rooms the Lanes page lists, so both say one number.
-            if let (Some(rooms), _) = crate::estate_readers::read_project_lanes(&path, None, None, &claims) {
+            let (count, why) = crate::estate_readers::lane_worktrees_status(store, &path);
+            if let (Some(rooms), _) = crate::estate_readers::read_project_lanes(&path, count, why, &claims) {
                 let held = rooms.iter().filter(|room| room["held"] == true).count();
                 row.insert("lanes".into(), json!({"total": rooms.len(), "held": held}));
             }

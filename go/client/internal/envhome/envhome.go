@@ -8,9 +8,7 @@ package envhome
 import (
 	"errors"
 	"os"
-	"os/user"
 	"path/filepath"
-	"strconv"
 	"strings"
 )
 
@@ -30,12 +28,7 @@ const (
 	InheritedProfileEnv1 = "MELD_AGENT_PROFILE"
 	ProfileStamp = "FLEET_CELL_PROFILE"
 
-	ArmExplicit   = "EXPLICIT"
-	ArmRedirected = "REDIRECTED"
-	ArmDefault    = "DEFAULT"
-
-	ChatSurfaceName = "chat"
-	ChatDefaultDir  = "/dev/shm/fleet-chat"
+	ChatDefaultDir = "/dev/shm/fleet-chat"
 )
 
 var inherited = map[string]string{
@@ -127,13 +120,6 @@ func userHome(env map[string]string) (string, error) {
 	return expandUser("~", env), nil
 }
 
-func (r Resolver) AccountHome() (string, error) {
-	if u, err := user.Current(); err == nil && u.HomeDir != "" {
-		return r.InstallRoot(u.HomeDir), nil
-	}
-	return r.DefaultHome()
-}
-
 func (r Resolver) InstallRoot(base string) string { return join(base, FleetRoot) }
 
 func (r Resolver) DefaultHome() (string, error) {
@@ -213,14 +199,6 @@ func (r Resolver) GlobalDir() (string, error) {
 // GlobalDir is global_dir() on the process environment.
 func GlobalDir() (string, error) { return Process.GlobalDir() }
 
-func (r Resolver) StateDir() (string, error) {
-	g, err := r.GlobalDir()
-	if err != nil {
-		return "", err
-	}
-	return join(g, ".state"), nil
-}
-
 func (r Resolver) FabGlobalDir() (string, error) {
 	root, err := r.FabHome()
 	if err != nil {
@@ -239,98 +217,6 @@ func (r Resolver) FabStateDir() (string, error) {
 
 // FabStateDir is fab_state_dir() on the process environment.
 func FabStateDir() (string, error) { return Process.FabStateDir() }
-
-// validatePathSegment rejects empty segments, path separators, and dot traversals
-// so caller-supplied project names or entry components cannot escape their root.
-func validatePathSegment(name string) error {
-	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
-		return &InvalidNameError{Name: name}
-	}
-	return nil
-}
-
-// InvalidNameError reports a project or entry segment containing traversal characters.
-type InvalidNameError struct{ Name string }
-
-func (e *InvalidNameError) Error() string {
-	return "envhome: invalid project path segment " + strconv.Quote(e.Name)
-}
-
-func (r Resolver) ProjectDir(name string) (string, error) {
-	if err := validatePathSegment(name); err != nil {
-		return "", err
-	}
-	root, err := r.FleetHome()
-	if err != nil {
-		return "", err
-	}
-	return join(root, name), nil
-}
-
-func (r Resolver) FabProjectDir(name string) (string, error) {
-	if err := validatePathSegment(name); err != nil {
-		return "", err
-	}
-	root, err := r.FabHome()
-	if err != nil {
-		return "", err
-	}
-	return join(root, name), nil
-}
-
-func (r Resolver) ProjectEntry(project string, owner string, parts ...string) (string, error) {
-	if err := validatePathSegment(project); err != nil {
-		return "", err
-	}
-	for _, part := range parts {
-		if err := validatePathSegment(part); err != nil {
-			return "", err
-		}
-	}
-	var root string
-	var err error
-	switch owner {
-	case "fleet":
-		root, err = r.FleetHome()
-	case "fab":
-		root, err = r.FabHome()
-	default:
-		return "", &UnknownOwnerError{Owner: owner}
-	}
-	if err != nil {
-		return "", err
-	}
-	return join(append([]string{root, project}, parts...)...), nil
-}
-
-// UnknownOwnerError is project_entry's KeyError equivalent.
-type UnknownOwnerError struct{ Owner string }
-
-func (e *UnknownOwnerError) Error() string {
-	return "envhome: unknown project owner " + strconv.Quote(e.Owner)
-}
-
-func (r Resolver) RuntimePath(domain string, root *string) (string, error) {
-	base := ""
-	if root == nil {
-		var err error
-		base, err = r.FleetHome()
-		if err != nil {
-			return "", err
-		}
-	} else {
-		base = *root
-	}
-	return join(base, Global, domain), nil
-}
-
-func (r Resolver) RuntimeEntry(domain string, parts ...string) (string, error) {
-	p, err := r.RuntimePath(domain, nil)
-	if err != nil {
-		return "", err
-	}
-	return join(append([]string{p}, parts...)...), nil
-}
 
 func (r Resolver) RegistryPath() (string, error) {
 	g, err := r.GlobalDir()
@@ -353,14 +239,3 @@ func (r Resolver) AuthoredPath() (string, error) {
 
 // AuthoredPath is authored_path() on the process environment.
 func AuthoredPath() (string, error) { return Process.AuthoredPath() }
-
-func (r Resolver) CacheDir() (string, error) {
-	if v, ok := r.Env("CACHE_DIR", ""); ok && v != "" {
-		return v, nil
-	}
-	home, err := r.UserHome()
-	if err != nil {
-		return "", err
-	}
-	return join(home, ".cache", "fleet"), nil
-}

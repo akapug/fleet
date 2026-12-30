@@ -16,7 +16,7 @@ use crate::{
 
 pub const DEFAULT_REFUSAL_MAX_CHARS: usize = 1600;
 pub const DEFAULT_PRIOR_ART_SWEEP: &str = "tools/prior-art <keywords>";
-const PRIOR_ART_SWEEP_ELSEWHERE: &str = "`git log origin/HEAD -i --grep=<words>` names the earlier work on the topic, \
+const PRIOR_ART_SWEEP_ELSEWHERE: &str = "`git log --all -i --grep=<words>` names the earlier work on the topic, \
 `git log -S <name> -- <path>` the attempts that failed before today's code";
 /// The missing-line checks whose answer the prior-art sweep finds (`rules/class_brief.ts` PRIOR_ART_LINE, HISTORY_LINE).
 const PRIOR_ART_CHECKS: &[&str] = &["prior-art", "prior-art-history"];
@@ -58,11 +58,11 @@ fn leaves_the_others(event: Event, tool: Option<&str>, fault: Fault, why: &str) 
 /// Settings-driven options for the single whole-hook answer composer ([`compose_answers`]).
 #[derive(Clone, Debug)]
 pub struct ComposeOptions {
-    /// Resolved `hub_cost.summary_chars`; zero disables generated summaries.
+    /// Summary character cap (200 by default); zero disables generated summaries.
     pub summary_chars: usize,
     /// Resolved `judge.refusal_max_chars`; zero disables refusal truncation.
     pub refusal_max_chars: usize,
-    /// Resolved `judge.capacity_rungs` whose thrown errors allow with a note.
+    /// Fail-open capacity rungs whose thrown errors allow with a note.
     pub capacity_rungs: Vec<String>,
     /// Resolved `friction.bypass_prefix` used in unsettled/capacity notes.
     pub bypass_prefix: String,

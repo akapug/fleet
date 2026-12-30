@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_infra::shell::is_py_space as py_space;
 
 type R<T> = Result<T, Refused>;
 
@@ -107,10 +108,6 @@ pub fn usage(via: &str) -> String {
 }
 
 // -------------------------------------------------------------------------------------------------------- python words
-
-fn py_space(c: char) -> bool {
-    meldblock::is_py_space(c)
-}
 
 fn word_char(c: char) -> bool {
     c == '_' || c.is_alphanumeric()
@@ -730,11 +727,7 @@ impl Side<'_> {
         let members: BTreeSet<String> = st.accept.iter().cloned().chain(st.left.keys().cloned()).chain([seat.to_string()]).collect();
         let outside = if matches!(marker, "YIELD" | "HOLD") { self.outside_mentions(text, &members) } else { Vec::new() };
         st.spoke.insert(frm.clone());
-        if !outside.is_empty() {
-            st.aborted = true;
-            st.outside = outside;
-            return Some(("mismatch", Some(marker), frm));
-        }
+        st.outside = outside;
         let named = st.convener.as_deref() == Some(frm.as_str()) || st.invited.contains(&frm);
         if marker == "ABORT" && seed_stamp(&st.seed).is_some() && !named {
             st.done.insert(frm.clone());
@@ -822,6 +815,10 @@ fn read_json_checked(path: &std::path::Path) -> std::io::Result<Option<Map<Strin
 
 fn read_json(path: &std::path::Path) -> Option<Map<String, Value>> {
     read_json_checked(path).ok().flatten()
+}
+
+fn read_json_room(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    read_json_checked(path).map(|got| got.and_then(|m| m.get("room")?.as_str().map(str::to_string)))
 }
 
 type TipLines = (BTreeSet<String>, BTreeSet<String>);
@@ -1588,18 +1585,18 @@ impl Door<'_> {
             let c = [kv("via", &self.via), kv("room", room_name), kv("epoch", st.epoch), kv("who", safe(&frm)), kv("text", &said.text)];
             let tail = self.ignored(&got.ignored, &st.accept);
             let lines: Vec<String> = match kind {
-                "mismatch" => {
-                    let members: BTreeSet<String> = st.accept.iter().cloned().chain([self.seat.clone()]).collect();
-                    got.lines = tl("mismatch", &[kv("room", room_name), kv("addressed", at_names(&st.outside)), kv("pinned", pinned(&members))]);
-                    got.rc = Some(EXIT_ABORT);
-                    got.next = i + 1;
-                    return got;
-                }
                 "abort" => tl("abort", &c),
                 "ready" => vec![t("ready_in", &c)],
                 "sealed" | "reveal" => vec![t("head", &c), t(&format!("converge_{kind}"), &[])],
                 "done" | "departed" => vec![t("head", &c), self.done_tail(kind, &frm, st, room_name, room, closing)],
-                _ => vec![t("head", &c), self.floor_line(marker.unwrap_or(""), &frm, st, room_name)],
+                _ => {
+                    let mut one = vec![t("head", &c)];
+                    if !st.outside.is_empty() {
+                        one.push(t("names_outside", &[kv("room", room_name), kv("names", at_names(&st.outside)), kv("via", &self.via)]));
+                    }
+                    one.push(self.floor_line(marker.unwrap_or(""), &frm, st, room_name));
+                    one
+                }
             };
             got.lines = lines.into_iter().chain(tail).collect();
             got.rc = Some(if kind == "abort" { EXIT_ABORT } else { 0 });
@@ -1806,6 +1803,28 @@ fn text_of(words: &[String]) -> String {
     words.strip_prefix(&["--".to_string()]).unwrap_or(words).join(" ")
 }
 
+fn help_asked(args: &[String], text_start: Option<usize>, valued: &[&str]) -> bool {
+    let head = ahead(args);
+    let mut named_at = None;
+    let mut text_before = false;
+    let mut i = 1;
+    while i < head.len() {
+        let word = head[i].as_str();
+        if matches!(word, "-h" | "--help") {
+            named_at.get_or_insert(i);
+        } else if valued.contains(&word) {
+            i += 1; // the value is the flag's, never a help ask and never text
+        } else if text_start.is_some_and(|at| i >= at) {
+            text_before = true;
+        }
+        i += 1;
+    }
+    match text_start {
+        None => named_at.is_some(),
+        Some(_) => named_at == Some(head.len() - 1) && !text_before,
+    }
+}
+
 fn flag(args: &mut Vec<String>, name: &str) -> Option<String> {
     let i = ahead(args).iter().position(|a| a == name)?;
     let val = (i + 1 < args.len()).then(|| args.remove(i + 1));
@@ -1865,10 +1884,6 @@ fn take_foreign_target(args: &mut Vec<String>, via: &str) -> R<Option<String>> {
 
 fn switch(args: &mut Vec<String>, name: &str) -> bool {
     ahead(args).iter().position(|a| a == name).map(|i| args.remove(i)).is_some()
-}
-
-fn is_hex40(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// `_broadcast_refusal`: a broadcast token wakes nobody in a meld.
@@ -1980,7 +1995,7 @@ impl Door<'_> {
 
     /// `_stale_lines`: (lines, behind) for a review tip, from what the caller's checkout measured of it (client.stale).
     fn stale_lines(&self, tip: Option<&str>) -> (Vec<String>, bool) {
-        let Some(tip) = tip.filter(|t| is_hex40(t)) else { return (Vec::new(), false) };
+        let Some(tip) = tip.filter(|t| fleetd_infra::crypto::is_lower_hex(t, 40)) else { return (Vec::new(), false) };
         let short = &tip[..12];
         let got = self.client.get("stale").and_then(Value::as_object);
         let state = got.and_then(|g| g.get("state")).and_then(Value::as_str);
@@ -1997,7 +2012,7 @@ impl Door<'_> {
             out.push(t("tip_landed", &[kv("tip", short), kv("trunk", safe(&trunk))]));
         }
         let newer: Vec<&Map<String, Value>> = got.get("newer").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_object)
-            .filter(|c| c.get("sha").and_then(Value::as_str).is_some_and(is_hex40)).collect();
+            .filter(|c| c.get("sha").and_then(Value::as_str).is_some_and(|s| fleetd_infra::crypto::is_lower_hex(s, 40))).collect();
         let count = int_of(got.get("count")).filter(|&c| c >= newer.len() as i64).unwrap_or(newer.len() as i64);
         if state == Some("stale") && !newer.is_empty() {
             let tasks: Vec<String> = got.get("tasks").and_then(Value::as_array).into_iter().flatten().map(crate::render::py_str)
@@ -2051,7 +2066,7 @@ impl Door<'_> {
 
     /// `_invite`: the seed and the invite row, signed by the convener's client.
     #[allow(clippy::too_many_arguments)]
-    fn invite(&self, peers: &str, topic: &str, into: Option<&str>, ring: Option<&str>, tip: Option<&str>, ask: Option<&str>, converging: bool, blind: bool, blind_window: Option<i64>, topic_tag: Option<&str>, coordinate: bool) -> R<(String, Answer)> {
+    fn invite(&self, peers: &str, topic: &str, into: Option<&str>, ring: Option<&str>, tip: Option<&str>, ask: Option<&str>, converging: bool, blind: bool, blind_window: Option<i64>, topic_tag: Option<&str>, coordinate: bool, share: Option<&str>) -> R<(String, Answer)> {
         let seat = self.seat.clone();
         let mut invited: Vec<String> = Vec::new();
         for raw in peers.replace(',', " ").split_whitespace() {
@@ -2093,6 +2108,9 @@ impl Door<'_> {
         let mut norms = meeting::stamp(&team, tip, ask, converging, window);
         if let Some(tag) = topic_tag {
             norms += &format!(" topic={tag}");
+        }
+        if let Some(project) = share {
+            norms += &format!(" share={project}");
         }
         let ring_text: String = ring.map(|r| r.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(160).collect()).unwrap_or_default();
         let c = [kv("via", &self.via), kv("room", &room), kv("epoch", epoch), kv("topic", &topic), kv("seat", &seat), kv("invited", invited.join(",")),
@@ -2500,7 +2518,7 @@ impl Door<'_> {
     /// room, the meld room gets the sealed row that wakes nobody, and the say that seals the last required party's diagnosis
     /// posts the REVEAL with every diagnosis in it.
     #[allow(clippy::too_many_arguments)]
-    fn converge_say(&self, room_name: &str, epoch: i64, marker: &str, text: &str, st: &St, room: &Room, members: &BTreeSet<String>, hold_why: Option<String>) -> R<Option<Answer>> {
+    fn converge_say(&self, room_name: &str, epoch: i64, marker: &str, text: &str, st: &St, room: &Room, hold_why: Option<String>) -> R<Option<Answer>> {
         let c = [kv("via", &self.via), kv("room", room_name), kv("epoch", epoch), kv("seat", safe(&self.seat)), kv("marker", converge::MARKER)];
         let Some(window) = st.blind else {
             if marker == converge::MARKER {
@@ -2526,11 +2544,6 @@ impl Door<'_> {
             return Err(self.refuse("converge_already_in", &[c.as_slice(), &[kv("window", window)]].concat()));
         }
         broadcast_refusal(text)?;
-        let everyone: BTreeSet<String> = members.iter().cloned().chain([self.seat.clone()]).collect();
-        let outside = self.outside_mentions(text, &everyone);
-        if !outside.is_empty() {
-            return Err(refused(format!("fleet chat {}: {}", self.via, tl("mismatch", &[kv("room", room_name), kv("addressed", at_names(&outside)), kv("pinned", pinned(&everyone))]).join("\n"))));
-        }
         let mut sealed = sealed;
         sealed.push(self.seat.clone());
         let n = req.iter().filter(|p| has(&sealed, p)).count();
@@ -2710,7 +2723,7 @@ impl Door<'_> {
             }
             text = self.typed_contests(raw, &text);
         }
-        if let Some(blind) = self.converge_say(&room_name, epoch, &marker, &text, &st, &room, &members, hold_why.clone())? {
+        if let Some(blind) = self.converge_say(&room_name, epoch, &marker, &text, &st, &room, hold_why.clone())? {
             posts.extend(blind.posts);
             out.extend(blind.lines);
             return Ok(Answer { posts, lines: out, ..Answer::default() });
@@ -2743,11 +2756,6 @@ impl Door<'_> {
                                            self.next(&room_name, &room, &st, idx, Some(key)))));
             }
             broadcast_refusal(&text)?;
-            let everyone: BTreeSet<String> = members.iter().cloned().chain([self.seat.clone()]).collect();
-            let outside = self.outside_mentions(&text, &everyone);
-            if !outside.is_empty() {
-                return Err(refused(format!("fleet chat {}: {}", self.via, tl("mismatch", &[kv("room", &room_name), kv("addressed", at_names(&outside)), kv("pinned", pinned(&everyone))]).join("\n"))));
-            }
         }
         let mention: String = if marker == "HOLD" {
             String::new()
@@ -3057,15 +3065,23 @@ pub fn meeting_ended(store: &ChatStore, settings: &crate::settings::Settings, se
 /// seat posted none, and the problem has stood `take_after_s`. An agreed or abandoned meeting owes nothing, nor one
 /// whose door would refuse a party's next row. The refocus line's "melds waiting on you" (fleetd-hooks
 /// facts/owed_by.rs) reads it.
-pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, take_after_s: i64, now: i64) -> Vec<OwedMeld> {
+pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, take_after_s: i64, now: i64) -> (Vec<OwedMeld>, Vec<String>) {
     let suffix = format!(".meldread.{}.json", seat_key(seat));
     let window = STATUS_WINDOW_H * 3600;
+    let mut faults = Vec::new();
     let rooms: BTreeSet<String> = std::fs::read_dir(&store.chat_dir)
         .into_iter()
         .flatten()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(&suffix))
-        .filter_map(|e| read_json(&e.path())?.get("room")?.as_str().map(str::to_string))
+        .filter_map(|e| match read_json_room(&e.path()) {
+            Ok(Some(room)) => Some(room),
+            Ok(None) => None,
+            Err(why) => {
+                faults.push(format!("meld record {} did not read: {why}", e.file_name().to_string_lossy()));
+                None
+            }
+        })
         .filter(|room| !room.is_empty() && is_meld_room(room) && moved_within(store, room, window))
         .collect();
     let team = status_team(settings);
@@ -3089,7 +3105,7 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
             out.push(OwedMeld { room: room_name, why: m.life.why, waited_m: m.life.idle_m });
         }
     }
-    out
+    (out, faults)
 }
 
 pub(super) fn review_of(store: &ChatStore, room: &str) -> std::io::Result<Option<(String, String)>> {
@@ -3195,7 +3211,7 @@ pub const VERB_FLAGS: [VerbFlags; 14] = [
     ("standing", &[], &[], Text::Topic, &["--say"]),
     ("pull", &[], &[], Text::Topic, &[]),
     ("advise", &[], &["--class", "--hold-class"], Text::Topic, &[]),
-    ("invite", &["--threshold", "--question", "--converge", "--no-converge", "--blind", "--kind coordinate"], &["--into", "--ring", "--tip", "--topic", "--kind", "--blind-window"], Text::Topic, &[]),
+    ("invite", &["--threshold", "--question", "--converge", "--no-converge", "--blind", "--kind coordinate"], &["--into", "--ring", "--tip", "--topic", "--kind", "--blind-window", "--share"], Text::Topic, &[]),
     ("say", &[crate::rowask::FLAG], &["--marker", "--class", "--hold-class", "--hold-why", "--until", "--project", "--fabd-repo"], Text::Body(1), &[]),
     ("join", &[], &[], Text::Names, &[]),
     ("leave", &[], &[], Text::Names, &[]),
@@ -3259,7 +3275,7 @@ pub fn invite_converge_blind(
         review: &review,
     };
     let (invited_room, out) = door
-        .invite(peers, topic, Some(room), None, None, None, true, true, None, None, false)
+        .invite(peers, topic, Some(room), None, None, None, true, true, None, None, false, None)
         .map_err(|r| r.text)?;
     let post_rows: Vec<Map<String, Value>> = out
         .posts
@@ -3345,6 +3361,14 @@ impl Door<'_> {
         if let Some(refusal) = fleetd_infra::argv::unknown_flag(&format!("fleet chat {} {verb}", self.via), args.get(1..).unwrap_or(&[]), &known, valued, text_at, rest) {
             return Err(refused(if matches!(text, Text::Topic) { refusal + "; a flag-shaped word meant as text goes after `--`" } else { refusal }));
         }
+        let text_start: Option<usize> = match text {
+            Text::Names => None,
+            Text::Body(at) => Some(at + 1),
+            Text::Topic => Some(match verb.as_str() { "invite" => self.invite_topic_at(&args), "pull" => 3, _ => 2 }),
+        };
+        if help_asked(&args, text_start, valued) {
+            return Ok(said_lines(vec![usage(&self.via)]));
+        }
         self.poster.touch_seen(&self.seat);
         let standing_room = args.get(1).is_some_and(|r| standing::is_standing_room(r));
         if verb == "standing" {
@@ -3354,6 +3378,9 @@ impl Door<'_> {
             return self.pull(&args[1], &args[2], &text_of(&args[3..]));
         }
         if verb == "invite" && ahead(&args).iter().position(|a| a == "--into").and_then(|i| args.get(i + 1)).is_some_and(|r| standing::is_standing_room(r)) {
+            if ahead(&args).iter().any(|a| a == "--share") {
+                return Err(self.refuse("share_standing", &[]));
+            }
             if ahead(&args).iter().any(|a| a == "--kind") {
                 return Err(self.refuse("kind_standing", &[kv("kind", coordinate::KIND)]));
             }
@@ -3481,7 +3508,25 @@ impl Door<'_> {
     }
 
     fn invite_verb(&self, mut args: Vec<String>, wait: bool) -> R<Answer> {
-        let (into, ring, tip) = (flag(&mut args, "--into"), flag(&mut args, "--ring"), flag(&mut args, "--tip"));
+        let (into, ring, tip, share_raw) = (flag(&mut args, "--into"), flag(&mut args, "--ring"), flag(&mut args, "--tip"), flag(&mut args, "--share"));
+        let share = match share_raw {
+            None => None,
+            Some(raw) => {
+                let trimmed = raw.trim();
+                let ok = !trimmed.is_empty()
+                    && trimmed.len() <= 64
+                    && !trimmed.starts_with('-')
+                    && !trimmed.starts_with(crate::store::DM_PREFIX)
+                    && trimmed.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+                if !ok {
+                    return Err(self.refuse("share_bad", &[kv("got", crate::render::py_repr(&json!(raw)))]));
+                }
+                if into.as_deref().is_some_and(is_pair) {
+                    return Err(self.refuse("share_pair", &[]));
+                }
+                Some(slug(trimmed))
+            }
+        };
         let has_blind_window = ahead(&args).iter().any(|a| a == "--blind-window");
         let blind_window_raw = flag(&mut args, "--blind-window");
         let blind_window = if has_blind_window {
@@ -3514,7 +3559,7 @@ impl Door<'_> {
         if blind && !converging {
             return Err(self.refuse("blind_alone", &[]));
         }
-        if let Some(tip) = tip.as_deref().filter(|t| !is_hex40(t)) {
+        if let Some(tip) = tip.as_deref().filter(|t| !fleetd_infra::crypto::is_lower_hex(t, 40)) {
             return Err(self.refuse("bad_tip", &[kv("tip", crate::render::py_repr(&json!(tip)))]));
         }
         for f in ["--threshold", "--question"] {
@@ -3533,11 +3578,193 @@ impl Door<'_> {
         // bare word naming a roster seat or live alias, and the topic starts at the first word that is
         // neither (meld_invite_peers.rs: `invite PEER[,PEER...] TOPIC` written space-separated).
         let at = self.invite_topic_at(&args);
-        let (room, mut out) = self.invite(&args[1..at].join(" "), &text_of(&args[at..]), into.as_deref(), ring.as_deref(), tip.as_deref(), None, converging, blind, blind_window, topic_tag.as_deref(), coordinate)?;
+        let (room, mut out) = self.invite(&args[1..at].join(" "), &text_of(&args[at..]), into.as_deref(), ring.as_deref(), tip.as_deref(), None, converging, blind, blind_window, topic_tag.as_deref(), coordinate, share.as_deref())?;
         if wait {
             out.recv_after = Some(room);
         }
         Ok(out)
+    }
+}
+
+
+/// Extract `share=<project>` from the seed row's own `NORMS:` section alone (never from free topic prose).
+fn share_project(seed: &str) -> Option<String> {
+    let head = seed.rsplit_once("| MELD DISCIPLINE:").map_or(seed, |(h, _)| h);
+    let (_, after) = head.rsplit_once("| NORMS:")?;
+    let norms = after.split(" | ").next().unwrap_or(after);
+    norms.split_whitespace().find_map(|tok| {
+        let proj = tok.strip_prefix("share=")?;
+        let ok = !proj.is_empty()
+            && proj.len() <= 64
+            && !proj.starts_with('-')
+            && !proj.starts_with(crate::store::DM_PREFIX)
+            && proj.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+        ok.then(|| slug(proj))
+    })
+}
+
+/// Extract the meld's question from `[MELD e:<epoch>] PROBLEM: <topic> | convener=...`.
+fn seed_question(seed: &str) -> Option<String> {
+    let (_, after) = seed.split_once("] PROBLEM: ")?;
+    let topic = after.rsplit_once(" | convener=").map_or(after, |(t, _)| t).trim();
+    (!topic.is_empty()).then(|| topic.to_owned())
+}
+
+fn mirror_word(row: &Row, epoch: i64, is_seed: bool) -> Option<&'static str> {
+    if row.get("foreign").is_some_and(|f| !f.is_null()) || crate::render::truthy(row.get("react")) {
+        return None;
+    }
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let from = rows_text(row, "from");
+    if text.is_empty() || from.is_empty() {
+        return None;
+    }
+    if is_seed {
+        return Some("in");
+    }
+    if converge::is_sealed(text, epoch) || converge::opens_sealed(text) {
+        return None;
+    }
+    if converge::is_reveal(text, epoch) {
+        return Some("says");
+    }
+    let said = parse(row)?;
+    if said.epoch != Some(epoch) {
+        return None;
+    }
+    if said.marker.is_none() && said.ready == Some(epoch) {
+        return Some("in");
+    }
+    match said.marker {
+        Some("YIELD" | "HOLD") => Some("says"),
+        Some("DONE") => Some("agrees"),
+        Some("ABORT") => Some("stops"),
+        _ => None,
+    }
+}
+
+/// Strip Fleet's leading `@seat ... [MELD e:N] ` prefix and trailing `[MARKER]` for shared-room prose.
+fn clean_mirror_body(text: &str, is_seed: bool) -> String {
+    if is_seed {
+        if let Some(q) = seed_question(text) {
+            return q;
+        }
+    }
+    let mut t = text.trim_start_matches(py_space);
+    while let Some(rest) = t.strip_prefix('@') {
+        let end = rest.chars().take_while(|c| word_char(*c) || matches!(c, '.' | '-' | '_')).count();
+        if end == 0 {
+            break;
+        }
+        let after = &rest[end..];
+        match after.strip_prefix(' ') {
+            Some(next) => t = next.trim_start_matches(py_space),
+            None => break,
+        }
+    }
+    if let Some(after) = t.strip_prefix("[MELD e:") {
+        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+        if digits > 0 {
+            if let Some(rest) = after[digits..].strip_prefix(']') {
+                t = rest.trim_start_matches(py_space);
+            }
+        }
+    }
+    let mut end = t.trim_end_matches(py_space);
+    for mk in MARKERS {
+        let suffix = format!("[{mk}]");
+        if let Some(prefix) = end.strip_suffix(&suffix) {
+            end = prefix.trim_end_matches(py_space);
+            break;
+        }
+    }
+    if end.trim().is_empty() {
+        text.trim().to_owned()
+    } else {
+        end.to_owned()
+    }
+}
+
+pub fn mirror_row(store: &ChatStore, settings: &crate::settings::Settings, room_name: &str, row: &Row) {
+    if settings.words(crate::shared_rooms::SHARED_ROOMS_KEY).is_empty() {
+        return;
+    }
+    if !is_minted(room_name)
+        || standing::is_standing_room(room_name)
+        || is_pair(room_name)
+        || room_name.starts_with(crate::store::DM_PREFIX)
+        || room_name.starts_with("meld-blind-")
+    {
+        return;
+    }
+    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let from = rows_text(row, "from");
+    if text.is_empty() || from.is_empty() {
+        return;
+    }
+    let Some(epoch) = seed_stamp(text).or_else(|| epoch_stamp(text)) else {
+        return;
+    };
+    let is_seed = seed_stamp(text) == Some(epoch);
+    let (convener, seed_text) = if is_seed {
+        (Some(from.clone()), text.to_owned())
+    } else {
+        let Ok(room) = Room::read(store, room_name) else { return };
+        let (_, c, Some(s)) = room.seed(Some(epoch), false) else { return };
+        (c, s)
+    };
+    let Some(project) = share_project(&seed_text) else {
+        return;
+    };
+    let Some(word) = mirror_word(row, epoch, is_seed) else {
+        return;
+    };
+    let is_service = from == meeting::WAKE_SENDER;
+    let question = seed_question(&seed_text).unwrap_or_else(|| room_name.to_owned());
+    let mut parties: Vec<String> = Vec::new();
+    let push_unique = |list: &mut Vec<String>, seat: &str| {
+        if !seat.is_empty() && !has(list, seat) {
+            list.push(seat.to_owned());
+        }
+    };
+    if let Some(c) = convener.as_deref() {
+        push_unique(&mut parties, c);
+    }
+    for p in invited(&seed_text) {
+        push_unique(&mut parties, &p);
+    }
+    if !is_service && word == "in" {
+        push_unique(&mut parties, &from);
+    }
+    let body = clean_mirror_body(text, is_seed);
+    let row_id = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+    let request_id = match row_id {
+        Some(id) => {
+            let candidate = format!("meld-{room_name}-{id}");
+            if candidate.len() <= 200 {
+                candidate
+            } else {
+                format!("meld-{}", &fleetd_infra::crypto::sha256_hex(candidate.as_bytes())[..32])
+            }
+        }
+        None => {
+            let key = format!("{room_name}\0{epoch}\0{from}\0{word}\0{body}");
+            format!("meld-{}", &fleetd_infra::crypto::sha256_hex(key.as_bytes())[..32])
+        }
+    };
+    let meld = fleetd_room::Meld { question: question.clone(), parties };
+    if let Err(err) = crate::shared_rooms::SharedRooms::for_store(store).mirror_meld_turn(
+        &project,
+        room_name,
+        &question,
+        meld,
+        &from,
+        is_service,
+        &request_id,
+        &body,
+        word,
+    ) {
+        eprintln!("fleet chat meld: mirror of {room_name} to shared project {project} failed (local meld unaffected): {err}");
     }
 }
 
@@ -3594,6 +3821,22 @@ mod prod_panic_audit2_tests {
     fn prod_panic_audit2_recv_flag_only_no_panic() {
         let out = run_meld(&["recv", "--timeout", "5"]);
         assert_eq!(out.get("rc"), Some(&PyJson::int(2)));
+    }
+
+    #[test]
+    fn a_help_ask_behind_the_room_of_a_meld_call_is_help() {
+        let usage_starts = "usage: fleet chat meld invite";
+        for args in [
+            &["recv", "meld-1-x", "--help"][..], &["recv", "meld-1-x", "--timeout", "5", "-h"], &["recv", "meld-0-standing-peer-tester", "--help"],
+            &["status", "meld-1-x", "--help"], &["join", "meld-1-x", "--help"], &["leave", "meld-1-x", "--help"], &["agree", "meld-1-x", "1234abc", "--help"],
+            &["pack", "meld-1-x", "--help"], &["invite", "peer", "--help"], &["say", "meld-1-x", "--help"],
+        ] {
+            let out = run_meld(args);
+            assert!(out.get("rc") == Some(&PyJson::int(0)) && format!("{out:?}").contains(usage_starts), "{args:?} is a help ask: {out:?}");
+        }
+        for args in [&["say", "meld-1-x", "try", "it", "with", "--help"][..], &["say", "meld-1-x", "--", "--help"]] {
+            assert!(!format!("{:?}", run_meld(args)).contains(usage_starts), "{args:?} is a text");
+        }
     }
 
     #[test]
@@ -3766,12 +4009,12 @@ mod prod_panic_audit2_tests {
         .unwrap();
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
 
-        let cold = owed_melds(&store, &settings, "seat-b", 300, now);
+        let cold = owed_melds(&store, &settings, "seat-b", 300, now).0;
         assert_eq!(cold.len(), 1, "expected seat-b to owe a take before close: {cold:?}");
 
         let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
         for _ in 0..10 {
-            let warm = owed_melds(&store, &settings, "seat-b", 300, now);
+            let warm = owed_melds(&store, &settings, "seat-b", 300, now).0;
             assert_eq!(warm.len(), 1);
         }
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().unwrap_or(0).saturating_sub(r0);
@@ -3792,7 +4035,7 @@ mod prod_panic_audit2_tests {
         });
         f.write_all(format!("{abort}\n").as_bytes()).unwrap();
         f.flush().unwrap();
-        let after = owed_melds(&store, &settings, "seat-b", 300, now + 60);
+        let after = owed_melds(&store, &settings, "seat-b", 300, now + 60).0;
         assert!(after.is_empty(), "aborted meld must clear owed_melds immediately: {after:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4101,7 +4344,7 @@ mod prod_panic_audit2_tests {
         std::fs::write(chat.join(format!("{proj_room}.meldread.{}.json", seat_key("seat-b"))), serde_json::json!({"room": proj_room, "self": "seat-b", "epoch": 1}).to_string()).unwrap();
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));
 
-        let cold = owed_melds(&store, &settings, "seat-b", 300, now);
+        let cold = owed_melds(&store, &settings, "seat-b", 300, now).0;
         assert_eq!(cold.len(), 1);
         assert_eq!(cold[0].room, meld_room);
 
@@ -4111,7 +4354,7 @@ mod prod_panic_audit2_tests {
             let mut f = std::fs::OpenOptions::new().append(true).open(&proj_path).unwrap();
             let extra = serde_json::json!({"id": format!("ef{k:010x}"), "ts": iso(now), "from": "seat-a", "text": "ping"});
             writeln!(f, "{extra}").unwrap();
-            let warm = owed_melds(&store, &settings, "seat-b", 300, now);
+            let warm = owed_melds(&store, &settings, "seat-b", 300, now).0;
             assert_eq!(warm.len(), 1);
             assert_eq!(warm[0].room, meld_room);
         }

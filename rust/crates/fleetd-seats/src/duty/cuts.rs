@@ -10,8 +10,9 @@ use super::SeatsDuty;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// The owed rows, one file under the seats directory, keyed so one stop tells once.
-pub const FILE: &str = "demojb.json";
+/// The owed rows, one file under the seats directory, keyed so one stop tells once. The name is `record_of`'s no-seat rule's
+/// own (`fleetd_infra::seat_name::CUTS_FILE`), so the two never drift: this file is the owed file AND is no seat.
+pub const FILE: &str = fleetd_infra::seat_name::CUTS_FILE;
 /// What a row carries: to whom, what stopped it, which seat, and the words.
 const KEYS: [&str; 4] = ["to", "by", "seat", "body"];
 
@@ -226,6 +227,25 @@ mod tests {
         // The helper named by both its caller and the door stands once, never twice.
         let n = what.iter().filter(|w| *w == "check the queue (h1)").count();
         assert_eq!(n, 1, "the helper named by both stands once: {what:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_cut_owed_written_is_not_a_seat_in_the_list() {
+        let root = std::env::temp_dir().join(format!("demokb-list-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let seats = root.join("seats");
+        std::fs::create_dir_all(&seats).unwrap();
+        std::fs::write(seats.join("me.json"), "{}").unwrap();
+        // The owed file is written beside the seat records.
+        let cut = json!({"to": "lead", "by": "lead", "seat": "s", "body": "[ACT] @lead s was stopped"});
+        file(&seats, "seat-stop-s-1", &cut).unwrap();
+        // The keep: a file already written is still found once, by the owed machinery's own read.
+        assert!(read(&seats).contains_key("seat-stop-s-1"), "the owed row is still found: {:?}", read(&seats));
+        // The criterion: the list of seats holds no demokb, and the real seat is still listed.
+        let names = crate::record::read_dir_names(&seats).unwrap();
+        assert!(!names.iter().any(|n| n == "demokb"), "the list of seats holds demokb: {names:?}");
+        assert!(names.iter().any(|n| n == "me"), "the real seat is still listed: {names:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

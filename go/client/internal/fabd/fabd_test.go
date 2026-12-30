@@ -492,10 +492,10 @@ func TestAResendSafeOpStopsAfterItsScheduleAndARefusalIsFinal(t *testing.T) {
 	t.Cleanup(SetRetryDelays([]time.Duration{time.Millisecond, time.Millisecond}))
 	var calls atomic.Int32
 	gone := fabdtest.New(t, func(string, map[string]any) map[string]any { calls.Add(1); return nil })
-	_, err := Call(testBinding(t, gone), proto.Request{Op: "node.gc"}, "", 0)
+	_, err := Call(testBinding(t, gone), proto.Request{Op: "source.put"}, "", 0)
 	var un *Unreachable
 	if !errors.As(err, &un) || calls.Load() != 3 {
-		t.Fatalf("node.gc with no fabd answering: %v, sent %d times; want Unreachable after 3", err, calls.Load())
+		t.Fatalf("source.put with no fabd answering: %v, sent %d times; want Unreachable after 3", err, calls.Load())
 	}
 	calls.Store(0)
 	busy := fabdtest.New(t, func(string, map[string]any) map[string]any {

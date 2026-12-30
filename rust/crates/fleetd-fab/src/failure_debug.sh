@@ -41,8 +41,8 @@ _fab_scope_dir() {  # REPLY: the folder of the cgroup $2 (/proc/self/cgroup) say
 }
 # Where a build's time went, in one line: libraries from the node's cache and compiled, and the three programs that took longest,
 # each from its rustc's start (own-builds, the cache wrapper's) to its file's last write, its link from link-waits (fab's cc).
-_fab_build_said() {  # $1 what sccache says as it stops
-    local line hits='' misses=0 avg=0 said='' _
+_fab_build_said() {  # $1 what sccache says as it stops; nothing where no compile went to it, as when only a test changed
+    local line hits=0 misses=0 avg=0 said='' _
     while read -r line; do
         case $line in
             'Cache hits  '*) hits=${line##* };;
@@ -50,7 +50,7 @@ _fab_build_said() {  # $1 what sccache says as it stops
             'Average compiler  '*) line=${line% s}; avg=${line##* };;
         esac
     done <<<"$1"
-    [[ $hits$misses =~ ^[0-9]+$ && -n $hits && $avg =~ ^[0-9.]+$ ]] || return 0
+    [[ $hits$misses =~ ^[0-9]+$ && $avg =~ ^[0-9.]+$ ]] || return 0
     said=$(
         cd -- "${FAB_JOB_SCRATCH:-/nonexistent}" 2>/dev/null && [[ -f own-builds && ! -L own-builds && -f link-waits && ! -L link-waits ]] || exit 0
         outs=()
@@ -63,7 +63,7 @@ _fab_build_said() {  # $1 what sccache says as it stops
               done[p]=1; t=$1 - from[b]; sub(/-[0-9a-f]+$/, "", b); if (t >= 2) print t, $1 - link[p], b }' own-builds link-waits - |
             sort -rn | head -n 3 | LC_ALL=C awk '{ printf "; %s took %.0f s, %.0f s of it the link", $3, $1, $2 }'
     )
-    ((hits + misses)) || [[ -n $said ]] || return 0
+    ((hits + misses)) || { [[ -z $said ]] || printf '[fab] building: %s\n' "${said#; }"; return 0; }
     printf '[fab] building: %s of %s libraries came from the node'"'"'s cache' "$hits" "$((hits + misses))"
     ((misses == 0)) || LC_ALL=C awk -v n="$misses" -v a="$avg" 'BEGIN { printf ", %d compiled (%.0f s one after another)", n, n * a }'
     printf '%s\n' "$said"
@@ -76,7 +76,9 @@ _fab_end_left() {
     dir=$REPLY
     # The compile cache's server is one fab's own wrapper started, not the command's: it is asked to stop.
     # What it says as it stops is its count of the job's compiles.
-    [[ ! -S ${SCCACHE_SERVER_UDS:-} ]] || _fab_build_said "$(timeout 5 sccache --stop-server 2>/dev/null)"
+    line=
+    [[ ! -S ${SCCACHE_SERVER_UDS:-} ]] || line=$(timeout 5 sccache --stop-server 2>/dev/null)
+    _fab_build_said "$line"
     for ((i = 0; i < left_s * 5; i++)); do _fab_look "$dir"; ((${#left[@]})) || return 0; sleep 0.2; done
     for sig in TERM KILL; do
         # Again after the KILL: what was forked since the last look ends too.
@@ -193,9 +195,10 @@ summary=$(
         name == "" && refused == "" && /^go: (cannot find main module|go\.mod file not found in current directory)/ { refused="go.mod" }
         # A pattern that matched no package: go warns and ends 0 with no test of it (search.go:349 WarnUnmatched).
         name == "" && /^go: warning: .* matched no packages$/ { empty=1 }
-        # git says a revision is not here (item 181): a checkout that holds one commit has no parent, so HEAD~1 is no
-        # revision in it. No apostrophe: the awk program stands in a single quoted shell word.
-        /^fatal: ambiguous argument / { rev=1 }
+        /^fatal: ambiguous argument \047/ {
+            arg = substr($0, index($0, "\047") + 1); sub(/\047.*$/, "", arg)
+            if (arg == "HEAD" || arg ~ /[~^]/ || (arg ~ /\.\./ && arg !~ /(^|\/)\.\.(\/|$)/) || arg ~ /^[0-9a-fA-F]{7,40}$/) rev=1
+        }
         # Go names the package after all its failures. Keep the first test
         # through the standalone FAIL; EOF before the summary leaves it bare.
         name != "" {
@@ -332,12 +335,68 @@ exact_names_ran() {
     [[ -z $exact || -z $ran ]] || (( ran >= ${#names[@]} )) ||
         printf '\n[fab.test.command] green, but %s of the %s tests named with --exact ran: a name that is gone, moved or not whole runs nothing\n' "$ran" "${#names[@]}"
 }
+_fab_pkg_dir() {  # REPLY: the folder of the package the program $1 was built from; fails where that cannot be told
+    local target src root dir
+    # rustc writes "target: crate-root ..." first, then more targets and empty rules for the sources.
+    # A bare source path also works. Never walk up from the target, even when it exists.
+    [[ -f $1.d ]] || return 1
+    { read -r target src _ < "$1.d"; } 2>/dev/null || [[ -n $target ]] || return 1
+    if [[ $target != *: ]]; then
+        [[ -z $src ]] || return 1
+        src=$target
+    fi
+    [[ $src == *.rs ]] || return 1
+    src=${src#"$PWD"/}
+    for root in '' rust/; do
+        [[ -f $root$src ]] || continue
+        dir=$root$src
+        while [[ $dir == */* ]]; do
+            dir=${dir%/*}
+            [[ -f ${dir:-/}/Cargo.toml ]] && { REPLY=${dir:-/}; return 0; }
+        done
+    done
+    return 1
+}
 # A named failure counts whatever the command's exit, unless the runner's own verdict is green. The exit stays as it was.
 if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
     printf '\n[fab.test.failure_debug] %s\n' "$id"
     # Never extend the attempt. Leave a second for the worker to publish its exit.
     left=$((deadline - ${EPOCHSECONDS:-$deadline} - 1))
-    if [[ -z $bin ]]; then
+    alone=''
+    if [[ -n $exe && -f $exe ]] && (( left >= 5 )); then
+        secs=$(( left - 1 ))
+        (( secs <= 60 )) || secs=60
+        prog=$exe
+        [[ $prog == /* ]] || prog=$PWD/$prog
+        pkg='' _fab_pkg_dir "$prog" && pkg=$REPLY
+        # --include-ignored: `cargo test -- --ignored` ran what the alone run would leave out and call green.
+        # The program's own verdict is read, not its exit: a program that holds no such test ran none, and says nothing.
+        code=0
+        block=$( cd -- "${pkg:-.}" && timeout -s KILL "$secs" "$prog" --exact "$id" --include-ignored </dev/null 2>&1 | head -c 8192; exit "${PIPESTATUS[0]}") || code=$?
+        case $code in
+            # 126 and 127 are timeout's own: the program could not be run, so nothing is known and nothing is said.
+            126|127) ;;
+            124|137) alone=ended; printf '[fab.test.alone] %s: not known, it did not end in %s s\n' "$id" "$secs" ;;
+            *)
+                if grep -q '^test result: ok\. 1 passed' <<<"$block"; then
+                    alone=green
+                    printf '[fab.test.alone] %s: green alone, red in the whole run: look at load, order or a neighbour; pa debug left out: nothing would stop there\n' "$id"
+                # Red is claimed only where cargo's folder is known: the run then stands where the job's own did.
+                elif [[ -n $pkg ]] && grep -q '^test result: FAILED\.' <<<"$block"; then
+                    alone=red
+                    printf '[fab.test.alone] %s: red alone too: look at the test and your change\n' "$id"
+                fi
+                ;;
+        esac
+        # The alone run has the job's environment, not what the command set itself in front of its test.
+        [[ -z $alone || ! $* =~ (^|[[:space:];&|\(])TMPDIR= ]] ||
+            printf 'pa debug: that run did not have the TMPDIR the command set, so it may be another case than the red one\n'
+    fi
+    # The alone run took seconds of the wall: the debugger is given what is left now, never what was left before it.
+    left=$((deadline - ${EPOCHSECONDS:-$deadline} - 1))
+    # The program is green by itself, so nothing would stop there: the alone line above says pa debug is left out.
+    if [[ $alone == green ]]; then :
+    elif [[ -z $bin ]]; then
         printf 'pa debug: left out: this job is a program%ss own pass. By hand: pa debug --test %q\n' "'" "$id"
     elif (( left < 1 )); then
         printf 'pa debug: not run: no time left on the job wall\n'
@@ -359,7 +418,12 @@ if [[ -n $id && ( $rc != 0 || -n $red ) ]]; then
         printf 'pa debug: not run: %s unavailable on this worker\n' "$bin"
     fi
 elif [[ $rc == 0 && $ran == 0 && -n $asked && -n $counted ]]; then
-    printf '\n[fab.test.command] green, but NO test ran: none of what was asked has %s in its name\n' "${asked// / or }"
+    # With --exact libtest wants the name whole, so a part of one runs nothing: saying the name is not there misleads (job_cca22fe767c724e83c722669).
+    if [[ " $* " == *' --exact '* ]]; then
+        printf '\n[fab.test.command] green, but NO test ran: with --exact a name must be whole; without --exact a part is enough\n'
+    else
+        printf '\n[fab.test.command] green, but NO test ran: none of what was asked has %s in its name\n' "${asked// / or }"
+    fi
 elif [[ $rc == 0 && -n $empty ]]; then
     # Go ended 0 having matched no package: the exit is a verdict on the job, not on any test.
     printf '\n[fab.test.command] go ran no test: the pattern matched no packages, so no test ran and exit 0 proves nothing\n'
@@ -410,9 +474,7 @@ elif [[ ( $rc != 0 || -z $green ) && -n $refused ]]; then
             "$target" "${suite%.rs}" "$held" "${suite%.rs}" "$module"
         break
     done
-elif [[ -n $rev ]]; then
-    # git says the revision is not here (item 181, job_a3abec92e0855b21c2c1bc97). A job's checkout is a copy of the
-    # repository's own store (FAB_SHA is its commit), so what git holds here is what the job asks for by name.
+elif [[ ( $rc != 0 || -z $green ) && -n $rev ]]; then
     printf '\n[fab.test.command] git ends: that revision is not in this checkout. A job holds the one commit it was given%s; the history beside it stays on the hub, where a job runs by hand\n' "${FAB_SHA:+ ($FAB_SHA)}"
 fi
 [[ -z $say || ( -z $again && $rc == 0 && -z $red ) ]] || printf '\n%s\n' "$say"

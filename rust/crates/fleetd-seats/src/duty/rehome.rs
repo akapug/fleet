@@ -6,7 +6,7 @@ const REHOME_USAGE: &str = "usage: fleet seat rehome <seat> --config-home DIR [-
 
 /// A setting as the rehome reads it: the fold's facts when this duty carries them, else the host's settings.
 fn rehome_setting(duty: &SeatsDuty, key: &str) -> Option<Value> {
-    if duty.fact_settings.is_some() { duty.fold_setting(key) } else {
+    if duty.fact_settings.is_some() { crate::ownaccount::counted_value(&duty.global_dir, key, duty.fold_setting(key)) } else {
         crate::host::Settings::get(&DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root }, key).ok()
     }
 }
@@ -62,9 +62,7 @@ pub(super) fn take_over_fleet_home(duty: &SeatsDuty) {
 
 /// Why `record` is project-homed under THE POOL-SEAT LAW, or None for a pool seat.
 fn pool_law(duty: &SeatsDuty, record: &Map<String, Value>) -> Option<String> {
-    let setting = |key: &str| rehome_setting(duty, key);
-    crate::rehome::project_homed(record, &crate::rehome::homed_projects(setting("capacity.homed_pools").as_ref()),
-                                 &crate::rehome::words(setting("switchrule.excluded_homes").as_ref()))
+    crate::rehome::homed_by_settings(record, |key| rehome_setting(duty, key)).unwrap_or(None)
 }
 
 /// The `fleet seat rehome` line that puts `seat`'s record on a home [`seat_rehome`] admits, for a refusal to print: any DIR
@@ -77,6 +75,12 @@ pub(super) fn rehome_line(duty: &SeatsDuty, seat: &str, record: &Map<String, Val
         (None, Some(home)) => format!("fleet seat rehome {seat} --config-home {}", crate::recipe::quote(&home.to_string_lossy())),
         (None, None) => format!("fleet seat rehome {seat} --config-home DIR --pin-until TIME --because WORDS"),
     }
+}
+
+/// Whether `record` starts Claude Code on the login of its own home: no proxy, no endpoint of its own, no other computer.
+pub(super) fn spends_home_login(record: &Map<String, Value>) -> bool {
+    claude_harness(record) && record.get("harness").and_then(Value::as_str) != Some(crate::recipe::CLAUDE_PROXY)
+        && crate::proxytriple::direct_endpoint(record).is_none() && crate::healthtick::remote_node_map(record).is_none()
 }
 
 /// The fleet home for a new seat whose add names no home; Err: its own folder instead, with the reason where the signed-in
@@ -149,6 +153,7 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     let Ok(Some(mut record)) = register.get_map(seat) else {
         return CliAnswer::refuse(1, format!("fleet seat rehome: {seat} has no record, so it has no credential home to move"));
     };
+    let was = record.clone();
     // A Claude seat to every start (`claude_harness`: a record naming no harness, or `claude`, is one) reads its home from
     // this record, so only a vendor CLI is refused here, and its harness is a word the add below takes.
     if !claude_harness(&record) {
@@ -188,7 +193,7 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
                 let by = call.caller_text("name").filter(|c| !c.is_empty()).unwrap_or("an unnamed caller");
                 record.insert(crate::rehome::HOMED_FIELD.into(), crate::rehome::homed_mark(&target, at, by));
             }
-            if let Err(err) = record::put_map(&register, seat, &mut record) {
+            if let Err(err) = record::put_changed(&register, seat, &was, &record) {
                 return CliAnswer::refuse(1, format!("fleet seat rehome: the record: {err}; nothing was written"));
             }
             return CliAnswer::out(0, vec![format!("fleet seat rehome: {seat} stays on {target}; {}", said.join("; "))]);
@@ -210,6 +215,15 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     // THE POOL-SEAT LAW: a pool seat off the fleet home only under a pin.
     let fleet_home = crate::rehome::fleet_home(setting("accounts.fleet_home_path").as_ref(), &duty.global_dir);
     let onto_fleet = fleet_home.as_deref().is_some_and(|f| crate::rehome::same_dir(f, &target_path));
+    // A PROJECT WITH AN ACCOUNT OF ITS OWN never goes onto the shared one; its next start would only take it back.
+    if onto_fleet && spends_home_login(&record) {
+        match crate::ownaccount::of(&duty.global_dir, record.get("project").and_then(Value::as_str).unwrap_or_default()) {
+            Ok(None) => {}
+            Ok(Some(own)) => return CliAnswer::refuse(1, format!(
+                "fleet seat rehome: {seat}'s project {0} has an account of its own, so {seat} never goes onto the fleet home; `fleet projects account {0} --shared --apply` takes that account off the project first; nothing moved", own.project)),
+            Err(why) => return CliAnswer::refuse(1, format!("fleet seat rehome: {why}; nothing moved")),
+        }
+    }
     let fleet_said = fleet_home.as_deref().map_or_else(|| "(accounts.fleet_home_path is unset)".into(), |f| f.display().to_string());
     let pin = match (onto_fleet, &homed, pin_until.as_deref(), because.as_deref()) {
         (true, _, None, _) | (false, Some(_), None, _) => None,
@@ -219,7 +233,7 @@ pub(super) fn seat_rehome(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
             "fleet seat rehome: {seat} is project-homed ({why}), so it rehomes freely; --pin-until is for a pool seat off the fleet home")),
         (false, None, Some(until), Some(words)) => {
             let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-            match crate::lifecycle::parse_until(until, now) {
+            match crate::lifecycle::parse_until(until, now, &crate::lifecycle::owner_zone(&duty.global_dir)) {
                 (Some(u), None) => Some((u, words.to_owned(), now)),
                 (_, why) => return CliAnswer::refuse(2, format!("fleet seat rehome: --pin-{}", why.unwrap_or_default().trim_start_matches("--"))),
             }
@@ -259,7 +273,7 @@ switchrule.excluded_homes account), so it lives on the fleet home {fleet_said}. 
     }
     // The home it left, so a later `relaunch --resume` can top up the carried transcript once the old process has ended.
     match &before { Some(b) if carry => { record.insert("rehomed_from".into(), Value::String(b.clone())); } _ => { record.remove("rehomed_from"); } }
-    if let Err(err) = record::put_map(&register, seat, &mut record) {
+    if let Err(err) = record::put_changed(&register, seat, &was, &record) {
         return CliAnswer::refuse(1, format!("fleet seat rehome: the record: {err}; nothing was written"));
     }
     let mut note = String::new();
@@ -318,6 +332,17 @@ pub(super) fn carry_session_in(global: Option<&Path>, record: &Map<String, Value
 /// When `global` is `Some`, a fallback copy in another folder is checked against the session's hook turns.
 pub(super) fn carry_would_in(global: Option<&Path>, record: &Map<String, Value>, old_home: Option<&str>, new_home: &Path, sid: &str) -> Result<(), String> {
     carry(global, record, old_home, new_home, sid, false).map(drop)
+}
+
+/// The home an agent left when its project got a Claude account of its own (its record's field).
+pub(super) const LEFT: &str = "account_left";
+
+/// The conversation `record` names that stayed on the home its agent left for its project's own account, and that home: nothing
+/// carries one onto that account or off it. None once the agent holds a conversation of its new home.
+pub(super) fn left_session(record: &Map<String, Value>) -> Option<(String, String)> {
+    let text = |k: &str| record.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let (left, home, sid) = (text(LEFT)?, text("config_home")?, text("session")?);
+    (left != home && project_transcripts(Path::new(home), sid).is_empty()).then(|| (sid.to_owned(), left.to_owned()))
 }
 
 /// Every distinct regular transcript (plain `.jsonl` or packed `.jsonl.zst`, preferring plain per folder) of `sid` under
@@ -613,5 +638,13 @@ pub(super) fn seat_rename(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
         Err(crate::rename::PlanStop::Unchanged) => return CliAnswer::out(0, vec![crate::rename::unchanged_line(old, new)]),
     };
     let answer = if !flags.contains("--apply") || flags.contains("--dry-run") { rename.preview(&plan) } else { rename.apply(plan) };
-    CliAnswer::out(answer.rc, answer.lines)
+    let mut lines = answer.lines;
+    if answer.rc == 0 && flags.contains("--apply") && !flags.contains("--dry-run") {
+        match super::expertwake::move_width_word(duty, call.caller_text("name").unwrap_or("owner"), old, new) {
+            Ok(true) => lines.push(format!("its width word is under {new}")),
+            Ok(false) => {}
+            Err(why) => lines.push(format!("its width word is still under {old} ({why})")),
+        }
+    }
+    CliAnswer::out(answer.rc, lines)
 }

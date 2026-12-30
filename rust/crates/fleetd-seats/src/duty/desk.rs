@@ -9,13 +9,11 @@ use std::time::{Duration, Instant};
 
 /// Seconds one home's read for the daily telling may take, the same bound one git call takes elsewhere ([`crate::seattree`]).
 const WAIT_READ: Duration = Duration::from_secs(10);
-/// How long a home left in state waits may go without its seat being told again; 0 turns the telling off (the rollback).
-const WAIT_TELL_KEY: &str = "seats.desk_wait_tell_s";
-/// The shipped catalog's default of [`WAIT_TELL_KEY`]: a day.
+/// How long a home left in state waits may go without its seat being told again (86,400 s = 1 day).
 const WAIT_TELL_DEFAULT: i64 = 86_400;
 const LOOK_AT_ONCE: usize = 2;
 /// How long a home with no changed file is left before the waker looks at it again, so one that falls behind between two
-/// releases is moved then too; a shorter [`WAIT_TELL_KEY`] wins.
+/// releases is moved then too; a shorter [`WAIT_TELL_DEFAULT`] wins.
 const CLEAN_RECHECK_S: f64 = 900.0;
 const GONE_CACHE_CAP: usize = 512;
 /// Cooldown before re-walking `/proc` for a seat already proven gone with an unchanged record (30 min vs 24 h daily tell).
@@ -37,15 +35,20 @@ const START_SHARE: f64 = 0.5;
 const PASS_RESERVE: Duration = Duration::from_secs(60);
 
 /// Why fleet leaves `seat`'s home at `path` unread, or None when it is judged as any other.
-fn unread(seat: &str, record: &Map<String, Value>, path: &Path) -> Option<&'static str> {
+fn unread(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, path: &Path) -> Option<&'static str> {
     if super::observations::is_remote_node(record) { return Some("its home is on another node"); }
-    let own_tree = path.file_name().is_some_and(|n| n == seat) && path.parent().and_then(Path::file_name).is_some_and(|n| n == "seats");
-    (record.contains_key(super::expertwake::MARK) && !own_tree).then_some("an expert in a folder that is not its own tree")
+    if !record.contains_key(super::expertwake::MARK) { return None; }
+    let under_seats = path.parent().and_then(Path::file_name).is_some_and(|n| n == "seats");
+    let leaf = path.file_name().and_then(|n| n.to_str());
+    let own_tree = under_seats && leaf.is_some_and(|n| {
+        n == seat || matches!(duty.current_name_of()(n), Some(Ok(now)) if now.eq_ignore_ascii_case(seat))
+    });
+    (!own_tree).then_some("an expert in a folder that is not its own tree")
 }
 
 /// Refreshes `record`'s home at `path`, unless [`unread`] leaves it.
 fn ask(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, path: &Path, when: When, dry: bool, until: Option<Instant>) -> Option<Said> {
-    if unread(seat, record, path).is_some() { return None; }
+    if unread(duty, seat, record, path).is_some() { return None; }
     let settings = match read_settings_map(&duty.global_dir) {
         Ok(settings) => settings,
         Err(why) => {
@@ -271,7 +274,7 @@ pub(super) fn converge_desks_on(duty: &SeatsDuty, release: &str, end: Instant, t
         let home = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty());
         let why = match crate::wake::relaunch::process_named(&seat, &record, &census, &duty.proc_root) {
             Some(crate::wake::relaunch::ProcessGone::Live) => match home {
-                Some(home) => unread(&seat, &record, Path::new(home)),
+                Some(home) => unread(duty, &seat, &record, Path::new(home)),
                 None => Some("its record names no home"),
             },
             Some(crate::wake::relaunch::ProcessGone::Unknown) if home.is_some() => Some("whether it runs is UNKNOWN"),
@@ -327,8 +330,7 @@ impl SeatsDuty {
 
     pub(super) fn desk_waits_at(&self, now: f64) -> Vec<String> {
         let Some(tell) = &self.seat_tell else { return Vec::new() };
-        let every = crate::host::Settings::count(&DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }, WAIT_TELL_KEY)
-            .unwrap_or(WAIT_TELL_DEFAULT);
+        let every = self.timings.desk_wait_tell_s.unwrap_or(WAIT_TELL_DEFAULT);
         if every <= 0 { return Vec::new(); }
         let Ok(records) = self.records_shared() else { return Vec::new() };
         let looked = looks(&self.global_dir);
@@ -336,7 +338,7 @@ impl SeatsDuty {
         let gone_held = gone_cache().lock().unwrap_or_else(|e| e.into_inner());
         let mut due: Vec<_> = records.iter().filter_map(|(seat, record)| {
             let home = record.get("worktree").and_then(Value::as_str).filter(|w| !w.is_empty())?;
-            if unread(seat, record, Path::new(home)).is_some() { return None; }
+            if unread(self, seat, record, Path::new(home)).is_some() { return None; }
             let last = judged_at(&looked, seat).unwrap_or(0.0);
             if now - last < every as f64 { return None; }
             let pid_live = record
@@ -416,21 +418,32 @@ impl SeatsDuty {
             if judged == LOOK_AT_ONCE { break; }
             if !turn_over(self, seat, record, &census, &mut facts) { continue; }
             judged += 1;
-            let got = match desk::waiting(&settings, record, Path::new(home), Instant::now() + WAIT_READ) {
+            let got = match desk::waiting(&settings, seat, record, Path::new(home), Instant::now() + WAIT_READ) {
                 Ok(got) => got,
                 // A home nobody may judge now owes no line, and is looked at again at the next one.
                 Err(_) => continue
             };
             // Nothing to say of it: within the limit, or clean and past it, which is moved rather than told. Either may
             // change long before the next telling is due.
-            let Some(got) = got.filter(|got| got.files > 0 || { look_again(&self.global_dir, seat); false }) else {
+            let Some(got) = got.filter(|got| got.hold.is_some() || got.files > 0 || got.why.is_some() || { look_again(&self.global_dir, seat); false }) else {
                 mark_judged(&self.global_dir, seat, now - every as f64 + CLEAN_RECHECK_S.min(every as f64));
                 continue
             };
-            let age = if got.behind < 0 { "an unknown number of commits".to_owned() }
-                else { desk::plural(got.behind.unsigned_abs() as usize, "commit") };
-            let why = format!("{} of it waited over {} for its refresh", desk::plural(got.files, "changed file"), age_word(every as f64));
-            let line = desk::waits_line(&got.top, &age, &got.short, &why, "");
+            let (line, summary) = match got.hold {
+                Some(hold) => (hold.line, hold.summary),
+                None => {
+                    let age = if got.behind < 0 { "an unknown number of commits".to_owned() }
+                        else { desk::plural(got.behind.unsigned_abs() as usize, "commit") };
+                    if got.files > 0 {
+                        let why = format!("{} of it waited over {} for its refresh", desk::plural(got.files, "changed file"), age_word(every as f64));
+                        (desk::waits_line(&got.top, &age, &got.short, &why, ""), format!("{} waits for its own refresh", desk::plural(got.files, "changed file")))
+                    } else {
+                        let reason = got.why.as_deref().unwrap_or("it waits");
+                        let why = format!("{reason} and waited over {} for its refresh", age_word(every as f64));
+                        (desk::waits_line(&got.top, &age, &got.short, &why, ""), format!("{reason}; waits for its own refresh"))
+                    }
+                }
+            };
             // A key of its own, so the release follow's one-per-stretch key does not hold this one, and a window's key
             // lets the next day's telling go out.
             let key = format!("desk-wait:{seat}:{}", (now / every as f64) as i64);
@@ -438,7 +451,7 @@ impl SeatsDuty {
             // A line that could not go is said at the next look: what the record holds is what was judged and said.
             if told.is_ok() {
                 mark_judged(&self.global_dir, seat, now);
-                said.push(format!("{seat}: {} waits for its own refresh", desk::plural(got.files, "changed file")));
+                said.push(format!("{seat}: {summary}"));
             }
         }
         said

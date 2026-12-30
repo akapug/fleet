@@ -1,4 +1,4 @@
-//!   (2a) when `mood.obligation_seats` seats name the same pain inside `mood.fresh_s`, one obligation `mood-pain/<slug>`
+//!   (2a) when `mood.obligation_seats` seats name the same pain inside 24 h (`mood::FRESH_S`), one obligation `mood-pain/<slug>`
 //!   lands on the lead naming the pain, the seats, and whether an owned row already exists; it clears when one does
 //!   or fewer seats name it;
 //!   (2b) when any seat rates `mood.obligation_low_rating` (3) or under, or says an unhappy word, `mood-low/<seat>`,
@@ -50,6 +50,15 @@ const LOW_RATING: f64 = 3.0;
 pub const MEASURED_LEVELS_DEFAULT: &[&str] = &["flowing=4", "grinding=2", "stuck=1", "idle=4", "walled=3", "blocked-on-owner=3"];
 const DEFAULT_RECHECK_MESSAGE: &str = "The cure for pain:%(slug)s is in live release %(release)s. Rate it: `fleet seat mood set <word> --rating 1-5`: does it still pain you?";
 const MEASURED: &str = ".measured";
+/// How long a seat's last `.measured` reading keeps the seat live (12h).
+const LIVE_MEASURED_S: f64 = 43_200.0;
+
+/// Check-in staleness window: `mood.ask_every_s` + 1h grace (4h under the 3h default), falling back to
+/// `LIVE_MEASURED_S` when asks are off (`mood.ask_every_s <= 0`).
+fn checkin_stale_s(s: &Setting) -> f64 {
+    let every = num(s, "mood.ask_every_s", 10_800.0);
+    if every > 0.0 { every + 3_600.0 } else { LIVE_MEASURED_S }
+}
 /// The span a measured reading is scored over, and how new it may be to read as the seat plainly working
 /// ([`measured_working`]). Read by both generations' sides of the ask (this module and `fleetd-hooks`' mood-ask door).
 pub const MEASURED_WINDOW_DEFAULT: f64 = 3600.0;
@@ -762,7 +771,7 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
             .is_some_and(|rec| crate::record::is_test_seat(&rec))
     };
     let state_dir = global.join(".state");
-    let fresh_s = num(s, "mood.fresh_s", 86_400.0);
+    let fresh_s = crate::mood::FRESH_S;
     let low_bar = num(s, "mood.obligation_low_rating", LOW_RATING) as i64;
     let known: Vec<String> = KNOWN_PAINS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
     let happy: BTreeSet<String> = crate::mood::HAPPY_WORDS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
@@ -833,8 +842,7 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
     let mut ranked: Vec<(&String, usize)> = st.pain_seats.iter().map(|(k, v)| (k, v.len())).collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     st.top_pain = ranked.first().map(|(k, n)| ((*k).clone(), *n));
-    const CHECKIN_STALE_S: f64 = 43_200.0;
-    st.stale_s = CHECKIN_STALE_S;
+    st.stale_s = checkin_stale_s(s);
     let measured_names = listed.iter().filter_map(|n| n.strip_suffix(MEASURED));
     let names: BTreeSet<String> = measured_names.chain(seats.iter().map(String::as_str)).map(str::to_owned).collect();
     let rests = crate::lifecycle::rest_dir(global);
@@ -844,7 +852,7 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
             continue;
         }
         let meas = cache.raw_measured(&mdir, &listed_set, &seat, &mut pass_measured)
-            .filter(|m| levels.contains_key(&m.state) && now - m.at <= st.stale_s);
+            .filter(|m| levels.contains_key(&m.state) && now - m.at <= LIVE_MEASURED_S);
         let own_report = cache.own_report(&mdir, &listed_set, &seat, &mut pass_json);
         let entry = combine_latest(own_report, &seat, &history);
         let checkin_at = real_checkin_at(entry.as_ref(), &seat, &history);
@@ -855,7 +863,10 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
         let record = crate::record::record_read(seats_root, &seat).ok().flatten().unwrap_or_default();
         let archived = matches!(crate::record::archive_live(global, &seat), Ok((Some(_), None)));
         let state = if archived { crate::state::ARCHIVED } else { "" };
-        if crate::record::is_test_seat(&record) || crate::home::left(&rests, &seat, &record, state, now) {
+        if crate::record::is_test_seat(&record)
+            || crate::home::left(&rests, &seat, &record, state, now)
+            || held_aside(global, &seat, now)
+        {
             continue;
         }
         let working = meas.as_ref().is_some_and(|m| measured_working_reading(s, m.cause.as_deref(), m.at, now));
@@ -1294,8 +1305,8 @@ impl OwnedCache {
     }
 }
 
-/// Which appended task rows can end one agent's obligation. The union's ledgers take a line every few seconds from
-/// everybody, and folding the rows for each cost 64 ms a wake with the answer "unchanged".
+/// Which appended task rows can end one mood obligation, an agent's or a pain's. The union's ledgers take a line
+/// every few seconds from everybody, and folding the rows for each cost 64 ms a wake with the answer "unchanged".
 struct RowWake {
     seat_refs: [String; 2],
     pains: Vec<String>,
@@ -1344,6 +1355,12 @@ impl RowWake {
                 || row.get("id").and_then(Value::as_str).is_some_and(|id| named.contains(id))
         }))
     }
+}
+
+/// The kernel's wake filter over one [`RowWake`].
+fn waking(wake: &Arc<Mutex<RowWake>>) -> Option<fleetd_bones::kernel::Wants> {
+    let wake = Arc::clone(wake);
+    Some(Box::new(move |trigger| hold(&wake).wants(trigger)))
 }
 
 struct Shared {
@@ -1900,10 +1917,9 @@ impl Shared {
     }
 
     /// The seat's latest check-in report and whether it is stale, with no `read_dir` over unrelated seats: a report
-    /// older than `mood.fresh_s` is fresh while a measured reading inside the bound stands in for it.
+    /// older than 24 h (`mood::FRESH_S`) is fresh while a measured reading inside the bound stands in for it.
     fn seat_report_state(&self, seat: &str, now: f64) -> Option<(Report, bool)> {
-        let s = &self.seams.setting;
-        let fresh_s = num(s, "mood.fresh_s", 86_400.0);
+        let fresh_s = crate::mood::FRESH_S;
         let levels = default_measured_levels();
         let state_dir = self.global.join(".state");
         let mdir = state_dir.join("seat-mood");
@@ -2002,7 +2018,7 @@ impl Shared {
             let pains = extract_pains(&r, &known);
             (r.blocker.is_some() || !pains.is_empty())
                 && !owes_nobody(r.rating, &pains)
-                && blocker_current(&self.global, s, seat, r.at, now, num(s, "mood.fresh_s", 86_400.0))
+                && blocker_current(&self.global, s, seat, r.at, now, crate::mood::FRESH_S)
         })
     }
 
@@ -2056,9 +2072,8 @@ impl Shared {
         let s = &self.seams.setting;
         // A seat whose `inject.seat_keeps` word holds no mood is not asked, so an ask it was marked with is not owed.
         if fleetd_infra::seatkeeps::drops(words(s, fleetd_infra::seatkeeps::KEY).iter().map(String::as_str), seat, "mood") { return false; }
-        const CHECKIN_STALE_S: f64 = 43_200.0;
         const UNANSWERED_ASKS_BAR: usize = 2;
-        let stale_s = CHECKIN_STALE_S;
+        let stale_s = checkin_stale_s(s);
         let ask_bar = UNANSWERED_ASKS_BAR;
         let levels = default_measured_levels();
         let state_dir = self.global.join(".state");
@@ -2067,7 +2082,7 @@ impl Shared {
         let live = cache
             .raw_measured_direct(&mdir, seat)
             .and_then(|m| levels.get(&m.state).map(|_| m))
-            .is_some_and(|m| now - m.at <= stale_s);
+            .is_some_and(|m| now - m.at <= LIVE_MEASURED_S);
         if !live {
             return false;
         }
@@ -2188,8 +2203,7 @@ struct KeyContext {
 impl Sub {
     /// Open a seat's own mood obligation.
     fn open_for(&self, ob: Obligation, wake: &Arc<Mutex<RowWake>>, found: &Result<Option<(String, String)>, String>) -> Result<bool, String> {
-        let wake = Arc::clone(wake);
-        let wants: Option<fleetd_bones::kernel::Wants> = Some(Box::new(move |trigger| hold(&wake).wants(trigger)));
+        let wants = waking(wake);
         if matches!(found, Ok(None)) { self.opener.obligate_over_discharged(ob, wants) } else { self.opener.obligate_waking(ob, wants) }
     }
 
@@ -2278,8 +2292,13 @@ impl Sub {
         } else {
             None
         };
-        let mood_inputs = || vec![Input::File(self.shared.global.join(".state").join("seat-mood.jsonl")),
-                                  Input::Dir(self.shared.global.join(".state").join("seat-mood"))];
+        // A pain several agents name ends by their check-ins (each appends to the history) or an owned row (the union's
+        // own files), so it reads those and not the folder: [`MEASURED`] writes there woke it 683 times in 63 minutes.
+        let pain_inputs = || {
+            let mut inputs = vec![Input::File(self.shared.global.join(".state").join("seat-mood.jsonl"))];
+            inputs.extend(self.shared.doors.rows_watch.iter().flatten().cloned().map(Input::File));
+            inputs
+        };
         let seat_inputs = |seat: &str| {
             let mut inputs = self.shared.seat_report_files(seat);
             inputs.extend(self.shared.doors.rows_watch.iter().flatten().cloned().map(Input::File));
@@ -2310,14 +2329,18 @@ impl Sub {
             sorted.sort();
             let why = format!("pain:{slug} named by {} seats ({}); {info}{}", seats.len(), sorted.join(", "), unowned_why(&target));
             let (shared, slug_d) = (Arc::clone(&self.shared), slug.clone());
+            // Its end by a row is a row that names the pain: `mood:<slug>`, or the word in a ref or the title.
+            let wake = RowWake::new(&self.shared, slug, std::slice::from_ref(slug));
+            let wake_d = Arc::clone(&wake);
             let ob = Obligation {
                 id: format!("{PREFIX_PAIN}{slug}"), owner: owner_name(&target), deadline,
                 remedy: REMEDY.into(), args: json!({"slug": slug, "seats": seats, "lead": target.as_ref().ok()}), why: why.clone(),
-                keep_breached: false, revisable: None, inputs: mood_inputs(),
+                keep_breached: false, revisable: None, inputs: pain_inputs(),
                 discharge: Box::new(move |t| {
+                    let rows = hold(&wake_d).rows(&shared);
                     let st = shared.refresh(crate::bodies::epoch(t));
                     let seats = st.pain_seats.get(&slug_d).map(Vec::as_slice).unwrap_or(&[]);
-                    if let Ok(Some((id, owner))) = shared.rows().map(|r| shared.owned_pain_for(&r, &slug_d, seats)) {
+                    if let Ok(Some((id, owner))) = rows.map(|r| shared.owned_pain_for(&r, &slug_d, seats)) {
                         return Ok(Some(format!("owned row exists: {id} (@{owner})")));
                     }
                     let cur = seats.len();
@@ -2325,7 +2348,7 @@ impl Sub {
                 }),
             };
             let body = format!("pain:{slug} named by {} seats ({}); {info}. Obligation {PREFIX_PAIN}{slug}", seats.len(), sorted.join(", "));
-            if let Err(e) = self.opener.obligate(ob).and_then(|_| self.shared.route("ACT", "pain", slug, slug, now, &target, &body)) {
+            if let Err(e) = self.opener.obligate_waking(ob, waking(&wake)).and_then(|_| self.shared.route("ACT", "pain", slug, slug, now, &target, &body)) {
                 failed.push(format!("{PREFIX_PAIN}{slug}: {e}"));
             } else if let Ok(Some((ref row_id, _))) = found {
                 let text = format!("mood: pain:{slug} named by {} seats ({})", seats.len(), sorted.join(", "));
@@ -2689,12 +2712,15 @@ impl Shared {
         missing.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         let keeper = self.keeper_of_agents(now);
         let rows = (!st.low_ratings.is_empty()).then(|| self.rows().ok()).flatten();
-        let (mut unhelped, mut longest_without_help_s) = (0u64, None::<u64>);
+        let (mut unhelped, mut named_not_helped, mut longest_without_help_s) = (0u64, 0u64, None::<u64>);
         let unhappy: Vec<Value> = st.low_ratings.iter().map(|l| {
             let lead = self.seat_owner(&l.seat, now).ok();
             let helper = keeper.clone().filter(|k| !k.eq_ignore_ascii_case(&l.seat)).or_else(|| lead.clone());
             let owned = rows.as_ref().and_then(|r| self.owned_mood(r, &l.seat, l.blocker.as_deref(), &l.pains));
             if owned.is_none() {
+                if helper.is_some() {
+                    named_not_helped += 1;
+                }
                 unhelped += 1;
                 let dur = (now - l.at).max(0.0) as u64;
                 longest_without_help_s = Some(longest_without_help_s.map_or(dur, |prev| prev.max(dur)));
@@ -2710,6 +2736,7 @@ impl Shared {
                "fives_share": (rated > 0).then(|| (fives as f64 / rated as f64 * 100.0).round() / 100.0),
                "unhappy_now": unhappy_now,
                "unhappy_without_help": unhelped,
+               "named_not_helped": named_not_helped,
                "longest_unhappy_without_help_s": longest_without_help_s,
                "unhappy": unhappy,
                "missing": missing.into_iter().take(5).map(|(cause, count)| json!({"cause": cause, "count": count})).collect::<Vec<_>>(),
@@ -2738,6 +2765,10 @@ fn number_lines(v: &Value, now: f64) -> Vec<String> {
     }
     let missing = v["missing"].as_array().into_iter().flatten()
         .map(|m| format!("{} ({})", m["cause"].as_str().unwrap_or("?"), m["count"])).collect::<Vec<_>>();
+    let named_n = v["named_not_helped"].as_u64().unwrap_or(0);
+    if named_n > 0 {
+        out.push(format!("  named, not yet helped ({named_n}): a helper is named for {named_n} agent(s) and no row owns it yet"));
+    }
     if !missing.is_empty() {
         out.push(format!("  missing to a 5: {}", missing.join("; ")));
     }
@@ -3789,5 +3820,114 @@ mod sub_cache_tests {
         assert!(body.starts_with("[FYI]"), "body starts with [FYI], not [ACT]: {body}");
         assert!(!body.starts_with("[ACT]"), "body does not start with [ACT]");
         assert_eq!(key, "mood/breach/mood-low/seat-a", "key names the breach");
+    }
+
+    #[test]
+    fn checkin_staleness_follows_ask_every_s_plus_one_hour_while_measured_liveness_stays_12h() {
+        let (root, global) = workdir("stale-4h-15022");
+        let mdir = global.join(".state/seat-mood");
+        let seats = global.join("seats");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::create_dir_all(&seats).unwrap();
+        let now = 1_800_000_000.0_f64;
+
+        // 1. Live (.measured 8h old <= 12h), check-in 5h old (> 4h default -> STALE), 2 unanswered asks since check-in.
+        std::fs::write(seats.join("s-stale-5h.json"), json!({"seat": "s-stale-5h"}).to_string()).unwrap();
+        std::fs::write(mdir.join(format!("s-stale-5h{MEASURED}")), json!({"state": "flowing", "at": now - 8.0 * 3600.0}).to_string()).unwrap();
+        std::fs::write(mdir.join("s-stale-5h.json"), json!({"word": "focused", "rating": 4, "at": now - 5.0 * 3600.0}).to_string()).unwrap();
+        std::fs::write(mdir.join("s-stale-5h.asked"), json!({"at": now - 1800.0, "asks": [now - 4.0 * 3600.0, now - 1800.0]}).to_string()).unwrap();
+
+        // 2. Live (.measured 8h old <= 12h), check-in 3h old (<= 4h -> fresh), 2 asks since check-in.
+        std::fs::write(seats.join("s-fresh-3h.json"), json!({"seat": "s-fresh-3h"}).to_string()).unwrap();
+        std::fs::write(mdir.join(format!("s-fresh-3h{MEASURED}")), json!({"state": "flowing", "at": now - 8.0 * 3600.0}).to_string()).unwrap();
+        std::fs::write(mdir.join("s-fresh-3h.json"), json!({"word": "focused", "rating": 4, "at": now - 3.0 * 3600.0}).to_string()).unwrap();
+        std::fs::write(mdir.join("s-fresh-3h.asked"), json!({"at": now - 1800.0, "asks": [now - 2.0 * 3600.0, now - 1800.0]}).to_string()).unwrap();
+
+        // 3. Dead (.measured 13h old > 12h), check-in 5h old -> excluded from live and ask_stale.
+        std::fs::write(seats.join("s-dead-13h.json"), json!({"seat": "s-dead-13h"}).to_string()).unwrap();
+        std::fs::write(mdir.join(format!("s-dead-13h{MEASURED}")), json!({"state": "flowing", "at": now - 13.0 * 3600.0}).to_string()).unwrap();
+        std::fs::write(mdir.join("s-dead-13h.json"), json!({"word": "focused", "rating": 4, "at": now - 5.0 * 3600.0}).to_string()).unwrap();
+        std::fs::write(mdir.join("s-dead-13h.asked"), json!({"at": now - 1800.0, "asks": [now - 4.0 * 3600.0, now - 1800.0]}).to_string()).unwrap();
+
+        // Default (unset -> 10800s -> stale_s = 14400s = 4h).
+        let s_def: Setting = Arc::new(|_| Value::Null);
+        let shared_def = Shared::new(&global, &global, None, Seams { setting: Arc::clone(&s_def), relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default());
+        let st = shared_def.refresh(now);
+        assert_eq!(st.stale_s, 14_400.0, "default stale_s must be 4h (10800 + 3600)");
+        let live_names: Vec<&str> = st.live.iter().map(|r| r.seat.as_str()).collect();
+        assert!(live_names.contains(&"s-stale-5h") && live_names.contains(&"s-fresh-3h"), "8h measured seats must stay live: {live_names:?}");
+        assert!(!live_names.contains(&"s-dead-13h"), "13h measured seat must not be live: {live_names:?}");
+        assert!(st.live.iter().find(|r| r.seat == "s-stale-5h").unwrap().stale, "5h check-in must be stale under 4h window");
+        assert!(!st.live.iter().find(|r| r.seat == "s-fresh-3h").unwrap().stale, "3h check-in must stay fresh under 4h window");
+        let ask_stale: Vec<&str> = st.ask_stale.iter().map(|a| a.seat.as_str()).collect();
+        assert_eq!(ask_stale, ["s-stale-5h"], "only 5h-stale live seat is ask_stale: {ask_stale:?}");
+        assert!(shared_def.seat_is_ask_stale("s-stale-5h", now), "seat_is_ask_stale must agree for 5h stale");
+        assert!(!shared_def.seat_is_ask_stale("s-fresh-3h", now), "seat_is_ask_stale must agree for 3h fresh");
+        assert!(!shared_def.seat_is_ask_stale("s-dead-13h", now), "seat_is_ask_stale must stay false past 12h measured");
+        let rendered = lines(&st, now).join("\n");
+        assert!(rendered.contains("older than 4h"), "fleet q mood must display 4h stale window:\n{rendered}");
+
+        // Custom mood.ask_every_s = 7200 (2h) -> stale_s = 10800s (3h): 3h check-in is fresh, 5h stale; override 3600 -> 2h makes 3h stale.
+        let s_2h: Setting = Arc::new(|k| if k == "mood.ask_every_s" { json!(3600) } else { Value::Null });
+        let st_2h = Shared::new(&global, &global, None, Seams { setting: s_2h, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default()).refresh(now);
+        assert_eq!(st_2h.stale_s, 7_200.0, "3600 + 3600 = 2h");
+        assert!(st_2h.live.iter().find(|r| r.seat == "s-fresh-3h").unwrap().stale, "3h check-in is stale under 2h window");
+
+        // mood.ask_every_s = 0 -> falls back to 12h (43200s): 5h check-in is NOT stale.
+        let s_off: Setting = Arc::new(|k| if k == "mood.ask_every_s" { json!(0) } else { Value::Null });
+        let st_off = Shared::new(&global, &global, None, Seams { setting: s_off, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default()).refresh(now);
+        assert_eq!(st_off.stale_s, 43_200.0, "mood.ask_every_s=0 falls back to 12h");
+        assert!(!st_off.live.iter().find(|r| r.seat == "s-stale-5h").unwrap().stale, "5h check-in is fresh under 12h fallback");
+
+        // Shipped catalog default must be 10800s (3h) so <4h does not revert when host overrides expire.
+        assert_eq!(fleetd_infra::settings_read::fleet_default_i64("mood.ask_every_s"), 10_800, "shipped mood.ask_every_s default must be 10800");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resting_seats_leave_live_stale_list_and_expired_rest_returns() {
+        let (root, global) = workdir("resting-live-15022");
+        let mdir = global.join(".state/seat-mood");
+        let rdir = global.join(".state/seat-rest");
+        let seats = global.join("seats");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::create_dir_all(&rdir).unwrap();
+        std::fs::create_dir_all(&seats).unwrap();
+        let now = 1_800_000_000.0_f64;
+
+        for name in ["awake-stale", "wall-rest", "nothing-left-rest", "ended-rest"] {
+            std::fs::write(seats.join(format!("{name}.json")), json!({"seat": name}).to_string()).unwrap();
+            std::fs::write(mdir.join(format!("{name}{MEASURED}")), json!({"state": "flowing", "at": now - 600.0}).to_string()).unwrap();
+            std::fs::write(mdir.join(format!("{name}.json")), json!({"word": "steady", "rating": 4, "at": now - 6.0 * 3600.0}).to_string()).unwrap();
+        }
+        // Active wall rest (future `until`).
+        std::fs::write(rdir.join("wall-rest.json"), json!({
+            "v": 1, "seat": "wall-rest", "by": "seat-health wall door", "role": "derived",
+            "because": "out of credit", "at": now - 1800.0, "until": now + 36_000.0, "ended": null
+        }).to_string()).unwrap();
+        // Active nothing-left rest (`until: null`, `answers_only: true`).
+        std::fs::write(rdir.join("nothing-left-rest.json"), json!({
+            "v": 1, "seat": "nothing-left-rest", "by": "nothing-left", "role": "derived",
+            "because": "nothing left", "answers_only": true, "at": now - 3600.0, "until": null, "ended": null
+        }).to_string()).unwrap();
+        // Ended rest (back awake).
+        std::fs::write(rdir.join("ended-rest.json"), json!({
+            "v": 1, "seat": "ended-rest", "by": "nothing-left", "role": "derived",
+            "because": "nothing left", "at": now - 7200.0, "until": null,
+            "ended": {"at": now - 1200.0, "by": "nothing-left", "role": "derived", "because": "given a turn"}
+        }).to_string()).unwrap();
+
+        let setting: Setting = Arc::new(|_| Value::Null);
+        let st = Shared::new(&global, &global, None, Seams { setting, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default()).refresh(now);
+        let live_names: Vec<&str> = st.live.iter().map(|r| r.seat.as_str()).collect();
+        assert!(live_names.contains(&"awake-stale"), "awake seat must stay in st.live: {live_names:?}");
+        assert!(live_names.contains(&"ended-rest"), "ended rest must return to st.live: {live_names:?}");
+        assert!(!live_names.contains(&"wall-rest"), "wall-rested seat must leave st.live: {live_names:?}");
+        assert!(!live_names.contains(&"nothing-left-rest"), "nothing-left rested seat must leave st.live: {live_names:?}");
+        let rendered = lines(&st, now).join("\n");
+        assert!(rendered.contains("check-ins: 2 of 2 live seats stale"), "stale count must exclude resting seats:\n{rendered}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

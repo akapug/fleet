@@ -85,13 +85,10 @@ fn register_git_locked(projection_path: &Path, authored_path: &Path, req: &Reque
     }
     // owned canonical Git checkout: a directory whose `--show-toplevel` is exactly `path`, whose realpath is `path`,
     // and whose own inode this (real) user owns.
-    let is_dir = std::fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false);
-    let (rc, root, why) = if is_dir {
-        let (rc, root, why) = git(path, &["rev-parse", "--show-toplevel"]);
-        (rc, root, why)
-    } else {
-        (1, None, Some("not Git".to_string()))
-    };
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(Refusal::ValueError(format!("no folder stands at {path}")));
+    }
+    let (rc, root, why) = git(path, &["rev-parse", "--show-toplevel"]);
     let owned = std::fs::metadata(path).map(|m| m.uid()).ok() == Some(real_uid());
     let real = std::fs::canonicalize(path).ok();
     if rc != 0 || root.as_deref() != Some(path) || real.as_deref() != Some(Path::new(path)) || !owned {
@@ -451,6 +448,29 @@ pub fn set_said(projection: &Path, authored: &Path, name: &str, text: &str, stuc
         ("ts", PyJson::int(crate::time::now() as i64)),
     ]));
     write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))
+}
+
+/// Bind project `name` to a Claude account of its own, or (None) take the binding off: the field `credhome` {value: the account
+/// folder, key: the name of its API key's secret, where it has one, reason, by, ts}, which `fleet projects credhome` lists and
+/// every start reads (fleetd-seats ownaccount.rs). The caller asked who may write it. -> what stood there, to be put back as it was.
+pub fn set_credhome(projection: &Path, authored: &Path, name: &str, bound: Option<PyJson>, lock_wait: Duration) -> Result<Option<PyJson>, Refusal> {
+    let _guard = lock(projection, lock_wait)?;
+    let mut auth = PyJson::Null;
+    let entry = authored_of(projection, authored, name, &mut auth)?;
+    let was = entry.get("credhome").cloned();
+    match bound {
+        None => remove(entry, "credhome"),
+        Some(bound) => entry.set("credhome", bound),
+    }
+    write_json(authored, &auth).map_err(|e| Refusal::ValueError(format!("registry UNKNOWN: {e}")))?;
+    Ok(was)
+}
+
+/// The binding [`set_credhome`] writes now, by `by`.
+pub fn credhome(home: &str, key: Option<&str>, reason: &str, by: &str) -> PyJson {
+    let mut said = PyJson::obj([("value", PyJson::str(home)), ("reason", PyJson::str(reason)), ("by", PyJson::str(by)), ("ts", PyJson::int(crate::time::now() as i64))]);
+    if let Some(key) = key { said.set("key", PyJson::str(key)); }
+    said
 }
 
 /// Project `name`'s own entry of the authored layer, which is read into `auth`; begun with its path where none stands.

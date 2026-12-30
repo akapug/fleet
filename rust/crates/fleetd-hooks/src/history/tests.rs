@@ -53,9 +53,10 @@ fn host(label: &str) -> Host {
         let agent = helper.then(|| id.trim_start_matches("agent-"));
         json!({"id": id, "cwd": src.join(cwd), "title": brief, "snippet": brief, "created_at": "2026-11-16T10:00:00Z", "agent_id": agent, "parent_id": "parent"})
     }).collect();
-    fs::write(root.join("hits.json"), json!({"hits": hits}).to_string()).unwrap();
+    fs::write(root.join("hits.json"), format!("{}\n", json!({"answer": {"hits": hits}}))).unwrap();
     let cv = root.join("cv");
-    fs::write(&cv, format!("#!/bin/sh\ncat {}\n", root.join("hits.json").display())).unwrap();
+    // It answers each question it is given, and writes down that it was started.
+    fs::write(&cv, format!("#!/bin/sh\necho >> {}\nwhile read -r q; do cat {}; done\n", root.join("starts").display(), root.join("hits.json").display())).unwrap();
     fs::set_permissions(&cv, fs::Permissions::from_mode(0o755)).unwrap();
     let settings = BTreeMap::from([
         ("sessions.cv_exe".to_owned(), json!(cv)),
@@ -100,6 +101,7 @@ fn a_helper_is_told_what_became_of_the_same_work_in_its_own_project() {
     host.start("new1", "take out a guilty change after a red on main");
     assert_eq!(host.call(Some("new1"), "ls"), None, "the first call never waits for the search");
     let note = host.call(Some("new1"), "ls").expect("the next call carries the note");
+    assert_eq!(fs::read_to_string(host.root.join("starts")).unwrap().lines().count(), 1, "one cv for every question, not one each");
     assert!(note.chars().count() < 900, "{note}");
     assert!(note.contains("rival had work like this on 11-16") && note.ends_with("cv show agent-aaaaaaaa --last 3"), "{note}");
     assert!(note.contains("- The keeper blamed the newest land") && note.contains("- Cured at 884208e473"), "what it found: {note}");
@@ -344,7 +346,7 @@ fn start_history_skips_tail_reads_for_nonmatching_candidates() {
     let muser = format!("{}\n", json!({"type": "user", "timestamp": "2026-11-16T10:00:00Z", "message": {"content": blame}}));
     fs::write(sub.join(format!("{mid}.jsonl")), format!("{muser}{big_pad}{end_row}")).unwrap();
     hits.push(json!({"id": mid, "cwd": src.join("shop"), "title": blame, "snippet": blame, "created_at": "2026-11-16T10:00:00Z", "agent_id": "match0001", "parent_id": "parent"}));
-    fs::write(host.root.join("hits.json"), json!({"hits": hits}).to_string()).unwrap();
+    fs::write(host.root.join("hits.json"), format!("{}\n", json!({"answer": {"hits": hits}}))).unwrap();
 
     let place = search::Place::new(&host.global, |k| host.settings.get(k).or_else(|| crate::facts::catalog_default(k)));
     let ask = search::Ask::brief(blame, src.join("shop").to_string_lossy().into_owned());

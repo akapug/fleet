@@ -4,21 +4,11 @@ use std::ffi::{CStr, CString, OsString};
 use std::io;
 use std::mem::MaybeUninit;
 use std::os::unix::ffi::OsStringExt;
-use std::path::PathBuf;
 use std::ptr;
 
 pub enum Account<'a> {
     Uid(u32),
     Name(&'a str),
-}
-
-/// Resolved passwd record for one local OS account (`getpwnam_r` / `getpwuid_r`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PasswdEntry {
-    pub name: String,
-    pub uid: u32,
-    pub gid: u32,
-    pub home: PathBuf,
 }
 
 /// Look up one `passwd` entry via `getpwnam_r` / `getpwuid_r` and extract a field from the live entry while
@@ -94,6 +84,11 @@ pub fn home(account: Account<'_>) -> io::Result<Option<OsString>> {
     })
 }
 
+/// This process's own account home from passwd (`getpwuid(getuid())`), whatever `$HOME` says.
+pub fn own_home() -> Option<std::path::PathBuf> {
+    home(Account::Uid(crate::fs::current_uid())).ok().flatten().filter(|h| !h.is_empty()).map(std::path::PathBuf::from)
+}
+
 /// The account's login name (`pw_name`) for `uid`, or `None` when no such account exists.
 /// Uses `getpwuid_r` so macOS Open Directory and Linux NSS accounts both resolve without `/etc/passwd` parsing.
 #[allow(unsafe_code)]
@@ -114,38 +109,6 @@ pub fn login(uid: u32) -> io::Result<Option<String>> {
     })
 }
 
-/// Look up the full passwd record (`name`, `uid`, `gid`, `home`) for `account`, or `None` when absent.
-#[allow(unsafe_code)]
-pub fn lookup(account: Account<'_>) -> io::Result<Option<PasswdEntry>> {
-    lookup_passwd(account, |passwd| {
-        if passwd.pw_name.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "passwd has no name field",
-            ));
-        }
-        if passwd.pw_dir.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "passwd has no home field",
-            ));
-        }
-        // SAFETY: pw_name and pw_dir are NUL-terminated strings in buf, copied while buf is live.
-        let name_bytes = unsafe { CStr::from_ptr(passwd.pw_name) }.to_bytes();
-        let name = std::str::from_utf8(name_bytes)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "passwd name is not UTF-8"))?
-            .to_owned();
-        let home_bytes = unsafe { CStr::from_ptr(passwd.pw_dir) }.to_bytes();
-        let home = PathBuf::from(OsString::from_vec(home_bytes.to_vec()));
-        Ok(PasswdEntry {
-            name,
-            uid: passwd.pw_uid,
-            gid: passwd.pw_gid,
-            home,
-        })
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -156,11 +119,5 @@ mod tests {
         let got = login(uid).expect("getpwuid_r for current uid must not fail");
         let name = got.expect("current uid must have a passwd login");
         assert!(!name.is_empty(), "login name must be non-empty");
-        let entry = lookup(Account::Name(&name))
-            .expect("getpwnam_r for current login must not fail")
-            .expect("current login must exist");
-        assert_eq!(entry.uid, uid);
-        assert_eq!(entry.name, name);
-        assert!(entry.home.is_absolute());
     }
 }

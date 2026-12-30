@@ -381,11 +381,13 @@ impl Fab for FabCli {
 }
 
 /// What a proof asks of Fab beyond its command. One tip waits for it since its red was seen; that ranks it in its
-/// own class, never before a land.
+/// own class, never before a land. The ask is 3:6, not 1:6: on node-a `job_89976d4375bc7f8c5fe8c718` asked 1 core
+/// for 17 crates and took 915 s for 820 s of processor time, while the others of that day asked 1 to 6 cores and
+/// took 63 to 605 s. The floor is the whole build, not the test.
 fn asks_of(ask: &ProofAsk<'_>) -> Vec<String> {
     let mut words: Vec<String> = Vec::new();
     if ask.small {
-        words.extend(["--cores", "1:6", "--memory-gb", "7"].map(str::to_owned));
+        words.extend(["--cores", "3:6", "--memory-gb", "7"].map(str::to_owned));
     }
     if ask.since > 0 {
         words.extend(["--serves".to_owned(), format!("blocks=1@{}", ask.since)]);
@@ -908,7 +910,7 @@ const NO_ON_MAIN: &str = "3) A line starting NO: then one word for why no change
 flake), box (an infrastructure fault), person (somebody has to decide first: say what) or run (only a real run can write what is missing). This red is on \
 main: no other lane is there to cure it, so what the change behind it forgot or broke is yours to cure, in whatever file that is. ";
 
-/// Which words a cure was asked with: what fleet-demohc-expert judges is counted by them.
+/// Which words a cure was asked with: what fleet-demokc-expert judges is counted by them.
 const WORDS: u32 = 2;
 /// What a green patch gets wrong on main. The right ones added what the change had forgotten.
 const FORGOT: &str = "The change behind this red was made on purpose, and it stays: never take out, narrow or put back a line of it. Look for what it forgot: \
@@ -1694,8 +1696,8 @@ fn admit(home: &FireHome, id: &str, cfg: &FireConfig, arm: &str, prompt: &str, (
     let _held = ADMIT.lock().unwrap_or_else(|e| e.into_inner());
     let uncounted = |e: String| Verdict::Unready(format!("the cures already run cannot be counted: {e}"));
     let own: Vec<u64> = events.iter().filter(|e| e.kind == REQUEST).map(|e| e.ts).collect();
-    if own.len() as u64 >= cfg.budget_requests {
-        return Err(Verdict::No(format!("budget exhausted: {} >= fire.budget_requests ({})", own.len(), cfg.budget_requests)));
+    if own.len() as u64 >= crate::fire::BUDGET_REQUESTS {
+        return Err(Verdict::No(format!("budget exhausted: {} >= request budget ({})", own.len(), crate::fire::BUDGET_REQUESTS)));
     }
     // A ledger that does not read counts as a cure: it can close the cap early, never open it, and stops no cure under it.
     let mut today = CuresToday::default();

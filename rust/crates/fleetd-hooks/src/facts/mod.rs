@@ -15,6 +15,7 @@ pub(crate) mod memory;
 pub mod mood;
 pub(crate) mod owed_by;
 pub mod refocus_goal;
+pub(crate) mod directive_results;
 pub(crate) mod ownerwords;
 pub mod saiddone;
 pub mod seat;
@@ -168,6 +169,8 @@ pub struct FactCaps {
     pub per_fact_json_bytes: BTreeMap<String, usize>,
     pub path_read_max_bytes: u64,
     pub shell_read: ShellReadConfig,
+    /// Optional override for pane metadata row TTL (seconds; default 2 s; used by tests).
+    pub pane_state_ttl_s: Option<f64>,
 }
 
 impl Default for FactCaps {
@@ -176,7 +179,7 @@ impl Default for FactCaps {
             ("setting", 64 << 10), ("path.stat", 1 << 10), ("path.read", 1 << 20), ("path.sha256", 256), ("lanes.unlanded", 1 << 20), ("lanes.content_landed", 256 << 10), ("path.entries", 64),
             ("path.listdir", 2 << 20), ("path.walk", 4 << 20), ("shell.parse", 4 << 20), ("shell.read", 4 << 20), ("env", 8 << 10),
             ("payload", 1 << 20), ("git.calls", 256 << 10), ("git.head", 4 << 10), ("git.push_words", 256 << 10),
-            ("git.worktree", 1 << 10), ("git.stash_top", 8 << 10), ("git.common_dir", 4 << 10), ("git.remote_slugs", 16 << 10), ("git.push_to", 16 << 10),
+            ("git.worktree", 1 << 10), ("git.stash_top", 8 << 10), ("git.common_dir", 4 << 10), ("git.remotes", 16 << 10), ("git.remote_slugs", 16 << 10), ("git.push_to", 16 << 10), ("git.main_kept", 64),
             ("git.checked_out_ref", 4 << 10), ("git.clean_ff", 4 << 10), ("public.known", 256 << 10), ("shared.top", 4 << 10), ("shared.opted_in", 1 << 10), ("shared.followed", 4 << 10), ("shared.tracked", 4 << 10),
             ("git.ignored", 1 << 10), ("git.tracked", 1 << 10), ("claims.state", 1 << 20), ("git.rev_parse", 4 << 10), ("git.published_tips", 256 << 10),
             ("git.other_remote_tips", 256 << 10), ("git.scan_commits", 64 << 10), ("git.path_log", 64 << 10), ("stop.context", 256 << 10), ("stop.turn_owner", 64), ("chat.inbox", 64 << 10),
@@ -190,7 +193,7 @@ impl Default for FactCaps {
             ("chatdelivery.rest", 1 << 10), ("saecho.pending", 1 << 10), ("chatdelivery.helper_line", 1 << 10), ("door.store_routes", 64 << 10), ("door.store_entries", 64 << 10),
             ("door.said", 4 << 10), ("door.unread_routes", 4 << 10), ("door.sensor_admit", 4 << 10), ("fab.node", 1 << 10),
             ("subagents.resumes", 1 << 10), ("subagents.full", 1 << 10), ("subagents.live", 8 << 10), ("subagent_cap.qualification", 16 << 10), ("subagent_cap.limit", 4 << 10),
-            ("familylanes.share", 4 << 10), ("capacity.sendable", 16 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64),
+            ("familylanes.share", 4 << 10), ("capacity.sendable", 16 << 10), ("friction.bypass_prefix", 1 << 10), ("friction.passes", 4 << 10), ("clock.owner_tomorrow", 1 << 10), ("clock.time", 64), ("mood.lead_sentence", 4 << 10),
             ("saiddone.turn", 8 << 20), ("saiddone.state", 1 << 20), ("saiddone.clock_due_at", 64),
             ("transcript.inside", 1 << 10), ("transcript.model", 4 << 10), ("pkill.matches_empty", 1 << 10), ("pkill.euid", 64),
             ("pkill.reach", 64), ("ownerwords.find", 16 << 10), ("ownerwords.nearest", 16 << 10), ("ownerwords.asked", 16 << 10), ("ownerwords.names", 4 << 10), ("quote.key", 64),
@@ -206,6 +209,7 @@ impl Default for FactCaps {
             per_fact_json_bytes: per_fact.iter().map(|(n, c)| ((*n).to_string(), *c)).collect(),
             path_read_max_bytes: 768 << 10,
             shell_read: ShellReadConfig::default(),
+            pane_state_ttl_s: None,
         }
     }
 }
@@ -235,6 +239,12 @@ pub struct LiveFactContext {
     pub door_store: Option<Arc<DoorStoreWarmService>>,
     /// Optional git binary override for in-process callers (`None` runs `git` on PATH).
     pub git_bin: Option<PathBuf>,
+    /// Optional door-note quiet window override for in-process callers (`None` uses 86,400 s).
+    pub door_quiet_s: Option<f64>,
+    /// Optional owed-by cache TTL override for in-process callers (`None` uses 60 s).
+    pub owed_cache_s: Option<f64>,
+    /// Optional refocus turn-cadence override for in-process callers (`None` uses 15).
+    pub refocus_every_turns: Option<i64>,
     /// The chat store the chat duty serves, when the front wired it in ([`crate::chatdelivery`]).
     chat_dir: Option<PathBuf>,
     /// A SessionStart's caller as the duty read it, and the front's seam (`crate::sessionstart`); none: no key, no seat.
@@ -259,6 +269,8 @@ pub struct LiveFactContext {
     pub(crate) fallback_root: Arc<OnceLock<PathBuf>>,
     /// Duty 8's shared resident task fold (`ChainConfig::tasks`), set by `HooksDuty::with_friction_tasks`.
     pub(crate) tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
+    /// Resident shared landing-log tailer (`ChainConfig::lands`), set by `HooksDuty::with_lands` or opened once lazily.
+    pub(crate) lands: Arc<OnceLock<Arc<fleetd_land::lands::SharedEvery>>>,
     /// Per-call memo of `beacon.stopped` so `beacon.wake_state` can verify the `beacon-stopped` latch
     /// without re-reading `.stopped.json`.
     pub(crate) beacon_stopped_cache: std::sync::Mutex<Option<(String, Value)>>,
@@ -317,6 +329,9 @@ impl LiveFactContext {
             now_epoch,
             door_store,
             git_bin: None,
+            door_quiet_s: None,
+            owed_cache_s: None,
+            refocus_every_turns: None,
             chat_dir: None,
             session_start: None,
             session_start_home: None,
@@ -329,6 +344,7 @@ impl LiveFactContext {
             lane: None,
             fallback_root: Arc::new(OnceLock::new()),
             tasks: Arc::new(OnceLock::new()),
+            lands: Arc::new(OnceLock::new()),
             beacon_stopped_cache: std::sync::Mutex::new(None),
             waiter_cache: std::sync::Mutex::new(HashMap::new()),
             git_configs: std::sync::Mutex::new(HashMap::new()),
@@ -378,6 +394,12 @@ impl LiveFactContext {
     /// Duty 8's shared resident task fold, avoiding cold `Record::open` reads over `follow.jsonl`.
     pub fn with_tasks(mut self, tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>) -> Self {
         self.tasks = tasks;
+        self
+    }
+
+    /// Resident shared landing-log tailer (`SharedEvery`), avoiding cold scans of `land/*.jsonl`.
+    pub fn with_lands(mut self, lands: Arc<OnceLock<Arc<fleetd_land::lands::SharedEvery>>>) -> Self {
+        self.lands = lands;
         self
     }
 
@@ -783,7 +805,7 @@ mod live_settings_tests {
     /// deadline with no file write, the cache answers what a cold read at the same instant answers.
     #[test]
     fn the_cache_answers_the_cold_reader_at_every_deadline_of_every_timed_shape() {
-        const LINES: &str = "chat.search_max_rows";
+        const LINES: &str = "beacon_doorbell.debounce_s";
         let docs = [
             json!({(WIDTH): {"value": 300, "until": 100.0}}),
             json!({(WIDTH): {"value": 300, "until_epoch": 100.0, "until": "1970-01-01T00:03:20Z"}}),
@@ -852,6 +874,19 @@ mod live_settings_tests {
 /// stat-keyed [`fleetd_infra::filecache`] (the gate-2 read-rate cure): an unchanged settled state file's repeat fact
 /// reads move 0 bytes, a moved stamp re-reads. `u64::MAX` keeps `read_regular`'s unbounded read — a file past the
 /// cache's item bound still answers, it is simply never held.
+/// The names `seat`'s own state may stand under: today's first, then each it was renamed from that no other seat holds now
+/// (`record::current_names`, the rename lineage). A reader of a file or row keyed by a seat's name looks under all of
+/// them; a writer takes the first. Empty for no seat.
+pub(crate) fn seat_names(global_dir: &std::path::Path, front_root: &std::path::Path, seat: Option<&str>) -> Vec<String> {
+    let Some(seat) = seat.filter(|s| !s.is_empty()) else { return Vec::new() };
+    let now = fleetd_seats::record::current_name(global_dir, front_root, seat.to_owned());
+    let former: Vec<String> = fleetd_seats::record::current_names(global_dir).iter()
+        .filter(|(old, today)| today.eq_ignore_ascii_case(&now) && fleetd_seats::record::current_name(global_dir, front_root, (*old).clone()).eq_ignore_ascii_case(&now))
+        .map(|(old, _)| old.clone())
+        .collect();
+    std::iter::once(now).chain(former).collect()
+}
+
 pub(crate) fn read_json_opt(path: &std::path::Path) -> Result<Option<Value>, String> {
     let bytes = match fleetd_infra::filecache::read_bounded(path, u64::MAX) {
         Ok(b) => b,
@@ -923,7 +958,12 @@ pub(crate) struct FactBase {
     pub(crate) fallback_root: Arc<OnceLock<PathBuf>>,
     /// Duty 8's shared resident task fold holder (`ChainConfig::tasks`), set by `with_friction_tasks`.
     pub(crate) tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
+    /// Resident shared landing-log tailer holder (`ChainConfig::lands`), set by `with_lands`.
+    pub(crate) lands: Arc<OnceLock<Arc<fleetd_land::lands::SharedEvery>>>,
     pub(crate) git_bin: Option<PathBuf>,
+    pub(crate) door_quiet_s: Option<f64>,
+    pub(crate) owed_cache_s: Option<f64>,
+    pub(crate) refocus_every_turns: Option<i64>,
 }
 
 impl FactBase {
@@ -947,8 +987,12 @@ impl FactBase {
         .with_caller_pid(call.caller_pid())
         .with_lane(self.lane.clone())
         .with_fallback_root(Arc::clone(&self.fallback_root))
-        .with_tasks(Arc::clone(&self.tasks));
+        .with_tasks(Arc::clone(&self.tasks))
+        .with_lands(Arc::clone(&self.lands));
         ctx.git_bin = self.git_bin.clone();
+        ctx.door_quiet_s = self.door_quiet_s;
+        ctx.owed_cache_s = self.owed_cache_s;
+        ctx.refocus_every_turns = self.refocus_every_turns;
         ctx.may_change_input = crate::adapters::may_change_input(call.adapter(), &ctx.environ, call.payload());
         if let Some(at) = call.asked_at() {
             ctx.now_epoch = at;
@@ -1976,7 +2020,7 @@ fn read_walk(args: &Value) -> Result<Value, String> {
     };
     let names = fold(obj.get("names"));
     let markers = fold(obj.get("markers"));
-    // `max_bytes` (hub_cost.walk_max_bytes): also sum the sizes of the regular files the walk passes, an lstat each (a
+    // `max_bytes` (256 MiB walk cap): also sum the sizes of the regular files the walk passes, an lstat each (a
     // stat through links under `follow`), and overflow past it; the answer then carries `bytes`. Without it no file
     // is stat'ed and the answer is unchanged.
     let max_bytes = match obj.get("max_bytes") {

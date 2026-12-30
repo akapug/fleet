@@ -41,7 +41,7 @@ const RECORD_MAX_BYTES: u64 = 1 << 20;
 const DAY_S: i64 = 86_400;
 const DEVIN_FREE_WINDOW_S: i64 = 3600;
 /// A settings file that does not read is retried on this cadence: slower than the worker poll so a corrupt file
-/// cannot spin the pass, faster than `MONEYREAD_INTERVAL_S` so a repaired file is noticed within a minute. A failure
+/// cannot spin the pass, faster than moneyread.interval_s so a repaired file is noticed within a minute. A failure
 /// cadence inside the pass, not an operator dial.
 const SETTINGS_RETRY: Duration = Duration::from_secs(60);
 /// The shortest a reported devin free-limit window reads: under it the window would claim to have closed while the
@@ -59,7 +59,9 @@ const DEVIN_GZ_MAX: usize = 64 << 20;
 /// eliminating repeated reads and decompressions of unchanged rotated Devin CLI logs.
 const GZ_CACHE_MAX: usize = 256;
 const OLD_DOWN: &str = "desired-down.json";
-const DEVIN_REFUSAL_LEADS: [&str; 2] = ["Reached free model rate limit", "Reached request rate limit"];
+/// How Devin's refusal by its hourly free-limit meter opens.
+pub(crate) const DEVIN_FREE_REFUSAL: &str = "Reached free model rate limit";
+const DEVIN_REFUSAL_LEADS: [&str; 2] = [DEVIN_FREE_REFUSAL, "Reached request rate limit"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HttpRequest {
@@ -941,8 +943,10 @@ impl Pass {
     }
 }
 
-fn safe_interval(_s: &Settings) -> Duration {
-    fleetd_infra::time::safe_duration_secs(fleetd_infra::MONEYREAD_INTERVAL_S)
+fn safe_interval(s: &Settings) -> Duration {
+    let raw = s.number("moneyread.interval_s").unwrap_or(1800.0);
+    let secs = if raw.is_finite() { raw.clamp(1.0, 86_400.0) } else { 1800.0 };
+    fleetd_infra::time::safe_duration_secs(secs)
 }
 
 /// The worker poll cadence: how soon a pass looks again while a probe is in flight or was just spawned.
@@ -1066,10 +1070,11 @@ mod hardening_w2_tests {
         let dir = std::env::temp_dir().join(format!("g5-w2-moneyread-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let cfg = json!({"moneyread.enabled": false});
+        let cfg = json!({"moneyread.enabled": false, "moneyread.interval_s": 1e30});
         std::fs::write(dir.join(crate::settings::OVERRIDES), cfg.to_string()).unwrap();
 
         let loaded = Settings::load(&dir).expect("load the fixture settings");
+        assert!(loaded.number("moneyread.interval_s").is_some_and(|secs| secs > u64::MAX as f64));
         assert!(!loaded.flag("moneyread.enabled"));
 
         let bones = fleetd_bones::Bones::start_in(&dir, &|_| None).expect("start the clock");
@@ -1091,7 +1096,7 @@ mod hardening_w2_tests {
         let ok = rx.recv_timeout(Duration::from_secs(10)).expect("probe ran");
         bones.stop();
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(ok, "moneyread Pass::run must not probe when disabled");
+        assert!(ok, "moneyread Pass::run must not panic on huge moneyread.interval_s");
     }
 
     #[test]

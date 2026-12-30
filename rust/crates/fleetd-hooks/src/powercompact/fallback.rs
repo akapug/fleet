@@ -300,7 +300,7 @@ static WHOLE_WRITE: Mutex<()> = Mutex::new(());
 /// Write `text` as the whole carry at `path` unless the file holds a newer owner word (this cut is staler, as a sweep
 /// racing a prompt's publish), or `text` lacks the seat's earlier sessions ([`super::lineage::SHORT_MARK`]) and the file
 /// does not: Ok(None) then, and nothing written. Ok(Some(wrote)) otherwise. A count of words decides nothing: words leave
-/// a whole carry as they pass `compaction.carry_days`.
+/// a whole carry as they pass the 14-day carry window.
 pub fn write_whole(path: &Path, text: &str) -> std::io::Result<Option<bool>> {
     let _one = WHOLE_WRITE.lock().unwrap_or_else(|e| e.into_inner());
     let (on_disk, new) = (super::cached_held(path), super::held_of(text.as_bytes()));

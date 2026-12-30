@@ -11,7 +11,8 @@
 //! IT ONLY SAYS UNTIL A HOST SAYS FROM WHEN. `work.gc_pins_since` (an ISO time) is the switch: empty, or a time still to
 //! come, and an applying pass names its count as a dry run does and takes nothing.
 
-use super::{is_oid, storage_problem, GcGit};
+use super::{storage_problem, GcGit};
+use crate::gitread::oid;
 use crate::settings::Settings;
 use fleetd_infra::filecache::FileStamp;
 use fleetd_infra::revlist_cache::{packed_refs_has_prefix_status, resolve_ref_sha_no_spawn, PackedPrefixStatus};
@@ -260,14 +261,14 @@ fn plan(root: &Path, common: &Path, trunk: &str, settings: &Settings, gc: &GcGit
         .filter_map(|l| {
             let f: Vec<&str> = l.split(' ').collect();
             // Only the shape retire writes: <namespace>/<room>/<the commit's own id>.
-            (f.len() == 4 && f[0] == "commit" && f[3].is_empty() && is_oid(f[1]) && f[2].rsplit('/').next() == Some(f[1]))
+            (f.len() == 4 && f[0] == "commit" && f[3].is_empty() && oid(f[1]) && f[2].rsplit('/').next() == Some(f[1]))
                 .then(|| (f[2].to_owned(), f[1].to_owned()))
         })
         .collect();
     if pins.is_empty() { return Ok((String::new(), 0, Vec::new())); }
     if let Some(problem) = storage_problem(root, Some(common), gc) { return Err(problem); }
     let tip = read(&["rev-parse", "--verify", &format!("{trunk}^{{commit}}")], None, "the trunk")?.trim().to_owned();
-    if !is_oid(&tip) { return Err("the trunk did not read".into()); }
+    if !oid(&tip) { return Err("the trunk did not read".into()); }
     let asked: BTreeSet<&str> = pins.values().map(String::as_str).collect();
     let stdin = asked.iter().fold(String::new(), |s, o| s + o + "\n");
     // Children before parents, so by a commit's own line every pinned child has named what holds it.

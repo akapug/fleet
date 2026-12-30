@@ -11,7 +11,7 @@
 
 use crate::proxymgmt;
 use crate::settings::Settings;
-use fleetd_infra::codexreset as core;
+use crate::codexreset as core;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::path::Path;

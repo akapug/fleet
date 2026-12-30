@@ -74,11 +74,12 @@ fn build_land_doc(logs: &Every) -> LandDoc {
     new
 }
 
-/// The three landing-log readers composed by the front (`workgc::LandReader`, planner's `LandsReader`,
-/// and duty 2's `seat_lands`), backed by one shared [`SharedEvery`] over `<global>/land`.
+/// The landing-log readers composed by the front (`workgc::LandReader`, planner's `LandsReader`,
+/// duty 2's `seat_lands`, and the shared [`SharedEvery`] for duty 6's `mood.lead_sentence`), backed
+/// by one shared [`SharedEvery`] over `<global>/land`.
 pub(crate) fn land_readers(
     global: &Path,
-) -> (LandReader, fleetd_planner::board::LandsReader, fleetd_seats::bodies::Lands) {
+) -> (LandReader, fleetd_planner::board::LandsReader, fleetd_seats::bodies::Lands, Arc<SharedEvery>) {
     let lands_folder = global.join(lands::FOLDER);
     let shared = SharedEvery::open(&lands_folder);
     let workgc_reader = land_reader_shared(Arc::clone(&shared));
@@ -89,8 +90,8 @@ pub(crate) fn land_readers(
             .read_with(&planner_folder, |every, _| land_outcomes(every))
             .map_err(|fleetd_land::kinds::Fault(why)| why)
     });
-    let seat_reader = fleetd_console::seat_lands(global, shared);
-    (workgc_reader, planner_lands, seat_reader)
+    let seat_reader = fleetd_console::seat_lands(global, Arc::clone(&shared));
+    (workgc_reader, planner_lands, seat_reader, shared)
 }
 
 fn land_outcomes(every: &Every) -> Vec<fleetd_tasks::brief::LandOutcome> {
@@ -373,7 +374,7 @@ mod tests {
         let land_dir = global.join(lands::FOLDER);
         std::fs::rename(&dir, &land_dir).unwrap();
         let log = land_dir.join(log.file_name().unwrap());
-        let (workgc_read, planner_read, _) = land_readers(&global);
+        let (workgc_read, planner_read, _, _) = land_readers(&global);
         assert!(!workgc_read(&land_dir).out.contains(&tip));
 
         let taken_out = json!({"taken_out": {"change": "lane/x", "commit": "f".repeat(40),
@@ -428,7 +429,7 @@ mod tests {
         let log = land_dir.join("toy.jsonl");
         std::fs::write(&log, make_log(1200, 0)).unwrap();
 
-        let (workgc_read, planner_read, seat_read) = land_readers(&global);
+        let (workgc_read, planner_read, seat_read, _) = land_readers(&global);
         assert_eq!(workgc_read(&land_dir).rows.len(), 1200);
         assert_eq!(planner_read().unwrap().len(), 1200);
         assert_eq!(seat_read().0.len(), 1200);

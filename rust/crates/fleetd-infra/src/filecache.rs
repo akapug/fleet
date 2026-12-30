@@ -15,6 +15,7 @@
 //! missed saving).
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::borrow::Borrow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, OpenOptions};
@@ -285,12 +286,34 @@ pub fn read_append_delta(
     Ok(AppendDelta::Delta { buf, probe_len, stamp, settled })
 }
 
+pub fn json_value_heap_bytes(v: &Value) -> usize {
+    match v {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
+        Value::String(s) => s.capacity(),
+        Value::Array(items) => items
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Value>())
+            .saturating_add(items.iter().map(json_value_heap_bytes).fold(0usize, usize::saturating_add)),
+        Value::Object(map) => json_map_heap_bytes(map),
+    }
+}
+
+/// As [`json_value_heap_bytes`] for an object: each entry's key and value heap, with the pair's own size.
+pub fn json_map_heap_bytes(map: &Map<String, Value>) -> usize {
+    map.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(std::mem::size_of::<(String, Value)>() + 32)
+            .saturating_add(k.capacity())
+            .saturating_add(json_value_heap_bytes(v))
+    })
+}
+
 /// Bounded LRU cache keyed by `K` with stat/stamp `S`, value `V`, optional byte budget, and idle eviction
 /// (default [`DEFAULT_IDLE_TTL`] = 10 min).
 pub struct StatCache<K, V, S = FileStamp> {
     cap: usize,
     max_bytes: Option<usize>,
     max_item_bytes: Option<usize>,
+    idle_ttl: Duration,
     last_sweep: Instant,
     tick: u64,
     total_bytes: usize,
@@ -306,6 +329,7 @@ where
             cap: cap.max(1),
             max_bytes: None,
             max_item_bytes: None,
+            idle_ttl: DEFAULT_IDLE_TTL,
             last_sweep: Instant::now(),
             tick: 0,
             total_bytes: 0,
@@ -323,13 +347,22 @@ where
         self
     }
 
-    /// Evict entries untouched for at least [DEFAULT_IDLE_TTL] as of `now`, returning how many went.
+    /// Set the per-cache idle TTL: an entry nobody asked for in `ttl` goes (default
+    /// [`DEFAULT_IDLE_TTL`] = 10 min). A cache whose entries are expensive to rebuild (a large prompt
+    /// index) raises this so a seat paused past 10 minutes keeps its held bytes.
+    pub fn with_idle_ttl(mut self, idle_ttl: Duration) -> Self {
+        self.idle_ttl = idle_ttl;
+        self
+    }
+
+    /// Evict entries untouched for at least the cache's idle TTL as of `now`, returning how many went.
     pub fn prune_idle(&mut self, now: Instant) -> usize {
         self.last_sweep = now;
         let before = self.entries.len();
         let mut total = 0usize;
+        let idle_ttl = self.idle_ttl;
         self.entries.retain(|_, (_, at, _, b, _)| {
-            let keep = now.saturating_duration_since(*at) < DEFAULT_IDLE_TTL;
+            let keep = now.saturating_duration_since(*at) < idle_ttl;
             if keep {
                 total = total.saturating_add(*b);
             }
@@ -364,7 +397,8 @@ where
     {
         let now = Instant::now();
         self.maybe_sweep(now);
-        if self.entries.get(key).is_some_and(|slot| now.saturating_duration_since(slot.1) >= DEFAULT_IDLE_TTL) {
+        let idle_ttl = self.idle_ttl;
+        if self.entries.get(key).is_some_and(|slot| now.saturating_duration_since(slot.1) >= idle_ttl) {
             self.remove(key);
             return None;
         }
@@ -821,6 +855,19 @@ mod tests {
         assert_eq!((cache.len(), cache.total_bytes()), (1, 128));
         assert_eq!(cache.prune_idle(Instant::now() + DEFAULT_IDLE_TTL - Duration::from_secs(1)), 0);
         assert_eq!(cache.prune_idle(Instant::now() + DEFAULT_IDLE_TTL + Duration::from_secs(1)), 1);
+        assert_eq!((cache.len(), cache.total_bytes()), (0, 0));
+    }
+
+    #[test]
+    fn stat_cache_with_idle_ttl_keeps_entries_past_the_default_window() {
+        let mut cache = StatCache::new(16).with_idle_ttl(Duration::from_secs(3600));
+        cache.put("a".to_string(), 1u64, "alpha", 128);
+        let now = Instant::now();
+        // Past the default 10-min window but inside the 1-hour TTL: still held.
+        assert_eq!(cache.prune_idle(now + DEFAULT_IDLE_TTL + Duration::from_secs(60)), 0);
+        assert_eq!((cache.len(), cache.total_bytes()), (1, 128));
+        // Past the raised TTL: gone.
+        assert_eq!(cache.prune_idle(now + Duration::from_secs(3600) + Duration::from_secs(1)), 1);
         assert_eq!((cache.len(), cache.total_bytes()), (0, 0));
     }
 }

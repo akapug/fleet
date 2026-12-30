@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -13,7 +14,7 @@ import (
 	"github.com/akapug/fleet/client/internal/fabd"
 )
 
-const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N]]] [--client-root DIR]\n" +
+const bookUsage = "usage: fab book [list [--hosts | --ended [--hours N] [--json]]] [--client-root DIR]\n" +
 	"       fab book HOST --at TIME --hours N --purpose 'cards=C,C TEXT' [--cores N [--fixed]] [--mem-gb N]   (a round for a later hour)\n" +
 	"       fab book HOST --hours N --cores N [--fixed] [--mem-gb N [--unit U,U]] [--prio P] [--purpose 'cards=C,C TEXT'] [--holder NAME] [--started]\n" +
 	"       fab book HOST --hours N --whole WHY [--start now|drained] [--prio P] [--purpose TEXT] [--holder NAME] [--started]\n" +
@@ -280,6 +281,7 @@ func endedBookLine(row map[string]any) string {
 }
 
 func bookEnded(b *fabd.Binding, argv []string) int {
+	asJSON, argv := hasFlag(argv, "--json")
 	hoursText, hasHours, rest, err := takeFlag(argv, "--hours")
 	if err != nil || len(rest) > 0 {
 		fmt.Fprintln(os.Stderr, bookUsage)
@@ -297,6 +299,14 @@ func bookEnded(b *fabd.Binding, argv []string) int {
 	reply, err := fabd.NodeHolds(b, true, hours)
 	if err != nil {
 		return maintAnswerErr(err)
+	}
+	if asJSON {
+		// The whole answer: the bookings in force, those for a later hour and the ended ones, each with its purpose.
+		if err := json.NewEncoder(os.Stdout).Encode(reply); err != nil {
+			fmt.Fprintln(os.Stderr, "fab book list --ended: "+err.Error())
+			return 1
+		}
+		return 0
 	}
 	ended, _ := reply["ended"].([]any)
 	for _, one := range ended {
@@ -498,8 +508,25 @@ func cmdBook(args []string) int {
 			return bookErr(err)
 		}
 		book, _ := reply["book"].(map[string]any)
-		fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; fab no longer releases it as a hold without work\n",
-			fabd.Str(book["holder"]), host, fabd.Str(book["id"]))
+		if lent, was_lent := reply["lent_back"].([]any); was_lent {
+			// The booking had lent its cores to queued work: started took them back, and the jobs already
+			// there owe them — they run out, no new job takes them (engine booking_loan::end_yield).
+			var ids []string
+			for _, j := range lent {
+				if m, ok := j.(map[string]any); ok {
+					ids = append(ids, fabd.Str(m["job"]))
+				}
+			}
+			jobs := "no job stood on them"
+			if len(ids) > 0 {
+				jobs = strings.Join(ids, ", ") + " keep running and owe them"
+			}
+			fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; it had lent its cores to queued work: %s, and no new job takes them\n",
+				fabd.Str(book["holder"]), host, fabd.Str(book["id"]), jobs)
+		} else {
+			fmt.Printf("fab book: %s's booking of %s (book=%s) marked started; fab no longer releases it as a hold without work\n",
+				fabd.Str(book["holder"]), host, fabd.Str(book["id"]))
+		}
 		fixedCoresSaid(host, book)
 		return 0
 	}
@@ -685,10 +712,16 @@ func bookSet(b *fabd.Binding, host string, rest []string) int {
 		}
 		fmt.Printf("fab book: %s planned for %s, %s to %s (book=%s)\n  it holds nothing until then, and is a booking like any other from then\n  take it back: fab book %s end --id %s\n",
 			host, fabd.Str(book["holder"]), readerClock(at), readerClock(holdUntilEpoch(reply)), fabd.Str(book["id"]), host, fabd.Str(book["id"]))
+		if note := fabd.Str(reply["holder_note"]); note != "" {
+			fmt.Println("  " + note)
+		}
 		return 0
 	}
 	fmt.Printf("fab book: %s booked for %s, %dh at prio %d (book=%s), %s\n",
 		host, fabd.Str(book["holder"]), hours, prio, fabd.Str(book["id"]), state)
+	if note := fabd.Str(reply["holder_note"]); note != "" {
+		fmt.Println("  " + note)
+	}
 	if started {
 		fmt.Println("  marked started: its run began with the booking")
 	}

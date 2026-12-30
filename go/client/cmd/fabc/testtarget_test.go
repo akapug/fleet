@@ -115,6 +115,14 @@ func TestMissingTestTarget(t *testing.T) {
 		{script("cargo check -q 2>" + own), ""},
 		{script("cargo test -q &>" + own), ""},
 		{script("echo 'log at " + own + "'"), ""},
+		{script("cp " + own + " /tmp/x"), "is a file of this machine"},
+		{script("mv " + own + " /tmp/x"), "is a file of this machine"},
+		{script("sudo cp " + own + " /tmp/x"), "is a file of this machine"},
+		{script("cp -t /tmp " + own), "is a file of this machine"},
+		{script("pip install -r " + own), "is a file of this machine"},
+		{script("cp target/app " + own + " && bash " + own), ""},
+		{script("install -d " + own), ""},
+		{script("install -m 644 /tmp/x " + own + " && cat " + own), ""},
 		{script("bash " + own), "is a file of this machine"},
 		{script("bash -c 'bash " + own + "'"), "is a file of this machine"},
 		{script("cat > " + abs("/tmp/x.sh") + "; bash " + own), "is a file of this machine"},
@@ -124,6 +132,62 @@ func TestMissingTestTarget(t *testing.T) {
 			!strings.Contains(got, "no test target named "+c.refused+" (its targets are ") &&
 			!strings.Contains(got, "is a file of this machine") {
 			t.Errorf("%q: refused %q, want %q", c.command, got, c.refused)
+		}
+	}
+}
+
+func TestMissingTestTargetNamesTheTargetThatHoldsTheModule(t *testing.T) {
+	repo := t.TempDir()
+	for name, text := range map[string]string{
+		"rust/hold/Cargo.toml": "[package]\nname = \"hold\"\nautotests = false\n\n" +
+			"[[test]]\nname = \"a\"\npath = \"tests/a.rs\"\n\n[[test]]\nname = \"suite\"\npath = \"tests/suite.rs\"\n",
+		"rust/hold/tests/a.rs":         "mod only_in_a;\n",
+		"rust/hold/tests/suite.rs":     "mod named_thing;\npub mod pub_named;\n#[path = \"pathed.rs\"]\nmod pathed_thing;\n",
+		"rust/hold/tests/pub_named.rs": "",
+		"rust/hold/tests/pathed.rs":    "",
+	} {
+		file := filepath.Join(repo, name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-A"}} {
+		if out, err := exec.Command("git", append([]string{"-C", repo}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	out, err := exec.Command("git", "-C", repo, "write-tree").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := strings.TrimSpace(string(out))
+	for _, c := range []struct {
+		name    string
+		want    string
+		guessed string
+	}{
+		// The three shapes a module is wired by: `mod NAME;`, `pub mod NAME;`, and a `#[path = "..."]` line before it.
+		{"named_thing", "cargo test -p hold --test suite named_thing::", "--test a"},
+		{"pathed_thing", "cargo test -p hold --test suite pathed_thing::", "--test a"},
+		{"pub_named", "cargo test -p hold --test suite pub_named::", "--test a"},
+		// The holder is named wherever it stands: this one is a module of a, not of suite.
+		{"only_in_a", "cargo test -p hold --test a only_in_a::", ""},
+		// Nothing holds it, and git not answering are the same to the refusal: today's words, and no proposal.
+		{"gone", "", "--test a"},
+		{"gone", "", "--test suite"},
+	} {
+		got := missingTestTarget(repo, tree, []string{"cargo", "test", "-p", "hold", "--test", c.name})
+		if !strings.Contains(got, "no test target named "+c.name+" (its targets are a, suite)") {
+			t.Errorf("--test %s: refusal %q lost the targets it has", c.name, got)
+		}
+		if c.want != "" && !strings.Contains(got, c.want) {
+			t.Errorf("--test %s: refusal %q does not name the target that holds it, want %q", c.name, got, c.want)
+		}
+		if c.guessed != "" && strings.Contains(got, c.guessed) {
+			t.Errorf("--test %s: refusal %q proposes %q, which is not proved to hold it", c.name, got, c.guessed)
 		}
 	}
 }

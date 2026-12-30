@@ -288,14 +288,17 @@ pub fn host_allowed(host_header: &str, bound: &str, port: u16) -> bool {
 }
 
 /// Atomic admission counter enforcing `console.max_connections` and SSE stream reservations.
-pub struct ConnectionLimiter { open: AtomicUsize, streams: AtomicUsize }
+pub struct ConnectionLimiter { open: AtomicUsize, streams: AtomicUsize, waiting: AtomicUsize }
 /// RAII guard releasing a connection slot on drop.
 pub struct ConnGuard { limiter: Arc<ConnectionLimiter> }
 /// RAII guard releasing an SSE stream slot on drop.
 pub struct StreamGuard { limiter: Arc<ConnectionLimiter> }
+/// RAII count of a connection that waits for its next request.
+pub struct WaitGuard { limiter: Arc<ConnectionLimiter> }
 
 impl Drop for ConnGuard { fn drop(&mut self) { self.limiter.open.fetch_sub(1, Ordering::SeqCst); } }
 impl Drop for StreamGuard { fn drop(&mut self) { self.limiter.streams.fetch_sub(1, Ordering::SeqCst); } }
+impl Drop for WaitGuard { fn drop(&mut self) { self.limiter.waiting.fetch_sub(1, Ordering::SeqCst); } }
 
 fn try_inc(counter: &AtomicUsize, limit: usize) -> bool {
     if counter.fetch_add(1, Ordering::SeqCst) >= limit { counter.fetch_sub(1, Ordering::SeqCst); return false; }
@@ -303,12 +306,21 @@ fn try_inc(counter: &AtomicUsize, limit: usize) -> bool {
 }
 
 impl ConnectionLimiter {
-    pub fn new() -> Arc<Self> { Arc::new(Self { open: AtomicUsize::new(0), streams: AtomicUsize::new(0) }) }
+    pub fn new() -> Arc<Self> { Arc::new(Self { open: AtomicUsize::new(0), streams: AtomicUsize::new(0), waiting: AtomicUsize::new(0) }) }
     pub fn try_admit_connection(self: &Arc<Self>, max_connections: usize) -> Option<ConnGuard> {
         try_inc(&self.open, max_connections).then(|| ConnGuard { limiter: Arc::clone(self) })
     }
     pub fn try_admit_stream(self: &Arc<Self>, max_streams: usize) -> Option<StreamGuard> {
         try_inc(&self.streams, max_streams).then(|| StreamGuard { limiter: Arc::clone(self) })
+    }
+    /// A connection between two requests: it takes no place, only a worker, and only while [`Self::roomy`].
+    pub fn wait(self: &Arc<Self>) -> WaitGuard {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        WaitGuard { limiter: Arc::clone(self) }
+    }
+    /// Whether half the places are free, with those that wait counted as taken.
+    pub fn roomy(&self, max_connections: usize) -> bool {
+        self.open.load(Ordering::SeqCst) + self.waiting.load(Ordering::SeqCst) <= max_connections / 2
     }
 }
 
@@ -318,6 +330,7 @@ pub struct HttpServerHandle {
     stop: Arc<AtomicBool>,
     listener: Mutex<Option<Arc<TcpListener>>>,
     join: Mutex<Option<JoinHandle<()>>>,
+    on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     #[cfg(all(test, target_os = "linux"))]
     accept_tid_rx: Mutex<Option<std::sync::mpsc::Receiver<u32>>>,
     #[cfg(all(test, target_os = "linux"))]
@@ -336,6 +349,7 @@ impl HttpServerHandle {
     pub fn addr(&self) -> SocketAddr { self.addr }
     pub fn stop(&self) {
         if self.stop.swap(true, Ordering::SeqCst) { return; }
+        if let Some(cleanup) = lock_unpoison(&self.on_stop).take() { cleanup(); }
         let woke = lock_unpoison(&self.listener)
             .take()
             .is_some_and(|l| shutdown_tcp_listener(&l).is_ok());
@@ -362,7 +376,10 @@ struct PoolState {
     jobs: VecDeque<(TcpStream, IpAddr)>,
     idle: usize,
     workers: usize,
+    spawning: usize,
+    active_spawners: usize,
     closed: bool,
+    handles: Vec<JoinHandle<()>>,
 }
 
 struct WorkerGuard { queue: Arc<(Mutex<PoolState>, Condvar)> }
@@ -376,18 +393,21 @@ impl Drop for WorkerGuard {
 }
 
 /// Serve one TCP listener through a bounded worker pool. The accept loop backs off repeated accept errors instead of
-/// busy-spinning; at most `max_workers` request threads exist, at most twice that many accepted connections wait in the
-/// queue, and a connection beyond both bounds is handed to `refuse` (which answers it in the listener's own protocol —
+/// busy-spinning; at most `max_workers()` request threads exist, at most twice that many accepted connections (as it
+/// was at the start) wait in the queue, and a connection beyond both bounds is handed to `refuse` (which answers it in the listener's own protocol —
 /// never a bare close) before the stream drops. A panicking request never takes its worker's slot with it.
+///
+/// Returns the server handle along with a wake callback that spawns workers for any queued connections when
+/// `max_workers()` increases dynamically (e.g. after `/v1/stream` calls `lines.place()`).
 fn serve_tcp_pool<F, R>(
     listener: TcpListener,
     accept_name: &'static str,
     worker_name: &'static str,
-    max_workers: usize,
+    max_workers: impl Fn() -> usize + Send + Sync + 'static,
     timeout: Duration,
     handle_conn: F,
     refuse: R,
-) -> io::Result<HttpServerHandle>
+) -> io::Result<(HttpServerHandle, Arc<dyn Fn() + Send + Sync>)>
 where
     F: Fn(TcpStream, IpAddr, &AtomicBool, u16) + Send + Sync + 'static,
     R: Fn(&mut TcpStream, IpAddr) + Send + 'static,
@@ -403,14 +423,96 @@ where
     let worker_tids = Arc::new(Mutex::new(BTreeSet::new()));
     #[cfg(all(test, target_os = "linux"))]
     let worker_tids_bg = Arc::clone(&worker_tids);
-    let max_workers = max_workers.max(1);
-    let max_queued = max_workers.saturating_mul(2).max(16);
-    let queue = Arc::new((Mutex::new(PoolState { jobs: VecDeque::new(), idle: 0, workers: 0, closed: false }), Condvar::new()));
+    let max_workers = Arc::new(max_workers);
+    let max_queued = max_workers().saturating_mul(2).max(16);
+    let queue = Arc::new((Mutex::new(PoolState { jobs: VecDeque::new(), idle: 0, workers: 0, spawning: 0, active_spawners: 0, closed: false, handles: Vec::new() }), Condvar::new()));
     let handle_conn = Arc::new(handle_conn);
+
+    // Spawn workers for queued connections up to the current `max_workers()` budget.
+    // Call `max_workers()` OUTSIDE `queue.0` so `lines.open` is never locked while holding `queue.0`.
+    let spawn_needed: Arc<dyn Fn() + Send + Sync> = {
+        let queue = Arc::clone(&queue);
+        let handle_conn = Arc::clone(&handle_conn);
+        let stop_flag = Arc::clone(&stop_flag);
+        let max_workers = Arc::clone(&max_workers);
+        #[cfg(all(test, target_os = "linux"))]
+        let worker_tids_bg = Arc::clone(&worker_tids_bg);
+        Arc::new(move || {
+            let cap = max_workers().max(1);
+            let to_spawn = {
+                let mut st = lock_unpoison(&queue.0);
+                if st.closed { return; }
+                let mut n = 0usize;
+                // An idle worker that was just told to wake still counts as idle, and in-flight
+                // spawns are already on their way to pop jobs, so weigh the queue against both.
+                while st.jobs.len() > st.idle.saturating_add(st.spawning) && st.workers < cap {
+                    st.workers += 1;
+                    st.spawning += 1;
+                    n += 1;
+                }
+                if n > 0 {
+                    st.active_spawners += 1;
+                }
+                if n > 0 || !st.jobs.is_empty() {
+                    queue.1.notify_all();
+                }
+                n
+            };
+            if to_spawn == 0 { return; }
+            let mut spawned = Vec::with_capacity(to_spawn);
+            let mut failed = 0usize;
+            for _ in 0..to_spawn {
+                let (q, handler, closing) = (Arc::clone(&queue), Arc::clone(&handle_conn), Arc::clone(&stop_flag));
+                #[cfg(all(test, target_os = "linux"))]
+                let wtids = Arc::clone(&worker_tids_bg);
+                match thread::Builder::new().name(worker_name.into()).spawn(move || {
+                    #[cfg(all(test, target_os = "linux"))]
+                    {
+                        let tid = current_linux_tid();
+                        if tid != 0 {
+                            lock_unpoison(&wtids).insert(tid);
+                        }
+                    }
+                    let _guard = WorkerGuard { queue: Arc::clone(&q) };
+                    let mut first_entry = true;
+                    loop {
+                        let job = {
+                            let mut st = lock_unpoison(&q.0);
+                            if first_entry {
+                                st.spawning = st.spawning.saturating_sub(1);
+                                first_entry = false;
+                            }
+                            loop {
+                                if let Some(item) = st.jobs.pop_front() { break Some(item); }
+                                if st.closed { break None; }
+                                st.idle += 1;
+                                st = q.1.wait(st).unwrap_or_else(|p| p.into_inner());
+                                st.idle = st.idle.saturating_sub(1);
+                            }
+                        };
+                        let Some((s, ip)) = job else { break; };
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(worker_name, || handler(s, ip, &closing, serving_port))));
+                    }
+                }) {
+                    Ok(wh) => spawned.push(wh),
+                    Err(_) => failed += 1,
+                }
+            }
+            let mut st = lock_unpoison(&queue.0);
+            st.workers = st.workers.saturating_sub(failed);
+            st.spawning = st.spawning.saturating_sub(failed);
+            st.handles.extend(spawned);
+            st.active_spawners = st.active_spawners.saturating_sub(1);
+            if st.closed {
+                queue.1.notify_all();
+            }
+        })
+    };
+
+    let accept_spawn = Arc::clone(&spawn_needed);
     let handle = thread::Builder::new().name(accept_name.into()).spawn(move || {
         #[cfg(all(test, target_os = "linux"))]
         let _ = accept_tid_tx.send(current_linux_tid());
-        let mut workers = Vec::new();
         let mut err_streak = 0u32;
         let mut last_emfile_log: Option<std::time::Instant> = None;
         loop {
@@ -433,7 +535,7 @@ where
             if stop_flag.load(Ordering::SeqCst) { break; }
             let _ = stream.set_read_timeout(Some(timeout));
             let _ = stream.set_write_timeout(Some(timeout));
-            let spawn_worker = {
+            let queued = {
                 let mut st = lock_unpoison(&queue.0);
                 if st.jobs.len() >= max_queued {
                     drop(st);
@@ -441,75 +543,62 @@ where
                     false
                 } else {
                     st.jobs.push_back((stream, peer.ip()));
-                    let need = st.idle == 0 && st.workers < max_workers;
-                    if need { st.workers += 1; }
                     queue.1.notify_one();
-                    need
+                    true
                 }
             };
-            if spawn_worker {
-                let (q, handler, closing) = (Arc::clone(&queue), Arc::clone(&handle_conn), Arc::clone(&stop_flag));
-                #[cfg(all(test, target_os = "linux"))]
-                let wtids = Arc::clone(&worker_tids_bg);
-                match thread::Builder::new().name(worker_name.into()).spawn(move || {
-                    #[cfg(all(test, target_os = "linux"))]
-                    {
-                        let tid = current_linux_tid();
-                        if tid != 0 {
-                            lock_unpoison(&wtids).insert(tid);
-                        }
-                    }
-                    let _guard = WorkerGuard { queue: Arc::clone(&q) };
-                    loop {
-                        let job = {
-                            let mut st = lock_unpoison(&q.0);
-                            loop {
-                                if let Some(item) = st.jobs.pop_front() { break Some(item); }
-                                if st.closed { break None; }
-                                st.idle += 1;
-                                st = q.1.wait(st).unwrap_or_else(|p| p.into_inner());
-                                st.idle = st.idle.saturating_sub(1);
-                            }
-                        };
-                        let Some((s, ip)) = job else { break; };
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fleetd_infra::dutyio::fold(worker_name, || handler(s, ip, &closing, serving_port))));
-                    }
-                }) {
-                    Ok(wh) => workers.push(wh),
-                    Err(_) => { let mut st = lock_unpoison(&queue.0); st.workers = st.workers.saturating_sub(1); }
-                }
+            if queued {
+                accept_spawn();
             }
         }
         let _ = shutdown_tcp_listener(&accept_listener);
         drop(accept_listener);
-        {
+        let workers = {
             let mut st = lock_unpoison(&queue.0);
             st.closed = true;
             st.jobs.clear();
             queue.1.notify_all();
-        }
+            while st.active_spawners > 0 {
+                st = queue.1.wait(st).unwrap_or_else(|p| p.into_inner());
+            }
+            std::mem::take(&mut st.handles)
+        };
         for wh in workers { let _ = wh.join(); }
     })?;
-    Ok(HttpServerHandle {
+    Ok((HttpServerHandle {
         addr,
         stop,
         listener: Mutex::new(Some(listener)),
         join: Mutex::new(Some(handle)),
+        on_stop: Mutex::new(None),
         #[cfg(all(test, target_os = "linux"))]
         accept_tid_rx: Mutex::new(Some(accept_tid_rx)),
         #[cfg(all(test, target_os = "linux"))]
         worker_tids,
-    })
+    }, spawn_needed))
 }
 
 struct VoiceStops(Arc<Console>);
 
 impl Drop for VoiceStops { fn drop(&mut self) { self.0.voice_stops(); } }
 
+/// How many workers a listener may have now: those of the pages, and one more for each line open under `/v1/`.
+fn workers(console: &Arc<Console>) -> impl Fn() -> usize + Send + Sync + 'static {
+    let console = Arc::clone(console);
+    move || console.settings().max_connections.saturating_add(4).saturating_add(console.lines_open())
+}
+
+fn attach_line_waker(handle: HttpServerHandle, console: &Arc<Console>, wake: Arc<dyn Fn() + Send + Sync>) -> HttpServerHandle {
+    let waker_id = console.register_line_waker(wake);
+    let console = Arc::clone(console);
+    *lock_unpoison(&handle.on_stop) = Some(Box::new(move || console.unregister_line_waker(waker_id)));
+    handle
+}
+
 /// Start serving `console` on an already-bound `TcpListener` (so port 0 can be resolved before
 /// constructing `Console`). Stops cleanly when the returned handle is stopped or dropped.
 pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: ListenerKind) -> io::Result<HttpServerHandle> {
-    let (timeout, max_workers) = (console.settings().request_timeout(), console.settings().max_connections.saturating_add(4).max(4));
+    let (timeout, max_workers) = (console.settings().request_timeout(), workers(&console));
     console.bind_calls();
     if kind == ListenerKind::Loopback {
         // A new front comes with every version: what the settings no longer keep goes with it.
@@ -519,12 +608,14 @@ pub fn start_console_http(listener: TcpListener, console: Arc<Console>, kind: Li
     let metrics = Arc::clone(console.metrics());
     // It goes with the last worker, before the handle's `stop` returns: the process may end without dropping the console.
     let voice = (kind == ListenerKind::Loopback).then(|| VoiceStops(Arc::clone(&console)));
-    serve_tcp_pool(listener, "fleetd-console-http", "fleetd-console-req", max_workers, timeout,
-        move |mut s, _ip, closing, serving_port| { let _ = &voice; if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(&mut s, peer, kind, closing, serving_port); } },
+    let reg_console = Arc::clone(&console);
+    let (handle, wake) = serve_tcp_pool(listener, "fleetd-console-http", "fleetd-console-req", max_workers, timeout,
+        move |mut s, _ip, closing, serving_port| { let _ = &voice; if let Ok(peer) = s.peer_addr() { let _ = console.serve_peer(&mut s, None, peer, kind, closing, serving_port); } },
         move |s, _ip| {
             metrics.note_listener_refusal();
             let _ = write_http_response(s, HttpResponse::plain(503, "too many connections waiting; retry shortly"), false);
-        })
+        })?;
+    Ok(attach_line_waker(handle, &reg_console, wake))
 }
 
 /// Start serving `console` on an already-bound `TcpListener`, wrapping every accepted stream in the
@@ -538,9 +629,10 @@ pub fn start_console_tls_http(
     kind: ListenerKind,
     config: Arc<rustls::server::ServerConfig>,
 ) -> io::Result<HttpServerHandle> {
-    let (timeout, max_workers) = (console.settings().request_timeout(), console.settings().max_connections.saturating_add(4).max(4));
+    let (timeout, max_workers) = (console.settings().request_timeout(), workers(&console));
     let metrics = Arc::clone(console.metrics());
-    serve_tcp_pool(listener, "fleetd-console-tls", "fleetd-console-tls-req", max_workers, timeout,
+    let reg_console = Arc::clone(&console);
+    let (handle, wake) = serve_tcp_pool(listener, "fleetd-console-tls", "fleetd-console-tls-req", max_workers, timeout,
         move |s, _ip, closing, serving_port| {
             // The wrap is the whole point: a peer that does not complete the handshake never reaches
             // serve_peer, and its connection ends (fail closed). The peer identity serve_peer sees is
@@ -549,10 +641,12 @@ pub fn start_console_tls_http(
                 Ok(peer) => peer,
                 Err(_) => return,
             };
+            // The end of an answer goes at once: nothing after it pushes it out on a connection that stays open.
+            let _ = s.set_nodelay(true);
             let Ok(mut tls) = crate::tls::wrap_server(s, Arc::clone(&config)) else {
                 return;
             };
-            let _ = console.serve_peer(&mut tls, peer, kind, closing, serving_port);
+            let _ = console.serve_in_turn(&mut tls, peer, kind, closing, serving_port);
             // A TLS session ends with close_notify, not a bare TCP close: rustls does not send it on
             // drop, so without this the peer's read ends in UnexpectedEof instead of a clean EOF.
             tls.send_close_notify();
@@ -560,18 +654,20 @@ pub fn start_console_tls_http(
         move |s, _ip| {
             metrics.note_listener_refusal();
             let _ = write_http_response(s, HttpResponse::plain(503, "too many connections waiting; retry shortly"), false);
-        })
+        })?;
+    Ok(attach_line_waker(handle, &reg_console, wake))
 }
 
 /// Start serving `door` on an already-bound `TcpListener`. Stops cleanly when the returned handle
 /// is stopped or dropped.
 pub fn start_door_http(listener: TcpListener, door: Arc<OwnerDoor>) -> io::Result<HttpServerHandle> {
     let timeout = Duration::from_secs(door.settings().read_timeout_s.max(1));
-    serve_tcp_pool(listener, "fleetd-door-http", "fleetd-door-req", DOOR_MAX_WORKERS, timeout,
+    let (handle, _) = serve_tcp_pool(listener, "fleetd-door-http", "fleetd-door-req", || DOOR_MAX_WORKERS, timeout,
         move |mut s, ip, _, _| { let _ = door.handle_stream(&mut s, ip); },
         move |s, _ip| {
             let _ = write_http_response(s, HttpResponse::plain(503, "owner door busy: too many connections waiting; retry shortly"), true);
-        })
+        })?;
+    Ok(handle)
 }
 
 #[cfg(test)]
@@ -815,6 +911,27 @@ mod tests {
         srv.stop();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(closed > 0, "start_console_http hoarded all 40 saturated connections in an unbounded queue (0 closed or refused)");
+    }
+
+    /// Two connections came while one worker was idle.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_connections_at_once_do_not_wait_for_each_other() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        for round in 0..100 {
+            let (began, seen) = std::sync::mpsc::channel();
+            let (srv, _) = serve_tcp_pool(TcpListener::bind("127.0.0.1:0").unwrap(), "two-accept", "two-req", || 8, Duration::from_secs(9),
+                move |mut s, _, _, _| { let _ = began.send(()); let _ = s.read(&mut [0; 1]); }, |_, _| {}).unwrap();
+            let dial = || TcpStream::connect(srv.addr()).unwrap();
+            drop(dial());
+            seen.recv().unwrap();
+            crate::testwait::until("the first worker sleeps: it has nothing to read, so it is idle", || {
+                lock_unpoison(&srv.worker_tids).iter().any(|t| std::fs::read_to_string(format!("/proc/self/task/{t}/stat")).is_ok_and(|s| s.contains(") S ")))
+            });
+            let both = (dial(), dial());
+            for _ in 0..2 { seen.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|_| panic!("round {round}: one waits for the other's end")); }
+            drop(both);
+        }
     }
 
     #[test]

@@ -2673,7 +2673,9 @@ export function judge(facts: Facts, host: Host): Verdict {
         reason: "This command prints environment credentials. The word that matched is `" + word + "`." +
           (nested
             ? " Inside a child shell (bash -c) this cannot be checked: type it as a line of its own, or printenv NAME."
-            : " Name a non-secret variable instead (for example `printenv HOME`, or `env | grep '^PREFIX_'` matching only non-secret names)."),
+            : " Name a non-secret variable instead (for example `printenv HOME`), or read the names alone: " +
+              "`compgen -e` lists them with no values, and `test -n \"$NAME\"` says whether one is set without printing it." +
+              " To narrow a dump, `env | grep '^PREFIX_'` matches only non-secret names."),
       };
     }
   }

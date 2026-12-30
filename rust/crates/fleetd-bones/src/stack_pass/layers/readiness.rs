@@ -11,6 +11,7 @@ pub const SUB: &str = "timer:kernel:sub:goal-ready-not-live";
 const PAGE: &str = "ready-not-live-page";
 
 pub const PROMISE: &str = "planner.promise";
+pub const OVERDUE_PREFIX: &str = "default-off-overdue/";
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Reading {
@@ -50,6 +51,15 @@ impl Reading {
             self.breaches
                 .insert(format!("ready-not-live/{digest}"), page);
         }
+    }
+
+    /// An overdue default-off switch (`until` passed while still off) is one episode per `(subject, author, due)`:
+    /// paging fires once for that due date and fires again only if extended and overdue past a new date.
+    pub fn observe_overdue(&mut self, page: Page, due: &str) {
+        let key = serde_json::json!([page.subject, page.author, due]);
+        let digest = fleetd_infra::crypto::sha256_hex(key.to_string().as_bytes());
+        self.breaches
+            .insert(format!("{OVERDUE_PREFIX}{digest}"), page);
     }
 }
 
@@ -141,6 +151,8 @@ impl Body for Monitor {
             let Some(owner) = page.author else { continue };
             let hub = Arc::clone(&self.hub);
             let subject = page.subject;
+            let is_overdue = id.starts_with(OVERDUE_PREFIX);
+            let breach_id = id.clone();
             let ob = Obligation {
                 id,
                 owner,
@@ -154,6 +166,10 @@ impl Body for Monitor {
                 discharge: Box::new(move |at| {
                     let h = hold(&hub);
                     let r = current(&h.layers, secs(at))?;
+                    if is_overdue {
+                        return Ok((!r.breaches.contains_key(&breach_id))
+                            .then(|| format!("{subject} is no longer overdue")));
+                    }
                     Ok(r.live
                         .contains(&subject)
                         .then(|| format!("{subject} is live")))

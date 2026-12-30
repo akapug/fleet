@@ -89,13 +89,13 @@ const VALUED: &[&str] = &["--session", "--W", "--F", "--G", "--M", "--D"];
 /// The injector's per-turn limits `budgets()` reports: (setting, default, what, unit, catalog floor, catalog ceiling).
 const BUDGETS: &[(&str, i64, &str, &str, i64, i64)] = &[
     ("inject.pinned_budget", 1860, "always-on rules, per turn", "B", 0, 65536),
-    ("inject.jit_budget", 3200, "entries matched to the prompt, per turn", "B", 0, 32768),
 ];
 /// Fixed per-turn entry caps.
 const JIT_CAP: i64 = 8;
 const TURN_ENTRY_BUDGET: i64 = 8;
 /// The fixed caps `budgets()` lists after the settings: (limit, what, unit).
 const CAPS: &[(i64, &str, &str)] = &[
+    (3200, "entries matched to the prompt, per turn", "B"),
     (800, "a matched rule's preconditions, per turn", "B"),
     (JIT_CAP, "matched entries per turn", "entries"),
     (TURN_ENTRY_BUDGET, "entries per turn over every firing lane", "entries"),

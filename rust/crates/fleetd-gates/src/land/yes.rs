@@ -90,6 +90,17 @@ fn yes_words(tip: &Oid, root: &Path) -> String {
     format!("fleet land yes {tip} --repo {}", quote(&root.display().to_string()))
 }
 
+pub(super) const KEY_FOUND: &str = "it adds what looks like a key";
+
+/// Where the look for keys found one, and what helps.
+pub(super) fn key_words(found: String, trunk: &str) -> Vec<String> {
+    vec![
+        found,
+        format!("next: take it out of the commit that added it, for main gets every commit of a lane: git reset --soft $(git merge-base HEAD origin/{trunk}), take the line out, git add, git commit, and enter again. If the key is real, make a new one: whoever has this commit has the old one"),
+        format!("no key? say why: echo 'LINE-ID WHY' >> {0} && git add {0}, commit, and enter again; that file is read before it counts", crate::commitguard::secret::ADMIT_FILE),
+    ]
+}
+
 const NOT_PROVED: &str = "fleet knows the key and the terminal, not who typed: a program that holds this key can do the same";
 
 impl LandDuty {
@@ -107,11 +118,7 @@ impl LandDuty {
             Entered::Refused(Refusal::Red(red)) if red.check == Check::Secrets => {
                 let found = std::fs::read_to_string(&red.job).unwrap_or_default(); // fail-open-allow: it is refused all the same
                 lines.retain(|l| *l != found);
-                own(&mut lines, "it adds what looks like a key".into(), vec![
-                    found,
-                    format!("next: take it out of the commit that added it, for main gets every commit of a lane: git reset --soft $(git merge-base HEAD origin/{}), take the line out, git add, git commit, and enter again. If the key is real, make a new one: whoever has this commit has the old one", project.trunk),
-                    format!("no key? say why: echo 'LINE-ID WHY' >> {0} && git add {0}, commit, and enter again; that file is read before it counts", crate::commitguard::secret::ADMIT_FILE),
-                ]);
+                own(&mut lines, KEY_FOUND.into(), key_words(found, &project.trunk));
             }
             Entered::Refused(Refusal::ReadFirst(dangers)) if lone => {
                 let files = risky(project, root, &change.base, &change.tip).unwrap_or_default(); // fail-open-allow: it is refused all the same, and then by the kinds alone

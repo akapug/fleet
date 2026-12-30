@@ -155,8 +155,28 @@ pub(crate) fn read_at(gauges: Option<&dyn FrontHealth>, metrics: &PageMetrics, s
     PageData { state: status.into(), sources: vec![SourceReport::ready("front in-memory gauges", Path::new("<in-memory>"), true, 0)], facts }
 }
 
+/// Put one line among the reasons and turn the page to "degraded" (the UNKNOWN clears the reasons first).
+fn add_reason_and_degrade(data: &mut PageData, line: String) {
+    let mut reasons = data.facts.get("reasons").and_then(Value::as_array).cloned().unwrap_or_default();
+    if data.state == "UNKNOWN" {
+        reasons.clear();
+    }
+    reasons.push(Value::String(line));
+    data.facts.insert("reasons".into(), Value::Array(reasons));
+    data.facts.insert("degraded".into(), json!(true));
+    data.facts.insert("status".into(), json!("degraded"));
+    data.state = "degraded".into();
+}
+
+/// Put one line among the notes, beside any status.
+fn add_note(data: &mut PageData, line: String) {
+    let mut notes = data.facts.get("notes").and_then(Value::as_array).cloned().unwrap_or_default();
+    notes.push(Value::String(line));
+    data.facts.insert("notes".into(), Value::Array(notes));
+}
+
 /// Attach the old-Orca-daemon seat sensor report (`fleetd_seats::versionlag::read_old_daemon_seats`)
-/// onto a `/health` [`PageData`]. Overdue seats (>= `seats.version_lag_days`, default 1 day) degrade Health
+/// onto a `/health` [`PageData`]. Overdue seats (>= `seats.version_lag_days`, default 7 days) degrade Health
 /// with an explicit reason; younger mixed seats appear as a note; 0 seats keeps Health clean.
 pub fn attach_old_orca_daemons(data: &mut PageData, report: Value) {
     let status = report.get("status").and_then(Value::as_str).unwrap_or("ok").to_owned();
@@ -170,29 +190,9 @@ pub fn attach_old_orca_daemons(data: &mut PageData, report: Value) {
         .to_owned();
     data.facts.insert("old_orca_daemons".into(), report);
     if overdue_count > 0 || drifted_count > 0 {
-        let mut reasons = data
-            .facts
-            .get("reasons")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if data.state == "UNKNOWN" {
-            reasons.clear();
-        }
-        reasons.push(Value::String(line));
-        data.facts.insert("reasons".into(), Value::Array(reasons));
-        data.facts.insert("degraded".into(), json!(true));
-        data.facts.insert("status".into(), json!("degraded"));
-        data.state = "degraded".into();
+        add_reason_and_degrade(data, line);
     } else if count > 0 || status == "unread" {
-        let mut notes = data
-            .facts
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        notes.push(Value::String(line));
-        data.facts.insert("notes".into(), Value::Array(notes));
+        add_note(data, line);
     }
 }
 
@@ -279,29 +279,9 @@ pub fn attach_chat_key_audit(data: &mut PageData, report: Value) {
         .to_owned();
     data.facts.insert("chat_key_audit".into(), report);
     if status == "degraded" {
-        let mut reasons = data
-            .facts
-            .get("reasons")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if data.state == "UNKNOWN" {
-            reasons.clear();
-        }
-        reasons.push(Value::String(line));
-        data.facts.insert("reasons".into(), Value::Array(reasons));
-        data.facts.insert("degraded".into(), json!(true));
-        data.facts.insert("status".into(), json!("degraded"));
-        data.state = "degraded".into();
+        add_reason_and_degrade(data, line);
     } else if matches!(status.as_str(), "unread" | "stale" | "pending") {
-        let mut notes = data
-            .facts
-            .get("notes")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        notes.push(Value::String(line));
-        data.facts.insert("notes".into(), Value::Array(notes));
+        add_note(data, line);
     }
 }
 
@@ -311,7 +291,7 @@ fn round_s(s: f64) -> f64 { (s * 10.0).round() / 10.0 }
 /// The note for a gauge with no sample in its window: the window and the newest sample's age, never its number.
 fn no_sample(gauge: &str, window_s: f64, newest_age_s: Option<f64>, held: String) -> String {
     let Some(age) = newest_age_s else { return format!("{gauge}: nothing yet{held}") };
-    let span = if window_s > 0.0 { format!("in the last {window_s:.0} s (console.page_window_s)") } else { "since start".to_string() };
+    let span = if window_s > 0.0 { format!("in the last {window_s:.0} s") } else { "since start".to_string() };
     format!("{gauge} has no sample {span}: newest {age:.0} s ago{held}")
 }
 
@@ -498,7 +478,7 @@ mod tests {
         assert_eq!(expired.state, "ok");
         assert_eq!(expired.facts["degraded"], false);
         assert_eq!(expired.facts["reasons"], json!([]));
-        assert_eq!(expired.facts["notes"], json!(["chat page latency has no sample in the last 1800 s (console.page_window_s): newest 1801 s ago (1 expired, cold 843.80 ms)"]));
+        assert_eq!(expired.facts["notes"], json!(["chat page latency has no sample in the last 1800 s: newest 1801 s ago (1 expired, cold 843.80 ms)"]));
         assert_eq!(expired.facts["gauges"]["chat_page_samples"], 0);
         assert_eq!(expired.facts["gauges"]["chat_page_stale_samples"], 1);
         assert_eq!(expired.facts["gauges"]["chat_page_newest_age_s"], json!(1801.0));

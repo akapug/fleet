@@ -82,7 +82,7 @@ pub struct AgreementReply {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub blocking_holds: Vec<Value>,
 }
 
-pub(crate) fn is_hex(s: &str, len: usize) -> bool { s.len() == len && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) }
+pub(crate) use fleetd_infra::crypto::is_lower_hex as is_hex;
 
 fn is_valid_name(s: &str, max: usize, extra: &[u8]) -> bool {
     !s.is_empty() && s.len() <= max && s.as_bytes()[0].is_ascii_alphanumeric() && s.bytes().all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))

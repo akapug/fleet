@@ -211,3 +211,59 @@ func (r *RunnerLines) See(job map[string]any) {
 		r.Admitted = true
 	}
 }
+
+// jobClass reads the class from a submit reply's job_record, mirroring engine.rs class_under:
+// land if land_priority or kind=="LAND"; gate-authority if gate.class=="land-authority";
+// keeper if idempotency_key starts with "keeper-"; push-proof if it starts with "push-proof-" (the default prefix);
+// bulk otherwise. Returns "" when the record carries no class signal (unknown).
+func jobClass(rec map[string]any) string {
+	if Truthy(rec["land_priority"]) {
+		return "land"
+	}
+	kind, hasKind := rec["kind"].(string)
+	if kind == "LAND" {
+		return "land"
+	}
+	if gate, ok := rec["gate"].(map[string]any); ok {
+		if cls, _ := gate["class"].(string); cls == "land-authority" {
+			return "gate-authority"
+		}
+	}
+	key, _ := rec["idempotency_key"].(string)
+	if key != "" {
+		if strings.HasPrefix(key, "keeper-") {
+			return "keeper"
+		}
+		if strings.HasPrefix(key, "push-proof-") {
+			return "push-proof"
+		}
+	}
+	// A job with a known kind (TEST, BUILD, etc.) and no land/keeper/push-proof signal is bulk.
+	// A record with no kind at all is unknown: return "" so CutSentence gives the careful sentence.
+	if hasKind && kind != "" {
+		return "bulk"
+	}
+	return ""
+}
+
+// CutSentence is the one line fab test prints about what happens when this command is cut.
+// jobID names the job; rec is the submit reply's job_record (or nil when unknown).
+// The minutes are "about 10" for bulk (BULK_CLIENT_LOST_GRACE_S 600 s), not a second number in Go.
+func CutSentence(jobID string, rec map[string]any) string {
+	base := fmt.Sprintf("job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow (if a tool cuts this output, the failed tests stand at the end of that log)", jobID, jobID)
+	careful := base + fmt.Sprintf("; the job goes on if this command is cut or moved to the background, and fab job wait %s follows it", jobID)
+	if rec == nil {
+		return careful
+	}
+	class := jobClass(rec)
+	if class == "" {
+		// No class signal: the careful sentence.
+		return careful
+	}
+	keptKinds := map[string]bool{"land": true, "keeper": true, "gate-authority": true}
+	if keptKinds[class] {
+		return careful
+	}
+	// Bulk (or push-proof, not in keep_kinds): the job runs on for about 10 more minutes and is then stopped.
+	return base + fmt.Sprintf("; if this command is cut, the job runs on for about 10 more minutes and is then stopped; fab job wait %s keeps it", jobID)
+}

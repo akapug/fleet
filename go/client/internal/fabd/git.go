@@ -194,11 +194,16 @@ func SnapshotSafe(repo string, held func(string) (bool, error), how ...Sending) 
 	if tip, tree, err = snapshotAt(repo, at, how...); err != nil || !at.shallow {
 		return tip, tree, err
 	}
+	if held != nil {
+		if ok, err := held(tip); err == nil && ok {
+			return tip, tree, nil
+		}
+	}
 	parents, again := prevSnapshotOf(repo, tip, tree, held)
 	if again != "" {
 		return again, tree, nil // the box already holds this snapshot: a retry ships it as it is, and makes none
 	}
-	safe, err := heldOrSnapshot(repo, tip, tree, held, parents...)
+	safe, err := shallowCommit(repo, tip, tree, parents...)
 	return safe, tree, err
 }
 
@@ -262,6 +267,9 @@ func headOf(repo string) (head, error) {
 	out, err := git(repo, true, nil, "rev-parse", "--absolute-git-dir", "--is-shallow-repository", "--show-toplevel",
 		"HEAD^{commit}", "HEAD^{tree}", "--")
 	if err != nil {
+		if msg := err.Error(); strings.Contains(msg, "bad revision") {
+			return head{}, fmt.Errorf("this folder has no commit yet; fab ships a commit: make one first (git add ... && git commit)")
+		}
 		return head{}, err
 	}
 	lines := strings.Split(out, "\n")

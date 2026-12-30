@@ -6,30 +6,27 @@ license.workspace = true
 description = "Fleet Duty 11: typed knowledge store, JIT prompt resolver, prose budgeter, layered settings, and events/replica."
 autotests = false
 
-[features]
-# The library's own clock seam: `Product::now_secs` reads `fleetd_infra::time::unix_now_ns` under it,
-# whose thread-local shift `advance_test_clock` moves, so a test settles the 2 s racy window on paper.
-# Opt-in only from integration-test dev dependencies (the fleetd-hooks pattern), never a runtime API.
-test-support = []
+[lints]
+workspace = true
 
 [dependencies]
-base64ct = { version = "=1.8.3", features = ["alloc"] }
+base64ct.workspace = true
 fleetd-infra = { path = "../fleetd-infra" }
 # Unified rusqlite feature set across the workspace (backup + limits + hooks) so `-p` builds reuse the `--workspace` warm slot.
-rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+rusqlite.workspace = true
 # Transitive feature unification (rusqlite -> hashlink -> hashbrown -> ahash -> once_cell): rustls enables once_cell/std,
 # so unifying std here keeps every rusqlite-reaching `-p <crate>` build on the same metadata hash as `--workspace`.
-once_cell = { version = "=1.21.4", default-features = false, features = ["std"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.154"
+once_cell.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
-# The test-only clock shift (`advance_test_clock`) the read-once tooth settles its racy window with,
-# and this crate's own `test-support`, which is what routes `Product::now_secs` through it.
+# The test-only clock shift (`advance_test_clock`) the read-once tooth settles its racy window with (`Product::now_secs`
+# delegates directly to `fleetd_infra::time::unix_now_ns`).
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # Nothing above this crate stands here: a test that needs a crate above lives in that crate, or in the lowest one that
 # sees all it needs, so an edit to this crate builds this crate and what it stands on.
 
 # build.rs reads the shipped catalogs to write tests/settings_read.rs's one case per key.
 [build-dependencies]
-serde_json = "=1.0.154"
+serde_json.workspace = true

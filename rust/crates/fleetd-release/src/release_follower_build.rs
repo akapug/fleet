@@ -7,11 +7,15 @@ use std::io::ErrorKind;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-// What a release builds is rust/ships.args, which the landing door type-checks too (fleet's row of land.next.projects),
-// so that a program that does not build without the tests' features stays off main.
-// With --compiler-use rust, the worker may put the target outside the checkout. Do not
-// reach that warm target if cargo failed: it can still hold another commit's binaries.
-const BUILD: &str = "cd rust && cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fleet-land\" ../out/";
+// What a release builds is rust/ships.args, which the landing door type-checks too (fleet's row of
+// land.next.projects), so that a program that does not build without the tests' features stays off main. With
+// --compiler-use rust, the worker may put the target outside the checkout. Do not reach that warm target if cargo
+// failed: it can still hold another commit's binaries. LTO is off for the follower's own builds alone: thin-local
+// was about a third of their compile CPU, for about 3 % more CPU a call. rust/Cargo.toml and the public build
+// (scripts/package-release) keep it. The word is part of BUILD, so of the key, and [`BUILT_WITH`] is what the
+// release's record says.
+pub(super) const BUILT_WITH: &str = "CARGO_PROFILE_RELEASE_LTO=off";
+const BUILD: &str = "cd rust && CARGO_PROFILE_RELEASE_LTO=off cargo build --release --locked $(cat ships.args) || exit; T=; for d in \"${CARGO_TARGET_DIR:-}\" target /tmp/fab-sccache/target; do [ -n \"$d\" ] && [ -x \"$d/release/fleetd\" ] && T=$d && break; done; [ -n \"$T\" ] && mkdir -p ../out && cp \"$T/release/fleetd\" \"$T/release/fabd\" \"$T/release/fleet-land\" ../out/";
 pub(super) const ARTIFACT_BASE: &str = ".fab-artifacts";
 /// The `Confirmed` state of a build that SUCCEEDED and whose files fab says it no longer holds.
 pub(super) const ARTIFACTS_GONE: &str = "SUCCEEDED, and fab no longer holds its artifacts";
@@ -74,7 +78,7 @@ pub(super) struct BuildAsk<'a> {
     pub strict: &'a str,
     /// Fab's class for the job (`release.follow.build_priority`), bound into the replay key with the rest.
     pub priority: &'a str,
-    /// The nodes it would rather not run on (`release.follow.build_avoid_hosts`, comma-separated; empty wishes nothing): fab's
+    /// The nodes it would rather not run on (comma-separated; empty wishes nothing): fab's
     /// FAB_AVOID_HOSTS, which yields after node.pin_patience_s. Where it runs changes no byte, so it is not in the key.
     pub avoid: &'a str,
 }
@@ -181,6 +185,27 @@ fn fetch(
     scratch: &Path,
     receipt: &SubmitReceipt,
 ) -> Result<PathBuf, String> {
+    let out = fetch_tree(run, scratch, receipt)?;
+    for name in ["fleetd", "fabd", "fleet-land"] {
+        let path = out.join(name);
+        if !fs::symlink_metadata(&path).is_ok_and(|meta| {
+            meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o111 != 0
+        }) {
+            return Err(format!(
+                "not a nonempty executable artifact: {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(out.join("fleetd"))
+}
+
+/// The job's `out` folder, fetched.
+fn fetch_tree(
+    run: &mut (impl FnMut(&[String], &Path) -> (i32, String) + ?Sized),
+    scratch: &Path,
+    receipt: &SubmitReceipt,
+) -> Result<PathBuf, String> {
     let scratch = scratch
         .canonicalize()
         .map_err(|e| format!("{}: {e}", scratch.display()))?;
@@ -220,18 +245,47 @@ fn fetch(
             return Err(format!("not a real artifact directory: {}", dir.display()));
         }
     }
-    for name in ["fleetd", "fabd", "fleet-land"] {
-        let path = out.join(name);
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| {
-            meta.is_file() && meta.len() > 0 && meta.permissions().mode() & 0o111 != 0
-        }) {
-            return Err(format!(
-                "not a nonempty executable artifact: {}",
-                path.display()
-            ));
-        }
+    Ok(out)
+}
+
+pub(crate) enum ReadyBuild {
+    Running(String),
+    /// Fab gave no answer that settles it; the same key asks again.
+    Unread(String),
+    Failed(String),
+    /// Its `out` folder, fetched.
+    Built(PathBuf),
+}
+
+/// One step on the keyed build of `sha` asked at `at`, never waiting on it. The build is the commit's own
+/// scripts/package-release, so there is no second recipe; LTO is off as for the follower's builds, and the address in its
+/// `install` is never asked, for the archive lies beside it.
+pub(crate) fn ready_build(run: &mut dyn FnMut(&[String], &Path) -> (i32, String), repo: &Path, scratch: &Path, sha: &str, at: u64) -> ReadyBuild {
+    let key = format!("ready-release-{sha}-{at}");
+    let mut submit: Vec<String> = ["fab", "test", "--repo"].map(str::to_owned).to_vec();
+    submit.push(repo.to_string_lossy().into_owned());
+    submit.extend(
+        ["--ref", sha, "--key", &key, "--compiler-use", "rust", "--artifact", "out", "--detach", "--json", "--quiet", "--no-supersede",
+            "--priority", "background", "--cores", "4:16", "--wall-min", "90", "--", "env", "CARGO_PROFILE_RELEASE_LTO=off", "FLEET_RELEASE_URL=file:///ready",
+            "sh", "scripts/package-release"]
+            .map(str::to_owned),
+    );
+    submit.extend([format!("ready-{sha:.12}"), "out".to_owned()]);
+    let mut run = |argv: &[String], cwd: &Path| run(argv, cwd);
+    let receipt = match submit_once(&mut run, &submit, scratch, &key) {
+        Ok(receipt) => receipt,
+        Err(why) => return ReadyBuild::Unread(why),
+    };
+    let (code, text) = run(&receipt.argv("get"), scratch);
+    match (code == 0).then(|| terminal_state(&receipt, &text)).flatten() {
+        None => ReadyBuild::Running(receipt.job),
+        Some(JobState::Succeeded) => match fetch_tree(&mut run, scratch, &receipt) {
+            Ok(out) => ReadyBuild::Built(out),
+            Err(why) if why == ARTIFACTS_GONE => ReadyBuild::Failed(format!("{} {ARTIFACTS_GONE}", receipt.job)),
+            Err(why) => ReadyBuild::Unread(why),
+        },
+        Some(_) => ReadyBuild::Failed(format!("{} did not succeed", receipt.job)),
     }
-    Ok(out.join("fleetd"))
 }
 
 /// The release build as fab says it went, for the release-lag page: its node, its core grant against its ask (and least),
@@ -474,6 +528,8 @@ mod tests {
     fn the_release_builds_what_ships_args_names() {
         let ships = include_str!("../../../ships.args");
         assert!(super::BUILD.contains("cargo build --release --locked $(cat ships.args) "), "the release reads rust/ships.args");
+        // The follower's own builds skip LTO; the public build and Cargo.toml do not.
+        assert!(super::BUILD.starts_with("cd rust && CARGO_PROFILE_RELEASE_LTO=off cargo build "), "{}", super::BUILD);
         for name in ["fleetd", "fabd", "fleet-land"] {
             assert!(ships.contains(&format!("--bin {name}")) && super::BUILD.contains(&format!("\"$T/release/{name}\"")), "{name}");
         }

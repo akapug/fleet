@@ -219,6 +219,42 @@ impl TaskDoor for LandTasks {
         Some(self.tasks.row_strict(id).map(|row| fleetd_gates::land::handed_in::classify_task_row(row.as_ref())))
     }
 
+    fn comment(&self, id: &str, text: &str) -> Result<(), String> {
+        if id.is_empty()
+            || id.starts_with('-')
+            || id.bytes().any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+        {
+            return Err(format!("invalid task id: {id:?}"));
+        }
+        self.call("comment", vec![id.to_owned(), text.to_owned()]).map(|_| ())
+    }
+
+    fn row_grants_land(&self, global: &Path, id: &str, project: &str, seat: &str) -> Option<bool> {
+        if global != self.tasks.root() {
+            return None;
+        }
+        Some(
+            self.tasks
+                .row_strict(id)
+                .ok()
+                .flatten()
+                .is_some_and(|row| fleetd_tasks::handoff::row_grants_land(global, &row, project, seat)),
+        )
+    }
+
+    fn row_handed_land_by(&self, global: &Path, id: &str, project: &str, seat: &str) -> Option<Option<String>> {
+        if global != self.tasks.root() {
+            return None;
+        }
+        Some(
+            self.tasks
+                .row_strict(id)
+                .ok()
+                .flatten()
+                .and_then(|row| fleetd_tasks::handoff::row_handed_land_by(global, &row, project, seat)),
+        )
+    }
+
     fn report(&self, f: &Filing) -> Result<String, String> {
         row_in(&self.call("report", report_args(f))?)
     }

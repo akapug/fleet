@@ -166,7 +166,13 @@ fn expanduser(u: &str) -> String {
     u.to_string()
 }
 
+/// The address a project is known by, whichever of its addresses `url` is (projects.same_address): what two remotes are
+/// compared by. An address that is asked, shown or followed is [`plain_address`].
 pub fn normalize_remote(url: &str) -> String {
+    crate::same_address::SameAddress::here().first(plain_address(url))
+}
+
+pub fn plain_address(url: &str) -> String {
     let mut u = url.trim().to_string();
     if u.is_empty() { return String::new(); }
     for scheme in ["https://", "http://", "ssh://", "git://"] {
@@ -251,7 +257,7 @@ pub fn project_record_of_projects(root: &Path, projects: &Value, git_only: bool)
         })?;
         let next = next.trim();
         let next = next.strip_prefix("file://").unwrap_or(next);
-        if !Path::new(&normalize_remote(next)).is_absolute() { return None; }
+        if !Path::new(&plain_address(next)).is_absolute() { return None; }
         let path = expanduser(next);
         let path = path.trim_end_matches('/');
         here = realpath_lossy(Path::new(path.strip_suffix(".git").unwrap_or(path)));

@@ -258,7 +258,7 @@ pub(super) fn freeze_lines(state_dir: &Path, cfg: &BurnCfg, now: f64) -> Vec<Str
 /// Count opaque account identities, not the provider's labels (aliases can name the same identity).
 fn passive_codex_observations(root: &Path, settings: &Settings, now: f64) -> usize {
     let record = crate::orcaread::load(root, settings);
-    let readings = crate::orcaread::account_readings(record.as_ref(), settings, now);
+    let readings = crate::orcaread::account_readings(record.as_ref(), &[], settings, now);
     readings
         .iter()
         .filter_map(|(address, reading)| {
@@ -556,7 +556,6 @@ mod wave3_hardening_tests {
         std::fs::write(fdir.join("good-seat.json"), rec("good-seat", "seat-ok.scope")).unwrap();
 
         let mut doc = serde_json::Map::new();
-        doc.insert("proxy.freeze_record_dir".into(), serde_json::json!("freeze"));
         doc.insert(
             "seat_availability.cgroup_root".into(),
             serde_json::json!(cg_root.to_str().unwrap()),

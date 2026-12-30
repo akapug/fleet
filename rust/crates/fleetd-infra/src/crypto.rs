@@ -44,6 +44,12 @@ fn hex_nibble_lower(b: u8) -> Option<u8> {
     }
 }
 
+/// Whether two tokens, or two hashes of one, are the same: in the same time wherever they differ.
+pub fn token_equal(got: &str, expected: &str) -> bool {
+    let (a, b) = (got.as_bytes(), expected.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |diff, (x, y)| diff | (x ^ y)) == 0
+}
+
 pub fn random_bytes<const N: usize>() -> std::io::Result<[u8; N]> {
     let mut buf = [0u8; N];
     let mut f = File::open("/dev/urandom")?;
@@ -249,6 +255,23 @@ pub fn is_lower_hex(s: &str, len: usize) -> bool {
     s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Whether `s` is between `min` and `max` (inclusive) lower-case hex digits.
+pub fn is_lower_hex_range(s: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Whether `s` is a full lowercase git object id: 40 (SHA-1) or 64 (SHA-256) lower-case hex digits.
+pub fn is_full_sha(s: &str) -> bool {
+    is_lower_hex(s, 40) || is_lower_hex(s, 64)
+}
+
+/// Whether `s` is a full git object id that is not the null OID: 40 or 64 lower-case hex digits,
+/// not all zeros. Git's null OID (all zeros) is not a real object; it signals deletion in pre-push
+/// ref records and is never a valid tree, blob, or commit to pin against.
+pub fn is_full_oid(s: &str) -> bool {
+    is_full_sha(s) && !s.bytes().all(|b| b == b'0')
+}
+
 pub fn base64_encode(bytes: &[u8]) -> String {
     use base64ct::Encoding;
     base64ct::Base64::encode_string(bytes)
@@ -263,8 +286,68 @@ pub fn blake3_hash(data: &[u8]) -> [u8; 32] {
     *blake3::hash(data).as_bytes()
 }
 
+/// Incremental BLAKE3 hasher for duty crates (checks infra-only keeps `blake3::` inside `fleetd-infra`).
+#[derive(Clone, Default)]
+pub struct Blake3Running(blake3::Hasher);
+
+impl Blake3Running {
+    pub fn new() -> Self {
+        Self(blake3::Hasher::new())
+    }
+
+    #[inline]
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    #[inline]
+    pub fn finalize_u64_le(&self) -> u64 {
+        u64::from_le_bytes(self.0.finalize().as_bytes()[..8].try_into().unwrap())
+    }
+}
+
 pub fn blake3_derive_key(context: &str, material: &[u8]) -> [u8; 32] {
     blake3::derive_key(context, material)
+}
+
+/// SHAKE256 of `parts`, writing `out.len()` bytes (used by SLH-DSA in `fleetd-hooks`).
+pub fn shake256(parts: &[&[u8]], out: &mut [u8]) {
+    use sha3::digest::{ExtendableOutput, Update, XofReader};
+    let mut h = sha3::Shake256::default();
+    for p in parts {
+        h.update(p);
+    }
+    XofReader::read(&mut h.finalize_xof(), out);
+}
+
+/// Reusable sponge buffer for repeated short SHAKE256 calls (keeps `sha3::` inside `fleetd-infra`).
+#[derive(Default)]
+pub struct Shake256Scratch(sha3::digest::core_api::Buffer<sha3::Shake256Core>);
+
+impl Shake256Scratch {
+    /// One-shot SHAKE256 of `input` into `out` (at most one SHAKE256 rate block, 136 bytes).
+    #[inline]
+    pub fn digest_block(&mut self, input: &[u8], out: &mut [u8]) {
+        use sha3::digest::core_api::{ExtendableOutputCore, UpdateCore, XofReaderCore};
+        let mut core = sha3::Shake256Core::default();
+        self.0.digest_blocks(input, |blocks| core.update_blocks(blocks));
+        let mut reader = core.finalize_xof_core(&mut self.0);
+        let block = reader.read_block();
+        out.copy_from_slice(&block[..out.len()]);
+    }
+
+    /// One-shot SHAKE256 of `parts` into `out` (at most one SHAKE256 rate block, 136 bytes).
+    #[inline]
+    pub fn digest_parts_block(&mut self, parts: &[&[u8]], out: &mut [u8]) {
+        use sha3::digest::core_api::{ExtendableOutputCore, UpdateCore, XofReaderCore};
+        let mut core = sha3::Shake256Core::default();
+        for p in parts {
+            self.0.digest_blocks(p, |blocks| core.update_blocks(blocks));
+        }
+        let mut reader = core.finalize_xof_core(&mut self.0);
+        let block = reader.read_block();
+        out.copy_from_slice(&block[..out.len()]);
+    }
 }
 
 const BLAKE2B_IV: [u64; 8] = [
@@ -709,6 +792,35 @@ mod tests {
             assert_eq!(blake2b_hex(&data, 32), d32, "len {n} size 32");
             assert_eq!(blake2b_hex(&data, 64), d64, "len {n} size 64");
         }
+    }
+
+    #[test]
+    fn lower_hex_and_full_sha_enforce_length_and_lowercase() {
+        let sha1 = "0123456789abcdef0123456789abcdef01234567";
+        let sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_lower_hex(sha1, 40));
+        assert!(!is_lower_hex(&sha1.to_ascii_uppercase(), 40));
+        assert!(!is_lower_hex("0123456g", 8));
+        assert!(is_lower_hex_range("abcdef0", 7, 40));
+        assert!(!is_lower_hex_range("abcdef", 7, 40));
+        assert!(!is_lower_hex_range("Abcdef0", 7, 40));
+        assert!(is_full_sha(sha1));
+        assert!(is_full_sha(sha256));
+        assert!(!is_full_sha(&sha1[..39]));
+        assert!(!is_full_sha(&sha256[..63]));
+        assert!(!is_full_sha(&sha1.to_ascii_uppercase()));
+    }
+
+    #[test]
+    fn full_oid_rejects_null_and_uppercase_and_abbreviated() {
+        let sha1 = "ab".repeat(20);
+        let sha256 = "cd".repeat(32);
+        assert!(is_full_oid(&sha1), "valid sha1");
+        assert!(is_full_oid(&sha256), "valid sha256");
+        assert!(!is_full_oid(&"0".repeat(40)), "null sha1");
+        assert!(!is_full_oid(&"0".repeat(64)), "null sha256");
+        assert!(!is_full_oid(&sha1.to_ascii_uppercase()), "uppercase hex");
+        assert!(!is_full_oid("abcd"), "abbreviated oid");
     }
 }
 

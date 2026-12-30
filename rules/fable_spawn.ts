@@ -21,7 +21,7 @@ export const descriptor: RungDescriptor = {
     "payload:transcript_path", "transcript.model", "seat.of", "seat.record", "seat.chat_name",
     "setting:capacity.fable_reasoned_spawns_per_day", "setting:capacity.fable_reason_min_chars", "friction.bypass_prefix",
     "friction.passes", "payload:tool_use_id", "payload:session_id", "setting:seat.helper_kind_models",
-    "setting:seat.model_tier_models", "setting:seat.model_tiers", "setting:seat.helper_kind_model_wins",
+    "setting:seat.model_tier_models", "setting:seat.helper_kind_model_wins",
     "env:FLEET_MODEL_BACKEND", "env:ANTHROPIC_DEFAULT_OPUS_MODEL",
     "env:ANTHROPIC_DEFAULT_SONNET_MODEL", "env:ANTHROPIC_DEFAULT_HAIKU_MODEL", "env:ANTHROPIC_DEFAULT_FABLE_MODEL"],
   effects: ["friction_record"],
@@ -382,8 +382,8 @@ function reasoned(host: Host, tool: Json, model: string, named: string): Verdict
 
 const KINDS = "seat.helper_kind_models";
 const TIERS = "seat.model_tier_models";
-/** The tier words smallest first: the order a dearer model is judged by, the seat's own list and no rule of my own. */
-const ORDER = "seat.model_tiers";
+/** The tier words smallest first: the order a dearer model is judged by. */
+const MODEL_TIERS: readonly string[] = ["haiku", "sonnet", "opus", "fable"];
 const WINS = "seat.helper_kind_model_wins";
 /** The words the Agent tool's `model` takes, each with the variable that pins it. */
 const PINS: readonly (readonly [string, string])[] = [
@@ -536,8 +536,7 @@ function helper(facts: Facts, host: Host, fields: { readonly [key: string]: Json
     const id = key(host.fact("env", name) ?? "") || set.get(word);
     if (id !== undefined) runs.set(word, id);
   }
-  const order = (Array.isArray(host.fact("setting", ORDER)) ? host.fact("setting", ORDER) as Json[] : [])
-    .filter((w): w is string => typeof w === "string").map((w) => strip(w).toLowerCase());
+  const order = MODEL_TIERS;
   const wins = host.fact("setting", WINS) !== false;
   const model = named === null ? null : runs.get(named) ?? (named.startsWith("claude-") ? named : null);
   const said: string[] = [];

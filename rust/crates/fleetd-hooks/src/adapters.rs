@@ -1,14 +1,15 @@
 //! Vendor hook event & payload adapters (`agy:*`, `devin:*`, `opencode:*`, Cursor camelCase, Grok's payload)
 //! and canonical harness gate rendering.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
+use fleetd_infra::filecache::StatCache;
 use fleetd_infra::json;
 use fleetd_seats::seathooks::{CURSOR_TOOLS, DEVIN_TOOLS, GROK_TOOLS};
 use serde::{Deserialize, Serialize};
@@ -94,6 +95,13 @@ impl AdapterKind {
     pub fn importing_claude_hooks(harness: &str) -> Option<Self> {
         matches!(harness.trim().to_ascii_lowercase().as_str(), "devin").then_some(Self::Devin)
     }
+}
+
+/// A program that asks before a tool call and never after it. What Fleet says at the other programs' `PostToolUse`, a chat
+/// row above all, it must say to this one before the call: OpenCode's plugin asks `PreToolUse` alone and appends the
+/// answer's context to the call's result (fleetd-seats `opencode_plugin.js`).
+pub fn sends_no_post_tool_use(adapter: Option<&str>) -> bool {
+    adapter == Some(AdapterKind::OpenCode.name())
 }
 
 /// Identify the vendor adapter for `event`, or `None` for canonical / unrecognized names.
@@ -328,6 +336,7 @@ struct AgyMemory {
 pub struct AdapterRuntime {
     cfg: AdapterConfig,
     agy: Mutex<AgyMemory>,
+    grok_held: Mutex<VecDeque<(String, String)>>,
 }
 
 impl AdapterRuntime {
@@ -335,6 +344,7 @@ impl AdapterRuntime {
         Self {
             cfg,
             agy: Mutex::new(AgyMemory::default()),
+            grok_held: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -495,7 +505,7 @@ impl AdapterRuntime {
             AdapterKind::Cursor => {
                 cursor_answer(event, &rendered.action, &rendered.stderr, rendered.exit)
             }
-            AdapterKind::Grok => grok_answer(event, rendered, normalized_payload),
+            AdapterKind::Grok => self.grok_answer(event, rendered, normalized_payload),
             AdapterKind::OpenCode => opencode_answer(event, rendered, normalized_payload),
             AdapterKind::Agy => self.agy_answer(
                 event,
@@ -508,53 +518,48 @@ impl AdapterRuntime {
     }
 
     fn agy_hold(&self, conversation: Option<&str>, text: &str) -> bool {
-        let Some(conv) = conversation.filter(|s| !s.is_empty()) else {
-            return false;
-        };
-        if text.is_empty() {
-            return false;
-        }
         let mut guard = self.agy.lock().unwrap_or_else(|e| e.into_inner());
-        let prev = guard
-            .held
-            .iter()
-            .position(|(c, _)| c == conv)
-            .and_then(|pos| guard.held.remove(pos))
-            .map(|(_, t)| t)
-            .unwrap_or_default();
-        let combined = if prev.is_empty() {
-            text.to_string()
-        } else {
-            format!("{prev}\n\n{text}")
-        };
-        let total = combined.chars().count();
-        let trimmed = if total > self.cfg.agy_held_chars {
-            combined
-                .chars()
-                .skip(total - self.cfg.agy_held_chars)
-                .collect()
-        } else {
-            combined
-        };
-        guard.held.push_back((conv.to_string(), trimmed));
-        while guard.held.len() > self.cfg.agy_held_conversations {
-            guard.held.pop_front();
-        }
-        true
+        hold_in(&mut guard.held, conversation, text, self.cfg.agy_held_chars, self.cfg.agy_held_conversations)
     }
 
     fn agy_take(&self, conversation: Option<&str>) -> String {
-        let Some(conv) = conversation.filter(|s| !s.is_empty()) else {
-            return String::new();
-        };
         let mut guard = self.agy.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .held
-            .iter()
-            .position(|(c, _)| c == conv)
-            .and_then(|pos| guard.held.remove(pos))
-            .map(|(_, t)| t)
-            .unwrap_or_default()
+        take_from(&mut guard.held, conversation)
+    }
+
+    fn grok_hold(&self, session: Option<&str>, text: &str) -> bool {
+        let mut guard = self.grok_held.lock().unwrap_or_else(|e| e.into_inner());
+        hold_in(&mut guard, session, text, self.cfg.agy_held_chars, self.cfg.agy_held_conversations)
+    }
+
+    fn grok_take(&self, session: Option<&str>) -> String {
+        let mut guard = self.grok_held.lock().unwrap_or_else(|e| e.into_inner());
+        take_from(&mut guard, session)
+    }
+
+    /// Grok drops `additionalContext` on `UserPromptSubmit` / `SessionStart`; hold it keyed by session and flush
+    /// it into the next allowed `PreToolUse` / `PostToolUse` response, which Grok reads in Claude's JSON shape.
+    fn grok_answer(&self, event: Event, rendered: &RenderedAnswer, payload: Option<&Object>) -> AdaptedAnswer {
+        let mut adapted = grok_answer_stateless(event, rendered, payload);
+        let session = payload.and_then(|p| non_empty_str(p, "session_id"));
+        match event {
+            Event::UserPromptSubmit | Event::SessionStart if rendered.exit == 0 && !adapted.action.is_empty() => {
+                let (doc, text) = read_out_json(&adapted.action);
+                let (context, _) = extract_context_and_blocked(&doc, &text);
+                adapted.context_dropped = match context.filter(|s| !s.is_empty()) {
+                    Some(ctx) => !self.grok_hold(session, &ctx),
+                    None => false,
+                };
+            }
+            Event::PreToolUse | Event::PostToolUse if rendered.exit == 0 && !rendered.denied => {
+                let held = self.grok_take(session);
+                if !held.is_empty() {
+                    adapted.action = inject_additional_context(event, &adapted.action, &held);
+                }
+            }
+            _ => {}
+        }
+        adapted
     }
 
     fn agy_prompt_proof(&self, payload: &Object) -> Option<(String, i64)> {
@@ -573,6 +578,15 @@ impl AdapterRuntime {
             Some("USER_INPUT") => extract_user_request_words(content),
             // A delivered notice (a chat wake, a finished background task) opens a turn on its own words.
             Some("SYSTEM_MESSAGE") if content.contains(AGY_DELIVERED) => agy_notice(content),
+            // Live agy fires opening PreInvocation (invocationNum == 0) BEFORE writing a background-task / message wake
+            // (`[Message] timestamp=...`) into transcript.jsonl. A completed turn's final PLANNER_RESPONSE (no tool_calls) at
+            // invocationNum == 0 proves a new message-woken turn; route as a background notification.
+            Some("PLANNER_RESPONSE")
+                if payload.get("invocationNum").and_then(Value::as_i64) == Some(0)
+                    && !last.get("tool_calls").is_some_and(json_truthy) =>
+            {
+                "<task-notification>\n<status>completed</status>\n<summary>agy wake</summary>\n</task-notification>".to_string()
+            }
             _ => return None,
         };
         if text.trim().is_empty() {
@@ -1234,7 +1248,7 @@ fn hashline(given: &mut Object) -> Result<&'static str, String> {
 /// whose stderr Grok shows one line of, and the decision that keeps the reason's other lines. Grok puts an `updatedInput`
 /// in place of the whole call, so only a shell tool's goes back: the others' fields were renamed on the way in. And it
 /// reads no context from the events it only reports.
-fn grok_answer(event: Event, rendered: &RenderedAnswer, payload: Option<&Object>) -> AdaptedAnswer {
+fn grok_answer_stateless(event: Event, rendered: &RenderedAnswer, payload: Option<&Object>) -> AdaptedAnswer {
     let mut action = rendered.action.clone();
     let mut context_dropped = false;
     match event {
@@ -1250,6 +1264,44 @@ fn grok_answer(event: Event, rendered: &RenderedAnswer, payload: Option<&Object>
         _ => {}
     }
     AdaptedAnswer { action, stderr: rendered.stderr.clone(), exit: rendered.exit, context_dropped }
+}
+
+fn hold_in(buf: &mut VecDeque<(String, String)>, key: Option<&str>, text: &str, max_chars: usize, max_convs: usize) -> bool {
+    let Some(conv) = key.filter(|s| !s.is_empty()) else { return false; };
+    if text.is_empty() { return false; }
+    let prev = buf.iter().position(|(c, _)| c == conv).and_then(|pos| buf.remove(pos)).map(|(_, t)| t).unwrap_or_default();
+    let combined = if prev.is_empty() { text.to_string() } else { format!("{prev}\n\n{text}") };
+    let total = combined.chars().count();
+    let trimmed = if total > max_chars { combined.chars().skip(total - max_chars).collect() } else { combined };
+    buf.push_back((conv.to_string(), trimmed));
+    while buf.len() > max_convs { buf.pop_front(); }
+    true
+}
+
+fn take_from(buf: &mut VecDeque<(String, String)>, key: Option<&str>) -> String {
+    let Some(conv) = key.filter(|s| !s.is_empty()) else { return String::new(); };
+    buf.iter().position(|(c, _)| c == conv).and_then(|pos| buf.remove(pos)).map(|(_, t)| t).unwrap_or_default()
+}
+
+fn inject_additional_context(event: Event, action: &str, held: &str) -> String {
+    if held.is_empty() {
+        return action.to_string();
+    }
+    let (mut doc, plain) = if action.is_empty() { (Map::new(), String::new()) } else { read_out_json(action) };
+    if !doc.is_empty() {
+        let spec = doc.entry("hookSpecificOutput".to_string()).or_insert_with(|| Value::Object(Map::new()));
+        if let Some(obj) = spec.as_object_mut() {
+            obj.entry("hookEventName".to_string()).or_insert_with(|| Value::String(event.as_str().to_string()));
+            let merged = match obj.get("additionalContext").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                Some(existing) => format!("{held}\n\n{existing}"),
+                None => held.to_string(),
+            };
+            obj.insert("additionalContext".to_string(), Value::String(merged));
+            return encode_json(&Value::Object(doc));
+        }
+    }
+    let merged = join_non_empty(&[Some(held), (!plain.is_empty()).then_some(plain.as_str())]);
+    encode_json(&json!({ "hookSpecificOutput": { "hookEventName": event.as_str(), "additionalContext": merged } }))
 }
 
 // ---------------------------------------------------------------------------
@@ -1305,7 +1357,7 @@ fn opencode_request(spoken: &str, payload: &Object) -> Result<(Event, Object), S
 /// OpenCode's answer is Grok's, and its plugin keeps a rule's advice from the before-call answer and appends it to the
 /// call's result content in execute.after (fleetd-seats opencode_plugin.js), so the advice is not dropped.
 fn opencode_answer(event: Event, rendered: &RenderedAnswer, payload: Option<&Object>) -> AdaptedAnswer {
-    let mut adapted = grok_answer(event, rendered, payload);
+    let mut adapted = grok_answer_stateless(event, rendered, payload);
     // Grok reads no SessionStart context; OpenCode's plugin reads the answer's additionalContext, so it is not dropped.
     if event == Event::SessionStart && !rendered.action.is_empty() {
         adapted.context_dropped = false;
@@ -1389,12 +1441,9 @@ fn agy_write_fields(tool: &str, name: &str, given: &mut Object) -> Result<(), St
     };
     if name == "NotebookEdit" {
         given.remove("file_path");
-        let path = non_empty_str(given, "NotebookPath")
-            .or_else(|| non_empty_str(given, "Path"))
-            .or_else(|| non_empty_str(given, "TargetFile"))
-            .or_else(|| non_empty_str(given, "notebook_path"))
-            .map(str::to_string)
-            .ok_or_else(|| format!("{tool} has no NotebookPath"))?;
+        let named = ["NotebookPath", "Path", "TargetFile", "notebook_path"].map(|key| non_empty_str(given, key).map(str::to_string));
+        for key in ["NotebookPath", "Path", "TargetFile"] { given.remove(key); }
+        let path = named.into_iter().flatten().next().ok_or_else(|| format!("{tool} has no NotebookPath"))?;
         given.insert("notebook_path".to_string(), Value::String(path));
         let new_source = if given.get("new_source").is_some_and(Value::is_string) {
             None
@@ -1417,6 +1466,7 @@ fn agy_write_fields(tool: &str, name: &str, given: &mut Object) -> Result<(), St
     let path = non_empty_str(given, path_key)
         .map(str::to_string)
         .ok_or_else(|| format!("{tool} has no {path_key}"))?;
+    given.remove(path_key);
     given.insert("file_path".to_string(), Value::String(path));
     match (tool, name) {
         ("write_file", "Write") => text(given, "Content", "content"),
@@ -1822,8 +1872,6 @@ const AGY_CHECKPOINT_VERIFY_BYTES: usize = 4096;
 const AGY_CHECKPOINT_HEAD_PROBE: usize = 256;
 /// Maximum trailing partial line retained between append-only advances.
 const AGY_CHECKPOINT_MAX_TRAILING: usize = 64 * 1024;
-/// Idle eviction TTL for cached AGY checkpoint entries (10 min).
-const AGY_CHECKPOINT_IDLE: Duration = Duration::from_secs(600);
 
 /// Observation of AGY's `transcript.jsonl` compaction checkpoints (`type == "CHECKPOINT"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1854,7 +1902,6 @@ struct AgyCheckpointEntry {
     latest_checkpoint: Option<(u64, i64)>,
     latest_step: Option<(u64, i64)>,
     earliest_step: Option<(u64, i64)>,
-    last_access: Instant,
 }
 
 impl AgyCheckpointEntry {
@@ -1875,83 +1922,31 @@ impl AgyCheckpointEntry {
     }
 }
 
-#[derive(Default)]
-struct AgyCheckpointCache {
-    tick: u64,
-    total_bytes: usize,
-    entries: HashMap<PathBuf, (u64, AgyCheckpointEntry)>,
-    order: BTreeMap<u64, PathBuf>,
-}
-
-impl AgyCheckpointCache {
-    fn prune_idle(&mut self, now: Instant) {
-        while let Some((&oldest_tick, oldest_path)) = self.order.first_key_value() {
-            let expired = self
-                .entries
-                .get(oldest_path)
-                .is_none_or(|(_, e)| now.saturating_duration_since(e.last_access) >= AGY_CHECKPOINT_IDLE);
-            if !expired {
-                break;
-            }
-            if let Some(path) = self.order.remove(&oldest_tick) {
-                if let Some((_, entry)) = self.entries.remove(&path) {
-                    self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes());
-                }
-            }
-        }
-    }
-
-    fn touch_and_clone(&mut self, path: &Path, now: Instant) -> Option<AgyCheckpointEntry> {
-        self.prune_idle(now);
-        let old_tick = self.entries.get(path)?.0;
-        self.tick = self.tick.wrapping_add(1);
-        if let Some(k) = self.order.remove(&old_tick) {
-            self.order.insert(self.tick, k);
-        }
-        let slot = self.entries.get_mut(path)?;
-        slot.0 = self.tick;
-        slot.1.last_access = now;
-        Some(slot.1.clone())
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some((old_tick, entry)) = self.entries.remove(path) {
-            self.order.remove(&old_tick);
-            self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes());
-        }
-    }
-
-    fn put(&mut self, path: PathBuf, entry: AgyCheckpointEntry, now: Instant) {
-        self.prune_idle(now);
-        self.remove(&path);
-        let cost = entry.approx_bytes();
-        if cost > AGY_CHECKPOINT_CACHE_MAX_BYTES / 2 {
-            return;
-        }
-        while self.entries.len() >= AGY_CHECKPOINT_CACHE_MAX
-            || self.total_bytes.saturating_add(cost) > AGY_CHECKPOINT_CACHE_MAX_BYTES
-        {
-            let Some((_, oldest_path)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((_, old)) = self.entries.remove(&oldest_path) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes());
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.order.insert(self.tick, path.clone());
-        self.entries.insert(path, (self.tick, entry));
-        self.total_bytes = self.total_bytes.saturating_add(cost);
-    }
-}
-
-static AGY_CHECKPOINT_CACHE: OnceLock<Mutex<AgyCheckpointCache>> = OnceLock::new();
-
-fn agy_checkpoint_cache() -> &'static Mutex<AgyCheckpointCache> {
-    AGY_CHECKPOINT_CACHE.get_or_init(|| {
-        fleetd_infra::heap::sweep_static(agy_checkpoint_cache, |held| held.prune_idle(Instant::now()));
-        Mutex::default()
+/// The AGY transcript's checkpoint state per settled path, on the shared stat-and-stamp keeper: an entry over
+/// half the byte budget is not held (the observation is still given), and one nobody asks for in
+/// [`fleetd_infra::filecache::DEFAULT_IDLE_TTL`] goes by StatCache's own clock. The 10-minute idle clock is
+/// refreshed on every hit by `get_if` (below), not left to age from the last put alone.
+fn agy_checkpoint_cache() -> &'static Mutex<StatCache<PathBuf, AgyCheckpointEntry>> {
+    static CACHE: OnceLock<Mutex<StatCache<PathBuf, AgyCheckpointEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        let cache = Mutex::new(
+            StatCache::new(AGY_CHECKPOINT_CACHE_MAX)
+                .with_max_bytes(AGY_CHECKPOINT_CACHE_MAX_BYTES)
+                .with_max_item_bytes(AGY_CHECKPOINT_CACHE_MAX_BYTES / 2),
+        );
+        fleetd_infra::heap::sweep_static(agy_checkpoint_cache, |held| {
+            held.prune_idle(Instant::now());
+        });
+        cache
     })
+}
+
+/// Read the cached checkpoint state for `path`: `get_if` drops an entry idle past
+/// [`fleetd_infra::filecache::DEFAULT_IDLE_TTL`] and refreshes its clock on a fresh hit, so a settled
+/// transcript asked for every few minutes keeps its checkpoint instead of re-reading.
+fn agy_checkpoint_hit(path: &Path) -> Option<AgyCheckpointEntry> {
+    let mut held = agy_checkpoint_cache().lock().unwrap_or_else(|e| e.into_inner());
+    held.get_if(path, |_, _| true).cloned()
 }
 
 fn cp_read_exact(fh: &mut std::fs::File, offset: u64, len: usize) -> Option<Vec<u8>> {
@@ -2152,7 +2147,6 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
 
     let (stamp, settled) = fleetd_infra::filecache::meta_stamp(&meta);
     let size = stamp.len;
-    let now = Instant::now();
 
     if size == 0 {
         return Some(AgyTranscriptCheckpoint::Read {
@@ -2163,10 +2157,7 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
         });
     }
 
-    let cached = agy_checkpoint_cache()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .touch_and_clone(path, now);
+    let cached = agy_checkpoint_hit(path);
 
     if let Some(mut entry) = cached {
         if entry.stamp.dev == stamp.dev && entry.stamp.ino == stamp.ino {
@@ -2191,11 +2182,11 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
                 if still_same {
                     if settled && !entry.settled_proof {
                         entry.settled_proof = true;
-                        entry.last_access = now;
+                        let cost = entry.approx_bytes();
                         agy_checkpoint_cache()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .put(path.to_path_buf(), entry.clone(), now);
+                            .put(path.to_path_buf(), entry.stamp, entry.clone(), cost);
                     }
                     return Some(entry.to_observation());
                 }
@@ -2271,13 +2262,13 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
                                         latest_checkpoint,
                                         latest_step,
                                         earliest_step,
-                                        last_access: now,
                                     };
                                     let obs = updated.to_observation();
+                                    let cost = updated.approx_bytes();
                                     agy_checkpoint_cache()
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
-                                        .put(path.to_path_buf(), updated, now);
+                                        .put(path.to_path_buf(), updated.stamp, updated, cost);
                                     return Some(obs);
                                 }
                             }
@@ -2326,13 +2317,13 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
                 latest_checkpoint: fast_cp,
                 latest_step: fast_step,
                 earliest_step,
-                last_access: now,
             };
             let obs = built.to_observation();
+            let cost = built.approx_bytes();
             agy_checkpoint_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .put(path.to_path_buf(), built, now);
+                .put(path.to_path_buf(), built.stamp, built, cost);
             return Some(obs);
         }
     }
@@ -2363,13 +2354,13 @@ pub(crate) fn agy_transcript_checkpoint(payload: &Object) -> Option<AgyTranscrip
         latest_checkpoint,
         latest_step,
         earliest_step,
-        last_access: now,
     };
     let obs = built.to_observation();
+    let cost = built.approx_bytes();
     agy_checkpoint_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .put(path.to_path_buf(), built, now);
+        .put(path.to_path_buf(), built.stamp, built, cost);
     Some(obs)
 }
 

@@ -58,10 +58,6 @@ pub enum ExportDecision {
     Refuse { reason: String },
 }
 
-fn is_hex40(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn has_fab_exit_zero(text: &str) -> bool {
     text.lines().any(|ln| {
         ln == "fab: exit=0"
@@ -157,7 +153,7 @@ pub fn verify_graph_job(
             git::short(expected_tree)
         ));
     }
-    if !is_hex40(commit) || commit != expected_commit {
+    if !fleetd_infra::crypto::is_lower_hex(commit, 40) || commit != expected_commit {
         return Err(format!(
             "the job ran {}, not the pushed {}",
             git::short(commit),
@@ -209,7 +205,7 @@ pub fn read_graph_kept(slot_dir: &Path, tree: &str, python: &str) -> Result<Opti
         r.get("v").and_then(Value::as_u64) == Some(u64::from(GRAPH_SCHEMA))
             && r.get("tree").and_then(Value::as_str) == Some(tree)
             && r.get("python").and_then(Value::as_str) == Some(python)
-            && r.get("ref").and_then(Value::as_str).is_some_and(is_hex40)
+            && r.get("ref").and_then(Value::as_str).is_some_and(|s| fleetd_infra::crypto::is_lower_hex(s, 40))
     }))
 }
 

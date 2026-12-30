@@ -3,7 +3,8 @@ use crate::events::receipts;
 use crate::store_cmd_argv::{header_end, project_flag, split_pipe, ParsedArgs};
 use fleetd_infra::guardmodes::{self, TurnedDown};
 use fleetd_infra::shell::quote;
-use crate::store_cmd_read::{find_typed, kw_list, merge_csv};
+use crate::store_cmd_read::{find_typed, merge_csv};
+use crate::store_retag::kw_list;
 use crate::store_model::{
     cells, load_all_rows, lock_dir, parse_entry, publish_entry, read_host_generic_words,
     scoped_roots, slug, unfuse_keywords, write_entry_cas, Fence, Generic, StoreEntry,
@@ -197,8 +198,14 @@ fn parse_add_args(tail: &[&str]) -> Result<AddOpts, String> {
     Ok(out)
 }
 
-fn parse_until(raw: &str, now: f64) -> Result<String, String> {
+fn parse_until(raw: &str, now: f64, zone: &fleetd_infra::time::Zone) -> Result<String, String> {
     let s = raw.trim();
+    if let Some(ep) = fleetd_infra::settings_until::until_day_end(s, zone) {
+        if ep <= now {
+            return Err(format!("--until '{s}' is already in the past"));
+        }
+        return time::iso_utc(ep).ok_or_else(|| format!("invalid --until '{s}'"));
+    }
     if let Some(ep) = time::iso_epoch(s) {
         if ep <= now {
             return Err(format!("--until '{s}' is already in the past"));
@@ -417,7 +424,8 @@ pub(crate) fn cmd_add(
         Err(e) => return err_out(2, format!("fleet store add: {e}\n")),
     };
     let valid_until = if let Some(ref raw_u) = opts.until {
-        match parse_until(raw_u, now) {
+        let zone = crate::settings::products::store_product(state_root).owner_zone(project);
+        match parse_until(raw_u, now, &zone) {
             Ok(ts) => ts,
             Err(e) => return err_out(2, format!("fleet store add: {e}\n")),
         }
@@ -653,7 +661,7 @@ pub(crate) fn cmd_add(
 
     if etype == "premise"
         && !existing_on_disk
-        && !store_settings::has_premise_warrant(state_root, &src)
+        && !store_settings::has_premise_warrant(&src)
     {
         match store_settings::premise_warrant_mode(state_root) {
             PremiseWarrantMode::Refuse => {
@@ -687,9 +695,8 @@ pub(crate) fn cmd_add(
         None => keywords,
     };
 
-    if canonical_type == "prior" && store_settings::is_routing_prior(state_root, statement, &keywords) {
+    if canonical_type == "prior" && store_settings::is_routing_prior(statement, &keywords) {
         if let Err(msg) = check_routing_prior_rules(
-            state_root,
             conf,
             &valid_until,
             project.is_some(),
@@ -769,7 +776,7 @@ pub(crate) fn cmd_add(
     entry.display.source = src;
     entry.display.reference_url = url;
     entry.display.lexicon_kind = lex_kind;
-    entry.display.seen_on = seen_on.clone();
+    entry.display.seen_on = seen_on;
     if !sup_targets.is_empty() {
         entry.display.supersedes = sup_targets
             .iter()
@@ -785,44 +792,9 @@ pub(crate) fn cmd_add(
     let mut receipt_lines = Vec::new();
     let superseded_by_capture = !capture.fires.is_empty() || !capture.quiet.is_empty();
     if superseded_by_capture {
-        let req = store_verbs::AddRequest {
-            entry_type: canonical_type.to_string(),
-            id: entry.id.clone(),
-            statement: entry.statement.clone(),
-            keywords: entry.keywords.clone(),
-            gloss: String::new(),
-            gates: String::new(),
-            load_class: if opts.pin { "always".to_string() } else { "jit".to_string() },
-            status: entry.status.clone(),
-            confidence: entry.confidence,
-            pin: opts.pin,
-            project: project.map(str::to_string),
-            valid_until: entry.valid_until.clone(),
-            body: String::new(),
-        };
-        let sup_ids: Vec<String> = sup_targets
-            .iter()
-            .map(|t| format!("{}:{}", t.entry_type, t.id))
-            .collect();
-        match store_verbs::add_captured_with_options(
-            state_root,
-            req,
-            &capture,
-            &sup_ids,
-            opts.force_new,
-            now,
-        ) {
+        match store_verbs::add_prepared(state_root, entry, project, &capture, &sup_targets, now) {
             Ok((saved, _, r)) => {
-                entry.path = saved.path;
-                if !seen_on.is_empty() {
-                    let typed = format!("{}:{}", entry.entry_type, entry.id);
-                    if let Err(e) = mutate_found(state_root, &typed, project, None, now, |e| {
-                        e.display.seen_on = seen_on.clone();
-                        Ok(())
-                    }) {
-                        return verb_err("add", format!("set seen_on: {e}"));
-                    }
-                }
+                entry = saved;
                 receipt_lines.push(format!(
                     "  capture replay: {}/{} fires reached it, {}/{} quiet stayed silent",
                     r.fires, r.fires, r.quiet, r.quiet
@@ -935,12 +907,11 @@ fn enforce_retract_permission(
 }
 
 fn check_routing_prior_rules(
-    state_root: &Path,
     confidence: f64,
     valid_until: &str,
     project_scoped: bool,
 ) -> Result<(), String> {
-    let cap = store_settings::routing_confidence_cap(state_root);
+    let cap = store_settings::ROUTING_CONFIDENCE_CAP;
     let mut errs = Vec::new();
     if confidence > cap + 1e-9 {
         errs.push(format!(
@@ -980,7 +951,7 @@ fn near_duplicate_notes(
     if new_cells.is_empty() {
         return Vec::new();
     }
-    let (min_words, min_probes, min_top_cells) = store_settings::dup_note_thresholds(state_root);
+    use store_settings::{DUP_NOTE_MIN_PROBES as min_probes, DUP_NOTE_MIN_WORDS as min_words, DUP_NOTE_TOP_CELLS as min_top_cells};
     let generic = Generic::new(host_words);
     let generic_set = generic.of(canonical_type == "heuristic");
     let rows = load_all_rows(state_root, project, now);
@@ -1858,7 +1829,7 @@ fn cmd_lifecycle_inner(
                 None => None,
             };
             let mode_count = usize::from(record_existing) + usize::from(undo) + usize::from(drop_staged);
-            let usage_msg = "usage: fleet store revise <id> <corrected statement...> [--by-word RECORD_ID] [--seen-on <prog>@<ver>] [--type T] [--project P]\n       fleet store revise <id> --seen-on <prog>@<ver>|'-' [--type T] [--project P]\n       fleet store revise <id> --undo [--type T] [--project P]\n       fleet store revise <id> --drop [--type T] [--project P]\n       fleet store revise <id> --record-existing [--type T] [--project P]\n  Updates a LIVE entry at once and keeps the previous wording for one-command rollback (--undo). Loosening a rule that touches money, logins, deletions, or public releases stays pending for owner approval unless --by-word RECORD_ID cites a standing record of the owner's own typed words carrying at least a 5-word run in the new statement (--drop clears a pending revision). The words of a record are never enough by themselves for a real payment, a login, or a deletion; this verb only changes a rule's text.\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n";
+            let usage_msg = "usage: fleet store revise <id> <corrected statement...> [--by-word RECORD_ID] [--seen-on <prog>@<ver>] [--type T] [--project P]\n       fleet store revise <id> --seen-on <prog>@<ver>|'-' [--type T] [--project P]\n       fleet store revise <id> --undo [--type T] [--project P]\n       fleet store revise <id> --drop [--type T] [--project P]\n       fleet store revise <id> --record-existing [--type T] [--project P]\n  Updates a LIVE entry at once and keeps the previous wording for one-command rollback (--undo). --seen-on changes the programs it names and keeps the others; '-' clears them all. Loosening a rule that touches money, logins, deletions, or public releases stays pending for owner approval unless --by-word RECORD_ID cites a standing record of the owner's own typed words carrying at least a 5-word run in the new statement (--drop clears a pending revision). The words of a record are never enough by themselves for a real payment, a login, or a deletion; this verb only changes a rule's text.\n  <id> accepts bare id or <type>:<id>; a premise written by `add premise` is stored as prior (use prior:<id>, premise:<id>, or --type prior|premise).\n";
             if eid.is_empty()
                 || mode_count > 1
                 || by_word_raw == Some("")
@@ -1873,7 +1844,7 @@ fn cmd_lifecycle_inner(
                 .map(|t| format!(" --type {}", quote(t)))
                 .unwrap_or_default();
             if mode_count == 0 && stmt.is_empty() {
-                let norm = seen_on_val.unwrap_or_default();
+                let mut norm = seen_on_val.unwrap_or_default();
                 ctx.mutate("revise", eid, ns.get("--type"), |e| {
                     if e.status != STATUS_LIVE {
                         return Err(format!(
@@ -1881,6 +1852,7 @@ fn cmd_lifecycle_inner(
                             e.status
                         ));
                     }
+                    if !norm.is_empty() { norm = crate::store_model::merge_seen_on(&e.display.seen_on, &norm)?; }
                     e.display.seen_on = norm.clone();
                     Ok(())
                 })?;
@@ -1939,11 +1911,10 @@ fn cmd_lifecycle_inner(
                     stmt.to_string()
                 };
                 if e.entry_type == "prior"
-                    && !store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
-                    && store_settings::is_routing_prior(ctx.state_root, &next_stmt, &e.keywords)
+                    && !store_settings::is_routing_prior(&e.statement, &e.keywords)
+                    && store_settings::is_routing_prior(&next_stmt, &e.keywords)
                 {
                     check_routing_prior_rules(
-                        ctx.state_root,
                         e.confidence,
                         &e.valid_until,
                         e.project_owner() != "*",
@@ -1999,8 +1970,8 @@ fn cmd_lifecycle_inner(
                     }
                 }
                 apply_statement_live(e, next_stmt, &ts, actor);
-                if let Some(norm) = seen_on_val.clone() {
-                    e.display.seen_on = norm;
+                if let Some(norm) = &seen_on_val {
+                    e.display.seen_on = if norm.is_empty() { String::new() } else { crate::store_model::merge_seen_on(&e.display.seen_on, norm)? };
                 }
                 Ok(())
             })?;
@@ -2118,11 +2089,10 @@ fn cmd_lifecycle_inner(
                         }
                     }
                     if e.entry_type == "prior"
-                        && !store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
-                        && store_settings::is_routing_prior(ctx.state_root, &next, &e.keywords)
+                        && !store_settings::is_routing_prior(&e.statement, &e.keywords)
+                        && store_settings::is_routing_prior(&next, &e.keywords)
                     {
                         check_routing_prior_rules(
-                            ctx.state_root,
                             e.confidence,
                             &e.valid_until,
                             e.project_owner() != "*",
@@ -2152,11 +2122,10 @@ fn cmd_lifecycle_inner(
                     }
                     if let Some(ref edit) = new_stmt {
                         if e.entry_type == "prior"
-                            && !store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
-                            && store_settings::is_routing_prior(ctx.state_root, edit, &e.keywords)
+                            && !store_settings::is_routing_prior(&e.statement, &e.keywords)
+                            && store_settings::is_routing_prior(edit, &e.keywords)
                         {
                             check_routing_prior_rules(
-                                ctx.state_root,
                                 e.confidence,
                                 &e.valid_until,
                                 e.project_owner() != "*",
@@ -2167,7 +2136,7 @@ fn cmd_lifecycle_inner(
                             e.moves = edit.clone();
                         }
                     }
-                    if !store_settings::has_premise_warrant(ctx.state_root, &e.display.source) {
+                    if !store_settings::has_premise_warrant(&e.display.source) {
                         e.display.source = "explicit".to_string();
                     }
                     e.status = STATUS_LIVE.to_string();
@@ -2296,7 +2265,7 @@ fn cmd_lifecycle_inner(
                     return Err(verb_err("warrant", format!("'{eid}' not found")));
                 };
                 let src = e.display.source.trim();
-                let (tag, shown) = if store_settings::has_premise_warrant(ctx.state_root, src) {
+                let (tag, shown) = if store_settings::has_premise_warrant(src) {
                     ("warrant", src)
                 } else {
                     ("NO WARRANT", if src.is_empty() { "-" } else { src })
@@ -2304,7 +2273,7 @@ fn cmd_lifecycle_inner(
                 return Ok(format!("{}:{} source: {shown}  [{tag}]\n", e.entry_type, e.id));
             }
             let warrant = ns.tail.trim();
-            if !store_settings::has_premise_warrant(ctx.state_root, warrant) {
+            if !store_settings::has_premise_warrant(warrant) {
                 return Err(verb_err(
                     "warrant",
                     format!(
@@ -2326,12 +2295,12 @@ fn cmd_lifecycle_inner(
             let Ok(delta) = ns.at(2).parse::<f64>() else {
                 return Err(verb_err("evidence", format!("invalid delta '{}'", ns.at(2))));
             };
-            let routing_cap = store_settings::routing_confidence_cap(ctx.state_root);
+            let routing_cap = store_settings::ROUTING_CONFIDENCE_CAP;
             let e = ctx.mutate("evidence", eid, None, |e| {
                 let raw_next = (e.confidence + delta).clamp(0.0, 1.0);
                 e.confidence = if delta > 0.0
                     && e.entry_type == "prior"
-                    && store_settings::is_routing_prior(ctx.state_root, &e.statement, &e.keywords)
+                    && store_settings::is_routing_prior(&e.statement, &e.keywords)
                 {
                     // A routing/capacity prior is never raised above the cap; one already past it keeps its value.
                     raw_next.min(e.confidence.max(routing_cap))
@@ -2518,8 +2487,7 @@ fn cmd_lifecycle_inner(
 }
 
 fn cmd_practice(ctx: &WriteCtx<'_>, ns: &ParsedArgs) -> Result<String, (String, String, u8)> {
-    let raw_setting = read_practice_path_setting(ctx.state_root);
-    let default_path = expand_practice_path(ctx.state_root, &raw_setting);
+    let default_path = expand_practice_path(ctx.state_root, PRACTICE_PATH);
     let target_path = if let Some(explicit) = ns.pos.first().map(String::as_str).filter(|s| !s.is_empty()) {
         PathBuf::from(explicit)
     } else {
@@ -2586,10 +2554,6 @@ fn cmd_practice(ctx: &WriteCtx<'_>, ns: &ParsedArgs) -> Result<String, (String, 
 
 /// Default path template for the rendered constitution practice file.
 const PRACTICE_PATH: &str = "{global}/constitution/practice.md";
-
-fn read_practice_path_setting(_state_root: &Path) -> String {
-    PRACTICE_PATH.to_string()
-}
 
 fn expand_practice_path(state_root: &Path, raw: &str) -> PathBuf {
     PathBuf::from(raw.replace("{global}", &state_root.display().to_string()))
@@ -2807,9 +2771,17 @@ pub(crate) fn cmd_lint(
 pub(crate) fn cmd_doctor(
     state_root: &Path,
     project: Option<&str>,
-    fix: bool,
+    _fix: bool,
 ) -> (String, String, u8) {
-    let rep = store_verbs::doctor(state_root, project, fix);
+    cmd_doctor_with_deadline(state_root, project, store_verbs::DEFAULT_DOCTOR_DEADLINE_MS)
+}
+
+fn cmd_doctor_with_deadline(
+    state_root: &Path,
+    project: Option<&str>,
+    deadline_ms: u64,
+) -> (String, String, u8) {
+    let rep = store_verbs::doctor_with_deadline(state_root, project, deadline_ms);
     let verdict = if rep.unscanned > 0 { "PARTIAL" } else if rep.ok { "OK" } else { "ISSUES" };
     let mut out = format!(
         "fleet store doctor: {verdict} (roots={} files={} of {} unreadable={} unparseable={})\n",
@@ -2822,7 +2794,7 @@ pub(crate) fn cmd_doctor(
     if rep.unscanned > 0 {
         let _ = writeln!(
             out,
-            "  UNKNOWN: {} of {} files left unscanned at store.doctor_deadline_ms {} ms; no verdict covers them",
+            "  UNKNOWN: {} of {} files left unscanned at doctor deadline {} ms; no verdict covers them",
             rep.unscanned, rep.files_total, rep.deadline_ms
         );
     }
@@ -2891,10 +2863,10 @@ mod fail_open_read_tests {
 
 #[cfg(test)]
 mod doctor_deadline_tests {
-    use super::cmd_doctor;
+    use super::cmd_doctor_with_deadline;
     use std::fs;
 
-    /// A doctor that runs out of `store.doctor_deadline_ms` says PARTIAL and how many files it left, exit 3, never OK.
+    /// A doctor that runs out of its deadline says PARTIAL and how many files it left, exit 3, never OK.
     #[test]
     fn a_cut_doctor_says_partial_and_names_the_unscanned() {
         let dir = std::env::temp_dir().join(format!("fleetd-store-doctor-cut-{}", std::process::id()));
@@ -2904,13 +2876,12 @@ mod doctor_deadline_tests {
         for i in 0..3000 {
             fs::write(entries.join(format!("p{i:04}.md")), format!("---\nid: p{i}\ntype: premise\nstatus: live\nstatement: s{i}\n---\n")).unwrap();
         }
-        fs::write(dir.join("settings.json"), r#"{"store.doctor_deadline_ms": 1}"#).unwrap();
-        let (out, _, rc) = cmd_doctor(&dir, None, false);
+        let (out, _, rc) = cmd_doctor_with_deadline(&dir, None, 1);
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(rc, 3, "{out}");
         assert!(out.starts_with("fleet store doctor: PARTIAL (roots="), "{out}");
         assert!(out.contains(" of 3000 "), "{out}");
-        assert!(out.contains("files left unscanned at store.doctor_deadline_ms 1 ms; no verdict covers them"), "{out}");
+        assert!(out.contains("files left unscanned at doctor deadline 1 ms; no verdict covers them"), "{out}");
     }
 }
 
@@ -2918,6 +2889,36 @@ mod doctor_deadline_tests {
 mod kept_cases_tests {
     use super::cmd_add;
     use std::fs;
+
+    #[test]
+    fn replay_saves_the_same_reference_as_plain_add() {
+        let now = 1_800_000_000.0;
+        for replay in [false, true] {
+            let dir = std::env::temp_dir().join(format!("fleetd-reference-{}-{replay}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(dir.join(".state/calibrate")).unwrap();
+            let mut args = vec![
+                "reference", "zebra-crate", "|", "open the zebracrate before counting", "|",
+                "https://example.invalid/zebra", "|", "zebracrate", "|", "animals",
+                "--source", "field-notes", "--seen-on", "zebra@1.0", "--rationale", "verified on site",
+            ];
+            if replay {
+                args.extend(["--fires", "count the zebracrate", "--quiet", "count the boxes"]);
+            }
+            let (out, err, rc) = cmd_add(&dir, &args, None, "tester", now);
+            assert_eq!(rc, 0, "{out}{err}");
+            let row = super::find_typed(&dir, "reference:zebra-crate", None, None, now).unwrap();
+            let bytes = fs::read(&row.path).unwrap();
+            assert_ne!(cmd_add(&dir, &args, None, "tester", now + 1.0).2, 0);
+            assert_eq!(fs::read(&row.path).unwrap(), bytes);
+            let _ = fs::remove_dir_all(&dir);
+            assert_eq!(row.display.reference_url, "https://example.invalid/zebra", "replay={replay}");
+            assert_eq!(row.display.source, "field-notes");
+            assert_eq!(row.display.domain, "animals");
+            assert_eq!(row.display.seen_on, "zebra@1.0");
+            assert_eq!(row.evidence, ["verified on site"]);
+        }
+    }
 
     #[test]
     fn an_add_keeps_the_cases_it_replayed_beside_the_rows_already_there() {

@@ -74,6 +74,8 @@ const KEEP_PREFIXES: &[&str] = &[
     ".mount_",
     ".tmp-quota-probe-",
 ];
+const MAX_PCT: f64 = 85.0;
+const MAX_INODE_PCT: f64 = 85.0;
 const WALK_MAX_ENTRIES: u64 = 20_000;
 const REMEDY_MAX_BYTES: f64 = 8_589_934_592.0;
 const PAGE_AFTER_REMEDIES: i64 = 2;
@@ -83,8 +85,8 @@ impl TmpQuotaConfig {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             paths: s.words("tmp_quota.paths"),
-            max_pct: s.number("tmp_quota.max_pct"),
-            max_inode_pct: s.number("tmp_quota.max_inode_pct"),
+            max_pct: MAX_PCT,
+            max_inode_pct: MAX_INODE_PCT,
             write_probe_bytes: WRITE_PROBE_BYTES,
             remedy_paths: s.words("tmp_quota.remedy_paths"),
             stale_s: STALE_S,
@@ -99,6 +101,19 @@ impl TmpQuotaConfig {
             disk_free_min_pct: s.number("stack.hub.disk_free_min_pct"),
             bin_dir: None,
         }
+    }
+
+    /// Apply test-scoped threshold overrides for `global` (no-op outside `test` / `test-support`).
+    pub fn with_test_env(mut self, global: &std::path::Path) -> Self {
+        let mut env = std::collections::BTreeMap::new();
+        fleetd_infra::scoped_env::apply(global, &mut env);
+        if let Some(v) = env.get("FLEETD_TEST_TMP_QUOTA_MAX_PCT").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) {
+            self.max_pct = v;
+        }
+        if let Some(v) = env.get("FLEETD_TEST_TMP_QUOTA_MAX_INODE_PCT").and_then(|s| s.parse::<f64>().ok()).filter(|v| v.is_finite() && *v >= 0.0) {
+            self.max_inode_pct = v;
+        }
+        self
     }
 
     /// The per-read bound; a non-positive or non-finite value falls back to [`READ_TIMEOUT_S`].
@@ -397,14 +412,14 @@ pub fn probe_with_dev(
         let mut over = Vec::new();
         if owner.is_none() && blocks > conf.max_pct {
             over.push(format!(
-                "blocks {blocks:.0}% > tmp_quota.max_pct {}",
+                "blocks {blocks:.0}% > max_pct {}",
                 trunc_i64(conf.max_pct)
             ));
         }
         if let Some((pct, used, limit)) = q {
             if pct > conf.max_pct {
                 over.push(format!(
-                    "uid {uid} quota {pct:.0}% ({:.1} of {:.1} GiB) > tmp_quota.max_pct {}",
+                    "uid {uid} quota {pct:.0}% ({:.1} of {:.1} GiB) > max_pct {}",
                     used as f64 / GIB,
                     limit as f64 / GIB,
                     trunc_i64(conf.max_pct)
@@ -413,7 +428,7 @@ pub fn probe_with_dev(
         }
         if inodes > conf.max_inode_pct {
             over.push(format!(
-                "inodes {inodes:.0}% > tmp_quota.max_inode_pct {}",
+                "inodes {inodes:.0}% > max_inode_pct {}",
                 trunc_i64(conf.max_inode_pct)
             ));
         }

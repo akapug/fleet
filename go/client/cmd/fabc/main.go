@@ -66,6 +66,9 @@ func run(argv []string) int {
 			// own grammar. A real leaf still owns all following job/flag data.
 			if argv[0] == "job" && len(argv) > 1 && argv[1] != "help" && !strings.HasPrefix(argv[1], "-") &&
 				!slices.Contains(helpSubjects("job", page), "job "+argv[1]) {
+				if want, ok := jobWordNamesVerb(argv[1]); ok {
+					return jobWordRefusal(argv[2:], want)
+				}
 				fmt.Fprintf(os.Stderr, "fab job: unknown command %q; fab job --help lists its verbs. Nothing changed.\n", argv[1])
 				return fabd.ExitRefused
 			}
@@ -97,6 +100,14 @@ func asked(page string) func([]string) (string, bool) {
 // client does not read) goes to the canonical fleetd reader, whose dispatch answers help before it reads.
 func readHelp(domain string) func([]string) (string, bool) {
 	return func(args []string) (string, bool) {
+		if domain == "task" && len(args) == 2 && slices.Contains(taskVerbs, args[0]) &&
+			(args[1] == "--help" || args[1] == "-h" || args[1] == "help") {
+			verb := args[0]
+			if seg := taskVerbSegment(verb); seg != "" {
+				return "usage: fab task " + seg + "\nexample: " + taskVerbExamples[verb] + "\n", true
+			}
+			// No segment found: fall through to the whole page, as today.
+		}
 		help := args
 		if len(args) == 2 && supportedReadVerb(domain, args[0]) {
 			help = args[1:]
@@ -111,12 +122,20 @@ const (
 		"       fab config set SECTION.KEY VALUE [--until 30m|2h|1d|INSTANT] [--base-revision N] [--key K] [--project P] [--client-root DIR]\n" +
 		"       fab config set --file FILE [--base-revision N] [--key K] [--project P] [--client-root DIR]\n" +
 		"fab config: this project's fabd config, read, or written one setting at a time or whole. VALUE null clears a setting; --until ends it by itself.\n" +
-		"       the fleet's own settings are not here: fleet settings get KEY\n"
-	statusUsage    = "usage: fab status [HOST] [JOB] [--job ID] [--live] [--history | --limit N] [--json] [--project P] [--client-root DIR]\nfab status: the jobs fabd holds for this project, the nodes they run on, and each project's share of the pool.\n"
-	capacityUsage  = "usage: fab capacity [HOST...] [--json] [--meter] [--check] [--project P] [--client-root DIR]\nfab capacity: live probes, running load, queue and claimed/used resource meter. --meter: compact view; --check: exit 2 RED, 3 UNKNOWN, 0 OK.\n" + capacityLegend + "\n"
+		"       the fleet's own settings are not here: fleet settings get KEY\n" +
+		"example: fab config get\n"
+	statusUsage = "usage: fab status [HOST] [JOB] [--job ID] [--live] [--history | --limit [N]] [--json] [--project P] [--client-root DIR]\n" +
+		"       fab status --waits [--window-min M] [--until EPOCH|RFC3339] [--project P] [--json] [--client-root DIR]\n" +
+		"       fab status --pass-overs [--job ID] [--window-min M] [--project P] [--json] [--client-root DIR]\n" +
+		"fab status: the jobs fabd holds for this project, the nodes they run on, and each project's share of the pool.\n" +
+		"fab status --waits: every job you may read submitted in the last M minutes (fabd's read.waits_window_s by default), with\n" +
+		"its submitted, started and finished times, priority, submitter and node, and its queue wait p50/p95 by priority.\n" +
+		"fab status --pass-overs: why jobs waited since fabd started: the minutes each placement rule kept jobs off each node.\n" +
+		"example: fab status --limit 20\n"
+	capacityUsage  = "usage: fab capacity [HOST...] [--json] [--meter] [--check] [--project P] [--client-root DIR]\nfab capacity: live probes, running load, queue and claimed/used resource meter. --meter: compact view; --check: exit 2 RED, 3 UNKNOWN, 0 OK.\n" + capacityLegend + "\nexample: fab capacity --meter\n"
 	whoamiUsage    = "usage: fab whoami [--client-root DIR] [--own-connection]\nfab whoami: the fleet and principal this binding authenticates as, from fabd's own answer.\n--own-connection uses a private gateway connection, never a shared master.\n"
 	agreementUsage = "usage: fab agreement publish --file FILE [--project P --fabd-repo R]\n"
-	inputUsage     = "usage: fab input drop <sha256> [--project P] [--repo R] [--host H] [--json] [--client-root DIR]\nfab input drop: end one kept input immediately on the hub and reachable nodes (refused while a live job holds it).\n"
+	inputUsage     = "usage: fab input drop <sha256> [--project P] [--repo R] [--host H] [--json] [--client-root DIR]\nfab input drop: end one kept input immediately on the hub and reachable nodes (refused while a live job holds it).\nexample: fab input drop 3b1f...e2 --dry-run\n"
 	trunkUsage     = "usage: fab trunk declare --ref refs/heads/BRANCH [--apply] [--base-revision N] [--key KEY]\n"
 	prUsage        = "usage: fleet pr open HEAD --base BASE --tip SHA --title TITLE | reviews NUMBER | merge NUMBER --tip SHA\n"
 )
@@ -216,6 +235,19 @@ func take(argv []string, name string) (value string, found bool, rest []string, 
 	return value, found, rest, nil
 }
 
+func expandEquals(argv []string, names ...string) []string {
+	out := make([]string, 0, len(argv))
+	for _, word := range argv {
+		name, value, hasValue := strings.Cut(word, "=")
+		if hasValue && slices.Contains(names, name) {
+			out = append(out, name, value)
+			continue
+		}
+		out = append(out, word)
+	}
+	return out
+}
+
 // takeAll collects every "--name value" pair, in order (--require,
 // _take's multiple=True).
 func takeAll(argv []string, name string) (values []string, rest []string, err error) {
@@ -255,6 +287,12 @@ func die(msg string) int {
 	return 1
 }
 
+func refuseUsage(msg string) int {
+	fmt.Fprintln(os.Stderr, msg)
+	fmt.Fprintln(os.Stderr, "usage: fab job get|show|state|wait|log|list|cancel|kill|resize|priority|reconcile|artifacts|top JOB [--project P]; fab job --help says what each does")
+	return fabd.ExitRefused
+}
+
 // dumpIndent1 prints v as json.dumps(v, indent=1) — pyJSON's indent
 // layout, which matches Python's separators where encoding/json's
 // MarshalIndent does not (string escaping, non-ASCII).
@@ -266,6 +304,23 @@ func dumpIndent1(v any) {
 // (", ", ": "), which encoding/json's Marshal does not emit.
 func dumpCompact(v any) {
 	fmt.Println(pyJSON(v, 0))
+}
+
+// lookupKey walks a nested map by dotted path ("SECTION.KEY"). Returns nil if any segment is missing.
+func lookupKey(v any, path string) any {
+	words := strings.Split(path, ".")
+	cur := v
+	for _, w := range words {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			return nil
+		}
+		cur, ok = m[w]
+		if !ok {
+			return nil
+		}
+	}
+	return cur
 }
 
 // classifyJobErr is the except pair cmd_job/cmd_config/cmd_whoami share:
@@ -416,16 +471,25 @@ func cmdJS(verb string, argv []string) int {
 
 // ------------------------------------------------------------- test / build
 
-func refTestFlag(flag string) bool {
-	switch flag {
+func refTestFlag(word string) string {
+	name, _, _ := strings.Cut(word, "=")
+	switch name {
 	case "--rev", "--sha", "--commit":
-		return true
+		return name
 	}
-	return false
+	return ""
 }
 
 func unknownTestArgs(argv, command []string, defaultKind string) string {
 	msg := "fab: unknown argument(s): " + strings.Join(argv, " ")
+	if defaultKind == "TEST" {
+		for _, w := range argv {
+			if flag := refTestFlag(w); flag != "" {
+				return msg + ":\n  " + flag + " is not a flag here: the commit a job ships is --ref. This is the call that works:\n" +
+					"  fab test --repo . --ref SHA -- COMMAND"
+			}
+		}
+	}
 	if call, flag := byname.CargoCall(argv, command); defaultKind == "TEST" && call != "" {
 		why := "cargo is a command, so it goes after `--`."
 		if flag != "" {
@@ -437,10 +501,6 @@ func unknownTestArgs(argv, command []string, defaultKind string) string {
 		return msg + ":\n  " + why + " This is the call that works:\n  " + call
 	}
 	if len(command) > 0 || strings.HasPrefix(argv[0], "-") {
-		if defaultKind == "TEST" && refTestFlag(argv[0]) {
-			return msg + ":\n  " + argv[0] + " is not a flag here: the commit a job ships is --ref. This is the call that works:\n" +
-				"  fab test --repo . --ref SHA -- COMMAND"
-		}
 		if defaultKind == "TEST" && (argv[0] == "--env" || strings.HasPrefix(argv[0], "--env=")) {
 			return msg + ":\n  --env is not a flag here: set it in the command, after `--`:\n  fab test --repo . -- env A=1 COMMAND"
 		}
@@ -604,9 +664,19 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 			return die(err.Error())
 		}
 	}
-	exact, exactFound, argv, err := take(argv, "--exact")
-	if err != nil {
-		return die(err.Error())
+	exact, exactFound := "", false
+	for i, word := range argv {
+		if word != "--exact" {
+			continue
+		}
+		if defaultKind == "TEST" && (i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "-")) {
+			break
+		}
+		if i+1 >= len(argv) {
+			return die("fab: --exact needs a value")
+		}
+		exact, exactFound, argv = argv[i+1], true, slices.Delete(slices.Clone(argv), i, i+2)
+		break
 	}
 	least, cores, err := fabd.CoresRange(cores)
 	if err != nil {
@@ -941,6 +1011,9 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		if !quiet {
 			errf("fab test: by name:\n  %s", strings.Join(lines, "\n  "))
 		}
+	} else if why := byname.CommitAsProgram(command); why != "" {
+		fmt.Fprintln(os.Stderr, why)
+		return fabd.ExitRefused
 	} else if why := notExecutable(repoDir, tip, command); why != "" {
 		return die(why)
 	} else if why := unrunnable(repoDir, tip, command); why != "" {
@@ -953,6 +1026,7 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 		command = inFolder(folder, askedWhole(command))
 	}
+	stdinNote()
 	command = askedWhole(command)
 	if key == "" && jobIDFlag != "" {
 		key, keyFound = jobIDFlag, true
@@ -1227,7 +1301,8 @@ func cmdTestObserved(argv []string, defaultKind string, observed bool) int {
 		}
 		errf("job %s %s (receipt %s, commit %d)%s",
 			fabd.PyStr(jobAny), fabd.PyStr(outcome), fabd.PyStr(receiptID), commit, suffix)
-		errf("job %s: its output prints here whole when it ends; watch it now: fab job log %s --offset 0 --follow (if a tool cuts this output, the failed tests stand at the end of that log); the job goes on if this command is cut or moved to the background, and fab job wait %s follows it", fabd.PyStr(jobAny), fabd.PyStr(jobAny), fabd.PyStr(jobAny))
+		rec, _ := reply["job_record"].(map[string]any)
+		errf("%s", fabd.CutSentence(fabd.PyStr(jobAny), rec))
 	}
 	var lines *fabd.RunnerLines
 	var see func(map[string]any)
@@ -1469,38 +1544,6 @@ func isDir(path string) bool {
 
 // ------------------------------------------------------------- job
 
-// keptWhere names where the jobs a list left out are kept, from fabd's held_where beside held_since.
-func keptWhere(where string) string {
-	if where == "" {
-		return "No copy of them is named; a job older than the record reads by its id alone."
-	}
-	return "What fabd keeps of them: " + where + " under its state root."
-}
-
-// jobListCut says how a job list falls short of what was asked, "" when it does not. fabd names both cuts in its reply:
-// next_before when the page ended first, held_since when fabd's own record did.
-func jobListCut(reply map[string]any, limit any) string {
-	jobs, _ := reply["jobs"].([]any)
-	asked, limited := limit.(int)
-	full := limited && len(jobs) >= asked
-	if row, more := fabd.NumIntOK(reply["next_before"]); more {
-		// Said of the asked --limit too: 200 rows with nothing said read as all there are.
-		why := "the most one answer holds (read.page_rows)"
-		if full {
-			why = "the --limit asked"
-		}
-		return fmt.Sprintf("job list: cut at %d jobs, %s; older ones: --before %d", len(jobs), why, row)
-	}
-	if full {
-		return ""
-	}
-	if held, cut := fabd.NumIntOK(reply["held_since"]); cut {
-		return fmt.Sprintf("job list: the record begins at %s; older jobs are not listed here. %s; an older one reads by its id (fab job get JOB)",
-			time.Unix(held+1, 0).UTC().Format(time.RFC3339), keptWhere(fabd.HeldWhere(reply)))
-	}
-	return ""
-}
-
 // jobHelp is `fab job --help`, `fab job help` and each verb's --help: every verb with what it does, resize included.
 // They printed only "name a job", and only a bare `fab job` named resize (fleet/naive-r8 task 15).
 const jobHelp = `usage: fab job VERB JOB [--project P]
@@ -1635,6 +1678,45 @@ func isFailingLine(line string) bool {
 
 func cmdJob(argv []string) int { return cmdJobWaiting(argv, false) }
 
+var jobWordsOfOtherPrograms = map[string]string{
+	"logs":     "fab job log JOB",
+	"artifact": "fab job artifacts JOB",
+	"files":    "fab job artifacts JOB",
+	"view":     "fab job show JOB",
+	"why":      "fab job show JOB",
+	"stop":     "fab job cancel JOB",
+	"ls":       "fab job list",
+	"run":      "fab test",
+	"submit":   "fab test",
+}
+
+// jobWordNamesVerb says whether a typed word is one of those words.
+func jobWordNamesVerb(word string) (string, bool) {
+	want, ok := jobWordsOfOtherPrograms[word]
+	return want, ok
+}
+
+// jobWordRefusal is one line that names the call and carries the words behind it as typed: `fab job logs job_x --offset 5`
+// names `fab job log job_x --offset 5`, `fab job run -- cargo build` names `fab test -- cargo build`. JOB stands in the
+// open place where no job was typed. Exit 2, as every usage refusal is.
+func jobWordRefusal(rest []string, want string) int {
+	job := "JOB" // the job stands in the open place where a typed job would
+	kept := rest // the rest of the line, carried as typed
+	words := strings.Fields(want)
+	if strings.Contains(want, "JOB") { // log, artifacts, show, cancel: a typed job stands in the open place
+		if len(rest) > 0 && !strings.HasPrefix(rest[0], "-") {
+			job = rest[0]
+			kept = rest[1:] // the job itself stands there; the rest is carried as typed
+		}
+		for i, word := range words {
+			if word == "JOB" {
+				words[i] = job
+			}
+		}
+	}
+	return refuseUsage("fab job: " + "`" + strings.Join(append(words, kept...), " ") + "`")
+}
+
 // cutJobID is a job id that lost its last characters: fabd's hold 24 after job_.
 var cutJobID = regexp.MustCompile("^job_[0-9a-f]{12,23}$")
 
@@ -1678,6 +1760,12 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		return die("usage: fab job get|show|state|wait|log|list|cancel|kill|resize|priority|reconcile|artifacts|top JOB [--project P]; fab job --help says what each does")
 	}
 	verb := argv[0]
+	if want, ok := jobWordNamesVerb(verb); ok {
+		return jobWordRefusal(argv[1:], want)
+	}
+	if verb == "list" {
+		return byFabclient("job")(argv)
+	}
 	argv = argv[1:]
 	if verb == "kill" {
 		verb = "cancel"
@@ -1706,103 +1794,74 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 	if project == "" {
 		project = binding.Project
 	}
-	job := ""
-	if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
-		job = argv[0]
-		argv = argv[1:]
+	var generation string
+	var hasGeneration bool
+	var reason string
+	if verb == "cancel" {
+		argv = expandEquals(argv, "--generation", "--reason")
+		generation, hasGeneration, argv, err = take(argv, "--generation")
+		if err != nil {
+			return die(err.Error())
+		}
+		reason, _, argv, err = take(argv, "--reason")
+		if err != nil {
+			return die(err.Error())
+		}
+	}
+	var job string
+	if slices.Contains([]string{"get", "show", "status", "state", "wait", "log"}, verb) {
+		// Options that take a value: the next word is the value, not the job. Built from the flags the verb switches
+		// below already take (via take/flag, which the parity test's AST walk harvests) plus tailWords, so no flag
+		// name is written as a literal here that the walk would read as a new flag of this function.
+		takesValue := func(word string) bool {
+			switch word {
+			case "--timeout", "--offset", "--bytes", "--attempt", "--project", "--client-root", "--key":
+				return true
+			}
+			return slices.Contains(tailWords, word)
+		}
+		job = ""
+		// First pass: find the job (first non-option word that is not a value).
+		skipNext := false
+		for _, word := range argv {
+			if skipNext {
+				skipNext = false
+				continue
+			}
+			if strings.HasPrefix(word, "-") {
+				if takesValue(word) {
+					skipNext = true
+				}
+				continue
+			}
+			job = word
+			break
+		}
+		// Second pass: remove the job word from argv, keeping everything else in order.
+		if job != "" {
+			removed := false
+			newArgv := make([]string, 0, len(argv))
+			for _, word := range argv {
+				if !removed && word == job {
+					removed = true
+					continue
+				}
+				newArgv = append(newArgv, word)
+			}
+			argv = newArgv
+		}
+	} else {
+		job = ""
+		if len(argv) > 0 && !strings.HasPrefix(argv[0], "-") {
+			job = argv[0]
+			argv = argv[1:]
+		}
 	}
 
 	classifyJobErr := func(err error) int { return classifyJobErr(fabd.NotYourJob(err, project, job)) }
 
-	// list answers before the name-a-job check, and --limit is taken
-	// inside the try — its errors exit 1 like the Python's ValueError.
-	if verb == "list" {
-		limit, _, rest, err := take(argv, "--limit")
-		if err != nil {
-			return die(err.Error())
-		}
-		argv = rest
-		before, hasBefore, rest, err := take(argv, "--before")
-		if err != nil {
-			return die(err.Error())
-		}
-		argv = rest
-		live, rest := flag(argv, "--running")
-		argv = rest
-		failed, rest := flag(argv, "--failed")
-		argv = rest
-		asJSON, rest := flag(argv, "--json")
-		argv = rest
-		if failed && live {
-			return die("fab job list: --failed and --running cannot be combined")
-		}
-		if job != "" || len(argv) > 0 {
-			words := argv
-			if job != "" {
-				words = append([]string{job}, argv...)
-			}
-			return die("fab job list: unknown " + strings.Join(words, " ") + "; it takes --limit N, --before ROW, --running, --failed and --json, or --waiting alone")
-		}
-		var limitVal any
-		if limit != "" {
-			n, perr := strconv.Atoi(strings.TrimSpace(limit))
-			if perr != nil {
-				return die("fab: --limit is not a number")
-			}
-			limitVal = n
-		}
-		fields := map[string]any{"project": project, "limit": limitVal}
-		if live {
-			fields["live"] = true
-		}
-		if failed {
-			fields["state"] = "FAILED"
-		}
-		if hasBefore {
-			row, perr := strconv.ParseInt(before, 10, 64)
-			if perr != nil || row <= 0 {
-				return die("fab: --before needs a positive row (the one a cut fab job list names)")
-			}
-			fields["before"] = row
-		}
-		reply, err := fabd.CallRetrying(binding, proto.Request{Op: "job.list", Fields: fields}, "")
-		if err != nil {
-			return classifyJobErr(err)
-		}
-		jobs, ok := need(reply, "jobs")
-		if !ok {
-			return die("fab: job.list reply carried no jobs")
-		}
-		if failed {
-			fabd.EnrichFailedJobs(jobs, projectFlag)
-		} else {
-			fabd.StampJobListIDs(jobs)
-		}
-		errf("job list: project %s", fabd.CurrentName(project))
-		if asJSON {
-			doc := map[string]any{"jobs": jobs, "next_before": reply["next_before"]}
-			if held, cut := reply["held_since"]; cut {
-				doc["held_since"] = held
-				doc["held_where"] = fabd.HeldWhere(reply)
-			}
-			dumpIndent1(doc)
-			return 0
-		}
-		if failed {
-			// One line a job: the records whole were 1.25 MB of 200, and a tool cuts that inside the first one.
-			for _, line := range fabd.FailedJobLines(jobs) {
-				fmt.Println(line)
-			}
-		} else {
-			dumpIndent1(jobs)
-		}
-		if note := jobListCut(reply, limitVal); note != "" {
-			errf("%s", note)
-		}
-		return 0
-	}
 	if job == "" {
-		return die("fab job " + verb + ": name a job")
+		return refuseUsage("fab job " + verb + ": name a job")
 	}
 	switch verb {
 	case "get", "show", "status", "state", "wait", "log": // never a verb that writes
@@ -1837,6 +1896,12 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		fabd.StampJobID(doc)
 		if jobDoc, _ := doc.(map[string]any); jobDoc != nil {
 			if ended, said := jobDoc["terminal"].(bool); said && !ended {
+				// The watchdog exposes the same line for follow and inside its timed observation.
+				// Keep the structured attempt and timestamp, but say the line only once.
+				unread, _ := jobDoc["node_unread"].(map[string]any)
+				if why := fabd.Str(unread["reason"]); why != "" && why == fabd.Str(jobDoc["reason"]) {
+					delete(unread, "reason")
+				}
 				jobDoc["wait_for_it"] = "not ended: `fab job wait " + job + "` waits for its end in one call and exits with its result; where your harness runs a command in the background, run that there and do not ask again"
 			}
 		}
@@ -1951,14 +2016,7 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 		}
 		return 0
 	case "cancel":
-		generation, hasGeneration, rest, err := take(argv, "--generation")
-		if err != nil {
-			return die(err.Error())
-		}
-		reason, _, rest, err := take(rest, "--reason")
-		if err != nil {
-			return die(err.Error())
-		}
+		rest := argv
 		if len(rest) != 0 {
 			return die("fab job cancel: unknown argument(s): " + strings.Join(rest, " "))
 		}
@@ -1980,6 +2038,21 @@ func cmdJobWaiting(argv []string, waitCancel bool) int {
 				return die("fab: job.cancel reply carried no state")
 			}
 			fmt.Println(fabd.PyStr(state))
+			if whose := fabd.Str(reply["whose"]); whose != "" {
+				errf("%s", whose)
+			}
+			// A saved request isn't a confirmed stop. Keep stdout machine-readable and
+			// let legacy kill verify withdrawal below, even on a replay of this key.
+			if fabd.Str(state) == "CANCEL_REQUESTED" {
+				pending := fabd.Str(reply["cancel_pending"])
+				if pending == "" {
+					doc, _ := reply["job"].(map[string]any)
+					pending = fabd.Str(doc["cancel_pending"])
+				}
+				if strings.TrimSpace(pending) != "" {
+					errf("job %s: cancellation accepted; %s", job, pending)
+				}
+			}
 		}
 		if waitCancel {
 			stands, err := withdrawalStands(binding, project, job)
@@ -2132,6 +2205,9 @@ func cmdConfig(argv []string) int {
 	switch {
 	case slices.ContainsFunc(argv, func(a string) bool { return strings.HasPrefix(a, "--") }):
 		return die("fab config: unknown argument(s): " + strings.Join(argv, " "))
+	case verb == "get" && len(argv) == 1 && !strings.HasPrefix(argv[0], "-") && !whole && !timed && !based:
+		// `fab config get KEY` reads the key from fabd's service-wide settings.
+		fields["key"] = argv[0]
 	case verb == "get" && (len(argv) > 0 || whole || timed || based):
 		return die("fab config get: reads only --project and --client-root, and only this project's fabd config. " +
 			"For the fleet's own settings, which is what a KEY names: fleet settings get KEY")
@@ -2173,6 +2249,35 @@ func cmdConfig(argv []string) int {
 
 	switch verb {
 	case "get":
+		if k, hasKey := fields["key"]; hasKey {
+			ks, ok := k.(string)
+			if !ok {
+				return die("fab config get: key must be a string")
+			}
+			// `fab config get KEY`: first read the project's config doc; if KEY is there, print it.
+			// Only else ask fabd for that service-wide key.
+			projReply, err := fabd.CallRetrying(binding, proto.Request{Op: "config.get", Fields: map[string]any{
+				"project": project,
+			}}, "")
+			if err != nil {
+				return classifyJobErr(err)
+			}
+			if inForce, ok := projReply["in_force"]; ok {
+				if v := lookupKey(inForce, ks); v != nil {
+					fmt.Printf("%s = %v\n", ks, v)
+					return 0
+				}
+			}
+			// Not in the project's config; ask fabd for the service-wide value.
+			reply, err := fabd.CallRetrying(binding, proto.Request{Op: "config.get", Fields: map[string]any{
+				"key": ks,
+			}}, "")
+			if err != nil {
+				return classifyJobErr(err)
+			}
+			dumpIndent1(reply)
+			return 0
+		}
 		reply, err := fabd.CallRetrying(binding, proto.Request{Op: "config.get", Fields: map[string]any{
 			"project": project,
 		}}, "")

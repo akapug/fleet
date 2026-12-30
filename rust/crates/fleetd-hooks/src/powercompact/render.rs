@@ -1,6 +1,6 @@
 //! THE OWNER'S WORDS FIRST AND WHOLE. No budget refuses them; every other section yields to them. Claude Code moves any
 //! hook answer over 10,000 characters to a file and shows a 2 KB preview, so one answer holds
-//! `compaction.powercompact_inline_max_bytes` (9000) and the whole carry is saved at the overflow file it names.
+//! 9,000 bytes (`DEFAULT_INLINE_MAX_BYTES`) and the whole carry is saved at the overflow file it names.
 //!
 //! THE INLINE CARRY COMES FIRST. Every line that points at the overflow file or says a word is not here names that
 //! message first and holds only where it did not say the carry is inline.
@@ -44,7 +44,7 @@ pub struct InlineCarry {
 
 fn selfcheck_line(frame: Option<&str>, read_owed: Option<&str>) -> String {
     let one_line = |s: &str| {
-        s.split(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'))
+        s.split(fleetd_infra::shell::is_py_space)
             .filter(|w| !w.is_empty())
             .collect::<Vec<_>>()
             .join(" ")
@@ -560,11 +560,12 @@ fn verbatim_with_frame_inner(
         }
         v
     } else if total > 0 {
-        let none_fit = format!("OWNER WORDS: ({total} owner word(s) saved verbatim at {at}; no one of them fits this answer's {cap} bytes.");
+        // The carry message comes before the file: a seat that holds the words inline has nothing to read.
+        let none_fit = format!("OWNER WORDS: (no one of the {total} owner word(s) fits this answer's {cap} bytes.");
         match carried {
-            None => vec![format!("{none_fit} {UNLESS_INLINE_SENTENCE}Read it now.)")],
+            None => vec![format!("{none_fit} {UNLESS_INLINE_SENTENCE}Read them now, saved verbatim at {at}.)")],
             Some(_) => {
-                let mut v = vec![format!("{none_fit})")];
+                let mut v = vec![format!("{none_fit} Beside the carry message in this compaction they are saved verbatim at {at}.)")];
                 v.push(older_owner_note(total, overflow, carried, file_only(0)));
                 v
             }

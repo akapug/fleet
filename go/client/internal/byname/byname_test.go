@@ -33,10 +33,12 @@ func byNameRepo(t *testing.T) string {
 		"rust/crates/a/tests/settings_web_parity.rs":      "// a module of the suite\n",
 		"rust/crates/a/tests/repeat_web.rs":               "#[tokio::test(flavor = \"multi_thread\")]\n#[ignore]\nasync fn a_row_is_refused() {}\n",
 		"rust/crates/a/tests/x-2-y.rs":                    "#[test]\nfn hyphen_digit_file_runs() {}\n",
-		"ledger/test_ledger.py":                           "import unittest\n\nclass TestRows(unittest.TestCase):\n    def test_a_row_holds(self):\n        pass\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
-		"checks/go.mod":                                   "module checks\n\ngo 1.22\n",
-		"checks/rows_test.go":                             "package checks\n\nimport \"testing\"\n\nfunc TestLedgerRows(t *testing.T) {}\n",
-		"scripts/land-door-test":                          "#!/bin/sh\necho ok\n",
+		"rust/crates/a/src/duty/rest_end_tests.rs": "#[test]\nfn rest_end_reads_the_pane() {}\n#[test]\nfn rest_end_types_the_wake() {}\n",
+		"rust/crates/a/src/modes.rs": "pub fn modes() {}\n#[cfg(test)]\nmod refill_tests {\n    #[test]\n    fn refill_replays_the_burn() {}\n}\n",
+		"ledger/test_ledger.py":      "import unittest\n\nclass TestRows(unittest.TestCase):\n    def test_a_row_holds(self):\n        pass\n\nif __name__ == \"__main__\":\n    unittest.main()\n",
+		"checks/go.mod":              "module checks\n\ngo 1.22\n",
+		"checks/rows_test.go":        "package checks\n\nimport \"testing\"\n\nfunc TestLedgerRows(t *testing.T) {}\n",
+		"scripts/land-door-test":     "#!/bin/sh\necho ok\n",
 	})
 }
 
@@ -93,7 +95,11 @@ func TestByNameBuildsTheRunnersCommand(t *testing.T) {
 		{"a_row", "", a + "--test suite -- a_row"},
 		{"hyphen_digit_file_runs", "", a + "--test suite -- hyphen_digit_file_runs"},
 		{"hyphen_digit_file", "", a + "--test suite -- hyphen_digit_file"},
+		{"rust/crates/a/src/duty/rest_end_tests.rs", "", a + "--lib -- duty::rest_end_tests::"},
+		{"rest_end_tests::", "", a + "--lib -- duty::rest_end_tests::"},
+		{"duty::rest_end_tests::", "", a + "--lib -- duty::rest_end_tests::"},
 		{"TestLedger", "", "cd checks && go test -count=1 -v -run ^TestLedger ./"},
+		{"refill_tests::", "", a + "--lib -- refill_tests::"},
 	} {
 		_, lines, err := Command(repo, "HEAD", tc.prefix, []string{tc.word})
 		if err != nil || strings.Join(lines, "; ") != tc.want {
@@ -152,6 +158,108 @@ func TestByNameLeavesOutOfAPlaceThatHoldsNoTest(t *testing.T) {
 	// duty.rs stands for a tests file and for src/duty.rs, which declares `mod tests;`: both places run.
 	if !strings.Contains(strings.Join(command, " "), "rust/crates/b/Cargo.toml --lib") {
 		t.Errorf("ran %q, want the lib of a file that declares its tests beside the tests file", command[2])
+	}
+}
+
+func TestByNameModuleWordNamesEachPlace(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"rust/Cargo.toml":                                 "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+		"rust/crates/a/Cargo.toml":                        "[package]\nname = \"a\"\n",
+		"rust/crates/a/src/lib.rs":                        "",
+		"rust/crates/a/src/duty/rest_end_tests.rs":        "#[test]\nfn a_place() {}\n",
+		"rust/crates/b/Cargo.toml":                        "[package]\nname = \"b\"\n",
+		"rust/crates/b/src/lib.rs":                        "",
+		"rust/crates/b/src/duty/rest_end_tests.rs":        "#[test]\nfn b_place() {}\n",
+		"rust/crates/b/src/other/rest_end_tests.rs":       "#[test]\nfn not_this_place() {}\n",
+		"rust/crates/b/src/duty/rest_end_tests/mod.rs":    "mod deeper;\n",
+		"rust/crates/b/src/duty/rest_end_tests/deeper.rs": "#[test]\nfn under_the_folder() {}\n",
+	})
+	_, said, err := Command(repo, "HEAD", "", []string{"duty::rest_end_tests::"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(said, "\n")
+	for _, want := range []string{
+		"cargo test --manifest-path rust/crates/a/Cargo.toml --lib -- duty::rest_end_tests::",
+		"cargo test --manifest-path rust/crates/b/Cargo.toml --lib -- duty::rest_end_tests::",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("said %q, want a place running %s", said, want)
+		}
+	}
+	if strings.Contains(joined, "other::") {
+		t.Errorf("said %q, want no place whose path duty:: does not fit", said)
+	}
+	// The bare word fits every place the stem names, the FOLDER/mod.rs one included through its folder's tests.
+	_, said, err = Command(repo, "HEAD", "", []string{"rest_end_tests::"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(strings.Join(said, "\n"), "rest_end_tests"); got < 3 {
+		t.Errorf("said %q, want every place the stem names", said)
+	}
+}
+
+func TestByNameBlockWithNoTestIsNotAPlace(t *testing.T) {
+	// Two files hold `mod common {` and no test: today they are two places that run 0 tests, after none.
+	noTest := committedRepo(t, map[string]string{
+		"rust/Cargo.toml":          "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+		"rust/crates/a/Cargo.toml": "[package]\nname = \"a\"\nautotests = false\n",
+		"rust/crates/a/src/lib.rs": "",
+		"rust/crates/a/src/one.rs": "#[cfg(test)]\nmod common {}\n",
+		"rust/crates/b/Cargo.toml": "[package]\nname = \"b\"\nautotests = false\n",
+		"rust/crates/b/src/lib.rs": "",
+		"rust/crates/b/src/two.rs": "#[cfg(test)]\nmod common {}\n",
+	})
+	if command, _, err := Command(noTest, "HEAD", "", []string{"common::"}); err == nil {
+		t.Errorf("sent %q, want a refusal: no block of common:: holds a test", command)
+	}
+	// A third file holds `mod common {` with a test in it: that one alone runs.
+	withTest := committedRepo(t, map[string]string{
+		"rust/Cargo.toml":            "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+		"rust/crates/a/Cargo.toml":   "[package]\nname = \"a\"\nautotests = false\n",
+		"rust/crates/a/src/lib.rs":   "",
+		"rust/crates/a/src/one.rs":   "#[cfg(test)]\nmod common {}\n",
+		"rust/crates/b/Cargo.toml":   "[package]\nname = \"b\"\nautotests = false\n",
+		"rust/crates/b/src/lib.rs":   "",
+		"rust/crates/b/src/three.rs": "#[cfg(test)]\nmod common {\n    #[test]\n    fn a_common_runs() {}\n}\n",
+	})
+	_, said, err := Command(withTest, "HEAD", "", []string{"common::"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "cargo test --manifest-path rust/crates/b/Cargo.toml --lib -- common::"
+	if len(said) != 1 || said[0] != want {
+		t.Errorf("said %q, want the one place that holds a test: %q", said, want)
+	}
+}
+
+func TestByNameModuleBlockInsideSrcIsFound(t *testing.T) {
+	repo := committedRepo(t, map[string]string{
+		"rust/Cargo.toml":              "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\n",
+		"rust/crates/a/Cargo.toml":     "[package]\nname = \"a\"\nautotests = false\n",
+		"rust/crates/a/src/lib.rs":     "",
+		"rust/crates/a/src/modes.rs":   "#[cfg(test)]\nmod refill_tests {\n    #[test]\n    fn refill_a_replays_the_burn() {}\n}\n",
+		"rust/crates/b/Cargo.toml":     "[package]\nname = \"b\"\nautotests = false\n",
+		"rust/crates/b/src/lib.rs":     "",
+		"rust/crates/b/src/planner.rs": "#[cfg(test)]\nmod refill_tests {\n    #[test]\n    fn refill_b_replays_the_burn() {}\n}\n",
+	})
+	_, said, err := Command(repo, "HEAD", "", []string{"refill_tests::"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	joined := strings.Join(said, "\n")
+	for _, want := range []string{
+		"cargo test --manifest-path rust/crates/a/Cargo.toml --lib -- refill_tests::",
+		"cargo test --manifest-path rust/crates/b/Cargo.toml --lib -- refill_tests::",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("said %q, want a place running %s", said, want)
+		}
+	}
+	// A name no block holds is still the refusal of today.
+	if _, _, err := Command(repo, "HEAD", "", []string{"no_such_tests::"}); err == nil {
+		t.Errorf("accepted a name no mod block holds")
 	}
 }
 

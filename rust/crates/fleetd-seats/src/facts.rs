@@ -21,6 +21,7 @@ pub const VENDOR_CLI: &str = "vendor-cli";
 pub const CLAUDE_NATIVE: &str = "claude-native";
 pub const CLAUDE_PROXY: &str = "claude-proxy";
 
+/// Subdirectory under `<global>/.state/` holding per-seat freeze records.
 pub const FREEZE_RECORD_DIR: &str = "freeze";
 
 
@@ -100,6 +101,7 @@ pub struct Reading {
 #[derive(Debug, Clone)]
 pub struct Loadout<'a> {
     pub global_dir: &'a Path,
+    /// Freeze record subdirectory under `.state/` ([`FREEZE_RECORD_DIR`]).
     pub freeze_dir: &'a str,
     pub bounds: Bounds,
 }
@@ -584,8 +586,9 @@ fn saved_true() -> Pair {
     )
 }
 
-fn munge(path: &str) -> String {
-    path.replace(['/', '.'], "-")
+/// Claude Code's project folder spelling of a folder: every mark in it is a dash.
+pub(crate) fn munge(path: &str) -> String {
+    path.replace(|c: char| !c.is_ascii_alphanumeric(), "-")
 }
 
 /// `procs.remote_node` (procs.py): the process namespace a record owns; hub/local are launch aliases, not remote.
@@ -596,6 +599,18 @@ fn remote_node(record: &SeatRecord) -> Option<&str> {
     }
 }
 
+/// A seat with no window whose program ended is between two turns, not crashed: each turn is one run, and a message starts
+/// the next. Its live set still names it, so without this every such seat would read Crashed after every turn. A turn a
+/// reboot cut stays expected: the boot pass brings it back. A seat somebody stopped keeps that word.
+pub(crate) fn between_turns(record: Option<&serde_json::Map<String, serde_json::Value>>, boot: Option<f64>, facts: &mut crate::state::Facts) {
+    let started = |r: &serde_json::Map<String, serde_json::Value>| r.get("started_at").and_then(serde_json::Value::as_f64);
+    let this_boot = record.filter(|r| crate::recipe::headless(r)).and_then(started).zip(boot).is_some_and(|(at, boot)| at >= boot);
+    if this_boot && facts.program == Fact::word(crate::state::NOT_RUNNING) && facts.expected.truthy() && facts.stopped == Fact::Bool(false) {
+        facts.expected = Fact::Bool(false);
+        facts.details.insert("expected".into(), "it has no window: its last turn ended, and a message starts the next".into());
+    }
+}
+
 
 pub(crate) fn hookless(record: Option<&SeatRecord>) -> Pair {
     let Some(record) = record else { return (Fact::Bool(false), None) };
@@ -603,7 +618,7 @@ pub(crate) fn hookless(record: Option<&SeatRecord>) -> Pair {
         Ok(Value::Object(map)) => map,
         _ => return (Fact::Unknown, Some("its seat record does not re-encode as an object".to_owned())),
     };
-    (Fact::Bool(crate::recipe::hookless(record.harness.as_deref().unwrap_or(""), Some(&map))), None)
+    (Fact::Bool(crate::recipe::fleet_wakes(record.harness.as_deref().unwrap_or(""), Some(&map))), None)
 }
 
 // -- the seat's model (cli_autocompact `SeatModels`/`model_of_record`, seat_facts_publish `model_of`) ----

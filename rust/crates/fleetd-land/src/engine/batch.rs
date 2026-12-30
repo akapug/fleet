@@ -1622,7 +1622,7 @@ impl BisectPick for BatchedRun<'_> {
         self.looked(red, if paced { Pace::Search } else { Pace::BeforeOut })
     }
 
-    fn beside(&self, red: &Red, proves: bool, round: &mut dyn FnMut() -> bool) -> Result<StillRed, Fault> {
+    fn beside(&self, red: &Red, proves: bool, round: &mut dyn FnMut()) -> Result<StillRed, Fault> {
         let spec_gate = self.spec.filter(|s| s.armed.load(Ordering::SeqCst));
         // Its own place among those that think, taken before the round is sent, so that both reach the broker.
         let (looks, pace) = (self.broker.register(1), if proves { Pace::Proof } else { Pace::Search });
@@ -1645,16 +1645,14 @@ impl BisectPick for BatchedRun<'_> {
                 }
                 said
             });
-            let keep_look = round();
-            if !keep_look {
-                let req_id = {
-                    let mut g = held(&look_gate);
-                    g.0 = true;
-                    g.1.take()
-                };
-                if let Some(id) = req_id {
-                    self.broker.abort_concrete(id);
-                }
+            round();
+            let req_id = {
+                let mut g = held(&look_gate);
+                g.0 = true;
+                g.1.take()
+            };
+            if let Some(id) = req_id {
+                self.broker.abort_concrete(id);
             }
             let said = self.participant.away(|| look.join());
             self.broker.call_on(&red.test);
@@ -1666,16 +1664,8 @@ impl BisectPick for BatchedRun<'_> {
         held(&self.board.looked).get(test).and_then(|l| l.red.clone())
     }
 
-    fn asked_on(&self, test: &TestId) -> Option<Oid> {
-        held(&self.board.looked).get(test).map(|l| l.head.clone())
-    }
-
     fn wait_confirm_head(&self) -> Result<Option<Confirm>, Fault> {
         self.engine.wait_latest_confirm_head(self.board, self.participant)
-    }
-
-    fn follow(&self) -> Result<(), Fault> {
-        self.participant.away(|| (self.engine.follow)())
     }
 
     fn built_since(&self, since: &Oid) -> Result<Option<Confirm>, Fault> {

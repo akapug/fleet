@@ -78,9 +78,6 @@ impl World {
         }
         fs::write(global.join("settings.json"), json!({
             "bones.seathealth.wall_door": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
-            // No limit word of its own: a live estate sets none, so the pane is read by the shipped one.
-            "seats.wall_regex": "",
-            "seats.wall_regex_by_harness": [], "seats.hook_recent_s": 300, "seats.pane_list_max_age_s": 0,
         }).to_string()).unwrap();
         if let Some(money) = money { fs::write(global.join(".state/money-readers.json"), money.to_string()).unwrap(); }
         let log = state.join("panes/pane_1.log");
@@ -96,8 +93,9 @@ impl World {
             parent_pid: None, headless: false, child: false,
         });
         let pane_row = PaneInfo { handle: "pane_1".into(), alive: true, leader: Some(100), title: None };
-        let duty = SeatsDuty::new(&global, &state, Some(chat))
+        let mut duty = SeatsDuty::new(&global, &state, Some(chat))
             .with_runtime(root.join("proc"), Arc::new(move |_| census.clone()), Arc::new(move || Ok(vec![pane_row.clone()])));
+        duty.timings.pane_list_max_age_s = Some(0.0);
         let home = global.join("seats/devin-shared/devin-cli");
         let mut record = json!({"seat": SEAT, "harness": "vendor-cli", "cli": "devin", "family": "devin",
             "agent_cmd": format!("env XDG_DATA_HOME={} devin --model swe-2-1-medium --permission-mode dangerous", home.display()),
@@ -254,9 +252,6 @@ fn a_devin_seat_whose_record_names_its_session_is_still_woken_off_its_screen() {
 #[test]
 fn a_claude_seat_at_its_limit_dialog_is_never_held_by_the_read_wall() {
     let world = World::new("You've hit your 5-hour limit · resets 1:10am (America/Los_Angeles)\n", None);
-    let mut settings: Map<String, Value> = serde_json::from_slice(&fs::read(world.duty.global_dir.join("settings.json")).unwrap()).unwrap();
-    settings.insert("seats.wall_regex_by_harness".into(), json!(["claude-proxy=(?i)you(?:'|\u{2019})?ve hit your [\\w-]+ limit\\b"]));
-    fs::write(world.duty.global_dir.join("settings.json"), Value::Object(settings).to_string()).unwrap();
     let register = world.duty.register();
     let mut record = register.get_map(SEAT).unwrap().unwrap();
     record.insert("harness".into(), json!("claude-proxy"));
@@ -309,6 +304,13 @@ fn fresh_daily() -> Value {
     snapshot
 }
 
+fn configure(world: &World, key: &str, value: Value) {
+    let path = world.duty.global_dir.join("settings.json");
+    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    settings[key] = value;
+    fs::write(path, settings.to_string()).unwrap();
+}
+
 #[test]
 fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
     use crate::{wake::{read, Reader}, walldoor::{self, Door, Seams}};
@@ -349,7 +351,7 @@ fn timeless_devin_page_rests_on_its_spent_meter_and_only_the_door_wakes_it() {
 
 #[test]
 fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
-    for (key, value) in [("/measured_at", json!(T0 - 3601.0)), ("/measured_at", json!(T0 + 1.0)),
+    for (key, value) in [("/measured_at", json!(T0 - 121.0)), ("/measured_at", json!(T0 + 1.0)),
         ("/measured_at", Value::Null), ("/seats", json!(["another"])), ("/families", json!(["another"])),
         ("/windows/0/source", json!("estimated")), ("/windows/0/used_percent", json!(99)),
         ("/windows/0/reset_at", json!(T0)), ("no_seats", Value::Null), ("two_windows", Value::Null), ("duplicate", Value::Null)] {
@@ -367,6 +369,7 @@ fn timeless_devin_rest_requires_one_fresh_owned_measured_spent_window() {
             *snapshot["readings"][0].pointer_mut(key).unwrap() = value;
         }
         let world = World::new(DSFLASH, Some(snapshot));
+        configure(&world, "moneyread.interval_s", json!(60));
         let lines = world.pass(T0);
         assert_eq!(world.entry(), Value::Null, "{key}: {lines:?}");
         assert!(!crate::walldoor::Door::new(&world.duty.global_dir).owed().unwrap().contains_key(SEAT), "{key}");
@@ -399,12 +402,20 @@ fn timeless_devin_retries_the_same_page_after_the_meter_or_door_recovers() {
 
 #[test]
 fn timeless_devin_page_respects_manual_rest_and_door_policy() {
-    use crate::wake::{read, rest, Reader};
+    use crate::{wake::{read, rest, Reader}, walldoor};
     let world = World::new(DSFLASH, Some(fresh_daily()));
     let global = &world.duty.global_dir;
     rest::mark(global, SEAT, "manual", "operator", "owner", None, T0 - 1.0).unwrap();
     world.pass(T0);
     assert!(matches!(read::rest_record(global, SEAT), Reader::Read(r) if r.by == "operator"));
+    let disabled = World::new(DSFLASH, Some(fresh_daily()));
+    let settings_path = disabled.duty.global_dir.join("settings.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&settings_path).unwrap()).unwrap();
+    doc[walldoor::ENABLED_KEY] = json!(false);
+    fs::write(&settings_path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let lines = disabled.pass(T0);
+    assert!(matches!(read::rest_record(&disabled.duty.global_dir, SEAT), Reader::Absent), "wall_door=false: {lines:?}");
+    assert!(disabled.entry().is_null() || disabled.entry().get("owed_turn").is_some(), "{lines:?}");
 
     let mut short_snap = money(&["devin-shared"], T0 + 600.0);
     short_snap["readings"][0]["measured_at"] = json!(T0 - 30.0);

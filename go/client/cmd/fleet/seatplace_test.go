@@ -12,7 +12,7 @@ import (
 const (
 	paneCgroup    = "0::/user.slice/user-1000.slice/user@1000.service/orca_ptys_d.slice/orca_pty_d_9.scope\n"
 	otherPane     = "0::/user.slice/user-1000.slice/user@1000.service/orca_ptys_d.slice/orca_pty_d_31.scope\n"
-	movedCall     = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-gemini_demodd_2.slice/fleet-call-77-1.scope\n"
+	movedCall     = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-gemini_demojd_2.slice/fleet-call-77-1.scope\n"
 	loginSession  = "0::/user.slice/user-1000.slice/session-3.scope\n"
 	unitCgroup    = "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-tools.slice/fleet-gc.service\n"
 	strayCall     = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fleet-call-77-1.scope\n"
@@ -39,7 +39,7 @@ func keyOf(global, seat string) string { return filepath.Join(global, ownkey.Key
 // A place is the pane's scope, or a moved call's seat slice; a login session, a unit, the manager and a stray call are none.
 func TestSeatPlaceIsThePaneScopeOrTheSeatSlice(t *testing.T) {
 	cases := map[string]string{
-		paneCgroup: "orca_pty_d_9.scope", movedCall: "agents-gemini_demodd_2.slice",
+		paneCgroup: "orca_pty_d_9.scope", movedCall: "agents-gemini_demojd_2.slice",
 		loginSession: "", unitCgroup: "", strayCall: "", managerItself: "", "": "",
 		"0::/user.slice/user-1000.slice/user@1000.service/x/run-p1-i2.scope\n": "run-p1-i2.scope",
 	}
@@ -194,8 +194,8 @@ func TestTheEnrolDoorRunsOnlyForASeatWithNoKey(t *testing.T) {
 }
 
 func TestAUnitNeverTakesASeatKeyByName(t *testing.T) {
-	global := placeRig(t, "fleet-democc-expert", "morph-node")
-	key, name, why := placeKey(unitCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-democc-expert"}))
+	global := placeRig(t, "fleet-demofc-expert", "morph-node")
+	key, name, why := placeKey(unitCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-demofc-expert"}))
 	if key != "" || name != "" {
 		t.Fatalf("a unit declaring a seat name took key=%q name=%q", key, name)
 	}
@@ -209,7 +209,36 @@ func TestAUnitNeverTakesASeatKeyByName(t *testing.T) {
 	if key, _, _ := placeKey(loginSession, global, envOf(map[string]string{"FLEET_CHAT_NAME": "morph-node"})); key != keyOf(global, "morph-node") {
 		t.Fatalf("a login shell declaring its seat lost its key: %q", key)
 	}
-	if key, _, _ := placeKey(paneCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-democc-expert"})); key != keyOf(global, "fleet-democc-expert") {
+	if key, _, _ := placeKey(paneCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "fleet-demofc-expert"})); key != keyOf(global, "fleet-demofc-expert") {
 		t.Fatalf("a seat pane declaring its name lost its key: %q", key)
+	}
+}
+
+// danger: refusal: a renamed seat declaring old FLEET_CHAT_NAME would lose its own key and get refused
+func TestSeatPlaceResolvesRenamedSeat(t *testing.T) {
+	global := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(global, ".state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(global, ".state", "actors.json"),
+		[]byte(`{"by_name":{"old-place":"a1"},"actors":{"a1":{"canonical_name":"new-place"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(global, ownkey.KeyDir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(keyOf(global, "new-place"), []byte(`{"public_key_hex": "00"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	key, name, why := placeKey(paneCgroup, global, envOf(map[string]string{"FLEET_CHAT_NAME": "old-place"}))
+	if key != keyOf(global, "new-place") || name != "new-place" || why != "" {
+		t.Fatalf("placeKey for renamed seat: key=%q name=%q why=%q", key, name, why)
+	}
+	bindPlace(paneCgroup, global, envOf(map[string]string{
+		"FLEET_CHAT_NAME": "old-place",
+		"FLEETD_KEY_FILE": keyOf(global, "new-place"),
+	}))
+	if got := placeSeats(global, seatPlace(paneCgroup)); len(got) != 1 || got[0] != "new-place" {
+		t.Fatalf("bindPlace for renamed seat recorded %v, want [new-place]", got)
 	}
 }

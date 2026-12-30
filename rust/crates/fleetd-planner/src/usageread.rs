@@ -167,7 +167,7 @@ pub fn fetch(readings: &Map<String, Value>, email: Option<&str>) -> Result<Value
         let resets = num(w.get("reset_at")).filter(|r| *r != 0.0).map(epoch_ts);
         Some(json!({"kind": kind, "group": group, "percent": w.get("used_pct"), "resets_at": resets}))
     }).collect();
-    Ok(json!({"limits": limits, "source_at": got.get("observed_at"), "source": orcaread::SOURCE,
+    Ok(json!({"limits": limits, "source_at": got.get("observed_at"), "source": got.get("source"),
               "active": got.get("active") == Some(&json!(true)), "expires_at": num(got.get("expires_at"))}))
 }
 
@@ -361,7 +361,7 @@ pub fn windows_s(words: &[String]) -> Vec<(String, f64)> {
 }
 
 pub fn window_pace(series: &[(f64, f64, Option<f64>)], now: f64, word: &str, window_s: f64, tol_s: f64, drop_pct: f64) -> Value {
-    crate::publisher::fold::window_pace(series, now, word, window_s.round().max(0.0) as u64, tol_s, drop_pct, &[])
+    crate::publisher::fold::window_pace(series, now, word, window_s.round().max(0.0) as u64, tol_s, drop_pct, &[], 0.0)
 }
 
 // -- incremental native history fold for pace() ------------------------------------------------------------------------------
@@ -494,6 +494,8 @@ struct HistoryRow<'a> {
     account: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "de_opt_str")]
     probed_at: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, borrow, deserialize_with = "de_opt_str")]
+    source: Option<std::borrow::Cow<'a, str>>,
     #[serde(default, borrow, deserialize_with = "de_gauges")]
     gauges: Vec<HistoryGauge<'a>>,
 }
@@ -566,6 +568,9 @@ impl HistoryFold {
         let Ok(row) = serde_json::from_slice::<HistoryRow<'_>>(line) else {
             return;
         };
+        if row.source.as_deref() == Some(crate::statusreading::SOURCE) {
+            return;
+        }
         let (Some(account), Some(probed_at)) = (row.account.as_deref(), row.probed_at.as_deref()) else {
             return;
         };
@@ -697,7 +702,7 @@ impl HistoryFold {
         if !self.partial.is_empty() {
             let line = self.partial.strip_suffix(b"\r").unwrap_or(&self.partial);
             if let Ok(row) = serde_json::from_slice::<HistoryRow<'_>>(line) {
-                if row.account.as_deref() == Some(email) {
+                if row.source.as_deref() != Some(crate::statusreading::SOURCE) && row.account.as_deref() == Some(email) {
                     if let Some(at) = row.probed_at.as_deref().and_then(epoch_of_str).filter(|at| *at < now) {
                         for g in row.gauges {
                             if g.label.as_deref().unwrap_or_default() == label {
@@ -795,7 +800,7 @@ impl Pass {
             (attempt.is_none_or(|a| now - a >= interval) || !self.actives.contains_key(email)).then(|| (attempt.unwrap_or(-1.0), email.clone()))
         }).collect();
         due.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-        let readings = orcaread::account_readings(orcaread::load(&self.root, s).as_ref(), s, now);
+        let readings = orcaread::account_readings(orcaread::load(&self.root, s).as_ref(), &fleetd_infra::statusline_readings(&self.root), s, now);
         let history = history_path(s, &home);
         let mut rows = Vec::new();
         const DEFAULT_MAX_PER_TICK: usize = 2;
@@ -866,7 +871,10 @@ impl Pass {
             entry["why"] = json!("pane host observation clock invalid; refresh usage in the pane host");
             return (None, entry);
         };
-        if has_source && num(old.get("ok_at")).is_some_and(|ok| observed <= ok) {
+        let from_status_line = data.get("source").and_then(Value::as_str) == Some(crate::statusreading::SOURCE);
+        let recovered_from_status_line = !from_status_line
+            && old.get("source").and_then(Value::as_str) == Some(crate::statusreading::SOURCE);
+        if has_source && !recovered_from_status_line && num(old.get("ok_at")).is_some_and(|ok| observed <= ok) {
             entry["why"] = Value::Null;
             return (None, entry);
         }
@@ -895,7 +903,9 @@ impl Pass {
         if let Some(exp) = num(data.get("expires_at")).filter(|_| data["active"] != json!(true)) {
             self.keepalive(s, email, &mut entry, None, exp, &homes(kept, &found.copies), now);
         }
-        (Some(row), entry)
+        // Status-line fallbacks update usage-reader.json for creds/alarm display but are never persisted into
+        // native-usage-history.jsonl, where keep_native/probe/burn treat rows as authoritative native readings.
+        (if from_status_line { None } else { Some(row) }, entry)
     }
 
     /// {label: [window pace]} for each period meter of this reading, over the native history's earlier rows.
@@ -922,7 +932,7 @@ impl Pass {
                 pts.push((now, u * 100.0, num(g.get("reset"))));
             }
             let paces: Vec<Value> = windows.iter().map(|(w, secs)| {
-                let mut p = crate::publisher::fold::window_pace(&pts, now, w, secs.round().max(0.0) as u64, 3600.0, drop, &breaks);
+                let mut p = crate::publisher::fold::window_pace(&pts, now, w, secs.round().max(0.0) as u64, 3600.0, drop, &breaks, crate::publisher::fold::settled_s(s));
                 p["used_pts"] = p["spent"].clone();
                 p["span_h"] = p["covered_h"].clone();
                 p
@@ -1032,7 +1042,9 @@ impl Pass {
             if !episode.is_object() {
                 episode = json!({"onset": onset, "paged": false, "seat": null, "why": null});
             }
-            if episode["paged"] != json!(true) && now >= onset + s.number("stack.wake_min").unwrap_or(10.0) * 60.0 {
+            if episode["paged"] != json!(true)
+                && now >= onset + fleetd_bones::stack_pass::wake::WAKE_MIN_DEFAULT * 60.0
+            {
                 // The reader's keeper; else the stack wake's own lead.
                 let lead = || fleetd_bones::stack_pass::wake::WakeSettings::load(&self.root).seat().map(str::to_owned);
                 match fleetd_seats::realms::keeper_of(&self.root, None, &[fleetd_seats::here!()]).or_else(lead) {
@@ -1330,11 +1342,11 @@ pub fn seated_accounts(rows: &BTreeMap<String, Vec<Value>>) -> Option<BTreeSet<S
     (!rows.is_empty() && unnamed == 0).then(|| seats.into_keys().collect())
 }
 
-/// The held accounts the fleet uses with no seat on them: each one `capacity.homed_pools` homes to a project, and each switch pool account, its plan starting with `switchrule.pool_plan` and `switchrule.excluded_homes` not naming it (the two settings publisher/claude.rs `rec["pool"]` reads).
+/// The held accounts the fleet uses with no seat on them: each one `capacity.homed_pools` homes to a project, and each switch pool account, its plan starting with `"Max"` and `switchrule.excluded_homes` not naming it (the two settings publisher/claude.rs `rec["pool"]` reads).
 pub fn pool_accounts(s: &Settings, rec: Option<&Value>) -> BTreeSet<String> {
     let homed = crate::publisher::Cfg::of(s).homed_pools;
     let excluded: BTreeSet<String> = s.words("switchrule.excluded_homes").iter().map(|e| e.trim().to_lowercase()).collect();
-    let plan = s.text("switchrule.pool_plan");
+    let plan = "Max";
     rec.and_then(|r| r["accounts"].as_object()).into_iter().flatten().filter(|(_, e)| e.is_object() && truthy(e.get("copies")))
         .map(|(email, e)| (email.trim().to_lowercase(), e["tier"].as_str().filter(|t| !t.is_empty())))
         .filter(|(name, tier)| homed.contains_key(&(NATIVE.to_owned(), crate::publisher::measured_key(name)))

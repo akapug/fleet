@@ -49,11 +49,6 @@ impl Meter {
         }
     }
 
-    pub fn with_tasks(mut self, tasks: Arc<dyn TaskDoor>) -> Meter {
-        self.tasks = Some(tasks);
-        self
-    }
-
     pub(crate) fn set_tasks(&mut self, tasks: Arc<dyn TaskDoor>) {
         self.tasks = Some(tasks);
     }
@@ -127,7 +122,7 @@ fn lane_bound_rows(where_: &Path, lane: &str) -> Vec<String> {
         }
     }
     // A helper lane named for this exact row: `helper-<seat>-task-<N>` with exact numeric `<N>`.
-    let row_num = lane.rsplit_once("-task-").and_then(|(_, n)| n.parse::<u64>().ok());
+    let row_num = fleetd_infra::taskid::first_try(lane).rsplit_once("-task-").and_then(|(_, n)| n.parse::<u64>().ok());
     if let Some(num) = row_num {
         let candidate = format!("task/{num}");
         if lane.starts_with("helper-") && !out.contains(&candidate) {
@@ -188,20 +183,29 @@ impl Meter {
             }
         };
         let trunk = format!("refs/remotes/{remote}/{branch}");
-        let kept = state.get(CITES_KEY).and_then(|c| c.get("cursor")).and_then(Value::as_str).map(str::to_owned);
+        let kept = state.get(CITES_KEY).and_then(|c| c.get("cursor")).and_then(Value::as_str).filter(|c| is_oid(c));
+        let cursor = match kept {
+            None => {
+                said.insert("why".into(), json!("first pass: the cursor is set at the trunk head; nothing before it is read"));
+                None
+            }
+            Some(c) if c == head => None,
+            Some(c) => match git::ancestor(where_, c, &head, Duration::from_secs(conf.git_probe_s), &[]) {
+                Ok(true) => Some(c.to_owned()),
+                Ok(false) => {
+                    said.insert("why".into(), json!(format!("the cursor {} is not under {trunk}; restarted at its head", &c[..12])));
+                    None
+                }
+                Err(ran) => {
+                    said.insert("cursor".into(), json!(c));
+                    said.insert("why".into(), json!(format!("ancestry of {trunk} did not read: {}", git::py_strip(&ran.err))));
+                    return said;
+                }
+            },
+        };
         state.insert(CITES_KEY.into(), json!({"cursor": head}));
         said.insert("cursor".into(), json!(head));
-        let Some(cursor) = kept.filter(|c| is_oid(c)) else {
-            said.insert("why".into(), json!("first pass: the cursor is set at the trunk head; nothing before it is read"));
-            return said;
-        };
-        if cursor == head {
-            return said;
-        }
-        if !git::run(where_, &["merge-base", "--is-ancestor", &cursor, &head], Duration::from_secs(conf.git_probe_s), &[]).ok() {
-            said.insert("why".into(), json!(format!("the cursor {} is not under {trunk}; restarted at its head", &cursor[..12])));
-            return said;
-        }
+        let Some(cursor) = cursor else { return said };
         let range = format!("{cursor}..{head}");
         let max = format!("--max-count={}", CITES_MAX_COMMITS + 1);
         let log = git::run(where_, &["log", &max, "--format=%H%x1f%B%x1e", &range], Duration::from_secs(conf.git_read_s), &[]);
@@ -421,6 +425,28 @@ impl MeterSettings {
     }
 }
 
+/// Keep one project's meter state and its cached reading.
+fn keep_state(dir: &Path, path: &Path, state: &Map<String, Value>) -> Result<(), String> {
+    let forget = || {
+        STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+    };
+    let bytes = fleetd_infra::pyjson::dumps_value(&Value::Object(state.clone()), None, true);
+    let kept = std::fs::create_dir_all(dir).map_err(|e| e.to_string()).and_then(|()| {
+        fleetd_infra::fs::replace_atomic(path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string())
+    });
+    match kept {
+        Ok(()) => match stat_no_follow(path) {
+            Ok(Some(key)) => cache_state(path, key, state.clone()),
+            Ok(None) | Err(_) => forget(),
+        },
+        Err(e) => {
+            forget();
+            return Err(format!("{}: {e}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 /// Records followed at once; past it the oldest-named is dropped and read afresh when next asked.
 const FOLLOWED_MAX: usize = 64;
 
@@ -633,6 +659,7 @@ impl Meter {
             }
         }
         let cites = self.trunk_cites(where_, &mut state, resolved_ref, &conf);
+        let others = if clock_pass { self.cites_of_the_others(where_, &conf) } else { Map::new() };
         // ledger follow-on (2): the daily dead-seat sweep, run through the task door after the cites (it reads the
         // record; the cites read git).
         let sweep = self.dead_seat_sweep(at, clock_pass);
@@ -659,22 +686,8 @@ impl Meter {
             errors.insert("state".into(), json!(fault));
         }
         if state != before {
-            let bytes = fleetd_infra::pyjson::dumps_value(&Value::Object(state.clone()), None, true);
-            let kept = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|()| {
-                fleetd_infra::fs::replace_atomic(&state_path, bytes.as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
-                    .map_err(|e| e.to_string())
-            });
-            match kept {
-                Ok(()) => match stat_no_follow(&state_path) {
-                    Ok(Some(key)) => cache_state(&state_path, key, state.clone()),
-                    Ok(None) | Err(_) => {
-                        STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&state_path);
-                    }
-                },
-                Err(e) => {
-                    STATE_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&state_path);
-                    errors.insert("state".into(), json!(format!("{}: {e}", state_path.display())));
-                }
+            if let Err(why) = keep_state(&dir, &state_path, &state) {
+                errors.insert("state".into(), json!(why));
             }
         }
         let mut out = Map::new();
@@ -684,6 +697,9 @@ impl Meter {
         out.insert("band".into(), Value::Object(band.into_iter().map(|(k, v)| (k, Value::Object(v))).collect()));
         out.insert("band_steps".into(), json!(steps));
         out.insert("trunk_cites".into(), Value::Object(cites));
+        if clock_pass {
+            out.insert("trunk_cites_by_project".into(), Value::Object(others));
+        }
         out.insert("dead_seat_sweep".into(), Value::Object(sweep));
         out.insert("trunk_obs_daily".into(), Value::Object(obs_daily));
         if let Err(why) = publish(&dir, &out, at) {
@@ -692,6 +708,36 @@ impl Meter {
             }
         }
         out
+    }
+
+    /// [`Meter::trunk_cites`] for every other project that lands through the door, each with a cursor kept beside its own
+    /// land state. One that cannot be read says why under its name.
+    fn cites_of_the_others(&self, measured: &Path, conf: &MeterSettings) -> Map<String, Value> {
+        let mut said = Map::new();
+        let projects = match crate::projects::all(&self.fleet_home.join("_global")) {
+            Ok(projects) => projects,
+            Err(why) => {
+                said.insert("why".into(), json!(why));
+                return said;
+            }
+        };
+        for project in projects.into_iter().filter(|p| p.lands && !same_checkout(&p.checkout, measured)) {
+            let dir = self.state_dir(&project_root(&project.checkout));
+            let path = dir.join(STATE_NAME);
+            let (mut state, fault) = load_state(&path);
+            let before = state.clone();
+            let mut got = self.trunk_cites(&project.checkout, &mut state, None, conf);
+            if let Some(fault) = fault {
+                got.insert("state".into(), json!(fault));
+            }
+            if state != before {
+                if let Err(why) = keep_state(&dir, &path, &state) {
+                    got.insert("state".into(), json!(why));
+                }
+            }
+            said.insert(project.name, Value::Object(got));
+        }
+        said
     }
 
     /// The follower's state file and the repository it follows, as the fleet catalog's `release.follow.*` keys name them.
@@ -1225,7 +1271,8 @@ fn band(lag: &FollowLag, reads: &str, conf: &MeterSettings, at: f64) -> Map<Stri
     got
 }
 
-pub fn lines(report: &Value) -> Vec<String> {
+#[cfg(test)]
+fn lines(report: &Value) -> Vec<String> {
     report.as_object().map(report_lines).unwrap_or_default()
 }
 
@@ -1326,6 +1373,26 @@ pub(crate) fn record_rung(common: &Path, row: &Value, wait: Duration) -> Result<
 mod tests {
     use super::*;
 
+    /// danger: lost-data: advancing on a failed ancestry read skips the intervening task citations forever.
+    #[test]
+    fn unreadable_ancestry_keeps_the_trunk_cursor() {
+        struct NoRows;
+        impl TaskDoor for NoRows {
+            fn state(&self, _: &str) -> Option<String> { None }
+            fn report(&self, _: &Filing) -> Result<String, String> { unreachable!() }
+            fn observed(&self, _: &str, _: &str, _: bool, _: Option<&Path>) -> Result<(), String> { unreachable!() }
+        }
+        let missing = Path::new("/dev/null/not-a-repo");
+        let mut meter = Meter::new(missing, missing);
+        meter.set_tasks(Arc::new(NoRows));
+        let mut state = Map::new();
+        let cursor = "a".repeat(40);
+        state.insert(CITES_KEY.into(), json!({"cursor": cursor}));
+        let said = meter.trunk_cites(missing, &mut state, Some(("origin", "main", &"b".repeat(40))), &MeterSettings::default());
+        assert_eq!(state[CITES_KEY]["cursor"], cursor);
+        assert_eq!(said["cursor"], cursor);
+    }
+
     #[test]
     fn git_bounds_use_the_fleet_catalog_home_with_fab_fallback() {
         let root = std::env::temp_dir().join(format!("meter-git-bounds-{}", std::process::id()));
@@ -1333,9 +1400,9 @@ mod tests {
         let fab = root.join("fab");
         for home in [&fleet, &fab] { std::fs::create_dir_all(home.join("_global")).unwrap(); }
         std::fs::write(fab.join("_global/settings.json"), r#"{"land.meter.history_min_samples":11,"land.meter.band_rows_kept":41}"#).unwrap();
-        std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.history_min_samples":17}"#).unwrap();
+        std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.history_min_samples":20}"#).unwrap();
         let conf = MeterSettings::read(&fleet, &fab, 100.0);
-        assert_eq!((conf.history_min_samples, conf.band_rows_kept), (17, 41));
+        assert_eq!((conf.history_min_samples, conf.band_rows_kept), (20, 41));
         assert_eq!((conf.git_probe_s, conf.git_read_s), (10, 30));
         std::fs::write(fleet.join("_global/settings.json"), r#"{"land.meter.auto_revert_keys":{"add":["land.x"]}}"#).unwrap();
         assert_eq!(MeterSettings::read(&fleet, &fab, 200.0).auto_revert_keys, ["land.x"]);
@@ -1434,7 +1501,8 @@ mod tests {
             filings: Mutex::new(Vec::new()),
             closed: Mutex::new(Vec::new()),
         });
-        let meter = Meter::new(&dir, &dir).with_tasks(door.clone());
+        let mut meter = Meter::new(&dir, &dir);
+        meter.set_tasks(door.clone());
         let conf = MeterSettings::default();
 
         // 1. Timed revert that did NOT bring the stage back inside its band -> files row carrying CURE: + FRAME:.
@@ -1536,7 +1604,8 @@ mod tests {
         .unwrap();
 
         let door = Arc::new(OneDoor(Mutex::new(Vec::new())));
-        let meter = Meter::new(&dir, &dir).with_tasks(door.clone());
+        let mut meter = Meter::new(&dir, &dir);
+        meter.set_tasks(door.clone());
         let conf = MeterSettings { seat: "configured-seat".into(), ..MeterSettings::default() };
         let mut state = Map::new();
         let mut got = Map::new();

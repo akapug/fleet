@@ -328,27 +328,15 @@ fn run_gate_program(program: &Path, args: &[&str], settings: &ReleaseSettings) -
         .is_ok_and(|got| got.ok())
 }
 
-pub(crate) fn resolve_unit_dir(configured: &str) -> String {
-    let raw = if configured.trim().is_empty()
-        || configured == crate::door::DoorSettings::DEFAULT_UNIT_DIR
-    {
-        std::env::var("FLEET_USER_UNIT_DIR")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| crate::door::DoorSettings::DEFAULT_UNIT_DIR.to_owned())
-    } else {
-        configured.to_owned()
-    };
-    expand_home(&raw)
-}
-
 fn line_gate_args(settings: &ReleaseSettings) -> Vec<String> {
     let fab = if settings.door.fab_settings_path.trim().is_empty() {
         fleetd_infra::fabhome::fab_home().map(|h| h.join("_global/settings.json").display().to_string()).unwrap_or_default()
     } else {
         expand_home(&settings.door.fab_settings_path)
     };
-    let fleet = resolve_settings_path(&settings.door.fleet_settings_path, "FLEET_HOME", ".fleet");
+    let fleet = crate::gc_holds::resolve_fleet_settings_path(&settings.door)
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
     vec![
         "--apply".to_owned(),
         "--fab-settings".to_owned(),
@@ -356,35 +344,8 @@ fn line_gate_args(settings: &ReleaseSettings) -> Vec<String> {
         "--fleet-settings".to_owned(),
         fleet,
         "--unit-dir".to_owned(),
-        resolve_unit_dir(&settings.door.unit_dir),
+        crate::gc_holds::resolve_unit_dir(&settings.door).display().to_string(),
     ]
-}
-
-pub(crate) fn resolve_settings_path(configured: &str, home_env: &str, default_home: &str) -> String {
-    if !configured.trim().is_empty() {
-        return expand_home(configured);
-    }
-    let home = std::env::var(home_env)
-        .ok()
-        .filter(|h| !h.is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|h| !h.is_empty()))
-        .unwrap_or_default();
-    if home.is_empty() {
-        return String::new();
-    }
-    if std::env::var(home_env).is_ok() {
-        // `$FAB_HOME`/`$FLEET_HOME` name the home itself.
-        Path::new(&home)
-            .join("_global/settings.json")
-            .display()
-            .to_string()
-    } else {
-        Path::new(&home)
-            .join(default_home)
-            .join("_global/settings.json")
-            .display()
-            .to_string()
-    }
 }
 
 /// Expand a leading `~` to `$HOME`; any other path is returned unchanged.

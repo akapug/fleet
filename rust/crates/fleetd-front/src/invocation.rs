@@ -8,7 +8,6 @@ pub const VERBS: &[&str] = &[
     "commit-guard",
     "tick",
     "release-manifest",
-    "brief-budget",
     "box-weight",
     "wallfront",
     "notary",
@@ -24,8 +23,8 @@ pub const VERBS: &[&str] = &[
     "desktop-wake",
     "export",
     "row-moves-dry",
-    "seat-exec",
-    "seat-prepare-home",
+    "moved-in",
+    "blanked-book",
 ];
 
 /// What `fleetd --help` prints, and what follows a refusal.
@@ -45,7 +44,6 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
                                        the commit doors' native leak guard: its rungs and its installer
        fleetd release-manifest DIR     write into DIR's artifact-manifest.json the digest of every file of that release (what
                                        scripts/install runs before the release is live: a plugin loads by its digests)
-       fleetd brief-budget ARGS...     the brief budget
        fleetd box-weight ARGS...       weigh agent systemd user units
        fleetd wallfront ARGS...        the wall front
        fleetd notary ARGS...           fleet notary in its own process (the whole audit)
@@ -75,13 +73,15 @@ pub const USAGE: &str = "usage: fleetd                          serve the front:
        fleetd row-moves-dry [--state-root DIR]
                                        the rows the word measured of runnext.move_seats would move this minute (a
                                        list; nothing is moved or written)
+       fleetd moved-in                 once, before the first start of a state folder that was copied here whole: prove every
+                                       record of its tasks and questions, then open them in this place. One that is
+                                       changed, cut or in use is refused, and nothing is written
+       fleetd blanked-book COPY BLANKED
+                                       COPY holds the tasks and questions of a Fleet as copied, BLANKED the same files with
+                                       secret values written over with *: prove COPY, then seal BLANKED anew so that
+                                       moved-in takes it. One that differs in anything but the * is refused
        fleetd export approve-spans --sha256 HEX
                                        record the operator-approved SHA-256 of reviewed_name_spans in the names table
-       fleetd seat-exec --uid N [--chdir DIR] [--env K=V ...] -- CMD [ARGS...]
-                                       narrow sudoers launcher for an isolated OS-user seat: verifies euid,
-                                       pins HOME/USER/LOGNAME from passwd, clears env, chdirs, and execs CMD
-       fleetd seat-prepare-home --stdin
-                                       prepare an isolated OS-user seat's 0700 home as that user from JSON on stdin
        fleetd --version | -V           print the version
        fleetd --help | -h | help       print this
 ";

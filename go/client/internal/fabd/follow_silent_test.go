@@ -2,12 +2,14 @@ package fabd
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/akapug/fleet/client/internal/fabdtest"
 	"github.com/akapug/fleet/client/internal/proto"
 )
 
@@ -212,5 +214,40 @@ func TestSilentSaysNamesTheHungTest(t *testing.T) {
 	}
 	if !strings.Contains(said2, "no change of state for") {
 		t.Fatalf("the silent line lost the silence: %q", said2)
+	}
+}
+
+func TestFollowEndsOnItsDeadlineWhileTheTailReadsSlowly(t *testing.T) {
+	const asked = "job_silent04"
+	const slow = 3 * time.Second
+	s := fabdtest.New(t, func(op string, fields map[string]any) map[string]any {
+		if op == "job.log" {
+			time.Sleep(slow) // a fabd whose log read is slow
+		}
+		return okReply(map[string]any{"total": 0, "text": "", "eof": true, "next": 0})
+	})
+	b := testBinding(t, s)
+	var calls int
+	wait := func(_ *Binding, _ proto.Request) (map[string]any, error) {
+		calls++
+		return map[string]any{"job": map[string]any{
+			"job_id": asked, "revision": calls, "node": "node-a", "state": "RUNNING", "terminal": false,
+		}}, nil
+	}
+	began := time.Now()
+	deadline := began.Add(300 * time.Millisecond)
+	job, err := followViaEvery(b, "proj", asked, true, nil, wait, deadline, 10*time.Millisecond)
+	used := time.Since(began)
+	if !errors.Is(err, ErrWaitDeadline) {
+		t.Fatalf("the wait ended with %v, want ErrWaitDeadline", err)
+	}
+	if job == nil || Str(job["state"]) != "RUNNING" {
+		t.Fatalf("the wait ended on %v, want the last observed doc", job)
+	}
+	if over := used - (deadline.Sub(began) + 500*time.Millisecond); over > 0 {
+		t.Fatalf("the wait ran %v past its own --timeout (the job.log read took %v): %v", over, slow, used)
+	}
+	if n := len(s.Seen()); n != 1 || s.Seen()[0].Op != "job.log" {
+		t.Fatalf("the tail read asked %d job.log calls: %+v", n, s.Seen())
 	}
 }

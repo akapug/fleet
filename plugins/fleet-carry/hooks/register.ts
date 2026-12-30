@@ -14,7 +14,7 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register, SessionCompactInput, SessionCompactResult, SessionMessage } from 'claude-code'
 
-/** compaction.carry_tail_pct: the kept tail, in percent of the auto-compact threshold. */
+/** FLEET_CARRY_TAIL_PCT (default 10): the kept tail, in percent of the auto-compact threshold. */
 export const DEFAULT_TAIL_PCT = 10
 /** compaction.carry_max_pct: the carry message's bound, in percent of the auto-compact threshold. */
 export const DEFAULT_MAX_PCT = 40

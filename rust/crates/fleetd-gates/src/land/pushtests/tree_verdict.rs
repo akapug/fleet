@@ -173,13 +173,6 @@ pub enum TreeVerdictRead {
     Rejected(String),
 }
 
-fn is_hex_digest(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 128
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 /// Canonicalize a cone descriptor: `"*"` for the whole gate, or a sorted, deduplicated
 /// comma-joined list of non-empty package names.
 pub fn canonicalize_cone(raw: &str) -> Result<String, String> {
@@ -337,14 +330,7 @@ fn is_ancestor(root: &Path, fleet_home: &Path, old: &str, new: &str) -> bool {
     {
         let _ = retry::carry_commits(root, fleet_home, &[old], false);
     }
-    git::run(
-        root,
-        &["merge-base", "--is-ancestor", old, new],
-        GIT_BOUND,
-        &PINNED_GIT,
-    )
-    .code
-        == 0
+    matches!(git::ancestor(root, old, new, GIT_BOUND, &PINNED_GIT), Ok(true))
 }
 
 /// Write a MAC-signed tree-keyed verdict entry into `<verdict_store>/trees/<tree>.json`.
@@ -363,7 +349,7 @@ pub fn put_tree_verdict(
     if !input.head.is_empty() && !git::is_oid(&input.head) {
         return Err(format!("invalid head commit OID: {:?}", input.head));
     }
-    if !is_hex_digest(&input.gate_id) {
+    if !fleetd_infra::crypto::is_lower_hex_range(&input.gate_id, 1, 128) {
         return Err(format!("invalid gate_id hex digest: {:?}", input.gate_id));
     }
     if !input.at.is_finite() || input.at < 0.0 {
@@ -461,7 +447,7 @@ pub fn get_tree_verdict(
     if !git::is_oid(query.base) {
         return TreeVerdictRead::Rejected(format!("invalid base commit OID: {:?}", query.base));
     }
-    if !is_hex_digest(query.gate_id) {
+    if !fleetd_infra::crypto::is_lower_hex_range(query.gate_id, 1, 128) {
         return TreeVerdictRead::Rejected(format!(
             "invalid gate_id hex digest: {:?}",
             query.gate_id

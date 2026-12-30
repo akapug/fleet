@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The `cli.run` verb this duty serves (ledger/duty1.jsonl `fleet tools`).
-pub const VERBS: [&str; 1] = ["tools"];
+pub const VERBS: &[&str] = &["tools"];
 
 fn split_lines(text: &str) -> Vec<String> {
     text.split('\n').map(str::to_owned).collect()
@@ -305,7 +305,7 @@ impl Duty for ModulesToolsDuty {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {

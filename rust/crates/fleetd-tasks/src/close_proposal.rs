@@ -242,6 +242,8 @@ pub fn drop_expired_event_looks(
 pub(crate) struct LookCheck {
     pub looker_family: Option<String>,
     pub other_family: bool,
+    /// The row is no money, login, delete or owner's-ask look, so a test run is a look too.
+    pub test_counts: bool,
 }
 
 /// Outcome of applying a comment written onto a closed `"ended, look owed"` row.
@@ -250,17 +252,12 @@ pub(crate) enum LookOutcome {
     Looked,
     EventCame,
     Waits { event: String },
+    Note,
+    StillOwed { why: &'static str },
     None,
 }
 
-/// Apply a post-close look comment on an `"ended, look owed"` row (reusing the existing comment stream, no second list):
-/// - A wrong-end look (`NOT SEEN:`, `NOT MET:`, `SEEN IN PART`, `WRONG END:`, line-anchored `still broken`) opens the
-///   row again by itself with the reason and records `reopened_wrong_end` + increments `wrong_end_reopens`.
-/// - A proved `SEEN:` from another model family clears `"ended, look owed"` to `"looked"`.
-/// - A comment that starts `"NOT SEEN because: <event>"` waits for that event: nobody was wrong, the look stays owed.
-/// - On an event-waiting `"ended, look owed"` row, `"EVENT CAME: ..."` (start of comment/line, case-insensitive) or a
-///   proved `SEEN:` from the ending agent stamps `closed.look.event_came_at` (kept in slimmed rows for `health`,
-///   `burn`, and `planlead`) so the row enters look pairing.
+/// Apply a post-close look comment on an `"ended, look owed"` row (reusing the existing comment stream, no second list): - A wrong-end look (`NOT SEEN:`, `NOT MET:`, `SEEN IN PART`, `WRONG END:`, line-anchored `still broken`) opens the row again by itself with the reason and records `reopened_wrong_end` + increments `wrong_end_reopens`.
 pub(crate) fn apply_look_comment(
     row: &mut Row,
     by: &str,
@@ -272,8 +269,7 @@ pub(crate) fn apply_look_comment(
         return LookOutcome::None;
     }
     if let Some(reason) = crate::resident::liveseen::wrong_end_reason(note) {
-        // The reason of a plain "NOT SEEN because: X" is "because: X"; anything else is a wrong end.
-        let waits = reason.to_ascii_lowercase().starts_with("because:");
+        let waits = crate::resident::liveseen::is_because_reason(&reason);
         if let Some(event) = waits.then(|| crate::resident::liveseen::not_seen_because_event(note)).flatten() {
             if look_state(row) == Some(ENDED_LOOK_OWED) {
                 if let Some(look) = row.get_mut("closed").and_then(|c| c.get_mut("look")).and_then(Value::as_object_mut) {
@@ -286,10 +282,18 @@ pub(crate) fn apply_look_comment(
         }
         let closer = record_reopen_of_provisional(row, by, check.looker_family.as_deref(), &reason, now);
         row.insert("state".into(), Value::from("open"));
+        if !reason.is_empty() {
+            row.insert("next".into(), Value::from(reason.as_str()));
+            row.insert("next_at".into(), Value::from(now));
+        }
         row.remove("close_proposal");
+        crate::resident::after::clear_wait(row);
         return LookOutcome::Reopened { closer, reason };
     }
-    if check.other_family && crate::resident::liveseen::is_proved_seen_comment(row, note) {
+    if crate::resident::liveseen::not_prefix_note(note) {
+        return LookOutcome::Note;
+    }
+    if check.other_family && crate::resident::liveseen::is_proved_look(row, note, check.test_counts) {
         if let Some(look) = row
             .get_mut("closed")
             .and_then(Value::as_object_mut)
@@ -336,6 +340,17 @@ pub(crate) fn apply_look_comment(
             }
             return LookOutcome::EventCame;
         }
+    }
+    if look_state(row) == Some(ENDED_LOOK_OWED) {
+        if crate::resident::liveseen::seen_lack(row, note).is_some() {
+            return LookOutcome::None;
+        }
+        let why = if crate::resident::liveseen::is_proved_look(row, note, check.test_counts) {
+            "another model family must look"
+        } else {
+            "comment did not begin with SEEN:"
+        };
+        return LookOutcome::StillOwed { why };
     }
     LookOutcome::None
 }

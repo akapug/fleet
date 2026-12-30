@@ -41,8 +41,7 @@ impl SeatsDuty {
     pub(crate) fn boot_stagger_config(&self) -> nd::Config { config(self) }
 
     pub(crate) fn boot_resume_tries(&self) -> usize {
-        DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }
-            .count(crate::wake::boot::TRIES_KEY).unwrap_or(2) as usize
+        crate::wake::boot::RESUME_TRIES_PER_BOOT
     }
 
     /// Both automatic boot callers read the same choice, and respect the existing global off switch.
@@ -212,7 +211,7 @@ impl Ports for DutyPorts<'_> {
             match check.as_str() {
                 nd::CHECK_WAITER if had(nd::CHECK_WAITER) => match crate::census::seat_waiter_with_lazy_options(&crate::census::RealProc { root: self.duty.proc_root.clone() }, Some(&self.duty.global_dir), seat, || self.duty.walk_options()) {
                     Ok(Some(_)) => {}
-                    Ok(None) => failures.push("its chat waiter is not armed (census seat_waiter)".to_owned()),
+                    Ok(None) => failures.push("its chat waiter is not armed (census seat_waiter_with_lazy_options)".to_owned()),
                     Err(e) => failures.push(format!("whether its chat waiter is armed is UNKNOWN ({e})")),
                 },
                 nd::CHECK_CARRY if had(nd::CHECK_CARRY) => {
@@ -457,7 +456,6 @@ mod drain_stop_tests {
                     "seats.node_hold_dir": holds_dir.to_string_lossy(),
                     "seats.node_endpoint_families": [format!("{NODE}:qwen4")],
                     "seats.presence_settle_s": 0.0,
-                    "seats.submit_settle_s": 0.0,
                     "seats.relaunch_now_exit_text": "/exit"
                 }).to_string(),
             ).unwrap();
@@ -517,6 +515,7 @@ mod drain_stop_tests {
             );
             let host = FakeHost::default();
             let typed = Arc::clone(&host.typed);
+            duty.timings.submit_settle_s = Some(0.0);
             duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(host.clone()) as Box<dyn PaneHost>)));
             crate::record::put_map(&duty.register(), SEAT, rec.as_object_mut().unwrap()).unwrap();
             DrainFixture { root, global, duty, typed, walks }

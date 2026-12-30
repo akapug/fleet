@@ -247,8 +247,14 @@ func followViaEvery(b *Binding, project, jobID string, quiet bool, see func(map[
 	silent := newSilentSays(every)
 	if b != nil {
 		silent.tail = func() string {
+			read := context.Background()
+			if !deadline.IsZero() {
+				var cancel context.CancelFunc
+				read, cancel = context.WithDeadline(context.Background(), deadline)
+				defer cancel()
+			}
 			var buf strings.Builder
-			if err := LastLines(b, project, jobID, 40, &buf); err != nil {
+			if err := LastLinesContext(read, b, project, jobID, 40, &buf); err != nil {
 				return ""
 			}
 			return buf.String()
@@ -586,8 +592,12 @@ func VerifiedLogPath(doc, logReply map[string]any) string {
 // LastLines writes the log's last n lines, read backwards in pages, for a tail whose one reply would not fit a frame.
 // The same bytes as job.log's own `lines`: a line ends at its newline, and the log's last byte ends none before it.
 func LastLines(b *Binding, project, jobID string, n int, out io.Writer) error {
+	return LastLinesContext(context.Background(), b, project, jobID, n, out)
+}
+
+func LastLinesContext(ctx context.Context, b *Binding, project, jobID string, n int, out io.Writer) error {
 	page := func(offset, limit int64) (map[string]any, []byte, error) {
-		reply, err := CallRetrying(b, proto.Request{Op: "job.log", Fields: map[string]any{
+		reply, err := CallRetryingContext(ctx, b, proto.Request{Op: "job.log", Fields: map[string]any{
 			"project": project, "job": jobID, "offset": offset, "limit": limit,
 		}}, "")
 		if err != nil {

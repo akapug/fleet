@@ -131,3 +131,95 @@ func TestTheFrontDirIsTheRouteTables(t *testing.T) {
 		t.Fatal("routes.json names no fleet service")
 	}
 }
+
+// danger: refusal: a renamed agent running with old FLEET_CHAT_NAME and the admin key would fail to resolve its own current key file
+func TestOwnKeyResolvesRenamedSeat(t *testing.T) {
+	global := t.TempDir()
+	admin := filepath.Join(global, FrontDir, "admin-key.json")
+	newKey := filepath.Join(global, KeyDir, "new-muse.json")
+	for _, f := range []struct{ p, b string }{
+		{admin, `{"name":"admin","secret":"x"}`},
+		{newKey, `{"name":"new-muse","secret":"y"}`},
+		{filepath.Join(global, ".state", "actors.json"), `{"by_name":{"old-muse":"a1"},"actors":{"a1":{"canonical_name":"new-muse"}}}`},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f.p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.p, []byte(f.b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pane := "0::/user.slice/user-1000.slice/session-1.scope\n"
+	env := map[string]string{"FLEET_CHAT_NAME": "old-muse", "FLEETD_KEY_FILE": admin}
+	own, why := instead(pane, global, func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	if own != newKey || why != "" {
+		t.Fatalf("instead for renamed seat: own=%q why=%q, want %q", own, why, newKey)
+	}
+	// A live seat record under old-muse keeps old-muse as its own name (matches Rust Register::peek_map).
+	liveRec := filepath.Join(global, FrontDir, "seats", "old-muse.json")
+	if err := os.MkdirAll(filepath.Dir(liveRec), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(liveRec, []byte(`{"seat":"old-muse"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := CurrentName(global, "old-muse"); got != "old-muse" {
+		t.Fatalf("live seat record should keep old-muse as itself, got %q", got)
+	}
+}
+
+// danger: refusal: Rust writes `.renamed-to` (RENAMED_MARK), not `.renamed_to`; a renamed stub whose folder holds `.renamed-to` must resolve to the current name.
+func TestOwnKeyRenamedStubDotRenamedToResolvesToCurrentName(t *testing.T) {
+	global := t.TempDir()
+	oldDir := filepath.Join(global, "seats", "old-qwen")
+	legacyDir := filepath.Join(global, "seats", "old-legacy")
+	selfDir := filepath.Join(global, "seats", "old-self")
+	admin := filepath.Join(global, FrontDir, "admin-key.json")
+	newKey := filepath.Join(global, KeyDir, "new-qwen.json")
+	stubJSON, err := json.Marshal(map[string]any{
+		"directory":     oldDir,
+		"imported_from": map[string]any{"from": oldDir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	selfStubJSON, err := json.Marshal(map[string]any{
+		"directory":     selfDir,
+		"imported_from": map[string]any{"from": selfDir},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range []struct{ p, b string }{
+		{admin, `{"name":"admin","secret":"x"}`},
+		{newKey, `{"name":"new-qwen","secret":"y"}`},
+		{filepath.Join(global, ".state", "actors.json"), `{"by_name":{"old-qwen":"a1","old-legacy":"a2","old-self":"a3"},"actors":{"a1":{"canonical_name":"new-qwen"},"a2":{"canonical_name":"new-legacy"},"a3":{"canonical_name":"new-self"}}}`},
+		{filepath.Join(oldDir, ".renamed-to"), "new-qwen\n"},
+		{filepath.Join(global, FrontDir, "seats", "old-qwen.json"), string(stubJSON)},
+		{filepath.Join(legacyDir, "spawn.json"), `{}`},
+		{filepath.Join(legacyDir, ".renamed-to"), "new-legacy\n"},
+		{filepath.Join(selfDir, ".renamed-to"), "old-self\n"},
+		{filepath.Join(global, FrontDir, "seats", "old-self.json"), string(selfStubJSON)},
+	} {
+		if err := os.MkdirAll(filepath.Dir(f.p), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(f.p, []byte(f.b), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := CurrentName(global, "old-qwen"); got != "new-qwen" {
+		t.Fatalf("renamed stub with .renamed-to: CurrentName=%q, want %q", got, "new-qwen")
+	}
+	env := map[string]string{"FLEET_CHAT_NAME": "old-qwen", "FLEETD_KEY_FILE": admin}
+	own, why := instead(pane, global, func(k string) (string, bool) { v, ok := env[k]; return v, ok })
+	if own != newKey || why != "" {
+		t.Fatalf("instead for renamed stub: own=%q why=%q, want %q", own, why, newKey)
+	}
+	if got := CurrentName(global, "old-legacy"); got != "new-legacy" {
+		t.Fatalf("legacy folder with .renamed-to: CurrentName=%q, want %q", got, "new-legacy")
+	}
+	if got := CurrentName(global, "old-self"); got != "old-self" {
+		t.Fatalf("self-pointing .renamed-to must stay fail-closed: CurrentName=%q, want %q", got, "old-self")
+	}
+}

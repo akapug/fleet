@@ -235,7 +235,7 @@ pub(super) fn gemini_orca(
     records: &[(String, Value)],
 ) -> Vec<String> {
     let floor = p.num("autoswitch.agy_weekly_floor");
-    let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
+    let reset_s = crate::agymeter::AGY_SAME_ACCOUNT_RESET_S;
     let frac = crate::agymeter::AGY_SAME_ACCOUNT_FRACTION;
     let mut lines = Vec::new();
     for item in seats {
@@ -368,7 +368,7 @@ pub(super) fn gemini_legacy(
     records: &[(String, Value)],
 ) -> Vec<String> {
     let floor = p.num("autoswitch.agy_weekly_floor");
-    let reset_s = p.s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
+    let reset_s = crate::agymeter::AGY_SAME_ACCOUNT_RESET_S;
     let frac = crate::agymeter::AGY_SAME_ACCOUNT_FRACTION;
     let mut lines = Vec::new();
     for seat in seats {

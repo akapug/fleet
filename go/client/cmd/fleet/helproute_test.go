@@ -159,6 +159,8 @@ func TestMovedSeatListHelpNeedsNoService(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// The front dispatches by the projection (scripts/routes-client); a fixture table is already only what
+	// the client decodes, so the same bytes serve as its projection.
 	for _, name := range []string{routesFile, routesProjection} {
 		if err := os.WriteFile(filepath.Join(filepath.Dir(filepath.Dir(entry)), name), doc, 0o644); err != nil {
 			t.Fatal(err)

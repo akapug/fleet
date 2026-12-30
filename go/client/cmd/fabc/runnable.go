@@ -113,19 +113,23 @@ func manifestNeed(args []string, root []string) (need []string, asked, pass bool
 // runs there. Anything else could only fail and is refused. Its own --manifest-path is read too: `--manifest-path
 // Cargo.toml` at a root with no Cargo.toml is the same fault, and says so with the path it named.
 func wrongRoot(repo, tip string, command []string) (folder, why string) {
-	if len(command) < 2 {
+	words := command
+	for len(words) > 0 && (words[0] == "env" || strings.Contains(words[0], "=")) {
+		words = words[1:]
+	}
+	if len(words) < 2 {
 		return "", ""
 	}
 	var root []string
 	switch {
-	case command[0] == "cargo" && (command[1] == "test" || command[1] == "check" || command[1] == "clippy"):
+	case words[0] == "cargo" && (words[1] == "test" || words[1] == "check" || words[1] == "clippy"):
 		root = []string{"Cargo.toml"}
-	case command[0] == "go" && command[1] == "test":
+	case words[0] == "go" && words[1] == "test":
 		root = []string{"go.mod", "go.work"}
 	default:
 		return "", ""
 	}
-	need, asked, pass := manifestNeed(command[2:], root)
+	need, asked, pass := manifestNeed(words[2:], root)
 	if pass {
 		return "", ""
 	}
@@ -133,12 +137,12 @@ func wrongRoot(repo, tip string, command []string) (folder, why string) {
 	if err != nil || len(out) > 0 {
 		return "", ""
 	}
-	verb := command[0] + " " + command[1]
+	verb := words[0] + " " + words[1]
 	if asked {
 		return "", fmt.Sprintf("fab test: REFUSED, nothing sent: --manifest-path names %s and the tree this job ships has no such file, so `%s` there fails; no job was sent. %s", need[0], verb, readyLine(repo, tip, command))
 	}
 	several := ""
-	if command[0] == "cargo" {
+	if words[0] == "cargo" {
 		found := foldersWithManifest(repo, tip)
 		if len(found) == 1 {
 			return found[0], ""

@@ -182,6 +182,9 @@ const NOT_NUMBERS = new RegExp(
   ")",
   "giu",
 );
+const SEAT_NAME_NUMBER = "(?<![" + W + "\\-])@?\\p{L}[\\p{L}\\p{N}_.]*-(?:(?:[\\p{N}_.][\\p{L}\\p{N}_.]*)?-)*\\p{L}[\\p{L}\\p{N}_.]*-(?:[\\p{L}\\p{N}_.]*-)*" + N + "+(?![" + W + "\\-])";
+/** NOT_NUMBERS plus the seat-name arm: what a digit may be without being a rule's number. */
+const RULE_NUMBERS = new RegExp("(?:" + NOT_NUMBERS.source + ")|(?:" + SEAT_NAME_NUMBER + ")", "giu");
 
 /** One attribution: the (whitespace-joined) sentence, its quoted spans, and whether a rule/number backs it. */
 type Attribution = readonly [string, readonly string[], boolean];
@@ -235,7 +238,7 @@ function speaks(lead: string, rest: string, speech: Speech): boolean {
   // `a teammate ruled that "..." for the owner of task/42` is not: `for` is no reporting word, so the ruling stays the
   // teammate's.
   const quoteAt = lastMatchEnd(/\x00\d+\x00/gu, lead);
-  const quoteFirst = quoteAt >= 0 && QUOTE_THEN_HIM.test(lead.slice(quoteAt));
+  const quoteFirst = quoteAt >= 0 && /[A-Za-z]/u.test(lead.slice(quoteAt)) && QUOTE_THEN_HIM.test(lead.slice(quoteAt));
   if (ofField && !quoteFirst) return false;
   if (after.some((w, i) => /^(?:been|being)$/i.test(w) && after.slice(i + 1).some((p) => speech.verbs.has(p.toLowerCase())))) return false;
   if (LABEL_COLON.test(tail) || QUOTE_AFTER.test(tail)) return true;
@@ -255,8 +258,8 @@ const ROLE_LEAD = /(?:^|[^\p{L}\p{N}_-])(?:an|its|their|each|no|one|every|any|wh
 const BY_LEAD = /(?:^|[^\p{L}\p{N}_-])by\s*$/iu;
 const OF_OBJECT = /\bof\s+(?:the\s+|a\s+|an\s+|his\s+|her\s+|their\s+|my\s+|your\s+|its\s+)?$/iu;
 const OF_AFTER = /^\s+of\s/iu;
-/** What is written to him or waits for him: `one line for Robin: "..."`. `According to Robin: "..."` is his. */
-const TO_HIM = /(?:^|[^\p{L}\p{N}_-])(?:for|(?<!according )to|waits? on|waiting on)\s*$/iu;
+const TO_HIM = /(?:^|[^\p{L}\p{N}_-])(?:for|(?<!according )to|waits? on|waiting on|(?:tell|told|telling|ask|asks|asked|asking|show|shows|showed|write|wrote|answer|answers|answered|remind|reminded))\s*$/iu;
+const QUOTE_BEFORE_HIM = /\x00\d+\x00/;
 /** `owner some-seat`: the seat that holds the thing, by its name. */
 const ROLE_SEAT = /^\s+@?[a-z][a-z0-9]*(?:-[a-z0-9]+)+(?![\p{L}\p{N}_])/u;
 /** A quote he is the speaker of stands right after him, a label colon or a reporting verb between them. */
@@ -267,7 +270,14 @@ const CLAUSE_END = /[;|]|\s[-–—]\s|—|(?<![\p{L}\p{N}_])(?:but|while|wherea
 const OTHER_SPEAKS = /(?<![\p{L}\p{N}_])(?:says?|said|reads|prints?|printed|answers?|answered|wrote|called|named)(?![\p{L}\p{N}_])/iu;
 /** What may stand between two quotes of one speaker. */
 const QUOTE_JOIN = /^[\s,.:()/&+…-]*(?:(?:and|or|then|also)[\s,]*)?$/iu;
-const QUOTE_THEN_HIM = /^[\s,.()/–—-]*(?:(?:as|per|from|by|in|the|said|says|asked|wrote|ruled|decided|told|repeated|approved)[\s,]*){0,4}$/iu;
+const HIS_SPEECH = "(?:said|says|asked|wrote|ruled|decided|told|repeated|approved)";
+const FILLER = "(?:" + HIS_SPEECH + "|as|per|from|by|in|the)";
+const MARKS = "[\\s,.()/–—-]";
+const QUOTE_THEN_HIM = new RegExp(
+  "^" + MARKS + "*(?:(?:" + FILLER + "[\\s,]*){0,4}" +
+    "|(?:is|was|are|were)[\\s,]+" + HIS_SPEECH + "(?:[\\s,]+" + FILLER + ")*" + MARKS + "*)$",
+  "iu",
+);
 /** How many words of his own clause may stand between him and the quote. */
 const GIVEN_WORDS = 12;
 const STRAIGHT = /^(?:\s*['’]s\s+[\p{L}]+)?[^\p{L};|]*(?:(?:am|pm|pt|z|verbatim)(?![\p{L}\p{N}_])[^\p{L};|]*)*$/iu;
@@ -480,7 +490,7 @@ function attributions(host: Host, text: string, workerDirected: boolean): Attrib
       if (!negated && bareSubject && TABLE_LEAD.test(lead) && TABLE_TAIL.test(tail)) negated = true;
       // A multi-word subject (`he said`, `per the owner`) carries its own speech; a bare one must speak (`speaks`).
       if (!negated && bareSubject && (ROLE_LEAD.test(lead) && !(BY_LEAD.test(lead) && QUOTE_NEXT.test(tail)) || (!QUOTE_NEXT.test(tail) && ROLE_SEAT.test(tail)))) negated = true;
-      if (!negated && (bareSubject || names.includes(m[0].toLowerCase())) && TO_HIM.test(lead.replace(/\bthe\s*$/iu, "")) && !POSSESSIVE_HEAD.test(tail) &&
+      if (!negated && (bareSubject || names.includes(m[0].toLowerCase())) && !QUOTE_BEFORE_HIM.test(lead) && TO_HIM.test(lead.replace(/\bthe\s*$/iu, "")) && !POSSESSIVE_HEAD.test(tail) &&
         !(tail.match(/[A-Za-z]+/g) ?? []).slice(0, 2).some((w) => speech.verbs.has(w.toLowerCase()))) negated = true;
       const first = splitWords(m[0].toLowerCase())[0];
       if (!negated && (first === "he" || first === "his" || first === "him")) {
@@ -511,11 +521,13 @@ function attributions(host: Host, text: string, workerDirected: boolean): Attrib
     }
     priorContext = priorContext ? priorContext + " " + undated : undated;
     if (his.size === 0 && !reported) continue;
-    let quoted = Array.from(his).sort((a, b) => a - b).map((n) => spans[n]);
+    // Resolve any placeholders in the quoted spans (for nested quotes)
+    const unmask = (s: string): string => s.replace(/\x00(\d+)\x00/g, (_m, i: string) => '"' + spans[parseInt(i, 10)] + '"');
+    let quoted = Array.from(his).sort((a, b) => a - b).map((n) => unmask(spans[n]));
     quoted = quoted.filter((q) => splitWords(q).join(" ").length >= least);
     const bare = sentence.replace(/\x00\d+\x00/g, " ");
     const hasRule = reported && ((ruleRe !== null && ruleRe.test(bare)) || (numRe !== null && numRe.test(bare)) ||
-      (direct && /\p{Nd}/u.test(bare.replace(NOT_NUMBERS, " "))));
+      (direct && /\p{Nd}/u.test(bare.replace(RULE_NUMBERS, " "))));
     if (quoted.length > 0 || hasRule) {
       const shown = sentence.replace(/\x00(\d+)\x00/g, (_m, i: string) => '"' + spans[parseInt(i, 10)] + '"');
       out.push([splitWords(shown).join(" "), quoted, hasRule]);
@@ -681,12 +693,41 @@ function noteLines(host: Host, text: string, workerDirected: boolean, most: numb
         continue;
       }
       own = true;
+      const noQuotes = span.replace(/["“”]/gu, "");
+      const retries: string[] = [];
+      if (noQuotes !== span) {
+        retries.push(noQuotes);
+        // Also try removing first word from the quote-stripped version
+        const noFirstFromNoQuotes = noQuotes.split(/\s+/).slice(1).join(" ");
+        if (noFirstFromNoQuotes.split(/\s+/).filter(Boolean).length >= 3) {
+          retries.push(noFirstFromNoQuotes);
+        }
+      }
+      const noFirstWord = span.split(/\s+/).slice(1).join(" ");
+      if (noFirstWord.split(/\s+/).filter(Boolean).length >= 3 && noFirstWord !== span && !retries.includes(noFirstWord)) {
+        retries.push(noFirstWord);
+      }
+      let retryHit: { id: string; at: string; excerpt: string; cite: string } | null = null;
+      for (const retrySpan of retries) {
+        const retry = host.fact("ownerwords.find", retrySpan, transcriptPath);
+        if (retry.not_moved) return { notes: [], not_moved: retry.not_moved };
+        if (retry.why !== null || !retry.hit || retry.hit.doubt) continue;
+        if (retry.hit.id) {
+          retryHit = { id: retry.hit.id, at: retry.hit.at, excerpt: retry.hit.excerpt, cite: retry.hit.cite };
+          break;
+        }
+      }
+      if (retryHit) {
+        lines.push('  "' + clip(span, 80) + '": not his words as written; his record says: "' + clip(retryHit.excerpt, 80) +
+          '"; ' + retryHit.cite + ".");
+        continue;
+      }
       const near = host.fact("ownerwords.nearest", sentence, width);
       if (near.not_moved) return { notes: [], not_moved: near.not_moved };
       const clause = near.why !== null
         ? " His record is empty here (" + near.why + "): nothing to compare."
         : (near.clause ?? " No record of his shares a rare word with it.");
-      lines.push('  "' + clip(span, 80) + '": no record of his holds these words.' + clause);
+      lines.push('  "' + clip(span, 80) + '": no record of his holds these words. His page answers were not read.' + clause);
     }
     if (quoted.length === 0 && hasRule) {
       const miss = host.fact("ownerwords.nearest", sentence, width);

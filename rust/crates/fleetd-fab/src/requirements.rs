@@ -140,7 +140,15 @@ pub(crate) fn in_own_kernel(command: &mut Vec<String>) {
     }
 }
 
-fn has_raw_requirement(extra: &BTreeMap<String, Value>, asks: &[&str]) -> bool {
+/// A submit that asks for a machine of its own and docker, and is not root of that machine by its own words: Fab's own wrapping gives no root and the node's docker socket does not reach into a machine, so the job could only fail, after whatever it built.
+pub(crate) fn own_kernel_docker_refusal(command: &[String], extra: &BTreeMap<String, Value>) -> Option<String> {
+    let root = command.first().is_some_and(|c| fleetd_infra::shell::basename(c) == OWN_KERNEL)
+        && command.iter().skip(1).take_while(|a| a.starts_with('-') && *a != "--").any(|a| a.contains('r'));
+    (effective_own_kernel(extra) && has_raw_requirement(extra, &[DOCKER_ASK]) && !command.is_empty() && !root)
+        .then(|| format!("--require {OWN_KERNEL_ASK} with --require {DOCKER_ASK}: Fab's machine gives the command no root and the node's docker does not reach into it. Start the machine yourself, as root, and build inside it: -- own-kernel -r -- contrib/box/in-machine CMD..., or -- own-kernel -r -- sh -c 'BUILD && ...' with a docker of the machine's own"))
+}
+
+pub(crate) fn has_raw_requirement(extra: &BTreeMap<String, Value>, asks: &[&str]) -> bool {
     [extra.get("requires"), extra.get("placement").and_then(|p| p.get("requires"))]
         .into_iter()
         .flatten()
@@ -371,10 +379,13 @@ fn runs_tree_script(cmd: &[&str], cfg: &compiler_use::CompilerUseCatalog) -> boo
     cmd.first().is_some_and(|&prog| relative(prog)) || compiler_use::literal_script_path(cmd, cfg).is_some_and(|p| !p.starts_with('/'))
 }
 
-/// The selection of a cargo test command: the first `cargo` word, its leading options and `+toolchain`, then a test
-/// subcommand, then its -p/--package, --workspace/--all and --exclude up to `--`. A package spec's `@version` is dropped; a
-/// glob or unexpanded shell variable may match any package, so it selects the workspace.
-fn cargo_test_selection(cmd: &[&str], cfg: &compiler_use::CompilerUseCatalog) -> Option<TestSelection> {
+/// One cargo command as words: its subcommand, the packages it names, and the options that make its units others.
+#[derive(Default)]
+struct CargoWords { sub: String, packages: BTreeSet<String>, exclude: BTreeSet<String>, workspace: bool, manifest: Option<String>, unit_options: BTreeSet<String> }
+
+/// The first `cargo` word of a command, its leading options and `+toolchain`, its subcommand, then its options up to `--`. A package
+/// spec's `@version` is dropped.
+fn cargo_words(cmd: &[&str], cfg: &compiler_use::CompilerUseCatalog) -> Option<CargoWords> {
     let at = cmd.iter().position(|w| w.rsplit('/').next() == Some("cargo"))?;
     let args = &cmd[at + 1..];
     let values = cfg.value_options.get("cargo").map_or(&[][..], Vec::as_slice);
@@ -382,26 +393,70 @@ fn cargo_test_selection(cmd: &[&str], cfg: &compiler_use::CompilerUseCatalog) ->
     while let Some(&a) = args.get(i) {
         if values.iter().any(|v| v == a) { i += 2; } else if a.starts_with('-') { i += 1; } else { break; }
     }
-    if !matches!(args.get(i).copied(), Some("test" | "t" | "nextest")) { return None; }
-    let (mut packages, mut exclude, mut workspace) = (BTreeSet::new(), BTreeSet::new(), false);
+    let mut out = CargoWords { sub: (*args.get(i)?).to_owned(), ..CargoWords::default() };
     let spec = |s: &str| s.split('@').next().unwrap_or(s).to_owned();
     let mut words = args[i + 1..].iter().copied().take_while(|&w| w != "--");
     while let Some(w) = words.next() {
         match w {
-            "-p" | "--package" => packages.extend(words.next().map(spec)),
-            "--exclude" => exclude.extend(words.next().map(spec)),
-            "--workspace" | "--all" => workspace = true,
-            _ => if let Some(p) = w.strip_prefix("--package=").or_else(|| w.strip_prefix("-p=")).or_else(|| w.strip_prefix("-p")) {
-                packages.insert(spec(p));
+            "-p" | "--package" => out.packages.extend(words.next().map(spec)),
+            "--exclude" => out.exclude.extend(words.next().map(spec)),
+            "--workspace" | "--all" => out.workspace = true,
+            "--manifest-path" => out.manifest = words.next().map(str::to_owned),
+            "--release" | "-r" => { out.unit_options.insert("--release".to_owned()); }
+            "--all-features" | "--no-default-features" | "--tests" | "--all-targets" => { out.unit_options.insert(w.to_owned()); }
+            "--features" | "-F" | "--profile" | "--target" => if let Some(v) = words.next() {
+                out.unit_options.insert(format!("{}={v}", if w == "-F" { "--features" } else { w }));
+            },
+            _ => if ["--features=", "--profile=", "--target="].iter().any(|o| w.starts_with(o)) {
+                out.unit_options.insert(w.to_owned());
+            } else if let Some(p) = w.strip_prefix("--package=").or_else(|| w.strip_prefix("-p=")).or_else(|| w.strip_prefix("-p")) {
+                out.packages.insert(spec(p));
             } else if let Some(p) = w.strip_prefix("--exclude=") {
-                exclude.insert(spec(p));
+                out.exclude.insert(spec(p));
+            } else if let Some(m) = w.strip_prefix("--manifest-path=") {
+                out.manifest = Some(m.to_owned());
             },
         }
     }
-    if workspace || packages.is_empty() || packages.iter().any(|p| p.contains(['*', '?', '[', '$', '{'])) {
-        return Some(TestSelection::Workspace { exclude });
+    Some(out)
+}
+
+/// The selection of a cargo test command. A glob or unexpanded shell variable may match any package, so it selects the workspace.
+fn cargo_test_selection(cmd: &[&str], cfg: &compiler_use::CompilerUseCatalog) -> Option<TestSelection> {
+    let words = cargo_words(cmd, cfg).filter(|w| matches!(w.sub.as_str(), "test" | "t" | "nextest"))?;
+    if words.workspace || words.packages.is_empty() || words.packages.iter().any(|p| p.contains(['*', '?', '[', '$', '{'])) {
+        return Some(TestSelection::Workspace { exclude: words.exclude });
     }
-    Some(TestSelection::Packages(packages))
+    Some(TestSelection::Packages(words.packages))
+}
+
+/// What a job's literal cargo commands build, as `<test|build|check> <options>` with one spelling for each set of units: the packages
+/// asked for together, the profile, features and target. A command that holds a word a shell would read is left out.
+pub(crate) fn cargo_builds(command: &[String]) -> Vec<String> {
+    let (argv, cfg): (Vec<&str>, _) = (command.iter().map(String::as_str).collect(), compiler_use::CompilerUseCatalog::default());
+    let mut out = Vec::new();
+    let mut read = |cmd: &[&str]| out.extend(cargo_words(cmd, &cfg).and_then(build_words));
+    match compiler_use::literal_inline_script(&argv, &cfg) {
+        Some(script) => for cmd in compiler_use::script_commands(script).unwrap_or_default() { read(&compiler_use::command_words(&cmd)); },
+        None => read(&argv),
+    }
+    out
+}
+
+fn build_words(mut words: CargoWords) -> Option<String> {
+    let sub = match words.sub.as_str() { "test" | "t" | "nextest" => "test", "build" | "b" | "run" | "r" => "build", "check" | "c" | "clippy" => "check", _ => return None };
+    if words.packages.is_empty() && !words.workspace {
+        // A manifest that is not the workspace's own is one package's, in a folder of its name.
+        if let Some(m) = words.manifest.filter(|m| !compiler_use::WORKSPACE_MANIFESTS.contains(&m.trim_start_matches("./"))) {
+            words.packages.insert(m.strip_suffix("/Cargo.toml")?.rsplit('/').next()?.to_owned());
+        }
+    }
+    if sub != "check" { words.unit_options.retain(|o| o != "--tests" && o != "--all-targets"); }
+    let named = |list: &BTreeSet<String>, option: &str| list.iter().flat_map(|p| [option.to_owned(), p.clone()]).collect::<Vec<_>>();
+    let packages = if words.workspace { [vec!["--workspace".to_owned()], named(&words.exclude, "--exclude")].concat() } else { named(&words.packages, "-p") };
+    let plain = |w: &String| !w.is_empty() && w.len() <= 200 && w.chars().all(|c| c.is_ascii_alphanumeric() || "-_.,=".contains(c));
+    let all: Vec<String> = std::iter::once(sub.to_owned()).chain(packages).chain(words.unit_options).collect();
+    (all.len() <= 100 && all.iter().all(plain) && !words.packages.iter().chain(&words.exclude).any(|p| p.starts_with('-'))).then(|| all.join(" "))
 }
 
 /// fab-suite cargo_msrv: the first of [workspace.package] and [package] whose rust-version is a literal N.N or N.N.N. An
@@ -485,7 +540,7 @@ fn module_read_error() -> FabError {
 /// (test IDs name classes/methods too); truncation or a failed listing is not an empty selection.
 fn module_entries(bare: &Path, tree: &str, paths: &[String], timeout: Duration) -> Result<BTreeMap<String, (String, usize)>, FabError> {
     const LIMIT: usize = 2 * 1024 * 1024;
-    if fleetd_judge::GitOid::from_hex(tree).is_none() { return Err(module_read_error()); }
+    if !fleetd_infra::crypto::is_full_oid(tree) { return Err(module_read_error()); }
     let listing = capped(source_git(bare).args(["--literal-pathspecs", "ls-tree", "-zl", tree, "--"]).args(paths), None, timeout, LIMIT + 1)
         .map_err(|_| module_read_error())?;
     if !listing.ok() || !listing.err.is_empty() || listing.out.len() > LIMIT { return Err(module_read_error()); }
@@ -496,7 +551,7 @@ fn module_entries(bare: &Path, tree: &str, paths: &[String], timeout: Duration) 
         let (head, path) = row.split_once('\t').ok_or_else(module_read_error)?;
         let fields: Vec<_> = head.split_ascii_whitespace().collect();
         match fields.as_slice() {
-            ["100644" | "100755", "blob", oid, size] if fleetd_judge::GitOid::from_hex(oid).is_some() => {
+            ["100644" | "100755", "blob", oid, size] if fleetd_infra::crypto::is_full_oid(oid) => {
                 let size = size.parse::<usize>().map_err(|_| module_read_error())?;
                 entries.insert(path.to_owned(), ((*oid).to_owned(), size));
             }
@@ -586,7 +641,7 @@ fn source_file(bare: &Path, tree: &str, path: &str, timeout: Duration) -> Result
         *slot = SourceFile::Unreadable;
         let ["100644" | "100755", "blob", oid, size] = head.split_ascii_whitespace().collect::<Vec<_>>()[..] else { continue };
         let Ok(size) = size.parse::<usize>() else { return Ok(None) };
-        if fleetd_judge::GitOid::from_hex(oid).is_none() { return Ok(None); }
+        if !fleetd_infra::crypto::is_full_oid(oid) { return Ok(None); }
         if size > SCRIPT_LIMIT { continue; }
         input.push_str(oid);
         input.push('\n');
@@ -612,7 +667,7 @@ fn source_file(bare: &Path, tree: &str, path: &str, timeout: Duration) -> Result
 
 fn source_blob_with_mode(bare: &Path, tree: &str, path: &str, timeout: Duration, strict: bool) -> Result<Option<String>, FabError> {
     let path = path.strip_prefix("./").unwrap_or(path);
-    if fleetd_judge::GitOid::from_hex(tree).is_none() || path.len() > 512
+    if !fleetd_infra::crypto::is_full_oid(tree) || path.len() > 512
         || path.split('/').any(|part| part.is_empty() || part == "." || part == ".." || !part.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))) {
         return Ok(None);
     }
@@ -631,8 +686,9 @@ pub(crate) const PROBE: &str = "probe";
 /// The setting: `{ NAME: { rw: [PATH], present: [PATH], programs: [PROGRAM], versions: [PROGRAM@VERSION] } }`. `rw`: the
 /// job login can read and write PATH (a device such as /dev/kvm, a socket); `present`: PATH exists (/run/systemd/system:
 /// systemd is PID 1); `programs`: on the job PATH (`~/.cargo/bin:~/.elan/bin:~/.local/bin` ahead of the login's);
-/// `versions`: PROGRAM reports exactly VERSION (scripts/package-release --needs prints the compilers a release build
-/// needs in this form, so a package job places only on a box that has those exact versions).
+/// `versions`: PROGRAM reports exactly VERSION, one of them where a program is listed more than once
+/// (scripts/package-release --needs prints the compilers a release build needs in this form, so a package job places only
+/// on a box that has those exact versions).
 pub(crate) const CAPABILITY_PROBES_SETTING: &str = "node.capability_probes";
 /// `host_fact=FACT`: a fact of the node's host that a test reading the real host needs, measured by the probe's
 /// `host_fact FACT...` line (`-` for none), printed beside the `probe` line whatever the setting names, so it is the only
@@ -719,19 +775,19 @@ fn version_pair(s: &str) -> Option<(&str, &str)> {
     (literal(program) && literal(version) && !program.contains('/')).then_some((program, version))
 }
 
-/// $1 the program, $2 the version it must report: the first line of `--version`, else of `version` (what zig
-/// prints), holding only when $2 stands as a whole token of it. Bounded so no compiler can hold the probe. HOME is
-/// the node root's here, as in a job, and a job's rustup reads the login's toolchains (node_runner): without that,
-/// rustc is rustup's own program with no toolchain, and no box held a version it had.
+/// Each program a `versions` list names is run once a probe, all of them beside each other: the first line of `--version`, else, only where that printed no version (a failed exit, or no digit), of `version` (what zig prints).
 const VERSION_SH: &str = r#"  export RUSTUP_HOME="${RUSTUP_HOME:-$H/.rustup}"
-  fab_probe_version() {
-    local V
-    V=$(timeout -k 1 5 "$1" --version 2>&1 </dev/null | head -c 256 | head -n 1)
-    case " $V " in *" $2 "*) return 0 ;; esac
-    V=$(timeout -k 1 5 "$1" version 2>&1 </dev/null | head -c 256 | head -n 1)
-    case " $V " in *" $2 "*) return 0 ;; esac
-    return 1
+  fab_ask() {
+    local V S
+    [ "$1" != go ] || { unset HOME XDG_CONFIG_HOME; export GOTOOLCHAIN=local; }
+    V=$("$1" --version 2>&1 </dev/null | head -c 256; exit "${PIPESTATUS[0]}"); S=$?; V=${V%%$'\n'*}
+    case $S:$V in 0:*[0-9]*|141:*[0-9]*) ;; *) V=$("$1" version 2>&1 </dev/null | head -c 256); V=${V%%$'\n'*} ;; esac
+    printf '%s\n' "$V"
   }
+  export -f fab_ask
+  FAB_MS=$(( ${PD_MS:-3000} * 2 / 3 )); printf -v FAB_S '%d.%03d' $((FAB_MS / 1000)) $((FAB_MS % 1000))
+  fab_version() { timeout -s KILL "$FAB_S" bash -c 'fab_ask "$1"' _ "$1" 2>/dev/null; case $? in 124|137) echo '!slow' ;; esac; }
+  fab_has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 "#;
 
 /// `node.userns_helper`: absent is the default, empty is off.
@@ -761,11 +817,12 @@ pub(crate) fn capability_probes_sh(setting: Option<&Value>, userns_helper: &str)
     // A name's tests, then the version measure only when a name asks for one: a box that probes no version runs no extra
     // program in its periodic probe (the probe runs on every admission).
     let mut lines = Vec::new();
-    let mut measured_versions = false;
+    let mut programs: Vec<&str> = Vec::new();
     for (name, spec) in probes.into_iter().flatten() {
         if !known_literal(name) { return Err(bad(&format!("name '{name}' must be a literal other than the reserved word unknown"))); }
         let spec = spec.as_object().ok_or_else(|| bad(&format!("{name} must be an object of rw, present, programs and versions lists")))?;
         let mut tests = Vec::new();
+        let mut versions: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for (key, items) in spec {
             if !matches!(key.as_str(), "rw" | "present" | "programs" | "versions") {
                 return Err(bad(&format!("{name} has unknown key '{key}' (rw, present, programs, versions)")));
@@ -779,8 +836,8 @@ pub(crate) fn capability_probes_sh(setting: Option<&Value>, userns_helper: &str)
                         let Some((program, version)) = version_pair(s) else {
                             return Err(bad(&format!("{name}.versions '{s}' must be PROGRAM@VERSION, a program name and the exact version it must report")));
                         };
-                        measured_versions = true;
-                        tests.push(format!("fab_probe_version '{program}' '{version}'"));
+                        let at = programs.iter().position(|p| *p == program).unwrap_or_else(|| { programs.push(program); programs.len() - 1 });
+                        versions.entry(program).or_default().push(format!("fab_has \"$V{at}\" '{version}'"));
                     }
                     "rw" if probe_path(s) => tests.push(format!("[ -r {q} ] && [ -w {q} ]")),
                     "present" if probe_path(s) => tests.push(format!("[ -e {q} ]")),
@@ -791,12 +848,21 @@ pub(crate) fn capability_probes_sh(setting: Option<&Value>, userns_helper: &str)
                 }
             }
         }
+        // One program listed twice: either version holds it, never both, since it reports one.
+        tests.extend(versions.into_values().map(|any| if any.len() == 1 { any.concat() } else { format!("{{ {}; }}", any.join(" || ")) }));
         if tests.is_empty() { return Err(bad(&format!("{name} lists nothing to probe"))); }
         lines.push(format!("  if {}; then L=\"$L {name}\"; fi\n", tests.join(" && ")));
     }
     // The measure runs a program and reads the first line it prints, bounded: a compiler that hangs or floods cannot hold
-    // the liveness probe, and a name whose program is absent reads absent.
-    if measured_versions { sh.push_str(VERSION_SH); }
+    // the liveness probe, and a name whose program is absent reads absent. A killed one is named beside the names that
+    // hold, as slow_tool.PROGRAM, so the node's line says which tool.
+    if !programs.is_empty() {
+        sh.push_str(VERSION_SH);
+        for (at, program) in programs.iter().enumerate() { sh.push_str(&format!("  exec {{F{at}}}< <(fab_version '{program}')\n")); }
+        for (at, program) in programs.iter().enumerate() {
+            sh.push_str(&format!("  V{at}=; read -r -t \"$FAB_S\" -u \"$F{at}\" V{at} || [ $? -le 128 ] || V{at}='!slow'; exec {{F{at}}}<&-\n  [ \"$V{at}\" != '!slow' ] || {{ V{at}=; L=\"$L slow_tool.{program}\"; }}\n"));
+        }
+    }
     sh.extend(lines);
     sh.push_str("  printf 'probe%s\\n' \"${L:- -}\"\n");
     sh.push_str(&format!("  UH='{}'\n", if probe_path(userns_helper) { userns_helper } else { "" }));
@@ -814,6 +880,8 @@ pub(crate) enum Evidence { Supported, Unsupported, Unknown }
 
 pub(crate) fn evidence(node: &NodeRecord, requirement: &str) -> Evidence {
     let requirement = if requirement == USERNS_SANDBOXED_ASK { USERNS_HELPER_FACT } else { requirement };
+    // Every node can load the sync filter, whatever its own probes name (crate::no_sync).
+    if requirement == crate::no_sync::QUIET_SYNC_ASK { return Evidence::Supported; }
     let Some((kind, value)) = requirement.split_once('=') else { return Evidence::Unsupported; };
     // An inventory declaration cannot speak for a job's mount namespace, and nothing measures it: no node can hold it.
     if kind == "mount_propagation" { return Evidence::Unsupported; }
@@ -890,6 +958,20 @@ pub(crate) fn recorded(extra: &std::collections::BTreeMap<String, Value>) -> Vec
 mod hardening_tests {
     use super::*;
 
+    #[test]
+    fn a_machine_that_needs_docker_is_refused_unless_the_command_starts_it() {
+        let asks: BTreeMap<String, Value> = BTreeMap::from([("requires".to_owned(), serde_json::json!([OWN_KERNEL_ASK, DOCKER_ASK]))]);
+        let one: BTreeMap<String, Value> = BTreeMap::from([("requires".to_owned(), serde_json::json!([OWN_KERNEL_ASK]))]);
+        let refused = |command: &[&str], extra| own_kernel_docker_refusal(&command.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), extra).is_some();
+        assert!(refused(&["bash", "-c", "make; own-kernel -r -- walk"], &asks));
+        // fleet-demojc-grok's read: without -r the machine has no root either.
+        assert!(refused(&["own-kernel", "--", "sh", "-c", "make; contrib/box/in-machine true"], &asks));
+        assert!(refused(&["own-kernel", "-n", "walk", "-r"], &asks));
+        assert!(!refused(&["own-kernel", "-r", "--", "walk"], &asks));
+        assert!(!refused(&["/x/own-kernel", "-nr", "walk"], &asks));
+        assert!(!refused(&["bash", "-c", "make"], &one));
+    }
+
     /// One listing and one batch now serve every check of a tree, a second submit of it starts none, another tree gets
     /// its own files, and a read that failed is asked again. danger: refusal: without it a job is placed by another
     /// commit's toolchain pin, or refused for good after one failed read.
@@ -944,6 +1026,20 @@ mod hardening_tests {
         placement_extra.insert("requires".to_owned(), serde_json::json!(["root=uid0"]));
         placement_extra.insert("placement".to_owned(), serde_json::json!({"requires": ["not-kv"]}));
         assert!(effective_unsandboxed(&placement_extra));
+    }
+
+    #[test]
+    fn a_job_says_which_sets_of_units_it_builds() {
+        let of = |command: &[&str]| cargo_builds(&command.iter().map(|w| (*w).to_owned()).collect::<Vec<_>>());
+        for (command, want) in [
+            (&["cargo", "test", "-p", "b", "-pa", "--test", "suite", "--", "one"][..], &["test -p a -p b"][..]),
+            (&["bash", "-c", "set -e; cd rust && cargo +1.94 check --tests -p a@0.1; cargo clippy --workspace --exclude=b 2>&1 | tail -3"], &["check -p a --tests", "check --workspace --exclude b"]),
+            (&["cargo", "test", "--manifest-path", "rust/crates/a/Cargo.toml"], &["test -p a"]),
+            (&["cargo", "build", "--manifest-path=rust/Cargo.toml", "--release", "-F", "x"], &["build --features=x --release"]),
+            (&["cargo", "test", "-p", "fleet*"], &[]), (&["cargo", "build", "-p", "$P"], &[]), (&["cargo", "fmt"], &[]), (&["bash", "scripts/land-gate"], &[]),
+        ] {
+            assert_eq!(of(command), want, "{command:?}");
+        }
     }
 
     #[test]

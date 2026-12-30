@@ -128,7 +128,7 @@ export function judge(_facts: Facts, host: Host): Verdict {
   const row = rows.find((r) => r.agent === taskRaw || r.agent.slice(r.agent.lastIndexOf("/") + 1) === taskRaw);
   if (row === undefined || !truthy(row.last_say_read)) return ABSTAIN;
   const winRaw = host.fact("setting", "lane_ledger.stop_quiet_min");
-  const window = winRaw === null ? 10 : Number(winRaw);
+  const window = winRaw === null || winRaw === undefined ? 10 : Number(winRaw);
   const windowS = window * 60;
   if (row.last_say_age_s === null || row.last_say_age_s === undefined || row.last_say_age_s >= windowS) return ABSTAIN;
   // The owner's own newest turn ordered this stop ("stop the dirty live helper now"): it goes through at once. A turn

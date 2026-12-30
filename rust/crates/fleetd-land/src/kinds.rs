@@ -16,8 +16,7 @@ pub struct Oid(Arc<str>);
 impl TryFrom<String> for Oid {
     type Error = String;
     fn try_from(s: String) -> Result<Self, String> {
-        let hex = s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if matches!(s.len(), 40 | 64) && hex && s.bytes().any(|b| b != b'0') {
+        if fleetd_infra::crypto::is_full_sha(&s) && s.bytes().any(|b| b != b'0') {
             static COMMITS: Once<str> = LazyLock::new(Default::default);
             Ok(Self(held_once(&COMMITS, s)))
         } else {
@@ -377,6 +376,11 @@ pub struct Jobs {
     /// Building and listing all tests of a head; running some of them is `test`.
     #[serde(default)]
     pub tests: Option<Vec<String>>,
+    /// The words of the job that only lists the tests of a head, in place of those in `tests` and of the warm boxes'. It builds and
+    /// lists every test and runs none of them, so it needs none of the round's cores: a project that leaves it out sends the
+    /// listing with the words it has always sent.
+    #[serde(default)]
+    pub list: Option<Vec<String>>,
 }
 
 /// A name and address as they are published.
@@ -553,9 +557,9 @@ pub struct Project {
     /// The words of one kind of check, in place of those in `job`.
     #[serde(default)]
     pub jobs: Jobs,
-    /// The most core time that may be spent on a change before it is on main.
+    /// The most time of tests and checks, added up, that may be spent on a change before it is on main.
     pub door_core_ms: u64,
-    /// The most core time its chosen tests may take after it.
+    /// The most time its chosen tests may take after it, added up.
     pub chosen_core_ms: u64,
     /// Days to keep packed closed logs (`*.until-*.zst`) beside the active log (default 30).
     /// The newest closed pack always stays so readers (such as `answered::closed_ms`) still know when the log was last folded.
@@ -617,6 +621,11 @@ pub struct Change {
     /// The author explicitly asked `fleet land enter --read-first`: wait for another family's read even under `flag`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_first: bool,
+    /// What `--reader SEAT` named beside `--read-first`: the ONE seat that is asked to read this change. None as today:
+    /// the door asks by the pair rule. A seat of another family may still say yes or no, and the wait and the order of
+    /// the asks after it stand as they are.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<String>,
 }
 
 /// The landing that brought another change's commits with its own.
@@ -742,6 +751,11 @@ impl Answer {
             }
             _ => false,
         }
+    }
+    /// Whether the test's own command is not there on this place (exit 127): no run of it can answer there,
+    /// so asking it again comes to the same.
+    pub fn command_missing(&self) -> bool {
+        matches!(self, Self::NotAnswered(why) if why.starts_with("exit Some(127)"))
     }
 }
 

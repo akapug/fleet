@@ -1,10 +1,9 @@
 
-use super::git::short;
-use fleetd_infra::child::{capped, QUIET_GIT};
+use super::git::{short, Git};
+use fleetd_infra::child::Bounded;
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::time::Duration;
 
 const IN_FLIGHT: [&str; 7] = [
@@ -15,17 +14,6 @@ const IN_FLIGHT: [&str; 7] = [
     "rebase-apply",
     "index.lock",
     "BISECT_LOG",
-];
-
-/// Git repository-selection environment variables scrubbed before running in `root`.
-const SCRUB: [&str; 7] = [
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_PREFIX",
 ];
 
 const GIT_OUTPUT_MAX: usize = 4 * 1024 * 1024;
@@ -42,7 +30,7 @@ pub(super) enum Verdict {
     Refused,
 }
 
-/// A clean detached shared checkout always follows trunk.
+/// Clean detached shared checkouts follow trunk unconditionally.
 pub(super) fn follow_detached(_fleet_home: &Path) -> bool {
     true
 }
@@ -62,15 +50,8 @@ fn resolve_ref_sha(root: &Path, spec: &str, timeout: Duration) -> (i32, String) 
     }
 }
 
-fn is_ancestor_cached(root: &Path, anc: &str, tip: &str, timeout: Duration) -> bool {
-    fleetd_infra::revlist_cache::is_ancestor(root, anc, tip, || {
-        match git(root, &["merge-base", "--is-ancestor", anc, tip], timeout).0 {
-            0 => Ok(true),
-            1 => Ok(false),
-            _ => Err(()),
-        }
-    })
-    .unwrap_or(false)
+fn is_ancestor_cached(root: &Path, anc: &str, tip: &str, timeout: Duration) -> Result<bool, String> {
+    super::git::shared_ancestor_with(root, anc, tip, |args| git(root, args, timeout))
 }
 
 /// The folder's own remote that stands for the project: `origin`, else one with the project's URL, else the only one.
@@ -177,11 +158,13 @@ pub(super) fn fast_forward(
     if at == head {
         return (Verdict::Current, format!("already at {}", short(head)));
     }
-    if !is_ancestor_cached(root, at, head, timeout) {
-        return (
+    match is_ancestor_cached(root, at, head, timeout) {
+        Ok(true) => {}
+        Ok(false) => return (
             Verdict::Refused,
             format!("left: {}'s {} is not an ancestor of {}", root.display(), short(at), short(head)),
-        );
+        ),
+        Err(why) => return (Verdict::Refused, format!("left: git merge-base refused in {}: {}", root.display(), first_line(&why))),
     }
 
     // Let Git check for overwrites as part of the move, not in a separate preflight.
@@ -204,13 +187,6 @@ pub(super) fn fast_forward(
     (Verdict::Moved, format!("fast-forwarded {}{det} to {}", root.display(), short(head)))
 }
 
-struct GitOut {
-    rc: i32,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
-    timed_out: bool,
-}
-
 #[cfg(test)]
 thread_local! {
     static SHARED_FF_GIT_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -218,43 +194,26 @@ thread_local! {
 
 fn run_git_os(
     root: &Path,
-    args: &[&OsStr],
+    args: &[impl AsRef<OsStr>],
     timeout: Duration,
     max_bytes: usize,
     extra_env: &[(&str, &str)],
-) -> Result<GitOut, String> {
+) -> Result<Bounded, String> {
     #[cfg(test)]
     SHARED_FF_GIT_EXECS.with(|c| c.set(c.get() + 1));
-    let mut cmd = Command::new("git");
-    cmd.args(QUIET_GIT).arg("-C").arg(root).args(args).env("GIT_TERMINAL_PROMPT", "0");
-    for key in SCRUB {
-        cmd.env_remove(key);
-    }
-    for (k, v) in extra_env {
-        cmd.env(k, v);
-    }
     let bound = timeout.max(Duration::from_secs(1));
-    let got = capped(&mut cmd, None, bound, max_bytes).map_err(|e| e.to_string())?;
-    let rc = got.code().unwrap_or(-1);
-    let timed_out = !got.finished();
-    Ok(GitOut {
-        rc,
-        stdout: got.out,
-        stderr: got.err,
-        timed_out,
-    })
+    Git::SharedCheckout.capped(root, args, bound, max_bytes, extra_env, None).map_err(|e| e.to_string())
 }
 
 fn git(root: &Path, args: &[&str], timeout: Duration) -> (i32, String) {
-    let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
-    match run_git_os(root, &os_args, timeout, GIT_OUTPUT_MAX, &[]) {
-        Ok(res) if res.timed_out => {
+    match run_git_os(root, args, timeout, GIT_OUTPUT_MAX, &[]) {
+        Ok(res) if !res.finished() => {
             (-1, format!("git {} ran past {}s", args.first().copied().unwrap_or(""), timeout.as_secs()))
         }
         Ok(res) => {
-            let mut combined = String::from_utf8_lossy(&res.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&res.stderr));
-            (res.rc, combined.trim().to_owned())
+            let mut combined = String::from_utf8_lossy(&res.out).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&res.err));
+            (res.code().unwrap_or(-1), combined.trim().to_owned())
         }
         Err(why) => (-1, why),
     }
@@ -267,31 +226,29 @@ fn first_line(text: &str) -> &str {
 fn tracked_dirty(root: &Path, timeout: Duration) -> Result<bool, String> {
     // QUIET_GIT disables the optional index refresh; porcelain shows both index and worktree changes.
     let args = ["status", "--porcelain", "-z", "-uno", "--no-renames", "--ignore-submodules=untracked"];
-    let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
-    let res = run_git_os(root, &os_args, timeout, GIT_OUTPUT_MAX, &[])?;
-    if res.timed_out {
+    let res = run_git_os(root, &args, timeout, GIT_OUTPUT_MAX, &[])?;
+    if !res.finished() {
         return Err(format!("git status ran past {}s", timeout.as_secs()));
     }
-    if res.rc != 0 {
-        return Err(first_line(&String::from_utf8_lossy(&res.stderr)).to_owned());
+    if !res.ok() {
+        return Err(first_line(&String::from_utf8_lossy(&res.err)).to_owned());
     }
-    Ok(!res.stdout.is_empty())
+    Ok(!res.out.is_empty())
 }
 
 fn diagnostic_paths(root: &Path, args: &[&str]) -> Option<Vec<Vec<u8>>> {
-    let os_args: Vec<&OsStr> = args.iter().map(|s| OsStr::new(*s)).collect();
     let env = [("GIT_OPTIONAL_LOCKS", "0"), ("GIT_NO_LAZY_FETCH", "1")];
-    let res = run_git_os(root, &os_args, DIAGNOSTIC_TIMEOUT, DIAGNOSTIC_BYTES, &env).ok()?;
-    if res.timed_out || res.rc != 0 || res.stdout.len() >= DIAGNOSTIC_BYTES {
+    let res = run_git_os(root, args, DIAGNOSTIC_TIMEOUT, DIAGNOSTIC_BYTES, &env).ok()?;
+    if !res.ok() || res.out.len() >= DIAGNOSTIC_BYTES {
         return None;
     }
-    if res.stdout.is_empty() {
+    if res.out.is_empty() {
         return Some(Vec::new());
     }
-    if !res.stdout.ends_with(&[0]) {
+    if !res.out.ends_with(&[0]) {
         return None;
     }
-    Some(res.stdout[..res.stdout.len() - 1].split(|&b| b == 0).map(<[u8]>::to_vec).collect())
+    Some(res.out[..res.out.len() - 1].split(|&b| b == 0).map(<[u8]>::to_vec).collect())
 }
 
 fn json_escape_inner(s: &str) -> String {

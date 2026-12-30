@@ -96,16 +96,33 @@ pub fn cli_choices(product: &Product, argv: &[String], may: choices::May<'_>) ->
     })
 }
 
-fn retired_subcommand(sub: &str) -> Option<&'static str> {
-    match sub {
-        "add-key" => Some(
-            "a new key goes in this release's catalog (type, default, min and max or choices, doc) in the change that reads it; legacy settings.d files are no longer written",
-        ),
-        "partition" => Some(
-            "nothing to partition: this release's catalogs give each key one owner, and `fleet settings diff` names a fab key in fleet's override as IGNORED",
-        ),
-        _ => None,
-    }
+/// A word that is no subverb of this program, and the sentence that says so. `tail` is the words typed after it, so
+/// a word of the other program's `settings` is answered with the verb here that does it, the words as typed and
+/// this program's own name.
+fn retired_subcommand(product: &Product, sub: &str, tail: &[String]) -> Option<String> {
+    let name = product.name;
+    let rest = |from: usize| {
+        if tail.len() <= from {
+            String::new()
+        } else {
+            format!(" {}", tail[from..].join(" "))
+        }
+    };
+    let said = match sub {
+        "add-key" => "a new key goes in this release's catalog (type, default, min and max or choices, doc) in the change that reads it; legacy settings.d files are no longer written".to_string(),
+        "partition" => "nothing to partition: this release's catalogs give each key one owner, and `fleet settings diff` names a fab key in fleet's override as IGNORED".to_string(),
+        "list" => format!("`{name} settings explain` names every key, `{name} settings search WORDS` finds one"),
+        "log" => match tail.first() {
+            Some(key) => format!("`{name} settings history {key}{}`", rest(1)),
+            None => format!("`{name} settings history`"),
+        },
+        "show" => match tail.first() {
+            Some(key) => format!("`{name} settings get {key}`"),
+            None => format!("`{name} settings get`"),
+        },
+        _ => return None,
+    };
+    Some(said)
 }
 
 fn wrote_ok(out: Vec<String>) -> CliWriteOutcome {
@@ -129,7 +146,7 @@ fn unknown_arg_err(product: &Product, sub: &str, arg: &str) -> (i64, Vec<String>
 }
 
 fn unknown_key_err(product: &Product, sub: &str, key: &str, project: Option<&str>) -> (i64, Vec<String>, Vec<String>) {
-    tuple_err(1, format!("{} settings {sub}: {}", product.name, unknown_key_detail(product, key, project)))
+    tuple_err(1, format!("{} settings {sub}: {}", product.name, unknown_key_detail(product, sub, key, project)))
 }
 
 fn refused_out(product: &Product, sub: &str, why: &str) -> CliWriteOutcome {
@@ -140,8 +157,16 @@ fn refused_out(product: &Product, sub: &str, why: &str) -> CliWriteOutcome {
     }
 }
 
-fn unknown_key_detail(product: &Product, key: &str, project: Option<&str>) -> String {
-    let mut detail = format!("{key} is not a settings key ({})", product.not_a_key(key));
+/// Why `key` is no key of this product, in the words of the verb asked (`sub`): a reader is told how to read it, a
+/// writer how to change it.
+fn unknown_key_detail(product: &Product, sub: &str, key: &str, project: Option<&str>) -> String {
+    if let Some(place) = product.cat.read_elsewhere.get(key) {
+        return format!(
+            "{key} is still live, read elsewhere (not managed by `{} settings`): {place}",
+            product.name
+        );
+    }
+    let mut detail = format!("{key} is not a settings key ({})", product.not_a_key(key, sub));
     if let Some(note) = product.dead_key_note(key, project) {
         detail.push_str(&note);
     }
@@ -197,7 +222,7 @@ fn run(
         return wrote_err(2, format!("{} settings {sub}: --project is read by get, set and revert only", product.name));
     }
 
-    if let Some(said) = retired_subcommand(sub) {
+    if let Some(said) = retired_subcommand(product, sub, &tail) {
         return wrote_err(2, format!("{} settings {sub}: {said}", product.name));
     }
 
@@ -282,7 +307,7 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
             let entries: Vec<Value> = product
                 .entries(project)
                 .into_iter()
-                .map(|(k, v, src)| match product.cat.fabd_reads(&k) {
+                .map(|(k, v, src)| match product.cat.fabd_policy_reads(&k) {
                     Some(reads) => val::map(vec![("key", Value::Str(k)), ("fabd", Value::Str(reads.to_string()))]),
                     None => json_entry(product, &k, &v, &src),
                 })
@@ -299,7 +324,11 @@ fn run_get(product: &Product, tail: &[String], project: Option<&str>) -> (i64, V
             .map(|(k, v, src)| match product.cat.fabd_reads(&k) {
                 Some("start") => format!("{k}: read by fabd alone (read at start); `{} settings get {k}` asks it", product.name),
                 Some(_) => format!("{k}: read by fabd alone; `{} settings get {k}` asks it", product.name),
-                None => format!("{k} = {} ({}{})", val::repr_py(&v), product.source_said(&k, project, &src), at_start(&k)),
+                None => match product.cat.fabd_policy_reads(&k) {
+                    Some("start") => format!("{k}: read by fabd (read at start); `{} settings get {k}` asks it", product.name),
+                    Some(_) => format!("{k}: read by fabd; `{} settings get {k}` asks it", product.name),
+                    None => format!("{k} = {} ({}{})", val::repr_py(&v), product.source_said(&k, project, &src), at_start(&k)),
+                },
             })
             .collect();
         return (0, lines, vec![]);
@@ -349,14 +378,21 @@ pub(super) fn fabd_only(product: &str, key: &str) -> String {
     )
 }
 
-/// The catalog name of a key only fabd reads.
+/// The catalog name of a key only fabd reads (and writes via `config.set`).
 fn fabds_own<'a>(product: &'a Product, key: &'a str) -> Option<&'a str> {
     product.cat.resolve_key(key).filter(|k| product.cat.fabd_reads(k).is_some())
 }
 
-/// A verb on one key that only fabd reads (catalog `fabd_reads`): the lines this side has to say and the one call the
-/// caller's client then makes to fabd with its own right; the front lends it none. Err: why the write cannot go there.
-/// None: the verb is this side's own (another key, a list, or a line `run` refuses by name).
+/// The catalog name of any key whose value in force fabd resolves (`fabd.json` + `_global/settings.json` + live
+/// `config.set`): both `fab settings get` and `fab config get` share fabd's single `config.get` resolver.
+fn fabd_resolved<'a>(product: &'a Product, key: &'a str) -> Option<&'a str> {
+    product.cat.resolve_key(key).filter(|k| product.cat.fabd_policy_reads(k).is_some())
+}
+
+/// A verb on one key that fabd resolves (`fabd_reads` for reads+writes; `fabd_policy` for reads): the lines this side
+/// has to say and the one call the caller's client then makes to fabd with its own right; the front lends it none.
+/// Err: why the write cannot go there. None: the verb is this side's own (another key, a list, or a line `run` refuses
+/// by name).
 pub fn fabd_ask(product: &Product, argv: &[String]) -> Option<Result<(Vec<String>, Value), String>> {
     if asks_help(argv) {
         return None;
@@ -371,15 +407,28 @@ pub fn fabd_ask(product: &Product, argv: &[String]) -> Option<Result<(Vec<String
         let mut call = vec![
             ("op".to_string(), Value::Str(op.to_string())),
             ("key".to_string(), Value::Str(key.to_string())),
-            ("reads".to_string(), Value::Str(product.cat.fabd_reads(key).unwrap_or_default().to_string())),
+            ("reads".to_string(), Value::Str(product.cat.fabd_policy_reads(key).unwrap_or_default().to_string())),
         ];
         call.extend(more.into_iter().map(|(k, v)| (k.to_string(), v)));
         Value::Object(call)
     };
     let default = |key: &str| product.cat.default_of(key).cloned().unwrap_or(Value::Null);
-    if let ("get" | "explain", [key]) = (sub, tail.as_slice()) {
-        let key = fabds_own(product, key)?;
-        let said = if sub == "explain" { product.explain_lines(key, &hostbinding::Host::live())? } else { vec![] };
+    if sub == "get" {
+        let mut get_tail = tail.clone();
+        let json = take_json(&mut get_tail);
+        if let [key] = get_tail.as_slice() {
+            if let Some(key) = fabd_resolved(product, key) {
+                let mut more = vec![("default", default(key))];
+                if json {
+                    more.push(("json", Value::Bool(true)));
+                }
+                return Some(Ok((vec![], ask("config.get", key, more))));
+            }
+        }
+    }
+    if let ("explain", [key]) = (sub, tail.as_slice()) {
+        let key = fabd_resolved(product, key)?;
+        let said = product.explain_lines(key, &hostbinding::Host::live())?;
         return Some(Ok((said, ask("config.get", key, vec![("default", default(key))]))));
     }
     if !matches!(sub, "set" | "revert") {
@@ -436,7 +485,7 @@ fn run_explain(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Str
 const SEARCH_DOC_CHARS: usize = 100;
 const SEARCH_PARTIAL_KEYS: usize = 8;
 
-/// First sentence on one line. A dot inside a key such as `settings.stale_days` is not a stop.
+/// First sentence on one line. A dot inside a key such as `settings.temporary_hours` is not a stop.
 fn search_doc_line(doc: &str, width: usize) -> String {
     let mut one = doc.split_whitespace().collect::<Vec<_>>().join(" ");
     if let Some(end) = one.find(". ") {
@@ -524,10 +573,12 @@ fn run_stale(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<Strin
     (0, product.stale_lines(days, Product::now_secs()), vec![])
 }
 
+/// A key or prefix this product's catalog holds no entry for. It does not ask whether the sibling knows it: a key
+/// that lives there is answered with the reading call there.
 fn no_such_key(product: &Product, key: &str) -> bool {
     let want = key.trim_end_matches(['.', '*']);
     let under = format!("{want}.");
-    !want.is_empty() && !product.cat.keys.keys().any(|k| k == want || k.starts_with(&under)) && product.known_elsewhere(want).is_none()
+    !want.is_empty() && !product.cat.keys.keys().any(|k| k == want || k.starts_with(&under))
 }
 
 fn run_history(product: &Product, tail: &[String]) -> (i64, Vec<String>, Vec<String>) {
@@ -710,7 +761,7 @@ fn run_set(
             return wrote_err(2, format!("{} settings set: --add and --drop each name one word, never an empty one", product.name));
         }
         let Some(canon) = product.cat.resolve_key(key) else {
-            return refused_out(product, "set", &unknown_key_detail(product, key, project));
+            return refused_out(product, "set", &unknown_key_detail(product, "set", key, project));
         };
         // A bare NAME dropped from subagent_cap.by_family takes out NAME's word, whatever its count (scoped writers too).
         if let ([], [name]) = (parsed.add.as_slice(), parsed.drop.as_slice()) {
@@ -721,7 +772,8 @@ fn run_set(
                 opts.drop_name = Some(name.as_str());
                 opts.refuse_clear = false;
                 let res = product.set_key(BY_FAMILY, Value::Array(vec![]), who, &opts, admit);
-                return with_notes(product, canon, vec![], finish_write(product, "set", res, project));
+                let note = host_only_note(product, project, &res);
+                return with_notes(product, canon, vec![], note, finish_write(product, "set", res, project));
             }
         }
         opts.word_edit = Some(WordEdit { add: &parsed.add, drop: &parsed.drop });
@@ -736,7 +788,8 @@ fn run_set(
             WriteResult::Wrote { old_value, new_value, .. } => words_back(product, canon, &rows, &parsed.add, old_value, new_value),
             _ => vec![],
         };
-        return with_notes(product, canon, stood, finish_write(product, "set", res, project));
+        let note = host_only_note(product, project, &res);
+        return with_notes(product, canon, stood, note, finish_write(product, "set", res, project));
     }
 
     let (key, raw_val) = if parsed.empty && parsed.operands.len() == 1 {
@@ -748,7 +801,7 @@ fn run_set(
     };
 
     let Some(canon) = product.cat.resolve_key(key) else {
-        return refused_out(product, "set", &unknown_key_detail(product, key, project));
+        return refused_out(product, "set", &unknown_key_detail(product, "set", key, project));
     };
 
     let entry = product.cat.entry(canon).unwrap();
@@ -781,7 +834,8 @@ fn run_set(
         WriteResult::Wrote { new_value, .. } => stood_at(product, canon, &rows, new_value, true),
         _ => None,
     };
-    with_notes(product, canon, stood.into_iter().collect(), finish_write(product, "set", res, project))
+    let note = host_only_note(product, project, &res);
+    with_notes(product, canon, stood.into_iter().collect(), note, finish_write(product, "set", res, project))
 }
 
 /// The shipped default of `key`, as a ledger row's side reads it.
@@ -818,7 +872,22 @@ fn words_back(product: &Product, key: &str, rows: &[serde_json::Value], add: &[S
         .collect()
 }
 
-fn with_notes(product: &Product, key: &str, stood: Vec<String>, outcome: CliWriteOutcome) -> CliWriteOutcome {
+fn host_only_note(product: &Product, project: Option<&str>, res: &WriteResult) -> Option<String> {
+    if project.is_some() {
+        return None;
+    }
+    let standing = matches!(
+        res,
+        WriteResult::Wrote { rc: 0, out, until: None, .. }
+            if !out.first().is_some_and(|l| l.contains("the override that held it is dropped"))
+    );
+    standing.then(|| format!(
+        "  note: only this machine; for everybody, put it in rust/crates/fleetd-store/src/settings/shipped_{}.json and revert this override",
+        product.name
+    ))
+}
+
+fn with_notes(product: &Product, key: &str, stood: Vec<String>, host_note: Option<String>, outcome: CliWriteOutcome) -> CliWriteOutcome {
     match outcome {
         CliWriteOutcome::Unchanged(line) => {
             CliWriteOutcome::Unchanged(std::iter::once(line).chain(stood).collect::<Vec<_>>().join("\n"))
@@ -826,6 +895,7 @@ fn with_notes(product: &Product, key: &str, stood: Vec<String>, outcome: CliWrit
         CliWriteOutcome::Wrote { rc: 0, mut out, err } => {
             out.extend(stood);
             out.extend(super::swings::note(product, key));
+            out.extend(host_note);
             CliWriteOutcome::Wrote { rc: 0, out, err }
         }
         other => other,
@@ -901,7 +971,7 @@ fn finish_write(product: &Product, sub: &str, res: WriteResult, project: Option<
         WriteResult::Refused(why) => refused_out(product, sub, &why),
         WriteResult::VersionConflict => refused_out(product, sub, "version conflict"),
         WriteResult::AdmitDenied(why) => CliWriteOutcome::AdmitDenied(why),
-        WriteResult::UnknownKey(k) => refused_out(product, sub, &unknown_key_detail(product, &k, project)),
+        WriteResult::UnknownKey(k) => refused_out(product, sub, &unknown_key_detail(product, sub, &k, project)),
     }
 }
 

@@ -77,9 +77,39 @@ fn only_a_slot_its_node_names_a_live_holder_of_answers_for_a_job_not_read_yet() 
             });
         }
         let guard = store.lock().unwrap();
-        let charge = engine.scratch_by_host(guard.snapshot(), "next", &key, &CargoTarget::for_job(&next), 0, 54 * gib).get("n").map(|w| (w.slot, w.need));
+        let charge = engine.scratch_by_host(guard.snapshot(), "next", &key, &CargoTarget::for_job(&next), JobEngine::reads_shared(&next), 0, 54 * gib).get("n").map(|w| (w.slot, w.need));
         if charge != want { wrong.push(format!("slot 0 {tree}, setting {on}: {charge:?}, not {want:?} (None: the cold figure)")); }
         let _ = fs::remove_dir_all(&dir);
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+// danger: refusal: a job charged a whole build beside a shared folder waits or is turned away, and one that builds its own is let on a full disk.
+#[test]
+fn a_shared_folder_is_credit_for_the_jobs_that_read_it_alone() {
+    let gib = 1u64 << 30;
+    let mut snap = StoreSnapshot::new("dom", 1, "inst".into());
+    let mut node = make_node("n", 16);
+    let read = crate::probe::SlotNow { total_bytes: node.disk_total_bytes, used_bytes: node.disk_used_bytes, at_ms: now_ms(), idle: Some(BTreeMap::new()), base: Some(BTreeMap::from([("p-repo.0".to_owned(), 51 * gib)])), ..Default::default() };
+    node.extra.insert(crate::probe::SLOT_NOW_KEY.into(), json!(read));
+    snap.nodes.insert("n".into(), node);
+    let mut project: crate::store::Project = serde_json::from_value(json!({ "name": "p", "description": "", "created_ms": 0 })).unwrap();
+    project.extra.insert(crate::kind_identity::PROJECT_CONFIG_KEY.to_owned(), json!({ "ci": { "shared_base": { "nodes": ["n"], "origin": "https://example.com/p.git" } } }));
+    snap.projects.insert("p".into(), project);
+    let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore::new(snap, Arc::new(AtomicBool::new(false))))));
+    let engine = JobEngine::new(test_config("slot-base"), Arc::clone(&store), Arc::new(NoopExecutor));
+    let charge = |env: &[(&str, &str)]| {
+        let mut next = make_job("next", "p", "builder", JobState::Accepted, None, 1);
+        (next.workdir, next.env) = (None, env.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect());
+        next.extra.insert("compiler_use".into(), json!("rust"));
+        let key = JobEngine::slot_key(&next);
+        engine.scratch_book.lock().unwrap().learn(key.clone(), Sample {
+            job_id: "previous".into(), memory_bytes: None, memory_sampled: false, scratch_bytes: Some(54 * gib), scratch_peak: false,
+            compiler_use: Some(CompilerUse::Rust), scratch_target: Some(ScratchTarget::LeasedSlot), unmetered: false,
+            tmp: None, slot_use: Some(compiler_use::SlotUse { host: "n".into(), index: 1, room_bytes: Some(3 * gib),
+                lease_bytes: Some(50 * gib), exit_bytes: Some(51 * gib), kept: true, at_ms: 1000 }), host: "n".into(), land: false, cargo: None,
+        });
+        engine.scratch_by_host(store.lock().unwrap().snapshot(), "next", &key, &CargoTarget::for_job(&next), JobEngine::reads_shared(&next), 0, 54 * gib).get("n").map(|w| w.need)
+    };
+    assert_eq!((charge(&[]), charge(&[("RUSTFLAGS", "-g")])), (Some(4 * gib), None), "one reads it and adds its own; the other builds all of it");
 }

@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -32,6 +33,15 @@ func serveLandService(args []string, call routeCall) routeOutcome {
 	socket := call.socket
 	if explicit := os.Getenv("FLEETD_SOCK"); explicit != "" {
 		socket = explicit
+	}
+	// The front reads no pipe: the words of an answer go as one word.
+	if i := slices.Index(args, "--stdin"); i >= 0 && args[0] == "answer" {
+		body, err := readStdinBounded(os.Stdin, stdinBodyWait)
+		if err != nil || len(bytes.TrimSpace(body)) == 0 {
+			fmt.Fprintln(os.Stderr, "fleet land answer: --stdin carried no text")
+			return routeOutcome{served: true, exit: 2}
+		}
+		args = append(slices.Delete(slices.Clone(args), i, i+1), string(bytes.TrimSpace(body)))
 	}
 	logs := landLogs()
 	started := time.Now()
@@ -65,6 +75,10 @@ func serveLandService(args []string, call routeCall) routeOutcome {
 	if err != nil && len(args) > 0 && landIn(landNextWords, args[0]) {
 		// The front's own words, or none was ever reached: either way no order was given.
 		fmt.Fprintf(os.Stderr, "fleet land %s: not handed in: %v. Next: the same words again\n", args[0], err)
+		return routeOutcome{served: true, exit: 1}
+	}
+	if err != nil && len(args) > 0 && args[0] == "answer" {
+		fmt.Fprintf(os.Stderr, "fleet land answer: no answer arrived: %v. Next: look at the request's page before a second try\n", err)
 		return routeOutcome{served: true, exit: 1}
 	}
 	if err != nil {
@@ -347,8 +361,11 @@ func landServiceServes(args []string) bool {
 	if len(args) > 0 && landIn(landServiceElsewhere, args[0]) {
 		return false
 	}
-	for _, a := range args {
+	for i, a := range args {
 		if name, _, _ := strings.Cut(a, "="); landIn(landServiceElsewhereFlags, name) {
+			if name == "--fix" && i > 0 && args[0] == "read" {
+				continue
+			}
 			return false
 		}
 	}

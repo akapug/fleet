@@ -6,7 +6,7 @@ use crate::deliverable;
 use crate::names::canonical;
 use crate::needs_act;
 use crate::pending;
-use crate::render::{ack_ids, Row};
+use crate::render::Row;
 use crate::statkey::{self, Lru, Stamp};
 use crate::store::{dm_room, seat_key, slug, ChatStore, DM_PREFIX};
 use serde_json::{json, Value};
@@ -95,11 +95,11 @@ struct StopSettingsKey {
 }
 
 impl StopSettingsKey {
-    fn of(s: &crate::settings::Settings) -> Self {
+    fn of(store: &ChatStore, s: &crate::settings::Settings) -> Self {
         Self {
-            scan_cap_bytes: s.usize("chat.scan_cap_bytes"),
+            scan_cap_bytes: store.scan_cap_bytes,
             pair_room_addressed: crate::deliverable::PAIR_ROOM_ADDRESSED,
-            broadcast_lead_only: true,
+            broadcast_lead_only: s.flag("wake.broadcast_lead_only"),
             broadcast_any_room: true,
             broadcast_act_crosses_projects: true,
             owner_names: needs_act::owner_names(s),
@@ -340,7 +340,7 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         }
     }
     let settings_root = fleetd_infra::fs::effective_settings_root(store.settings_root());
-    let settings_key = StopSettingsKey::of(&settings);
+    let settings_key = StopSettingsKey::of(store, &settings);
     let roster_stamp = statkey::settled_opt(&store.chat_dir.join(".roster.json"));
     let mut out = Vec::new();
     for room in order(&rooms, seat, primary, sc.home.as_deref()) {
@@ -366,22 +366,12 @@ pub fn pending(store: &ChatStore, seat: &str, session: Option<&str>, primary: &s
         let held: Vec<Row> = if rows.is_empty() {
             Vec::new()
         } else {
-            let (mut done, fault) = pending::ack_states_for_names(store, &room, &canon_names);
-            if fault.is_none() {
-                for act in rows.iter().filter(|r| crate::render::truthy(r.get("ack"))) {
-                    if canonical(act.get("from").and_then(Value::as_str).unwrap_or("")).is_some_and(|c| canon_names.contains(&c)) {
-                        let state = act.get("ackstate").and_then(Value::as_str).unwrap_or("done").to_string();
-                        for id in ack_ids(act) {
-                            done.insert(id, state.clone());
-                        }
-                    }
-                }
-            }
+            let (done, _) = pending::ack_states_for_names(store, &room, &canon_names);
             rows.into_iter().filter(|row| holds(&law, row, &names, &done, &keys)).collect()
         };
         // Only a whole read is remembered: a room that would not read is read again at the next Stop.
         if let (true, Some(k), Some(st)) = (whole, key, stamp) {
-            let post_key = StopSettingsKey::of(&store.settings().snapshot());
+            let post_key = StopSettingsKey::of(store, &store.settings().snapshot());
             if room_seen_stamp(store, &room, seat, session, &post_key, roster_stamp, &names).as_ref() == Some(&st) {
                 if let Ok(mut memo) = seen_memo().lock() {
                     memo.insert(k, st, held.clone());
@@ -754,18 +744,6 @@ mod incremental_parity_tests {
                 &json!({"id": id, "ts": "2026-12-18T10:00:00Z", "from": "bob", "text": body}),
             );
         }
-        append_line(
-            &room_path,
-            &json!({
-                "id": "dd00000000ff",
-                "ts": "2026-12-18T10:01:00Z",
-                "from": "alice",
-                "session": cursor::sid8(Some("sess-ack")).unwrap(),
-                "ack": "dd0000000004",
-                "ackstate": "done",
-                "text": "done",
-            }),
-        );
         let ack_path = store.ack_path("acks");
         if let Some(p) = ack_path.parent() {
             fs::create_dir_all(p).unwrap();
@@ -777,6 +755,11 @@ mod incremental_parity_tests {
         append_line(
             &ack_path,
             &json!({"row": "dd0000000002", "seat": "alice", "state": "blocked", "ts": "2026-12-18T10:02:01Z"}),
+        );
+
+        append_line(
+            &ack_path,
+            &json!({"row": "dd0000000004", "seat": "alice", "state": "done", "ts": "2026-12-18T10:02:02Z"}),
         );
 
         let warm = pending(&store, "alice", Some("sess-ack"), "acks");

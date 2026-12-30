@@ -14,7 +14,22 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/fabd"
 )
+
+// wantNames reads a placement list as the caller asked it, whatever the decoder kept it as ([]string from the go
+// client, []any from a JSON reply), and fails the test when a named box is missing from it.
+func wantNames(t *testing.T, v any, want ...string) []string {
+	t.Helper()
+	got := fabd.Names(v)
+	for _, name := range want {
+		if !slices.Contains(got, name) {
+			t.Fatalf("exclude_hosts = %#v, want it to carry %s", got, name)
+		}
+	}
+	return got
+}
 
 // fakeSSH writes an ssh that records its argv and pid, runs the remote command here (this host plays the node), and
 // records its exit once the remote command ends (the client closed its stdin, or killed it).
@@ -182,6 +197,16 @@ func (h *hubPortFabd) start(t *testing.T, rootDir, tree string, ports []int, rig
 			return map[string]any{"ok": true, "held": true, "tree": tree}, true
 		case "job.preview", "hub.port.preview":
 			h.previews = append(h.previews, req)
+			if pl, ok := req["placement"].(map[string]any); ok {
+				if hst, _ := pl["host"].(string); hst != "" {
+					// A pinned node the caller or the carrier excluded is refused (as fabd does).
+					for _, e := range fabd.Names(pl["exclude_hosts"]) {
+						if e == hst {
+							return map[string]any{"ok": false, "error": "PLACEMENT_ERROR", "detail": "pinned_host_excluded"}, true
+						}
+					}
+				}
+			}
 			host := "node-a"
 			if i := len(h.previews) - 1; i >= 0 && i < len(h.hosts) {
 				host = h.hosts[i]
@@ -438,14 +463,22 @@ func TestHubPortCarrierRefusedForwardMovesToAnotherBox(t *testing.T) {
 		t.Fatalf("first preview carried exclude_hosts=%#v, want none", got)
 	}
 	secondPl, _ := fabd.previews[1]["placement"].(map[string]any)
-	excluded, ok := secondPl["exclude_hosts"].([]any)
-	if !ok || len(excluded) != 1 || fmt.Sprint(excluded[0]) != "node-a" {
+	if got := wantNames(t, secondPl["exclude_hosts"], "node-a"); !slices.Equal(got, []string{"node-a"}) {
 		t.Fatalf("second preview exclude_hosts = %#v, want [node-a]", secondPl["exclude_hosts"])
+	}
+	if secondPl["host"] != nil || secondPl["strict"] != nil {
+		t.Fatalf("second preview carried host=%#v strict=%#v, want neither pinned after refusal", secondPl["host"], secondPl["strict"])
 	}
 	// The submit is hard-pinned to the box that DID forward, and ran there.
 	subPl, _ := fabd.submits[0]["placement"].(map[string]any)
 	if subPl["host"] != "node-b" || fmt.Sprint(subPl["strict"]) == "" {
 		t.Fatalf("submit placement = %#v, want a strict pin to node-b", subPl)
+	}
+	if key := fabd.submits[0]["key"]; key == nil || fabd.previews[0]["key"] != key || fabd.previews[1]["key"] != key {
+		t.Fatalf("keys: previews %v and %v, submit %v, want the submit's one identity on all", fabd.previews[0]["key"], fabd.previews[1]["key"], key)
+	}
+	if got := wantNames(t, subPl["exclude_hosts"], "node-a"); !slices.Equal(got, []string{"node-a"}) {
+		t.Fatalf("submit exclude_hosts = %#v, want the refused box carried into the submit", subPl["exclude_hosts"])
 	}
 	if len(fabd.reached) != 1 || fabd.reached[0] != "hub-console" {
 		t.Fatalf("the job's dial of 127.0.0.1:%d read %q, want hub-console", port, fabd.reached)
@@ -459,5 +492,120 @@ func TestHubPortCarrierRefusedForwardMovesToAnotherBox(t *testing.T) {
 	}
 	if _, started := rig.file("pid"); !started {
 		t.Fatal("the refusing ssh was never started: the test proves nothing")
+	}
+}
+
+func TestHubPortCarrierRefusalKeepsTheCallersExclusions(t *testing.T) {
+	hubPortEnv(t)
+	t.Setenv("FAB_EXCLUDE_HOSTS", "node-y")
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	port := rig.ports[0]
+	sshSays := fmt.Sprintf("Error: remote port forwarding failed for listen port %d", port)
+	// ssh refuses the forward on node-a only; every other box runs the ordinary proof script.
+	fwdRefusal := "#!/bin/sh\n" +
+		"d=\"$FAKE_SSH_DIR\"\n" +
+		"printf '%s\\n' \"$@\" > \"$d/argv\"\n" +
+		"echo $$ > \"$d/pid\"\n" +
+		"eval \"host=\\${$#}\" 2>/dev/null || true\n" +
+		"for a in \"$@\"; do case \"$a\" in node-a) host=\"$a\";; esac; done\n" +
+		"if [ \"$host\" = node-a ]; then echo '" + sshSays + "' >&2; exit 255; fi\n" +
+		"eval \"remote=\\${$#}\"\n" +
+		"sh -c \"$remote\"\n" +
+		"rc=$?\n" +
+		"echo \"$rc\" > \"$d/closed\"\n" +
+		"exit $rc\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(fwdRefusal), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fake := &hubPortFabd{}
+	fake.mu.Lock()
+	fake.hosts = []string{"node-a", "node-b"}
+	fake.mu.Unlock()
+	fake.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(port), "--exclude-host", "node-z", "--quiet", "--", "true"})
+	if code != 0 {
+		t.Fatalf("fab test --hub-port exit = %d, want 0 (the second box took the carrier); stderr=%q", code, stderr)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.previews) != 2 || len(fake.submits) != 1 {
+		t.Fatalf("previews=%d submits=%d, want 2 and 1 (order %v)", len(fake.previews), len(fake.submits), fake.order)
+	}
+	// The first preview carried the caller's own list; the second carried it beside the refused box.
+	firstPl, _ := fake.previews[0]["placement"].(map[string]any)
+	if got := wantNames(t, firstPl["exclude_hosts"], "node-z", "node-y"); len(got) != 2 {
+		t.Fatalf("first preview exclude_hosts = %#v, want the caller's [node-y node-z] only", got)
+	}
+	secondPl, _ := fake.previews[1]["placement"].(map[string]any)
+	if got := wantNames(t, secondPl["exclude_hosts"], "node-z", "node-y", "node-a"); len(got) != 3 {
+		t.Fatalf("second preview exclude_hosts = %#v, want the caller's list beside node-a", got)
+	}
+	subPl, _ := fake.submits[0]["placement"].(map[string]any)
+	if got := wantNames(t, subPl["exclude_hosts"], "node-z", "node-y", "node-a"); len(got) != 3 {
+		t.Fatalf("submit exclude_hosts = %#v, want the caller's list beside node-a", got)
+	}
+}
+
+// A box that refused is never tried a second time, and each one is named with its reason. danger: release: the
+// live release is never walked.
+func TestHubPortARefusedBoxNamedAgainIsNotTriedAgain(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	// ssh refuses every forward and counts its own starts.
+	refusesAll := "#!/bin/sh\necho x >> \"$FAKE_SSH_DIR/starts\"\necho 'Error: remote port forwarding failed' >&2\nexit 255\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(refusesAll), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fake := &hubPortFabd{hosts: []string{"node-a", "node-b", "node-b", "node-b"}}
+	fake.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(rig.ports[0]), "--quiet", "--", "true"})
+	for _, want := range []string{"carrier to node-a not confirmed", "carrier to node-b not confirmed", "named node-b again"} {
+		if code != 1 || !strings.Contains(stderr, want) {
+			t.Fatalf("exit=%d stderr=%q, want 1 saying %q", code, stderr, want)
+		}
+	}
+	if starts, _ := rig.file("starts"); len(strings.Fields(starts)) != 2 {
+		t.Fatalf("ssh started %q times, want once for each of two boxes", starts)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	if len(fake.submits) != 0 {
+		t.Fatalf("submits=%d, want none", len(fake.submits))
+	}
+}
+
+// The bound on waiting for a box is also the bound on moving off boxes that forward no port: names that keep changing
+// never ran out, and each got the whole wait anew.
+// danger: release: the live release is never walked.
+func TestHubPortMovingOffRefusedBoxesEndsWithinItsBound(t *testing.T) {
+	hubPortEnv(t)
+	repoDir, tree := initGitBranchRepo(t, "main")
+	rig := newHubPortRig(t, 1)
+	// ssh refuses every forward, slower than the whole bound, and counts its own starts.
+	slow := "#!/bin/sh\necho x >> \"$FAKE_SSH_DIR/starts\"\nsleep 1\necho 'Error: remote port forwarding failed' >&2\nexit 255\n"
+	if err := os.WriteFile(filepath.Join(rig.bin, "ssh"), []byte(slow), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootDir := filepath.Join(t.TempDir(), "client-root")
+	fake := &hubPortFabd{hosts: []string{"node-b", "node-c", "node-d"}}
+	fake.start(t, rootDir, tree, rig.ports, rig)
+
+	code, _, stderr := captureRun([]string{"test", "--client-root", rootDir, "--repo", repoDir, "--no-snapshot",
+		"--hub-port", strconv.Itoa(rig.ports[0]), "--wall-min", "0.01", "--quiet", "--", "true"})
+	for _, want := range []string{"carrier to node-b not confirmed", "its --wall", "nothing was submitted"} {
+		if code != 1 || !strings.Contains(stderr, want) {
+			t.Fatalf("exit=%d stderr=%q, want 1 saying %q", code, stderr, want)
+		}
+	}
+	if starts, _ := rig.file("starts"); len(strings.Fields(starts)) != 1 {
+		t.Fatalf("ssh started %q times, want once: the bound had passed", starts)
 	}
 }

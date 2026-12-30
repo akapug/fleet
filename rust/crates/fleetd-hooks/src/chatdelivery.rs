@@ -220,6 +220,19 @@ pub fn answer(seam: &ChatSeam, call: &Boundary<'_>, answer: &mut RuleAnswer) {
     }
 }
 
+pub fn before_tool(seam: &ChatSeam, call: &Boundary<'_>) -> (Option<String>, Vec<Effect>) {
+    let mut said = RuleAnswer {
+        id: RULE.into(),
+        verdict: RuleVerdict::CannotDecide { why: format!("{PREFIX}owed"), fault: Fault::Rule },
+        effects: Vec::new(),
+    };
+    answer(seam, call, &mut said);
+    match said.verdict {
+        RuleVerdict::Note { text } => (Some(text), said.effects),
+        _ => (None, said.effects),
+    }
+}
+
 
 #[derive(Clone, Debug)]
 struct HelperRowCursor {
@@ -1218,6 +1231,65 @@ fn tool_result(payload: &Map<String, Value>) -> Option<(&str, &str, Vec<String>)
     Some((text, stderr, words))
 }
 
+fn wait_read<'a>(global_dir: &Path, payload: &'a Map<String, Value>) -> Option<&'a str> {
+    let session = payload.get("session_id").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let input = payload.get("tool_input")?;
+    let response = payload.get("tool_response")?;
+    let said = |v: &'a Value, key: &str| v.get(key).and_then(Value::as_str);
+    let of_file = |path: &str| {
+        let path = Path::new(path);
+        let tasks = path.parent().filter(|p| p.file_name().is_some_and(|n| n == "tasks"))?;
+        tasks.parent()?.file_name().filter(|n| *n == session)?;
+        path.file_name()?.to_str()?.strip_suffix(".output").map(str::to_owned)
+    };
+    let (task, text) = match payload.get("tool_name")?.as_str()? {
+        "Read" => {
+            if ["offset", "limit", "pages"].iter().any(|k| input.get(k).is_some_and(|v| !v.is_null())) {
+                return None;
+            }
+            let file = response.get("file")?;
+            let lines = |key: &str| file.get(key).and_then(Value::as_u64);
+            if lines("startLine") != Some(1) || lines("numLines").is_none() || lines("numLines") != lines("totalLines") {
+                return None;
+            }
+            (of_file(input.get("file_path")?.as_str()?)?, said(file, "content")?)
+        }
+        "Bash" => {
+            let command = as_asked(input.get("command")?.as_str()?).replace(" 2>&1", "").replace(" 2>/dev/null", "");
+            if command.contains(['$', '`', '\n']) {
+                return None;
+            }
+            let words = shlex_words(&command)?;
+            let [cat, path] = words.as_slice() else { return None };
+            if cat != "cat" || ["persistedOutputPath", "interrupted", "truncated"].iter().any(|k| render::truthy(response.get(k))) {
+                return None;
+            }
+            (of_file(path)?, said(response, "stdout")?)
+        }
+        "TaskOutput" => {
+            let task = response.get("task")?;
+            (input.get("task_id")?.as_str()?.to_owned(), said(task, "output")?)
+        }
+        "BashOutput" => (input.get("bash_id")?.as_str()?.to_owned(), said(response, "stdout")?),
+        _ => return None,
+    };
+    (waited_as(global_dir, session, &task) && !HIDDEN.iter().any(|m| text.contains(m))).then_some(text)
+}
+
+/// Did this session start background task `task` as its chat wait and nothing else?
+fn waited_as(global_dir: &Path, session: &str, task: &str) -> bool {
+    let ran = crate::settle::started_in_background(global_dir, session, task);
+    !ran.is_empty() && ran.iter().all(|c| c.starts_with("fleet chat wait"))
+}
+
+/// The rooms the lines of a wait's ring name.
+fn ring_rooms(store: &ChatStore, lines: &[String], seat: &str) -> Vec<String> {
+    let named: BTreeSet<String> = lines.iter().filter_map(|l| fleetd_chat::wake::ring_room(l))
+        .map(|room| if room == "dm" { dm_room(seat) } else { room.to_string() })
+        .collect();
+    named.into_iter().map(|n| fleetd_chat::roomname::key_at(store.settings_root(), &n)).filter(|n| !n.is_empty() && store.room_path(n).exists()).collect()
+}
+
 fn named_rooms(store: &ChatStore, words: &[String], text: &str, own: &str, seat: &str) -> Vec<String> {
     let mut found: BTreeSet<String> = BTreeSet::new();
     let mut saw_seat = false;
@@ -1345,25 +1417,29 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
     {
         return false;
     }
-    let Some((text, stderr, words)) = tool_result(payload) else { return false };
+    let waited = wait_read(global_dir, payload);
+    let Some((text, stderr, words)) = waited.map(|t| (t, "", Vec::new())).or_else(|| tool_result(payload)) else { return false };
     let root = seam.0.state_root().unwrap_or(global_dir);
     let store = ChatStore::new(seam.0.chat_dir(), root).with_settings_root(global_dir);
-    let settings = store.settings();
-    if !settings.flag("pull_delivery.hook_shown")
-        || (text.len() + stderr.len()) as i64 > 10_240
-    {
+    if (text.len() + stderr.len()) as i64 > 10_240 {
         return false;
     }
     let ids = shown_ids(text);
-    if ids.is_empty() { return false; }
+    let rings = waited.map(fleetd_chat::wake::ring_rows).unwrap_or_default();
+    if ids.is_empty() && rings.is_empty() { return false; }
     let own = cwd
         .and_then(|cwd| fleetd_chat::readop::room_of(&store.global_dir, cwd))
         .unwrap_or_else(|| "main".to_string());
-    let scan = settings.usize("chat.scan_cap_bytes");
+    let scan = store.scan_cap_bytes;
     let passes = fleetd_chat::delivery::DELIVERY_PASSES;
     let start = json!({"off": 0});
     let mut crossed_any = false;
-    for room in named_rooms(&store, &words, text, &own, seat) {
+    let rooms = if waited.is_some() {
+        ring_rooms(&store, &rings, seat)
+    } else {
+        named_rooms(&store, &words, text, &own, seat)
+    };
+    for room in rooms {
         let Some(delivery_cur) = cursor::checked(&store, &room, seat, Some(session), false).0 else {
             continue;
         };
@@ -1397,6 +1473,9 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
             .iter()
             .filter_map(|(r, off, _)| r.as_ref().map(|row| (row, *off)))
             .filter(|(row, _)| {
+                if waited.is_some() {
+                    return rings.iter().any(|line| fleetd_chat::wake::ring_shows(line, row));
+                }
                 row.get("id").and_then(Value::as_str).and_then(|id| id.get(..ID_SHOWN)).is_some_and(|h| ids.contains(h))
                     && showed(row, text, &room, &idx, &verifier)
             })
@@ -1409,6 +1488,12 @@ fn discharge(seam: &ChatSeam, global_dir: &Path, payload: &Map<String, Value>, s
         // The receipt the client files for a read it printed whole: a named reply of this seat then settles these asks. One
         // that cannot be written leaves them owed.
         let _ = delivery::record_whole(&store, &room, seat, &whole);
+        if waited.is_some() {
+            let read: Vec<(String, String)> = whole.iter().map(|id| (room.clone(), id.clone())).collect();
+            if delivery::record_handed(&store, seat, &read).is_ok() {
+                crossed_any = true;
+            }
+        }
         let mut at = None;
         for _ in 0..passes {
             let now = cursor::checked(&store, &room, seat, Some(session), false).0.map(|c| at_of(&c));
@@ -2153,7 +2238,7 @@ mod d6_chat_delivery_quiet {
             init_empty_room_at_eof(&e.store, "ops");
             // Whole seconds, truncated, as the row's ts is: read before the append, so the row is never older than this.
             let dated = fleetd_infra::time::UtcTimestamp::now().unwrap().unix_parts().0;
-            append_row(&e.store, "ops", "bob", "[FYI] deploy finished smoothly", "cc0000000001", None);
+            append_row(&e.store, "ops", "bob", "@alice [FYI] deploy finished smoothly", "cc0000000001", None);
             set_cursors_at(&e.store, "ops", 0);
             let (duty, _pass_calls) = open_duty(&e);
             let ans = hook_post(&duty, &e, "PostToolUse", "toolu_coal_1").unwrap();
@@ -2170,7 +2255,7 @@ mod d6_chat_delivery_quiet {
         let now = fleetd_infra::time::UtcTimestamp::from_unix_parts(now_i, 0).unwrap().as_unix_f64();
         let ts_of = |unix_s: i64| fleetd_infra::time::UtcTimestamp::from_unix_parts(unix_s, 0).unwrap().format_utc_seconds();
         let row_at = |unix_s: i64| -> fleetd_chat::render::Row {
-            json!({"ts": ts_of(unix_s), "from": "bob", "text": "[FYI] deploy finished smoothly", "id": "cc0000000001"})
+            json!({"ts": ts_of(unix_s), "from": "bob", "text": "@alice [FYI] deploy finished smoothly", "id": "cc0000000001"})
                 .as_object()
                 .unwrap()
                 .clone()

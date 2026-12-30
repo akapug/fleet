@@ -186,11 +186,124 @@ pub(crate) fn draw(data: &PageData, _settings: &crate::settings::ConsoleSettings
         rows,
         "<tr><td data-l=\"The line\"><b>Always.</b> <small>the door and the push rules</small></td><td data-l=\"Kept by\">refusals at the owner's own acts, public pushes and forced pushes</td><td data-l=\"This week\">{always_cell}</td></tr>"
     );
+    let full_text = draw_constitution(data.facts.get("constitution_md").and_then(Value::as_str));
     format!(
         "<h1>The Rainbow Compact <small>page one of the constitution — what we owe the work</small></h1>\
          <p class=\"sub\">Each line, the guard that keeps it, and how often it fired this week — {week}. A count that did not read says not read, never 0.</p>\
          {unread}\
          <div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>This week</th></tr></thead><tbody>{rows}</tbody></table></div>\
-         <h2>Now</h2><div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>Waiting</th></tr></thead><tbody>{now}</tbody></table></div>"
+         <h2>Now</h2><div class=\"scroll\"><table class=\"cols\"><thead><tr><th>The line</th><th>Kept by</th><th>Waiting</th></tr></thead><tbody>{now}</tbody></table></div>\
+         {full_text}"
+    )
+}
+
+/// Format inline markdown (`**bold**` and `` `code` ``) after full HTML escaping so raw tags never inject.
+fn md_inline(line: &str) -> String {
+    let mut out = String::with_capacity(line.len() + 16);
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i..].starts_with(b"**") {
+            if let Some(end) = line[i + 2..].find("**") {
+                out.push_str("<b>");
+                out.push_str(&esc(&line[i + 2..i + 2 + end]));
+                out.push_str("</b>");
+                i += end + 4;
+                continue;
+            }
+        }
+        if bytes[i] == b'`' {
+            if let Some(end) = line[i + 1..].find('`') {
+                out.push_str("<code>");
+                out.push_str(&esc(&line[i + 1..i + 1 + end]));
+                out.push_str("</code>");
+                i += end + 2;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        let next = i + ch.len_utf8();
+        out.push_str(&esc(&line[i..next]));
+        i = next;
+    }
+    out
+}
+
+/// Compact escaped Markdown-to-HTML renderer for CONSTITUTION.md (headings, ordered/unordered lists, paragraphs).
+fn md_to_html(md: &str) -> String {
+    let (mut out, mut list, mut para) = (String::with_capacity(md.len() + 256), "", Vec::<String>::new());
+    let flush_para = |out: &mut String, para: &mut Vec<String>| {
+        if !para.is_empty() {
+            let _ = write!(out, "<p>{}</p>", md_inline(&para.join(" ")));
+            para.clear();
+        }
+    };
+    let close_list = |out: &mut String, list: &mut &str| {
+        if !list.is_empty() {
+            let _ = write!(out, "</{list}>");
+            *list = "";
+        }
+    };
+    for raw in md.lines() {
+        let t = raw.trim();
+        if t.is_empty() {
+            flush_para(&mut out, &mut para);
+            close_list(&mut out, &mut list);
+            continue;
+        }
+        if let Some(h) = t.strip_prefix("### ") {
+            flush_para(&mut out, &mut para);
+            close_list(&mut out, &mut list);
+            let _ = write!(out, "<h4>{}</h4>", md_inline(h));
+        } else if let Some(h) = t.strip_prefix("## ") {
+            flush_para(&mut out, &mut para);
+            close_list(&mut out, &mut list);
+            let _ = write!(out, "<h3>{}</h3>", md_inline(h));
+        } else if let Some(h) = t.strip_prefix("# ") {
+            flush_para(&mut out, &mut para);
+            close_list(&mut out, &mut list);
+            let _ = write!(out, "<h2>{}</h2>", md_inline(h));
+        } else if let Some(item) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")) {
+            flush_para(&mut out, &mut para);
+            if list != "ul" {
+                close_list(&mut out, &mut list);
+                out.push_str("<ul>");
+                list = "ul";
+            }
+            let _ = write!(out, "<li>{}</li>", md_inline(item));
+        } else if let Some((num, rest)) = t.split_once(". ").filter(|(n, _)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = num;
+            flush_para(&mut out, &mut para);
+            if list != "ol" {
+                close_list(&mut out, &mut list);
+                out.push_str("<ol>");
+                list = "ol";
+            }
+            let _ = write!(out, "<li>{}</li>", md_inline(rest));
+        } else {
+            close_list(&mut out, &mut list);
+            para.push(t.to_owned());
+        }
+    }
+    flush_para(&mut out, &mut para);
+    close_list(&mut out, &mut list);
+    out
+}
+
+/// Extract Page One's "What every agent can count on" section plus a folded full copy of CONSTITUTION.md.
+fn draw_constitution(md: Option<&str>) -> String {
+    let Some(md) = md.filter(|s| !s.trim().is_empty()) else {
+        return r#"<p class="sub">Full Rainbow Compact text: not read on this host.</p>"#.to_owned();
+    };
+    let mut rights = String::new();
+    if let Some(start) = md.find("## What every agent can count on") {
+        let rest = &md[start..];
+        let end = rest[3..].find("\n## ").or_else(|| rest[3..].find("\n# ")).map_or(rest.len(), |i| i + 3);
+        let section = &rest[..end];
+        let _ = write!(rights, "<section class=\"compact-rights\">{}</section>", md_to_html(section));
+    }
+    format!(
+        "{rights}<details class=\"quiet\"><summary>Read the full Rainbow Compact (Page One &amp; Articles 0&ndash;XVI)</summary>{}</details>",
+        md_to_html(md)
     )
 }

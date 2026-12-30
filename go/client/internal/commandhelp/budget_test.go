@@ -1,58 +1,17 @@
 package commandhelp
 
 import (
-	"encoding/json"
-	"github.com/akapug/fleet/client/internal/testdir"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 )
 
-type catalogEntry struct {
-	Default any `json:"default"`
-}
-
-type catalogDoc struct {
-	Parts []string                `json:"parts"`
-	Keys  map[string]catalogEntry `json:"keys"`
-}
-
-func readCatalog(t *testing.T) catalogDoc {
-	dir := filepath.Join(testdir.Dir(t), "fleetd")
-	raw, err := os.ReadFile(filepath.Join(dir, "defaults.json"))
-	if err != nil {
-		t.Fatal(err)
+func TestHelpDefaults(t *testing.T) {
+	if got := DefaultBudget(); got != (Budget{Bytes: 8192, Lines: 80}) {
+		t.Fatalf("default budget = %+v, want {8192 80}", got)
 	}
-	var doc catalogDoc
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
-	if doc.Keys == nil {
-		doc.Keys = map[string]catalogEntry{}
-	}
-	for _, name := range doc.Parts {
-		raw, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(name)))
-		if err != nil {
-			t.Fatal(err)
-		}
-		var part catalogDoc
-		if err := json.Unmarshal(raw, &part); err != nil {
-			t.Fatal(err)
-		}
-		for key, entry := range part.Keys {
-			doc.Keys[key] = entry
-		}
-	}
-	return doc
-}
-
-func TestHelpDefaultsMatchCatalog(t *testing.T) {
-	doc := readCatalog(t)
-	b := DefaultBudget()
-	if float64(b.Bytes) != doc.Keys["help.max_bytes"].Default || float64(b.Lines) != doc.Keys["help.max_lines"].Default {
-		t.Fatalf("embedded settings drift: %+v", b)
+	if got := LocalBudget(); got != DefaultBudget() {
+		t.Fatalf("local budget = %+v, want default %+v", got, DefaultBudget())
 	}
 }
 
@@ -67,32 +26,8 @@ func TestHelpBudgetPlantAndTuning(t *testing.T) {
 			t.Fatalf("bad bounded page: %+v %q", Measure(got), got)
 		}
 	}
-	raw := []byte(`{"other.key":"normal mixed override","help.max_bytes":300,"help.max_lines":6}`)
-	if got := BudgetFrom(raw); got != (Budget{300, 6}) {
-		t.Fatalf("tuning ignored: %+v", got)
-	}
-	for _, raw := range []string{`{`, `{"help.max_bytes":true}`, `{"help.max_bytes":300.5}`, `{"help.max_bytes":-1}`, `{"help.max_lines":0}`} {
-		if got := BudgetFrom([]byte(raw)); got != DefaultBudget() {
-			t.Fatalf("invalid tuning admitted: %s: %+v", raw, got)
-		}
-	}
 	page := "usage: fleet example\nhelp\n"
 	if b.Render(page) != page {
 		t.Fatal("fitting page changed")
-	}
-}
-
-func TestHelpBudgetUsesOnlyTheRedirectedFleetOverride(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("FLEET_HOME", root)
-	dir := filepath.Join(root, "_global")
-	if err := os.Mkdir(dir, 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"help.max_bytes":512,"help.max_lines":5}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if got := LocalBudget(); got != (Budget{512, 5}) {
-		t.Fatalf("wrong settings surface: %+v", got)
 	}
 }

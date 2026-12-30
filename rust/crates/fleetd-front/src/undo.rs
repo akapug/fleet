@@ -8,8 +8,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// actuator_verbs.py `USAGE["undo"]`.
-pub const USAGE: &str = "usage: fleet undo RECEIPT";
+/// actuator_verbs.py `USAGE["undo"]`. The first line is byte for byte what every reader expects; the rest says what the
+/// call does, what a receipt is and where the ready command is found, and shows one that can be typed.
+pub const USAGE: &str = concat!(
+    "usage: fleet undo RECEIPT\n",
+    "Takes one act back by its receipt. A custody: receipt is the id a claim or handoff acted under; a learn: receipt is the id an owner-actuator slice write made. fleet digest hands out the ready fleet undo custody:<id> and fleet undo learn:<id> commands; newer work on the row or the noun refuses the undo.\n",
+    "example: fleet undo custody:3f2a",
+);
 /// actuator_verbs.py `undo_authorized` admin capability.
 const ADMIN_CAP: &str = "identity.add";
 /// Actuator engine sqlite filename under `state_root`.
@@ -114,7 +119,7 @@ pub fn serve(global: &Path, state_root: &Path, tasks: &Tasks, caller: Option<&Va
         true
     } else {
         match engine_receipt_owner(state_root, receipt) {
-            Ok(Some(agent)) => agent == caller_name,
+            Ok(Some(agent)) => fleetd_seats::record::same_seat_name(global, state_root, &agent, caller_name),
             Ok(None) => false,
             Err(e) => return CliAnswer::refuse(1, format!("fleet undo: the receipt store did not read: {e}")),
         }
@@ -273,5 +278,45 @@ mod tests {
         assert_eq!(a.rc, 1);
         assert!(a.lines[0].contains("only the original owner may cancel"), "{:?}", a.lines);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn renamed_agent_can_undo_receipt_recorded_under_old_name() {
+        let d = dir("renamed-undo");
+        std::fs::create_dir_all(d.join(".state")).unwrap();
+        std::fs::write(
+            d.join(".state/actors.json"),
+            r#"{"by_name":{"old-undo":"a1"},"actors":{"a1":{"canonical_name":"new-undo"}}}"#,
+        ).unwrap();
+        let conn = rusqlite::Connection::open(d.join(ACTUATORS)).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE receipts (receipt_id TEXT PRIMARY KEY, agent_id TEXT); \
+             INSERT INTO receipts (receipt_id, agent_id) VALUES ('r-old', 'old-undo');",
+        ).unwrap();
+        drop(conn);
+        let seat = who("new-undo", &["events.append"]);
+        let a = ask(&d, Some(&seat), "r-old");
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(
+            !a.notes.iter().any(|n| n.contains("receipt belongs to another agent")),
+            "renamed agent was refused its own receipt: {a:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod help {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_undo_says_where_a_receipt_comes_from() {
+        for (page, first, example) in [
+            (USAGE, "usage: fleet undo RECEIPT", "example: fleet undo custody:"),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

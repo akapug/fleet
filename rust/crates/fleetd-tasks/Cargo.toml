@@ -6,6 +6,9 @@ license.workspace = true
 description = "Duty 8: tasks, custody, lanes, owner asks."
 autotests = false
 
+[lints]
+workspace = true
+
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # Duty 2's process census: whether an Agent/Workflow room's parent session is live (the lane board's harness read).
@@ -16,13 +19,14 @@ fleetd-store = { path = "../fleetd-store" }
 fleetd-bones = { path = "../fleetd-bones" }
 # What landed and what waits is duty 5's record, handed in bound (`workgc::bind_land_reader`): the landing crate stays
 # out, its type check is the cost every crate above this one pays for the room pass's one read.
-serde = { version = "1", features = ["derive", "rc"] }
-serde_json = "=1.0.154"
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
+fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # No fleetd-front and no fleetd-planner here: fleetd-planner depends on fleetd-tasks, so a dev-dependency on it would
 # create a cycle that recompiles fleetd-planner on every fleetd-tasks test build. Cross-crate tests that wire
 # fleetd-planner readers into fleetd-tasks stand in fleetd-planner/tests/.
 # A test writes a Devin session store in the CLI's own shape; the features are fleetd-seats', so the build is shared.
-rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+rusqlite.workspace = true

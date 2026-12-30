@@ -35,8 +35,8 @@ enum Miss {
     Silent,
 }
 
-pub fn of_tip(global_dir: &Path, settings: &Settings, tip: &str) -> Landing {
-    let clones = match clones(global_dir, settings) {
+pub fn of_tip(global_dir: &Path, _settings: &Settings, tip: &str) -> Landing {
+    let clones = match clones(global_dir) {
         Ok(clones) => clones,
         Err(why) => return Landing::Unknown(why),
     };
@@ -83,8 +83,8 @@ pub fn of_tip(global_dir: &Path, settings: &Settings, tip: &str) -> Landing {
 }
 
 /// The whole message of commit `sha`, from whichever of the clones holds it, by one git process.
-pub(crate) fn message_of(global_dir: &Path, settings: &Settings, sha: &str) -> Option<String> {
-    let clones = clones(global_dir, settings).ok()?;
+pub(crate) fn message_of(global_dir: &Path, _settings: &Settings, sha: &str) -> Option<String> {
+    let clones = clones(global_dir).ok()?;
     let (first, rest) = clones.split_first()?;
     let objects: Vec<String> = rest.iter().filter_map(|(repo, _)| gitdirs_no_spawn(repo))
         .map(|(_, common)| common.join("objects").to_string_lossy().into_owned())
@@ -96,10 +96,10 @@ pub(crate) fn message_of(global_dir: &Path, settings: &Settings, sha: &str) -> O
 
 /// Whether a registered clone holds the branch `lane/NAME`. Err names the clones whose refs do not read, so a lane is never
 /// said to be absent from a clone nobody could read. No git process: the ref files answer.
-pub fn holds_lane(global_dir: &Path, settings: &Settings, name: &str) -> Result<bool, String> {
+pub fn holds_lane(global_dir: &Path, _settings: &Settings, name: &str) -> Result<bool, String> {
     let branch = format!("refs/heads/lane/{name}");
     let mut unread = Vec::new();
-    for (repo, _) in clones(global_dir, settings)? {
+    for (repo, _) in clones(global_dir)? {
         if resolve_ref_sha_no_spawn(&repo, &branch).is_some() {
             return Ok(true);
         }
@@ -110,21 +110,8 @@ pub fn holds_lane(global_dir: &Path, settings: &Settings, name: &str) -> Result<
     if unread.is_empty() { Ok(false) } else { Err(format!("no ref reads in {}", unread.join(", "))) }
 }
 
-fn words(settings: &Settings, key: &str) -> Vec<String> {
-    settings.words(key)
-}
-
-/// The clones to ask, each with the trunk it tracks: `runnext.land_repos` (`ABS_REPO[#REF]`) when set, else every active
-/// registered git project.
-fn clones(global_dir: &Path, settings: &Settings) -> Result<Vec<(PathBuf, String)>, String> {
-    let named = words(settings, "runnext.land_repos");
-    if !named.is_empty() {
-        return Ok(named.iter().map(|w| match w.split_once('#') {
-            Some((repo, trunk)) if !trunk.is_empty() => (repo.into(), trunk.to_owned()),
-            Some((repo, _)) => (repo.into(), TRUNK.to_owned()),
-            None => (w.into(), TRUNK.to_owned()),
-        }).collect());
-    }
+/// The clones to ask, each with the trunk it tracks: every active registered git project.
+fn clones(global_dir: &Path) -> Result<Vec<(PathBuf, String)>, String> {
     let projects = crate::owner_cards::registered_projects(global_dir).ok_or("the project registry did not read")?;
     let text = |rec: &Value, key: &str| rec.get(key).and_then(Value::as_str).unwrap_or("").to_owned();
     let mut seen = BTreeSet::new();

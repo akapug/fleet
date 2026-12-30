@@ -55,6 +55,9 @@ func (table *routeTable) nativeReadHelp(product string, args []string) bool {
 		// These leaves are served by the kept client, not by fabc's legacy task parser.
 		return false
 	}
+	if verb == "fab work clone" {
+		return false
+	}
 	_, domain := table.domainOf(product, args)
 	_, script := table.Scripts[verb]
 	return !script && (domain.Prefix == "" || domain.Prefix == product+" "+args[0])
@@ -142,11 +145,29 @@ func allHelp(args []string) bool {
 	return len(args) == 2 && rootHelp(args[:1]) && args[1] == "--all"
 }
 
+var seatWordsNotVerbs = map[string]bool{
+	"helper": true, "remint": true, "smoke": true,
+	"shout": true, "idle-dispatch": true, "identity-enroll": true,
+	"identity-revoke": true, "identity-enforce": true, "families": true,
+	"fleet-home": true, "handoff": true, "help": true,
+	"info": true, "show": true, "pane": true,
+	"panes": true, "runtime": true, "usage": true,
+	"wake": true, "cred-follow": true, "lifecycle": true,
+	"rotate-check": true, "hold": true, "drydock": true,
+	"screen": true, "reassign": true, "unblock": true,
+	"inspect": true, "retire-deny": true, "place": true,
+	"migrate": true, "reseed": true, "retitle": true,
+	"cubicles": true, "orca-launch": true, "adopt": true,
+}
+
 // catalog is every command routes.json registers for product, with its status: moved or why not, and an alias's target.
 func catalog(table *routeTable, release, product string) map[string]string {
 	rows := map[string]string{}
 	for verb := range table.Routes {
 		if verb == product || strings.HasPrefix(verb, product+" ") {
+			if word, ok := strings.CutPrefix(verb, "fleet seat "); ok && seatWordsNotVerbs[word] {
+				continue
+			}
 			rows[verb] = routeStatus(table, release, verb)
 		}
 	}
@@ -164,6 +185,9 @@ func catalog(table *routeTable, release, product string) map[string]string {
 		if alias != product && !strings.HasPrefix(alias, product+" ") || len(target) == 0 {
 			continue
 		}
+		if slices.Equal(target, []string{"fab", "gate"}) {
+			continue
+		}
 		verb, _ := table.route(target[0], target[1:])
 		rows[alias] = routeStatus(table, release, verb) + "; alias for " + strings.Join(target, " ")
 	}
@@ -172,7 +196,7 @@ func catalog(table *routeTable, release, product string) map[string]string {
 
 var updateWordsOnPath = func(word string) bool { _, err := exec.LookPath(word); return err == nil }
 
-const helpFooter = "\nMoved means a registered native handler, not that every argument shape has moved.\nUnmoved commands are not in fleet 0.1 yet: each answers so, and `fleetc routes notyet` lists them.\nA command routed here with no handler is a table bug, not a working verb: `fleetc routes unbuilt` lists those.\nUnlisted commands may be typos or unavailable here; they are not claimed as unmoved.\nHelp is local: no daemon, credentials, or provider calls.\n"
+const helpFooter = "\nMoved means a registered native handler, not that every argument shape has moved.\nUnmoved commands are not in fleet 0.1 yet: each answers so, and `fleet routes notyet` lists them.\nA command routed here with no handler is a table bug, not a working verb: `fleet routes unbuilt` lists those.\nUnlisted commands may be typos or unavailable here; they are not claimed as unmoved.\nHelp is local: no daemon, credentials, or provider calls.\n"
 
 // productHelp is `PRODUCT --help`: the commands this build serves, grouped by the word after the product (what they act on), then
 // one line counting the registered commands it does not serve and naming `--help --all`, which lists them. Most of the catalog is
@@ -331,7 +355,7 @@ func readNext(table *routeTable, product string, words []string) string {
 // A word under the group that is itself a verb is not a room (`fleet chat read --room R`), one lone word keeps the
 // nearest-spelling answer, and a word within the near-spelling distance of a served verb is a MISTYPED VERB, not a
 // room: `fleet chat raed 7` keeps its own answer rather than being told to post, which would write where a read was
-// meant (fleet-demowb-claude-32 on the first cut). Only a word no served verb is near is a room.
+// meant (fleet-demozb-claude-32 on the first cut). Only a word no served verb is near is a room.
 func roomTextNext(table *routeTable, product string, words []string) string {
 	_, domain := table.domainOf(product, words)
 	if domain.Prefix == "" {
@@ -462,11 +486,98 @@ func discovery(release string, args []string) bool {
 	return false
 }
 
+type servedUnderRow struct {
+	typed  []string
+	call   string
+	idFlag string   // the flag a row id rides on, when the word's argument is a chat row id
+	idTail []string // words appended after the id (thread's --full)
+	drop   bool     // the words behind the typed word are not the call's: name the call alone
+}
+
+var servedUnderWords = []servedUnderRow{
+	{typed: []string{"chat", "grep"}, call: "fleet chat search"},
+	{typed: []string{"chat", "find"}, call: "fleet chat search"},
+	{typed: []string{"chat", "withdraw"}, call: "fleet chat pending", idFlag: "--withdraw"},
+	{typed: []string{"chat", "thread"}, call: "fleet chat read", idFlag: "--id", idTail: []string{"--full"}},
+	{typed: []string{"chat", "inbox"}, call: "fleet chat read --dm"},
+	{typed: []string{"chat", "log"}, call: "fleet chat read"},
+	{typed: []string{"store", "find"}, call: "fleet store search"},
+	{typed: []string{"mood"}, call: "fleet seat mood", drop: true},
+	{typed: []string{"agents"}, call: "fleet seat list", drop: true},
+	{typed: []string{"beacon"}, call: "fleet beacons", drop: true},
+	// rights and lead name a call whose own last word is a PLACEHOLDER (PROJECT), not a value the caller fills.
+	// The words typed behind them are not the call's, so they are dropped: "fleet lead fleet" must not be answered
+	// "fleet team PROJECT fleet", which the server refuses.
+	{typed: []string{"rights"}, call: "fleet team PROJECT", drop: true},
+	{typed: []string{"lead"}, call: "fleet team PROJECT", drop: true},
+}
+
+// servedUnderVerb is the longest leading words of a call that this release serves: a table.Routes row, or an alias
+// whose target is one. "" when none of them is, so the call is never named and the answer is as today.
+func servedUnderVerb(table *routeTable, call string) string {
+	words := strings.Fields(call)
+	for n := len(words); n > 0; n-- {
+		verb := strings.Join(words[:n], " ")
+		if table.Routes[verb] != "" {
+			return verb
+		}
+		if target, ok := table.Aliases[verb]; ok && len(target) > 0 && table.Routes[strings.Join(target, " ")] != "" {
+			return verb
+		}
+	}
+	return ""
+}
+
+// servedUnderCall names the call a typed word asks for, or "" when the word is no known word, its verb is not in
+// table.Routes, or the call's own words carry a quote or backtick (which nearestHint shows as today). The words
+// typed behind the word are put behind the call; a row id goes where the call takes it. Only the fleet front's
+// words are these: a fab or lab call keeps its own answer.
+func servedUnderCall(table *routeTable, product string, words []string) string {
+	if product != "fleet" || len(words) == 0 {
+		return ""
+	}
+	for _, row := range servedUnderWords {
+		if len(words) < len(row.typed) || !slices.Equal(words[:len(row.typed)], row.typed) {
+			continue
+		}
+		// A call is named only when its verb stands in the table: `fleet chat search` is named while the table
+		// routes `fleet chat search`, else the answer is as today.
+		if servedUnderVerb(table, row.call) == "" {
+			continue
+		}
+		rest := words[len(row.typed):]
+		for _, word := range rest {
+			if strings.ContainsAny(word, "\"'`") {
+				return ""
+			}
+		}
+		if row.idFlag != "" {
+			id := "ID" // the word alone: the id stays in the open place, so the call is still named
+			if len(rest) > 0 {
+				id = rest[0]
+			}
+			out := row.call + " " + row.idFlag + " " + id
+			return strings.Join(append([]string{out}, row.idTail...), " ")
+		}
+		if row.drop {
+			return row.call
+		}
+		if len(rest) == 0 {
+			return row.call
+		}
+		return row.call + " " + strings.Join(rest, " ")
+	}
+	return ""
+}
+
 // nearestCommand derives command prefixes (including routeless groups) from the
 // same served catalog as help. Keep a known parent fixed; descendants at any
 // depth may identify an unambiguous placement. Compare only command words before
 // flags, never a payload behind -- or arguments beyond a leaf.
 func nearestCommand(table *routeTable, release, product string, args []string) string {
+	if call := servedUnderCall(table, product, args); call != "" {
+		return call
+	}
 	words := args
 	if at := slices.IndexFunc(words, func(w string) bool { return w == "" || strings.HasPrefix(w, "-") }); at >= 0 {
 		words = words[:at]
@@ -578,11 +689,43 @@ func nearestHint(next string) {
 	if next == "" {
 		return
 	}
-	if strings.HasPrefix(next, "verbs whose description holds `") {
+	if strings.HasPrefix(next, descriptionListPrefix) {
 		fmt.Fprintf(os.Stderr, "%s. Nothing changed; the suggested commands were not run.\n", next)
 		return
 	}
 	fmt.Fprintf(os.Stderr, "Did you mean `%s`? Nothing changed; the suggested command was not run.\n", next)
+}
+
+// descriptionListPrefix is nearestHint's own shape for the list of verbs whose description holds a word: a list of
+// verbs, not the one spelling a call meant.
+const descriptionListPrefix = "verbs whose description holds `"
+
+// jobVerbs are the verbs `fab job` serves, as fabc's own usage line names them (go/client/cmd/fabc/main.go:287). The
+// group stands in routes.json as the one row `fab job`, so a verb typed without its group routes to nothing.
+var jobVerbs = []string{"get", "show", "state", "wait", "log", "list", "cancel", "kill", "resize", "priority",
+	"artifacts", "top", "reconcile"}
+
+// wayOn is the call that does what these words ask, for a first word that routes to nothing of its own: a `fab job`
+// verb typed without its group, and `submit`, the word helpers reach for where `fab test` stands. `asked` is whether
+// the call asked help: then the group's own help is named, and a verb typed without a job id is named without one.
+// nil when no word of this kind stands first.
+func wayOn(words []string, asked bool) []string {
+	if len(words) == 0 {
+		return nil
+	}
+	var group, rest []string
+	switch {
+	case words[0] == "submit":
+		group, rest = []string{"fab", "test"}, words[1:]
+	case slices.Contains(jobVerbs, words[0]):
+		group, rest = []string{"fab", "job"}, words
+	default:
+		return nil
+	}
+	if asked {
+		return append(group, "--help")
+	}
+	return append(append([]string{}, group...), rest...)
 }
 
 // diagnose answers a call no handler here takes: an unknown word, or a registered verb whose spelling has no handler. It
@@ -652,6 +795,7 @@ func diagnose(table *routeTable, release, product string, args []string) {
 	if unknown {
 		runFrontsClient() // the running front's release may serve the word (frontrelease.go)
 	}
+	on := wayOn(commandWords, asksHelp(words))
 	if unknown && len(words) > 0 && (words[0] == "upgrade" || words[0] == "update") && product != "lab" {
 		fmt.Fprintf(os.Stderr, "%s: to update Fleet and Fab, run `fleet-upgrade`. Nothing changed.\n", product)
 	} else if unknown && product == "fleet" && len(commandWords) > 2 && commandWords[0] == "config" && commandWords[1] == "get" && !strings.HasPrefix(commandWords[2], "-") {
@@ -659,13 +803,19 @@ func diagnose(table *routeTable, release, product string, args []string) {
 		fmt.Fprintf(os.Stderr, "fleet: a setting is read with `fleet settings get %s`. Nothing changed.\n", commandWords[2])
 	} else if unknown && len(commandWords) > 0 && (commandWords[0] == "room" || commandWords[0] == "post") {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q: a room is read with `fleet chat read --room NAME` and posted in with `fleet chat post --room NAME --stdin`. Nothing changed.\n", product, strings.Join(words, " "))
+	} else if unknown && verb == "" && (next == "" || !strings.HasPrefix(next, descriptionListPrefix)) && on != nil {
+		// The group's verbs are fab's job verbs, and `submit` is `fab test`'s word; a word the catalog already answers
+		// by description keeps that answer (see `on` above).
+		fmt.Fprintf(os.Stderr, "%s: unknown command %q: type `%s`. Nothing changed.\n", product, strings.Join(commandWords, " "), strings.Join(on, " "))
 	} else if unknown && product == "fab" && len(commandWords) == 1 && groupHelp(table, release, "fleet "+commandWords[0]) != "" {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q: it is a fleet command, so type `fleet %s`. Nothing changed.\n", product, strings.Join(words, " "), strings.Join(words, " "))
 	} else if theirs := otherProducts(table, product, commandWords); unknown && theirs != "" {
 		fmt.Fprintf(os.Stderr, "%s: unknown command %q: it is a %s command, so type `%s %s`. Nothing changed.\n", product, strings.Join(words, " "), theirs, theirs, theirWords(table, theirs, words))
 	} else if unknown {
-		fmt.Fprintf(os.Stderr, "%s: unknown command %q (typo or unavailable in this build); %s --help lists its catalog. Nothing changed.\n", product, strings.Join(words, " "), product)
-		if read := readNext(table, product, commandWords); read != "" {
+		fmt.Fprintf(os.Stderr, "%s: unknown command %q (typo or unavailable in this build); %s --help lists its catalog. Nothing changed.\n", product, strings.Join(commandWords, " "), product)
+		if call := servedUnderCall(table, product, commandWords); call != "" {
+			nearestHint(call)
+		} else if read := readNext(table, product, commandWords); read != "" {
 			nearestHint(read)
 		} else if room := roomTextNext(table, product, commandWords); room != "" {
 			nearestHint(room)

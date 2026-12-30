@@ -189,7 +189,7 @@ fn a_home_another_running_seat_lives_in_is_left_alone_until_that_seat_ends() {
 // with nobody told; said at every look it would fill its inbox, and said to a seat whose home holds nothing it would be noise.
 #[test]
 fn a_home_that_waits_over_a_day_is_told_once_a_day_with_what_it_holds() {
-    let mut env = Env::new("desk-wait", "", false, false, json!({"seats.launch_stale_behind_max": 2, "seats.desk_wait_tell_s": 86400}));
+    let mut env = Env::new("desk-wait", "", false, false, json!({"seats.launch_stale_behind_max": 2}));
     let home = behind(&env);
     // The telling reads local refs only, as a start's staleness does: the trunk's own commits reach the home by a fetch.
     git(&home, &["fetch", "-q", "origin"]);
@@ -233,7 +233,7 @@ fn the_daily_telling_judges_two_homes_a_look_and_nothing_between_two_tellings() 
     for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state")] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400, "seats.launch_stale_behind_max": 2}).to_string()).unwrap();
+    fs::write(global.join("settings.json"), json!({"seats.launch_stale_behind_max": 2}).to_string()).unwrap();
     // One shared trunk; every home is cloned from it before the trunk moves on, so each reads its distance behind locally.
     let trunk = root.join("trunk");
     fs::create_dir_all(&trunk).unwrap();
@@ -331,7 +331,7 @@ fn dead_seats_do_not_starve_live_seats_in_desk_waits_and_judged_survives_release
     for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state")] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400, "seats.launch_stale_behind_max": 2}).to_string()).unwrap();
+    fs::write(global.join("settings.json"), json!({"seats.launch_stale_behind_max": 2}).to_string()).unwrap();
 
     let trunk = root.join("trunk");
     fs::create_dir_all(&trunk).unwrap();
@@ -421,7 +421,7 @@ fn desk_waits_skips_archived_and_desired_down_seats_without_walking_census() {
     for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state")] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400}).to_string()).unwrap();
+    fs::write(global.join("settings.json"), json!({}).to_string()).unwrap();
 
     let reg = crate::duty::register_at(&global, &state_root);
     let mut rec_arch = Map::new();
@@ -472,7 +472,7 @@ fn desk_waits_skips_object_desired_down_and_caches_dead_seats_and_looks() {
     for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state")] {
         fs::create_dir_all(dir).unwrap();
     }
-    fs::write(global.join("settings.json"), json!({"seats.desk_wait_tell_s": 86_400}).to_string()).unwrap();
+    fs::write(global.join("settings.json"), json!({}).to_string()).unwrap();
 
     // Seed a desk-looks.json as the daily telling leaves it: 1,600 homes already judged.
     let mut judged = Map::new();
@@ -561,13 +561,13 @@ fn ten_seat_wake_calls_in_a_row_are_timed_with_the_reminder_on_and_off() {
     /// The plant: `SEATS` registered seats, each running (a census row) in its own home, each with a reflex-state
     /// directory. No live seat is read and no seat is woken: the census is the one handed to `with_runtime`.
     /// It answers the census, so a seat's home is judged against a process that is really there.
-    fn plant(root: &Path, seats: usize, reminder: Value) -> Census {
+    fn plant(root: &Path, seats: usize) -> Census {
         let (global, state_root, proc_root) = (root.join("_global"), root.join("_global/fleetd-front"), root.join("proc"));
         for dir in [&global, &state_root, &state_root.join("seats"), &proc_root, &global.join(".state"), &root.join("homes")] {
             fs::create_dir_all(dir).unwrap();
         }
         fs::write(global.join("settings.json"),
-            json!({"seats.desk_wait_tell_s": reminder, "seats.launch_stale_behind_max": 2, "seats.pane_host": "none"}).to_string()).unwrap();
+            json!({"seats.launch_stale_behind_max": 2, "seats.pane_host": "none"}).to_string()).unwrap();
         let trunk = root.join("trunk");
         fs::create_dir_all(&trunk).unwrap();
         git(&trunk, &["init", "-q"]);
@@ -605,10 +605,10 @@ fn ten_seat_wake_calls_in_a_row_are_timed_with_the_reminder_on_and_off() {
 
     /// One arm: drive the tick `calls` times through the resident's clock and read the ten wall seconds and the
     /// clock's own `Cost` (its cpu, max and read over those calls).
-    fn arm(tag: &str, seats: usize, reminder: Value, calls: usize) -> (Vec<f64>, String) {
+    fn arm(tag: &str, seats: usize, reminder_s: i64, calls: usize) -> (Vec<f64>, String) {
         let root = std::env::temp_dir().join(format!("t14759-{tag}-{}-{}", std::process::id(), calls));
         let _ = fs::remove_dir_all(&root);
-        let census = plant(&root, seats, reminder);
+        let census = plant(&root, seats);
         let proc_root = root.join("proc");
         let census = Arc::new(Mutex::new(census));
         let read = Arc::clone(&census);
@@ -616,6 +616,7 @@ fn ten_seat_wake_calls_in_a_row_are_timed_with_the_reminder_on_and_off() {
         let panes = Arc::clone(&listed);
         let mut duty = SeatsDuty::new(&root.join("_global"), &root.join("_global/fleetd-front"), None)
             .with_runtime(proc_root, Arc::new(move |_| read.lock().unwrap().clone()), Arc::new(move || Ok(panes.lock().unwrap().clone())));
+        duty.timings.desk_wait_tell_s = Some(reminder_s);
         let (tell, _) = inbox();
         duty.seat_tell = Some(tell);
         let duty = Arc::new(duty);
@@ -648,7 +649,7 @@ fn ten_seat_wake_calls_in_a_row_are_timed_with_the_reminder_on_and_off() {
     const CALLS: usize = 10;
     let mut all = Vec::new();
     // The reminder ON is the row's criterion; OFF is the same ten calls with the telling turned off, for comparison.
-    for (tag, reminder) in [("reminder-ON", json!(86_400)), ("reminder-OFF", json!(0))] {
+    for (tag, reminder) in [("reminder-ON", 86_400), ("reminder-OFF", 0)] {
         let (walls, line) = arm(tag, SEATS, reminder, CALLS);
         let sum: f64 = walls.iter().sum();
         let worst = walls.iter().cloned().fold(0.0f64, f64::max);
@@ -739,7 +740,7 @@ fn expert_seats_are_skipped_and_repeat_unfetched_clean_home_waits_the_full_windo
 
     // 2. Clean home > limit whose remote cannot be fetched: after the first tell on a release, a repeat unfetched
     // look in the next telling window must advance `judged` by the full window rather than spinning every 15 min.
-    let mut env = Env::new("desk-unfetched-spin", "", false, false, json!({"seats.launch_stale_behind_max": 2, "seats.desk_wait_tell_s": 86_400}));
+    let mut env = Env::new("desk-unfetched-spin", "", false, false, json!({"seats.launch_stale_behind_max": 2}));
     let home = behind(&env);
     git(&home, &["fetch", "-q", "origin"]);
     turn_ended(&env);
@@ -765,4 +766,87 @@ fn expert_seats_are_skipped_and_repeat_unfetched_clean_home_waits_the_full_windo
 
     env.duty.desk_waits_at(next_day + 1_000.0);
     assert!(!wait_has(&env, "me"), "repeat unfetched clean home must wait the full telling window, not spin every 15 min");
+}
+
+#[test]
+fn old_half_merge_and_rebase_stay_untouched_at_release_and_tell_once_a_day() {
+    let mut env = Env::new("desk-half-daily", "", false, false, json!({"seats.launch_stale_behind_max": 2}));
+    let home = behind(&env);
+    git(&home, &["fetch", "-q", "origin"]);
+    let head = git(&home, &["rev-parse", "HEAD"]);
+    let gd = PathBuf::from(git(&home, &["rev-parse", "--absolute-git-dir"]));
+    fs::write(gd.join("MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let old = std::time::SystemTime::now() - Duration::from_secs(48 * 3600);
+    for f in [gd.join("MERGE_HEAD"), gd.join("index")] {
+        fs::OpenOptions::new().write(true).open(&f).unwrap().set_modified(old).unwrap();
+    }
+    turn_ended(&env);
+    let (tell, told) = inbox();
+    env.duty.seat_tell = Some(tell);
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+
+    assert_eq!(env.duty.desk_waits_at(now).len(), 1);
+    let rows = told.lock().unwrap().clone();
+    assert!(rows.len() == 1 && rows[0].0 == "me" && rows[0].1.contains("your half merge of ")
+        && rows[0].1.contains("keeps you 3 commits behind: fleet seat refresh saves it on a lane and moves you"), "{rows:?}");
+    assert_eq!(git(&home, &["rev-parse", "HEAD"]), head, "half merge stays untouched");
+    told.lock().unwrap().clear();
+    assert!(env.duty.desk_waits_at(now + 3600.0).is_empty() && told.lock().unwrap().is_empty(), "once a day: same window");
+    assert_eq!(env.duty.desk_waits_at(now + 86_400.0).len(), 1, "once a day: next window");
+    assert!(told.lock().unwrap().len() == 1 && told.lock().unwrap()[0].1.contains("your half merge of "));
+    // Rebase stays untouched and notifies the same way on the next day.
+    fs::remove_file(gd.join("MERGE_HEAD")).unwrap();
+    fs::create_dir_all(gd.join("rebase-merge")).unwrap();
+    told.lock().unwrap().clear();
+    assert_eq!(env.duty.desk_waits_at(now + 2.0 * 86_400.0).len(), 1);
+    assert!(told.lock().unwrap()[0].1.contains("your half rebase of ") && told.lock().unwrap()[0].1.contains("keeps you 3 commits behind:"));
+}
+
+#[test]
+fn renamed_expert_in_former_seats_folder_is_refreshed_and_clean_branch_reminds_daily() {
+    // 1. Renamed expert seat: `me` lives in `repo-wt/seats/old-me`, with actors.json mapping old-me -> me.
+    let env = Env::new("desk-renamed-expert", "", false, false, json!({"seats.launch_stale_behind_max": 2}));
+    let home = behind(&env);
+    turn_ended(&env);
+    let former = env.root.join("repo-wt/seats/old-me");
+    fs::create_dir_all(former.parent().unwrap()).unwrap();
+    git(&env.root.join("repo"), &["worktree", "move", home.to_str().unwrap(), former.to_str().unwrap()]);
+    let rec_path = env.duty.global_dir.join("fleetd-front/seats/me.json");
+    let mut rec: serde_json::Map<String, Value> = serde_json::from_str(&fs::read_to_string(&rec_path).unwrap()).unwrap();
+    rec.insert(crate::duty::expertwake::MARK.to_owned(), json!(true));
+    rec.insert("worktree".to_owned(), json!(former));
+    fs::write(&rec_path, serde_json::to_string(&rec).unwrap()).unwrap();
+    // Without lineage, `seats/old-me` is not `me`'s own tree and stays skipped.
+    let (said_before, _) = pass(&env);
+    assert!(said_before.ends_with("not judged: me (an expert in a folder that is not its own tree)"), "{said_before}");
+    // With actors.json lineage (`old-me` -> `me`), `seats/old-me` IS `me`'s own tree and refreshes to main.
+    let state_dir = env.duty.global_dir.join(".state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let actors = json!({
+        "actors": { "a1": { "actor_id": "a1", "canonical_name": "me", "aliases": ["old-me"] } },
+        "by_name": { "me": "a1", "old-me": "a1" }
+    });
+    fs::write(state_dir.join("actors.json"), actors.to_string()).unwrap();
+    let (said_after, _) = pass(&env);
+    assert!(said_after.starts_with("1 moved to main") && !said_after.contains("not judged"), "renamed expert must refresh: {said_after}");
+    assert_eq!(git(&former, &["rev-parse", "HEAD"]), git(&env.root.join("trunk"), &["rev-parse", "main"]));
+
+    // 2. Clean home on a named branch past the limit: told once a day (not silenced after day 1).
+    let mut br_env = Env::new("desk-branch-daily", "", false, false, json!({"seats.launch_stale_behind_max": 2}));
+    let br_home = behind(&br_env);
+    git(&br_home, &["fetch", "-q", "origin"]);
+    git(&br_home, &["checkout", "-q", "-b", "mine"]);
+    turn_ended(&br_env);
+    let (tell, told) = inbox();
+    br_env.duty.seat_tell = Some(tell);
+    let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+
+    assert_eq!(br_env.duty.desk_waits_at(now).len(), 1, "day 1: clean branch past limit must emit daily telling directly");
+    let rows1 = told.lock().unwrap().clone();
+    assert!(rows1.len() == 1 && rows1[0].1.contains("it stands on branch mine") && rows1[0].1.contains("fleet seat refresh"), "{rows1:?}");
+    told.lock().unwrap().clear();
+    assert!(br_env.duty.desk_waits_at(now + 3600.0).is_empty() && told.lock().unwrap().is_empty(), "same day: once a day");
+    assert_eq!(br_env.duty.desk_waits_at(now + 86_400.0).len(), 1, "day 2: clean branch past limit must remind again next day");
+    let rows2 = told.lock().unwrap().clone();
+    assert!(rows2.len() == 1 && rows2[0].1.contains("it stands on branch mine") && rows2[0].2 != rows1[0].2, "day 2 must use new window key: {rows2:?}");
 }

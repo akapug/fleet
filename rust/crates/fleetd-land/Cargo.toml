@@ -6,6 +6,9 @@ license.workspace = true
 autotests = false
 description = "The landing system: a change enters main at once, single tests run behind it, a guilty change goes out alone."
 
+[lints]
+workspace = true
+
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # The rename lineage: what a seat is called now (src/right.rs).
@@ -14,10 +17,11 @@ fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
 # Tells a danger that changes only its own test modules from one that changes the program (src/danger.rs). Vendored.
 proc-macro2 = "1"
-serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde.workspace = true
+serde_json.workspace = true
 # A closed log is kept packed (log.rs). The same one that fleetd-infra reads packed transcripts with.
-ruzstd = { version = "=0.8.3", default-features = false, features = ["std"] }
+ruzstd.workspace = true
 
 [dev-dependencies]
+fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

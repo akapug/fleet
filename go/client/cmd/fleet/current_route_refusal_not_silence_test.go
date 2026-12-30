@@ -95,7 +95,7 @@ func TestFrontRefusalIsNoUnansweredRow(t *testing.T) {
 	for _, tc := range []struct {
 		code, detail string
 	}{
-		{"response_too_large", "the answer is 29407401 bytes, past fleetd.max_response_bytes (16777216); ask for less (a narrower selector) or read the surface in pages"},
+		{"response_too_large", "the answer is 29407401 bytes, past the response size limit (16777216); ask for less (a narrower selector) or read the surface in pages"},
 		{"page_expired", "the next page of this answer was no longer held"},
 		{"invalid_request", "unknown selector"},
 		{"secret_scope_denied", "no binding for this secret"},

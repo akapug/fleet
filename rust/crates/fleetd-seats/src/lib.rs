@@ -27,6 +27,7 @@ pub mod clock;
 pub mod corpus;
 pub mod cvsource;
 pub(crate) mod desk;
+pub mod connpool;
 pub mod devincensus;
 pub mod devinlive;
 pub mod devinstore;
@@ -36,6 +37,8 @@ pub mod duty;
 pub mod enrolstamp;
 pub mod exemptions;
 pub mod expert_fork;
+pub mod expert_demotb;
+mod expert_sources;
 pub mod experts;
 pub mod facemirror;
 pub mod facts;
@@ -70,7 +73,6 @@ pub mod helperdoor;
 pub mod agyledger;
 pub mod followers;
 pub mod home;
-pub mod isolated_exec;
 pub mod seathome;
 pub mod host;
 pub mod hostprojects;
@@ -81,7 +83,9 @@ pub mod lead;
 pub mod lifecycle;
 pub mod nodedrain;
 pub mod notes;
+pub mod optional_programs;
 pub mod orcaroll;
+pub mod ownaccount;
 pub mod panewake_watches;
 pub mod panequota;
 pub mod panetail;
@@ -142,7 +146,7 @@ use std::fmt;
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "seats, identity, sessions/fold";
 
-pub use duty::{start_writes, CapacityFoldFn, DefaultGrantsFn, SeatsDuty};
+pub use duty::{agent_programs, right_in_plain_words, start_writes, CapacityFoldFn, DefaultGrantsFn, SeatsDuty, TRUST_STOP};
 
 /// A crate error that keeps three answers apart, because they are never the same answer.
 ///

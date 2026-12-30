@@ -210,10 +210,33 @@ impl Checkpoint for MinutesFold {
     }
 }
 
+/// Seconds of per-minute key axes (uncached input, output per credential and model) the fold keeps.
+pub const AXES_RETAIN_S: f64 = 7_200.0;
+/// Seconds before [`AXES_RETAIN_S`] the minutes fold first reads (row write clock): two meter passes of late pops.
+pub const AXES_SLACK_S: f64 = 1_800.0;
+
+/// Test-only path-scoped env overrides (`FLEETD_TEST_AXES_RETAIN_S`, `FLEETD_TEST_AXES_SLACK_S`) for tests that
+/// exercise custom retention windows or cross-window checkpoint pruning. Compiles to a no-op outside `test` / `test-support`.
+fn axes_window(root: &Path) -> (f64, f64) {
+    let mut scoped = BTreeMap::new();
+    fleetd_infra::scoped_env::apply(root, &mut scoped);
+    let retain_s = scoped
+        .get("FLEETD_TEST_AXES_RETAIN_S")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(AXES_RETAIN_S);
+    let slack_s = scoped
+        .get("FLEETD_TEST_AXES_SLACK_S")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(AXES_SLACK_S);
+    (retain_s, slack_s)
+}
+
 pub(crate) fn fold_minutes(root: &Path, s: &Settings, now: f64, slot: &mut Option<(LedgerCursor, MinutesFold)>) -> Option<Value> {
     let path = root.join("proxy-usage.jsonl");
     if !ledger_resume::has_ledger(&path) { return None; }
-    let (retain_s, slack_s) = (s.number("proxyusage.axes_retain_s").unwrap_or(7_200.0), s.number("proxyusage.axes_slack_s").unwrap_or(1_800.0));
+    let (retain_s, slack_s) = axes_window(root);
     let (floor, ckpt) = (now - retain_s - slack_s, checkpoint_path(&path, "proxy-usage-minutes"));
     if slot.is_none() { *slot = ledger_resume::load(&ckpt); }
     if let Some((_, f)) = slot.as_mut() {
@@ -399,7 +422,7 @@ pub(crate) fn last_published_ceilings(root: &Path) -> BTreeMap<String, (u64, Str
 }
 
 /// Each seat's share as the last board gave it (beside a standing word, the one it would have without), and the one a
-/// `capacity.lane_step_max` cut is measured from with its instant: {seat: (given, from, at)}, from the same fresh file. A
+/// `LANE_STEP_MAX` cut is measured from with its instant: {seat: (given, from, at)}, from the same fresh file. A
 /// seat no board gave a share has none.
 pub(crate) fn published_shares(root: &Path, now: f64) -> BTreeMap<String, (i64, Option<(i64, f64)>)> {
     with_fresh_seat_facts(root, now, |seats| {

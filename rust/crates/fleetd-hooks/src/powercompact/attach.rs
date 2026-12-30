@@ -105,6 +105,25 @@ fn compaction_key(seat: Option<&str>, session: &str) -> String {
     seat.filter(|s| !s.is_empty()).map_or_else(|| format!("session:{}", session.chars().take(8).collect::<String>()), str::to_string)
 }
 
+/// The entry that holds `session`'s own compaction for `seat`. A rename while one is under way leaves it under the old
+/// name, so the seat's former names (the rename lineage) are looked under too: the newest there is of this session, else
+/// the seat's own key. Another session's entry is never taken, nor one under a name that is not this seat's.
+pub(crate) fn resume_key(global_dir: &Path, store: Option<&Map<String, Value>>, seat: Option<&str>, session: &str) -> String {
+    let own = compaction_key(seat, session);
+    let names = crate::facts::seat_names(global_dir, &global_dir.join("fleetd-front"), seat);
+    let mine = |key: &str| key == own || names.iter().any(|name| name.eq_ignore_ascii_case(key));
+    store
+        .into_iter()
+        .flatten()
+        .filter(|(key, _)| mine(key))
+        .filter_map(|(key, entry)| {
+            let pre = entry.get("precompact")?;
+            (pre.get("session")?.as_str()? == session).then(|| (key, pre.get("at").and_then(Value::as_f64).unwrap_or(0.0)))
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .map_or_else(|| own.clone(), |(key, _)| key.clone())
+}
+
 /// `_transcript_position`: (length, inode, device) of a regular transcript file.
 fn transcript_position(transcript: &str) -> Option<(u64, u64, u64)> {
     let meta = fs::metadata(transcript).ok().filter(fs::Metadata::is_file)?;
@@ -274,7 +293,9 @@ pub fn precompact_in(
         let withdrawn = condense::active_withdrawals(global_dir, settings);
         let words = condense::substitute_withdrawn_owner_words(&owners::cached(global_dir, session), &withdrawn);
         let witness = witness_sha(session, &epoch, &attempt, position.map_or(0, |p| p.0));
-        let instructions = knobs.summary_instructions(seat, session);
+        // Ahead of the shared text, whose end is what a full hint cuts.
+        let mut instructions = knobs.summary_instructions(seat, session);
+        if let Some(memory) = seat.and_then(|s| fleetd_seats::expert_demotb::in_summary(state_root, global_dir, s, session)) { instructions = format!("{memory}\n{instructions}"); }
         render::steering_hint(&Carry {
             session_id: session, compact_epoch: &epoch, carry_attempt: &attempt, witness_sha: &witness,
             owner_words: &words, relayed: &[], obligations: &obligations, workers: &workers,
@@ -324,7 +345,7 @@ pub fn settle_precompact(global_dir: &Path, settings: &BTreeMap<String, Value>, 
             .and_then(|s| fleetd_seats::carryoptin::record_of(None, global_dir, s));
         let store = rec.as_ref().and_then(fleetd_seats::devinstore::store_of);
         let worktree = rec.as_ref().and_then(|r| r.get("worktree")).and_then(Value::as_str);
-        let carry_days = super::lineage::carry_days(settings, global_dir, seat);
+        let carry_days = super::lineage::DAYS_DEFAULT;
         let captured_at = now();
         let own = owners::capture_devin(
             global_dir,
@@ -1273,7 +1294,8 @@ pub fn fold_carry(
         return Ok(banner(&mut delegated_proj, "caller-session-mismatch", "", "").map(|f| FoldCarry { score: None, ..f }));
     }
     let store = cached_resumeturn(global_dir);
-    let pre = store.as_deref().and_then(|s| s.get(compaction_key(seat, session))).and_then(|e| e.get("precompact")).and_then(Value::as_object);
+    let key = resume_key(global_dir, store.as_deref().and_then(Value::as_object), seat, session);
+    let pre = store.as_deref().and_then(|s| s.get(&key)).and_then(|e| e.get("precompact")).and_then(Value::as_object);
     let Some(pre) = pre.filter(|p| {
         p.get("session").and_then(Value::as_str) == Some(session) && p.get("carry_attempt").is_some_and(truthy)
     }) else {
@@ -1588,7 +1610,10 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
     }
     let (m_epoch, m_attempt) = (py_str(manifest.get("compact_epoch"), "None"), py_str(manifest.get("carry_attempt"), "None"));
     let same_generation = m_epoch == epoch && m_attempt == attempt;
-    let seat_ok = manifest.get("seat").and_then(Value::as_str).unwrap_or("") == seat;
+    // A manifest written before a rename says the old name; the rename lineage says it is this seat.
+    let written_as = manifest.get("seat").and_then(Value::as_str).unwrap_or("");
+    let seat_ok = written_as == seat
+        || crate::facts::seat_names(global_dir, &global_dir.join("fleetd-front"), Some(seat)).iter().any(|name| name.eq_ignore_ascii_case(written_as));
     if same_generation {
         if !seat_ok { return incomplete("seat-mismatch"); }
         if witness.is_empty() || manifest.get("witness_sha").and_then(Value::as_str) != Some(witness) {
@@ -1625,7 +1650,8 @@ fn prepare_attach(knobs: &Knobs<'_>, session: &str, epoch: &str, attempt: &str, 
     // PreCompact (especially precomputed compaction) and SessionStart(compact) are carried.
     let mut words = owners::distinct(words);
     words.reverse();
-    let resolved_seat = manifest.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(seat).to_owned();
+    let written_as = manifest.get("seat").and_then(Value::as_str).filter(|s| !s.is_empty() && !(seat_ok && !seat.is_empty()));
+    let resolved_seat = written_as.unwrap_or(seat).to_owned();
     let words = super::lineage::across_sessions(
         global_dir,
         knobs.settings,
@@ -1972,7 +1998,7 @@ pub(crate) fn devin_compact_carry(
         .and_then(|s| fleetd_seats::carryoptin::record_of(state_root, global_dir, s));
     let devin_db = seat_rec.as_ref().and_then(fleetd_seats::devinstore::store_of);
     let worktree = seat_rec.as_ref().and_then(|r| r.get("worktree")).and_then(Value::as_str);
-    let carry_days = super::lineage::carry_days(settings, global_dir, effective_seat);
+    let carry_days = super::lineage::DAYS_DEFAULT;
     let reader = OwnerReader::new(global_dir);
     let mut own = owners::capture_devin(
         global_dir,
@@ -2735,10 +2761,12 @@ mod hardening_w3_tests {
         fs::write(&tx, format!("{}\n", lines.join("\n"))).unwrap();
 
         let cap = 2600_usize;
+        let optin_dir = dir.join(".state/powercompact");
+        fs::create_dir_all(&optin_dir).unwrap();
+        fs::write(optin_dir.join("optin-seats.json"), json!({"fleet-demomc": {"inline_max_bytes": cap}}).to_string()).unwrap();
         let mut settings = BTreeMap::new();
         settings.insert("powercompact.enabled".into(), json!(true));
-        settings.insert("powercompact.seats".into(), json!(["fleet-demokc"]));
-        settings.insert("compaction.powercompact_inline_max_bytes".into(), json!(cap));
+        settings.insert("powercompact.seats".into(), json!(["fleet-demomc"]));
         settings.insert("skills.front".into(), json!(["learn", "meld"]));
 
         let payload: Map<String, Value> = serde_json::from_value(json!({
@@ -2754,7 +2782,7 @@ mod hardening_w3_tests {
         });
         let mut environ = BTreeMap::new();
         environ.insert("FLEET_POWER_COMPACT".into(), "1".into());
-        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demokc"), checkpoint, 0)
+        let block = agy_checkpoint_carry(&dir, None, &settings, &environ, &payload, Some("fleet-demomc"), checkpoint, 0)
             .expect("agy_checkpoint_carry must return a carry block");
         assert!(block.len() <= cap, "block exceeded cap {cap}: {} bytes\n{block}", block.len());
         assert!(block.contains("WITNESS: session=e7bcf37d-cap-test checkpoint=step-15"), "missing WITNESS:\n{block}");
@@ -3029,5 +3057,55 @@ mod hardening_w3_tests {
         );
         let score = got.score.expect("score effect staged");
         assert_eq!(score.args["row"]["fidelity"]["owner_words_total"], json!(2), "score args: {:?}", score.args);
+    }
+
+    #[test]
+    fn fold_carry_finds_its_own_compaction_after_a_rename() {
+        let dir = std::env::temp_dir().join(format!("g5-fold-renamed-{}-{}", std::process::id(), now()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(store_dir(&dir)).unwrap();
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let session = "sess-renamed-midway";
+        let tx = dir.join(format!("{session}.jsonl"));
+        let pre_line = format!("{}\n", json!({"type": "user", "message": {"content": "warmup"}}));
+        let pre_len = pre_line.len() as u64;
+        fs::write(&tx, format!("{pre_line}{}\n", json!({"type": "system", "subtype": "compact_boundary"}))).unwrap();
+        let meta = fs::metadata(&tx).unwrap();
+        let (at, attempt) = (format!("{}", now().floor() - 1800.0), "att-renamed");
+        let manifest = json!({
+            "session_id": session, "seat": "seat-a", "compact_epoch": at, "carry_attempt": attempt,
+            "witness_sha": witness_sha(session, &at, attempt, pre_len), "transcript_size": pre_len,
+            "transcript_path": tx.to_string_lossy(),
+            "transcript_cursor": {"offset": pre_len, "dev": meta.dev(), "ino": meta.ino(), "anchor": sha256_hex(pre_line.as_bytes())},
+            "captured_at": now() - 1800.0,
+            "owner_words": [{"id": "kept-word-1", "ts": "2026-12-25T08:00:00Z", "text": "keep the old name's work"}],
+            "relayed_directives": [], "open_obligations": [], "live_workers": [], "recent_tail": [], "tail_window_s": 0
+        });
+        fs::write(manifest_path(&dir, session), manifest.to_string()).unwrap();
+        let entry = |session: &str| json!({"precompact": {
+            "session": session, "at": at, "carry_attempt": attempt,
+            "transcript_len": pre_len, "transcript_ino": meta.ino(), "transcript_dev": meta.dev()
+        }});
+        fs::write(dir.join(".state/actors.json"), json!({
+            "by_name": {"seat-a": "one", "seat-b": "one"},
+            "actors": {"one": {"canonical_name": "seat-b", "aliases": ["seat-a"]}}
+        }).to_string()).unwrap();
+        let settings = BTreeMap::from([("powercompact.enabled".to_string(), json!(true))]);
+        let environ = BTreeMap::from([("FLEET_POWER_COMPACT".to_string(), "1".to_string())]);
+        let payload: Map<String, Value> = serde_json::from_value(json!({
+            "source": "compact", "session_id": session, "transcript_path": tx.to_string_lossy(),
+        })).unwrap();
+        let carry = |resume: Value| {
+            fs::write(dir.join(".state/resumeturn.json"), resume.to_string()).unwrap();
+            let caller = super::CallerSeat::Seat(Some("seat-b".into()));
+            fold_carry(&dir, &settings, &environ, &payload, &caller, "", None, None, None, None, 0, Some(now()), &[], None)
+                .unwrap().expect("a fold answers").text
+        };
+        // Another session's entry is never taken, under the old name or any other.
+        let other = carry(json!({"seat-a": entry("sess-of-another"), "seat-b": entry("sess-of-another-2")}));
+        assert!(other.contains("missing-precompact-witness") && !other.contains("kept-word-1"), "{other}");
+        let own = carry(json!({"seat-a": entry(session), "seat-b": entry("sess-of-another")}));
+        assert!(own.contains("kept-word-1") && !own.contains("INCOMPLETE"), "{own}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

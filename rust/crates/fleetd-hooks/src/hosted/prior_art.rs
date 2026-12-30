@@ -218,8 +218,7 @@ fn words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn is_commit(word: &str) -> bool {
-    (7..=40).contains(&word.len())
-        && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    fleetd_infra::crypto::is_lower_hex_range(word, 7, 40)
         && word.bytes().any(|b| b.is_ascii_digit())
         && word.bytes().any(|b| b.is_ascii_lowercase())
 }

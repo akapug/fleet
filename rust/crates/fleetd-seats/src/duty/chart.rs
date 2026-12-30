@@ -15,7 +15,7 @@ const MOST_LINES: usize = 35;
 const UNKNOWN: &str = "unknown";
 
 /// A right in plain words; None for the rights every agent has for its own work.
-fn plain(right: &str) -> Option<&str> {
+pub fn plain(right: &str) -> Option<&str> {
     Some(match right {
         "events.append" | "meld.block" | "session.open" | "identity.bind" | "identity.rename" => return None,
         "seats.manage" => "start, stop and change other agents",
@@ -77,8 +77,7 @@ impl<'a> Read<'a> {
         if ids.is_empty() { UNKNOWN.into() } else { ids.join(" or ") }
     }
 
-    /// `seat`'s office in `place`.
-    fn office(&self, seat: &str, place: &str) -> Value {
+    fn office(&self, seat: &str, place: &str, on_team: bool) -> Value {
         let view = self.views.get(seat);
         let empty = Map::new();
         let record = view.map_or(&empty, |v| &v.record);
@@ -128,7 +127,7 @@ impl<'a> Read<'a> {
         let area_paths = Some(if claim.programs.is_empty() { rest } else { format!("{rest}; programs: {}", claim.programs.iter().map(String::as_str).collect::<Vec<_>>().join(" ")) })
             .filter(|r| !r.is_empty());
         let post = self.style.as_ref().map(|style| style.title(if place == "front" { "front door" } else { place }, area.as_deref().unwrap_or("")));
-        json!({"name": seat, "place": place, "post": post, "role": word("role").unwrap_or(UNKNOWN), "state": said, "awake": held.map_or(json!(UNKNOWN), Value::from),
+        json!({"name": seat, "on_team": on_team, "place": place, "post": post, "role": word("role").unwrap_or(UNKNOWN), "state": said, "awake": held.map_or(json!(UNKNOWN), Value::from),
             "holder": holder, "area": area, "area_paths": area_paths, "may": may, "helpers": helpers})
     }
 
@@ -200,9 +199,10 @@ fn project_key<'a>(projects: &'a Map<String, Value>, record: &Map<String, Value>
 }
 
 impl SeatsDuty {
-    fn chart(&self, read: &Read<'_>, key: &str, team: Option<&crate::team::Team>) -> Result<Value, String> {
+    fn chart(&self, read: &Read<'_>, key: &str, team: Option<&crate::team::Team>) -> Result<(Value, bool), String> {
         let global = &self.global_dir;
         let projects = crate::team::registered(global)?;
+        let team_authored = team.is_some();
         let stand_ins = team.map(crate::team::Team::stand_ins).unwrap_or_default();
         let wish = team.and_then(|t| crate::team::wish_line(global, t));
         let team = team.map_or(&[][..], |t| &t.members);
@@ -214,7 +214,8 @@ impl SeatsDuty {
             1 => None,
             _ => Some(format!("two leads: {}", leads.join(", "))),
         };
-        let mut members: BTreeSet<String> = team.iter().filter_map(named).collect();
+        let authored: BTreeSet<String> = team.iter().filter_map(named).collect();
+        let mut members = authored.clone();
         members.extend(read.views.values().filter(|v| project_key(&projects, &v.record) == Some(key)).map(|v| v.seat.clone()));
 
         let (mut agents, mut down, mut archived) = (Vec::new(), 0, 0);
@@ -225,42 +226,46 @@ impl SeatsDuty {
                 Some(state::ARCHIVED | state::RETIRED) => archived += 1,
                 // An expert's office stands while its agent is down; a worker's does not.
                 Some(state::GONE) if place != "expert" => down += 1,
-                _ => agents.push(read.office(seat, place)),
+                _ => agents.push(read.office(seat, place, authored.contains(seat))),
             }
         }
         agents.sort_by_key(|a| (PLACES.iter().position(|p| a["place"] == *p), a["awake"] != true));
-        let lead_office = lead.map(|seat| read.office(seat, "lead"));
+        let lead_office = lead.map(|seat| read.office(seat, "lead", authored.contains(seat)));
 
         let named = chief(read, &projects);
         let chief_says = named.as_ref().err().cloned();
         let chief = named.map_or_else(
             |_| json!({"name": null, "place": "chief", "role": UNKNOWN, "state": UNKNOWN, "awake": false, "holder": null, "area": null, "area_paths": null, "may": UNKNOWN, "helpers": 0}),
-            |seat| read.office(&seat, "chief"),
+            |seat| read.office(&seat, "chief", authored.contains(seat.as_str())),
         );
         let working = agents.iter().chain(&lead_office).map(|a| &a["helpers"]).filter(|n| !n.is_null());
         let counts = json!({"down": down, "archived": archived, "helpers": working.clone().filter_map(Value::as_u64).sum::<u64>(),
             "helpers_unknown": working.filter(|h| h.as_u64().is_none()).count()});
-        Ok(json!({"chief": chief, "chief_says": chief_says, "lead": lead_office, "lead_says": lead_says, "stands_in": stand_in(global, key, lead), "stand_ins": stand_ins,
-            "agents": agents, "counts": counts, "wish": wish}))
+        let decides = team_authored && !projects.get(key).is_some_and(|p| crate::team::every_agent_lands(p, projects.len()));
+        Ok((json!({"chief": chief, "chief_says": chief_says, "lead": lead_office, "lead_says": lead_says, "stands_in": stand_in(global, key, lead), "stand_ins": stand_ins,
+            "agents": agents, "counts": counts, "wish": wish}), decides))
     }
 }
 
-/// One office on one line.
-fn line(office: &Value) -> String {
+fn line(office: &Value, decides: bool) -> String {
     let word = |v: &Value| v.as_str().unwrap_or(UNKNOWN).to_owned();
     let place = word(&office["place"]);
     let name = word(&office["name"]);
     // The chosen style's post stands beside the real place ("Captain · lead"), never in its place: with plain chosen
     // there is no post and the line is byte for byte what it is today.
     let shown = office["post"].as_str().filter(|post| *post != place).map_or_else(|| place.to_owned(), |post| format!("{post} · {place}"));
+    // An agent the team does not name cannot land — the door refuses it — so the line says so right after its state.
+    // One at rest prints as it did: a resting fleet would only be noise.
+    let mark = if decides && office["on_team"] == false && office["awake"] != false { ", cannot land: not on the team" } else { "" };
+    let state = word(&office["state"]);
     let mut out = format!("  {shown:<9} {name}");
     let holder = &office["holder"];
     if holder.is_null() {
-        out.push_str(&format!(": nobody, it is {}", word(&office["state"])));
+        out.push_str(&format!(": nobody, it is {state}{mark}"));
     } else if holder == UNKNOWN {
-        out.push_str(&format!(": holder not read, it is {}", word(&office["state"])));
+        out.push_str(&format!(": holder not read, it is {state}{mark}"));
     } else {
-        out.push_str(&format!(": {}, {} on {}, account {}, since {}", word(&office["state"]), word(&holder["model"]), word(&holder["program"]),
+        out.push_str(&format!(": {state}{mark}, {} on {}, account {}, since {}", word(&holder["model"]), word(&holder["program"]),
             word(&holder["account"]), word(&holder["since"])));
         if holder["computer"] != "this one" {
             out.push_str(&format!(", computer {}", word(&holder["computer"])));
@@ -283,12 +288,11 @@ fn line(office: &Value) -> String {
     out
 }
 
-/// A chart in words, at most [`MOST_LINES`] lines.
-fn lines(chart: &Value) -> Vec<String> {
-    let mut out = vec![chart["chief_says"].as_str().map_or_else(|| line(&chart["chief"]), |says| format!("  chief     {says}"))];
+fn lines(chart: &Value, key: &str, v: i64, decides: bool) -> Vec<String> {
+    let mut out = vec![chart["chief_says"].as_str().map_or_else(|| line(&chart["chief"], decides), |says| format!("  chief     {says}"))];
     out.push(match chart["lead_says"].as_str() {
         Some(says) => format!("  lead      {says}"),
-        None => line(&chart["lead"]),
+        None => line(&chart["lead"], decides),
     });
     let word = |v: &Value| v.as_str().unwrap_or(UNKNOWN).to_owned();
     let named: Vec<&str> = chart["stand_ins"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -298,11 +302,12 @@ fn lines(chart: &Value) -> Vec<String> {
         None => format!("  stands in {}", word(&chart["stands_in"])),
     } + &named);
     let agents = chart["agents"].as_array().map_or(&[][..], Vec::as_slice);
+    let landing = decides && agents.iter().any(|a| a["on_team"] == false && a["awake"] != false);
     let (there, away): (Vec<&Value>, Vec<&Value>) = agents.iter().partition(|a| a["awake"] != false || a["place"] == "expert");
-    // Three lines stand above, and two may stand below.
-    let room = MOST_LINES - 5;
+    // Three lines stand above, and two may stand below — three when the foot's command stands too.
+    let room = MOST_LINES - if landing { 6 } else { 5 };
     let shown = if there.len() > room { room - 1 } else { there.len() };
-    out.extend(there[..shown].iter().map(|a| line(a)));
+    out.extend(there[..shown].iter().map(|a| line(a, decides)));
     let names = |list: &[&Value]| list.iter().filter_map(|a| a["name"].as_str()).collect::<Vec<_>>().join(", ");
     if shown < there.len() {
         out.push(format!("  and {} more: {} (--json has each)", there.len() - shown, names(&there[shown..])));
@@ -311,6 +316,9 @@ fn lines(chart: &Value) -> Vec<String> {
         out.push(format!("  not awake ({}): {}", away.len(), names(&away)));
     }
     out.push(format!("  counted, not listed: {} down, {} archived", chart["counts"]["down"], chart["counts"]["archived"]));
+    if landing {
+        out.push(format!("  cannot land: not on the team; put one on it: {}", crate::team::set_line(key, v, "SEAT:builder:FAMILY", "TEXT")));
+    }
     out
 }
 
@@ -321,7 +329,7 @@ pub(super) fn serve(duty: &SeatsDuty, words: &[String], caller: Option<&Value>) 
     let read = std::cell::OnceCell::new();
     let chart = |key: &str, team: Option<&crate::team::Team>| {
         let read = read.get_or_init(|| Read::new(duty, helpers)).as_ref().map_err(String::clone)?;
-        duty.chart(read, key, team).map(|chart| (lines(&chart), chart))
+        duty.chart(read, key, team).map(|(chart, decides)| (lines(&chart, key, team.map_or(0, |t| t.v), decides), chart))
     };
     crate::team::serve_charted(&duty.global_dir, words, caller, crate::team::LOCK_WAIT, Some(&chart))
 }

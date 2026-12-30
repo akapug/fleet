@@ -94,6 +94,8 @@ pub(crate) fn reopen(t: &Tasks, args: &[String], caller: &Caller, cwd: Option<&s
                 }
                 next.insert("state".into(), serde_json::Value::from("open"));
                 next.remove("close_proposal");
+                next.remove(crate::handoff::HANDED_LAND);
+                crate::resident::after::clear_wait(&mut next);
                 crate::verbs::stamp(&mut next, "reopen", by, serde_json::Value::from(because.as_str()), at);
                 next.insert("rev".into(), serde_json::Value::from(current.get("rev").and_then(serde_json::Value::as_u64).unwrap_or(0) + 1));
                 next.insert("touched".into(), serde_json::Value::from(at));

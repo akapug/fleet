@@ -51,12 +51,31 @@ fn at_top(doc: &Map<String, Value>, key: &str) -> bool { !matches!(key, "policy"
 
 fn held(doc: &Map<String, Value>, key: &str) -> Option<Value> {
     if at_top(doc, key) { return doc.get(key).cloned(); }
-    doc.get("policy").and_then(|p| p.get(key)).cloned()
+    doc.get("policy")
+        .and_then(|p| p.get(key))
+        .or_else(|| doc.get("service").and_then(|s| s.get(key)))
+        .cloned()
+}
+
+/// Read the value the policy file (and any `--settings` overlay, which a start applies over `fabd.json`) holds for
+/// `key`, together with the exact file path it came from. `Ok(None)` means no file sets `key` (or the policy file
+/// does not exist yet); `Err` means a file exists and could not be read or parsed — callers must report that error
+/// and never fall back to printing the shipped default as the value in force.
+pub fn read_value_with_file(cfg: &FabConfig, key: &str) -> Result<Option<(Value, PathBuf)>, String> {
+    if let Some(overlay) = cfg.settings_overlay.as_deref() {
+        let doc = read_doc(overlay)?.doc;
+        if let Some(v) = held(&doc, key) {
+            return Ok(Some((v, overlay.to_path_buf())));
+        }
+    }
+    let file = path(cfg);
+    let doc = read_doc(&file)?.doc;
+    Ok(held(&doc, key).map(|v| (v, file)))
 }
 
 /// The value the policy file holds for `key`, as the next start reads it (None: unset, or the file does not read).
 pub fn value(cfg: &FabConfig, key: &str) -> Option<Value> {
-    read_doc(&path(cfg)).ok().and_then(|r| held(&r.doc, key))
+    read_value_with_file(cfg, key).ok().flatten().map(|(v, _)| v)
 }
 
 /// What one durable write did: the file's value before it, the file written, and the ledger row's file (None: none set).

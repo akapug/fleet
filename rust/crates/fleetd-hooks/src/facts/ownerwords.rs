@@ -48,6 +48,7 @@ fn read_asked(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
         global: ctx.global_dir.clone(),
         seats: ctx.front_state_root().to_path_buf(),
         seat: super::seat::resolved_seat(ctx),
+        limit: None,
     };
     let most = ctx.deadline.map(|end| {
         let left = end.saturating_duration_since(std::time::Instant::now()).as_secs_f64() * 1000.0;
@@ -989,9 +990,28 @@ fn prune_idle_map<V>(held: &mut HashMap<PathBuf, (Instant, V)>, now: Instant) {
 }
 
 pub(crate) fn with_index<R>(path: PathBuf, f: impl FnOnce(&mut Index) -> R) -> R {
+    #[cfg(test)]
+    if let Some(mut own) = OWN_INDEX.take() {
+        let got = in_held(&mut own, path, f);
+        OWN_INDEX.set(Some(own));
+        return got;
+    }
+    in_held(&mut index_held().lock().unwrap_or_else(|e| e.into_inner()), path, f)
+}
+
+#[cfg(test)]
+thread_local!(static OWN_INDEX: std::cell::RefCell<Option<HashMap<PathBuf, (Instant, Index)>>> = const { std::cell::RefCell::new(None) });
+
+/// A test that counts what a growing record costs holds indexes of its own on its thread: in the shared ones a
+/// neighbour's seventeenth record empties all of them, and the next read is the whole file.
+#[cfg(test)]
+pub(crate) fn own_index_for_this_test() {
+    OWN_INDEX.set(Some(HashMap::new()));
+}
+
+fn in_held<R>(held: &mut HashMap<PathBuf, (Instant, Index)>, path: PathBuf, f: impl FnOnce(&mut Index) -> R) -> R {
     let now = Instant::now();
-    let mut held = index_held().lock().unwrap_or_else(|e| e.into_inner());
-    prune_idle_map(&mut held, now);
+    prune_idle_map(held, now);
     if !held.contains_key(&path) && held.len() >= HELD_MAX {
         held.clear();
     }
@@ -1207,7 +1227,7 @@ const K_DIR_AGE: &str = "owner_directives.max_age_h";
 /// Character cap per quoted open owner directive excerpt.
 const DIR_QUOTE_CHARS: usize = 200;
 /// Total character budget for the injected open owner directives block.
-const DIR_INJECT_CHARS: usize = 1000;
+const DIR_INJECT_CHARS: usize = 1200;
 /// Minimum character length for an owner message to qualify as an open directive.
 const DIR_MIN_CHARS: usize = 60;
 /// Regex matching directive-like asks in owner messages.
@@ -1253,12 +1273,13 @@ struct DirectivesActs {
 impl DirectivesActs {
     /// He wrote it to this seat: the row names it, he sent it there from his console, its session is bound to it, or nobody's
     /// session is this one.
-    fn typed_here(&self, row: &Row, seat: Option<&str>, session: Option<&str>) -> bool {
+    /// `names` are the seat's, former ones too ([`super::seat_names`]): what he wrote it before a rename is still his word to it.
+    fn typed_here(&self, row: &Row, names: &[String], session: Option<&str>) -> bool {
         if let Some(to) = &row.to {
-            return seat.is_some_and(|seat| to.eq_ignore_ascii_case(seat));
+            return names.iter().any(|name| to.eq_ignore_ascii_case(name));
         }
         let owner = row.seat.as_deref().or_else(|| row.session.as_deref().and_then(|s| self.sessions.get(s).map(String::as_str)));
-        (seat.is_some() && owner == seat) || (owner.is_none() && session.is_some() && row.session.as_deref() == session)
+        owner.is_some_and(|owner| names.iter().any(|name| name == owner)) || (owner.is_none() && session.is_some() && row.session.as_deref() == session)
     }
 
     fn new(path: PathBuf) -> Self {
@@ -1375,20 +1396,60 @@ fn with_acts<R>(path: PathBuf, f: impl FnOnce(&mut DirectivesActs) -> R) -> R {
     f(&mut entry.1)
 }
 
-struct OpenDirective {
-    id: String,
-    at: f64,
-    words: String,
-    slug: String,
-    relay: Option<Relay>,
+pub(super) struct OpenDirective {
+    pub(super) id: String,
+    pub(super) at: f64,
+    pub(super) words: String,
+    pub(super) slug: String,
+    pub(super) relay: Option<Relay>,
+}
+
+/// A proven message the owner typed to this seat/session (used by `directive_results` to tell when
+/// his next message quotes or answers a ready directive result).
+pub(super) struct OwnerMessage {
+    pub(super) id: String,
+    pub(super) at: f64,
+    pub(super) text: String,
+}
+
+/// Proven owner messages typed to `seat`/`session` at or after `floor`.
+pub(super) fn owner_messages_since(
+    ctx: &LiveFactContext,
+    seat: Option<&str>,
+    floor: f64,
+) -> Vec<OwnerMessage> {
+    let rec_path = record_path(ctx);
+    let sidecar = acts_path(&rec_path);
+    let session = ctx.session_id();
+    let now = ctx.now_epoch;
+    let names = super::seat_names(&ctx.global_dir, ctx.front_state_root(), seat);
+    with_index(rec_path, |idx| {
+        idx.refresh(&ctx.settings);
+        with_acts(sidecar, |acts| {
+            acts.refresh();
+            idx.rows
+                .iter()
+                .map(|&pos| &idx.every[pos])
+                .filter(|row| row.proven && acts.typed_here(row, &names, session))
+                .filter_map(|row| {
+                    let at = UtcTimestamp::parse_iso_utc(&row.at)?.as_unix_f64();
+                    (at >= floor && at <= now + 300.0).then(|| OwnerMessage {
+                        id: row.id.to_string(),
+                        at,
+                        text: row.body().into_owned(),
+                    })
+                })
+                .collect()
+        })
+    })
 }
 
 /// Who relayed an owner's words to this seat, from which of his records, on which chat row.
-struct Relay {
-    by: String,
-    source_id: String,
-    row_id: String,
-    at: String,
+pub(super) struct Relay {
+    pub(super) by: String,
+    pub(super) source_id: String,
+    pub(super) row_id: String,
+    pub(super) at: String,
 }
 
 fn setting_bool(ctx: &LiveFactContext, key: &str, default: bool) -> bool {
@@ -1529,15 +1590,16 @@ fn take_chars(s: &str, n: usize) -> String {
 
 /// The newest words he wrote to this seat, no older than a directive stays open: their id as a line prints it, when, and what.
 pub(crate) fn newest_here(ctx: &LiveFactContext, seat: &str) -> Option<(String, f64, String)> {
-    let horizon = s_int(&ctx.settings, K_DIR_AGE, 24).max(1) as f64 * 3600.0;
+    let horizon = s_int(&ctx.settings, K_DIR_AGE, 720).max(1) as f64 * 3600.0;
     let record = record_path(ctx);
     let sidecar = acts_path(&record);
+    let names = super::seat_names(&ctx.global_dir, ctx.front_state_root(), Some(seat));
     with_index(record, |idx| {
         idx.refresh(&ctx.settings);
         with_acts(sidecar, |acts| {
             acts.refresh();
             idx.rows.iter().map(|&pos| &idx.every[pos])
-                .filter(|row| row.proven && !row.body().trim().is_empty() && acts.typed_here(row, Some(seat), ctx.session_id()))
+                .filter(|row| row.proven && !row.body().trim().is_empty() && acts.typed_here(row, &names, ctx.session_id()))
                 .filter_map(|row| Some((row, UtcTimestamp::parse_iso_utc(&row.at)?.as_unix_f64())))
                 .filter(|(_, at)| (-300.0..=horizon).contains(&(ctx.now_epoch - at)))
                 .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -1551,11 +1613,12 @@ fn open_directives(
     rec_path: PathBuf,
     now: f64,
     seat: Option<&str>,
+    names: &[String],
     session: Option<&str>,
 ) -> (Vec<OpenDirective>, bool) {
-    let horizon = s_int(settings, K_DIR_AGE, 24).max(1) as f64 * 3600.0;
+    let horizon = s_int(settings, K_DIR_AGE, 720).max(1) as f64 * 3600.0;
     let min_chars = DIR_MIN_CHARS;
-    let max_shown = s_int(settings, K_DIR_SHOWN, 3).max(0) as usize;
+    let max_shown = s_int(settings, K_DIR_SHOWN, 10).max(0) as usize;
     let ask_re = py_regex(DIR_ASK_PATTERN).ok();
     let sidecar = acts_path(&rec_path);
 
@@ -1589,7 +1652,7 @@ fn open_directives(
                 if now - at > horizon || at - now > 300.0 {
                     continue;
                 }
-                if !row.proven || !acts.typed_here(row, seat, session) || acts.closed.contains(row.id.as_ref()) {
+                if !row.proven || !acts.typed_here(row, names, session) || acts.closed.contains(row.id.as_ref()) {
                     continue;
                 }
                 if let Some(key) = twin(row) {
@@ -1613,9 +1676,9 @@ fn open_directives(
                     });
                 }
             }
-            if let Some(seat_name) = seat {
+            if !names.is_empty() {
                 for (rid, rec) in &acts.relays {
-                    if rec.recipient != seat_name || acts.closed.contains(rid) {
+                    if !names.contains(&rec.recipient) || acts.closed.contains(rid) {
                         continue;
                     }
                     let Some(src) = by_id.get(rec.source_id.as_str()) else { continue };
@@ -1660,7 +1723,7 @@ pub(crate) fn directives_prompt_lines(ctx: &LiveFactContext, seat: Option<&str>)
     if !setting_bool(ctx, K_DIR_ENABLED, true) || ctx.sidechain_agent().is_some() {
         return json!({ "text": "", "ids": [] });
     }
-    directives_text(&ctx.settings, record_path(ctx), ctx.now_epoch, seat, ctx.session_id())
+    directives_text(ctx, record_path(ctx), seat)
 }
 
 /// The ids of every directive of his that is still open, whichever seat holds it and however old: an ask by the directives'
@@ -1696,7 +1759,8 @@ pub(crate) fn relayed_directives(
     let rec = fleetd_infra::ownerwords::record_path(global_dir, settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), None);
     let mut settings = settings.clone();
     settings.insert(K_DIR_SHOWN.into(), Value::from(CARRY_RELAYS_MAX));
-    let (open, _) = open_directives(&settings, rec, now, Some(recipient), None);
+    let names = super::seat_names(global_dir, &global_dir.join("fleetd-front"), Some(recipient));
+    let (open, _) = open_directives(&settings, rec, now, Some(recipient), &names, None);
     open.into_iter()
         .filter_map(|d| {
             let relay = d.relay?;
@@ -1725,31 +1789,30 @@ pub(crate) fn open_directives_verbatim(
     let mut settings = settings.clone();
     settings.insert(K_DIR_SHOWN.into(), Value::from(max as u64));
     let rec = fleetd_infra::ownerwords::record_path(global_dir, settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str), None);
-    open_directives(&settings, rec, now, seat, session).0.into_iter().map(|d| (d.slug, d.id, d.at, d.words)).collect()
+    let names = super::seat_names(global_dir, &global_dir.join("fleetd-front"), seat);
+    open_directives(&settings, rec, now, seat, &names, session).0.into_iter().map(|d| (d.slug, d.id, d.at, d.words)).collect()
 }
 
 /// The ids of his own directives the prompt shows this seat as open, newest first.
 pub(crate) fn shown_directives(global_dir: &std::path::Path, settings: &BTreeMap<String, Value>, now: f64, seat: Option<&str>, session: &str) -> Vec<String> {
-    let max = s_int(settings, K_DIR_SHOWN, 3).max(0) as usize;
+    let max = s_int(settings, K_DIR_SHOWN, 10).max(0) as usize;
     open_directives_verbatim(global_dir, settings, now, seat, Some(session), max).into_iter().map(|d| d.1).filter(|id| !id.starts_with("rel-")).collect()
 }
 
-fn directives_text(
-    settings: &BTreeMap<String, Value>,
-    rec_path: PathBuf,
-    now: f64,
-    seat: Option<&str>,
-    session: Option<&str>,
-) -> Value {
-    let (shown, bind_needed) = open_directives(settings, rec_path, now, seat, session);
+fn directives_text(ctx: &LiveFactContext, rec_path: PathBuf, seat: Option<&str>) -> Value {
+    let now = ctx.now_epoch;
+    let session = ctx.session_id();
+    let names = super::seat_names(&ctx.global_dir, ctx.front_state_root(), seat);
+    let (shown, bind_needed) = open_directives(&ctx.settings, rec_path, now, seat, &names, session);
     if shown.is_empty() {
         return json!({ "text": "", "ids": [], "bind": bind_needed });
     }
+    let ready = super::directive_results::ready_results_for(ctx, seat, &shown);
     let cap = DIR_INJECT_CHARS;
     let quote_chars = DIR_QUOTE_CHARS;
     let broad: Vec<String> = DIR_BROAD_WORDS.iter().map(|s| (*s).to_owned()).collect();
     let head = format!(
-        "{DIR_TAG} Open directives, his words, newest first; your passive headline names each [slug] with its state. Close with evidence: fleet store get hook:owner-directives."
+        "{DIR_TAG} Open directives, his words, newest first; a passive headline names a [slug] only when its state changed since the last headline, else . stands. Close with evidence: fleet store get hook:owner-directives."
     );
     let mut lines = vec![head];
     let mut used = lines[0].chars().count();
@@ -1758,9 +1821,10 @@ fn directives_text(
         let hit = find_phrase(&d.words, &broad, false);
         let ex = directive_quote(&d.words, quote_chars, hit);
         let age = crate::settle::ownerask::oa_age(now - d.at);
+        let status = ready.get(&d.id).map_or("closed by: nothing yet", String::as_str);
         let line = match &d.relay {
             Some(relay) => format!(
-                "- [{}] {} [RELAYED by {} from {}], {} ago: \"{}\" closed by: nothing yet",
+                "- [{}] {} [RELAYED by {} from {}], {} ago: \"{}\" {status}",
                 d.slug,
                 take_chars(&d.id, 10),
                 relay.by,
@@ -1769,7 +1833,7 @@ fn directives_text(
                 ex
             ),
             None => format!(
-                "- [{}] {}, {} ago: \"{}\" closed by: nothing yet",
+                "- [{}] {}, {} ago: \"{}\" {status}",
                 d.slug,
                 take_chars(&d.id, SHOWN_ID),
                 age,
@@ -1907,7 +1971,8 @@ pub(crate) fn directives_scope_note(ctx: &LiveFactContext, seat: Option<&str>) -
     let Some(narrow_at) = find_phrase(&folded, &narrow_words, true) else { return Value::Null };
     let broad_words: Vec<String> = DIR_BROAD_WORDS.iter().map(|s| (*s).to_owned()).collect();
     let session = ctx.session_id();
-    let (shown, _) = open_directives(&ctx.settings, record_path(ctx), ctx.now_epoch, seat, session);
+    let names = super::seat_names(&ctx.global_dir, ctx.front_state_root(), seat);
+    let (shown, _) = open_directives(&ctx.settings, record_path(ctx), ctx.now_epoch, seat, &names, session);
     let low_text = raw_text.to_lowercase();
     for d in &shown {
         let short_id = take_chars(&d.id, 8).to_lowercase();
@@ -1982,7 +2047,7 @@ mod hardening_tests {
                 "place": {"room": "x", "record": id}, "text": "water the beds"}).as_object().unwrap(), &BTreeMap::new(), Stands::Record));
         }
         let acts = DirectivesActs::new(PathBuf::from("/nonexistent/acts.jsonl"));
-        let here = |seat: &str| -> Vec<&str> { idx.every.iter().filter(|r| acts.typed_here(r, Some(seat), Some("s-1"))).map(|r| r.id.as_ref()).collect() };
+        let here = |seat: &str| -> Vec<&str> { idx.every.iter().filter(|r| acts.typed_here(r, &[seat.to_owned()], Some("s-1"))).map(|r| r.id.as_ref()).collect() };
         assert_eq!((here("seat-a"), here("seat-b")), (vec!["dm"], vec![]));
     }
 
@@ -2093,7 +2158,7 @@ mod hardening_tests {
             let row = json!({
                 "id": format!("row-{n:05}"),
                 "at": format!("2026-12-24T12:{:02}:{:02}Z", (n / 60) % 60, n % 60),
-                "seat": "fleet-demokc",
+                "seat": "fleet-demomc",
                 "session": "sess-main",
                 "speaker": "default",
                 "speaker_by": "console",

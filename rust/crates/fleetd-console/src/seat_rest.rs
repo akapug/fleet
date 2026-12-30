@@ -1,23 +1,17 @@
-//! The console's side of a seat's rest record: the ONE record `fleet seat rest` writes and the seats, wake and hooks readers read, at `fleetd_seats::lifecycle::rest_path` (`<global>/<seats.rest_dir>/<seat>.json`).
+//! The console's side of a seat's rest record: the ONE record `fleet seat rest` writes and the seats, wake and hooks readers read, at `fleetd_seats::lifecycle::rest_path` (`<global>/.state/seat-rest/<seat>.json`).
 
-use fleetd_seats::lifecycle::{rest_dir_at, rest_path, REST_DIR_KEY};
+use fleetd_seats::lifecycle::{rest_dir, rest_path};
 use fleetd_seats::record::valid_name;
 use fleetd_seats::wake::{read::rest_record_in, rest, Reader};
-use crate::backing::read_cached_bounded_bytes;
 use crate::decisions::DecisionStore;
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Resolve the seat rest directory (`seats.rest_dir`) from a stat-cached read of `<global>/settings.json`
-/// so hot console loops (`activity_lanes`, `console_board`, `live_furloughs`) pay zero repeat `settings.json` reads.
+/// Resolve the seat rest directory (`<global>/.state/seat-rest`).
 pub(crate) fn cached_rest_dir(global: &Path) -> PathBuf {
-    let setting = read_cached_bounded_bytes(&global.join("settings.json"), 1 << 20)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .and_then(|doc| doc.get(REST_DIR_KEY).and_then(Value::as_str).map(str::to_owned));
-    rest_dir_at(global, setting.as_deref())
+    rest_dir(global)
 }
 
 /// The retired console-private folder, `<global>/rest/`, and where it is set aside once imported (kept, never deleted).
@@ -30,6 +24,11 @@ const UNSAID: &str = "Rested from the console";
 /// A standing rest's line ([`rest::phrase_named`]) in the words of a page: "at rest since T, by you". Its times stay stamps,
 /// which the page draws in the reader's zone. None when `phrase` is no such line.
 pub(crate) fn plain(phrase: &str) -> Option<String> {
+    // An archived agent's line (fleetd_seats::record::archive_phrase): when and why; who recorded it is a seat's name.
+    if let Some((at, line)) = phrase.strip_prefix("ARCHIVED (since ").and_then(|line| line.split_once(": \"")) {
+        let because = line.rsplit_once("\"; recorded by ")?.0;
+        return Some(format!("archived since {at}{}", if because.is_empty() { String::new() } else { format!(": \"{because}\"") }));
+    }
     if rest::says_answers(phrase) { return phrase.split_once(": \"").map(|(words, _)| words.to_owned()); }
     let (kind, line) = phrase.strip_prefix("RESTING (")?.split_once(" since ")?;
     let (at, line) = line.split_once(": \"")?;

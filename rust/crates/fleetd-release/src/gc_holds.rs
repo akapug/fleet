@@ -267,7 +267,8 @@ fn expand_home(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-fn resolve_fleet_settings_path(settings: &DoorSettings) -> Option<PathBuf> {
+/// A configured path wins, then `$FLEET_HOME`, `$MELD_HOME`, `$HOME/.fleet`; the door and the line gates read it too.
+pub(crate) fn resolve_fleet_settings_path(settings: &DoorSettings) -> Option<PathBuf> {
     if !settings.fleet_settings_path.trim().is_empty() {
         return Some(expand_home(settings.fleet_settings_path.trim()));
     }
@@ -291,7 +292,7 @@ fn resolve_fab_global(settings: &DoorSettings) -> Option<PathBuf> {
     fleetd_infra::fabhome::fab_home().map(|h| h.join("_global"))
 }
 
-fn resolve_unit_dir(settings: &DoorSettings) -> PathBuf {
+pub(crate) fn resolve_unit_dir(settings: &DoorSettings) -> PathBuf {
     let raw = if settings.unit_dir.trim().is_empty() || settings.unit_dir == DoorSettings::DEFAULT_UNIT_DIR {
         env_non_empty("FLEET_USER_UNIT_DIR").unwrap_or_else(|| DoorSettings::DEFAULT_UNIT_DIR.to_owned())
     } else {

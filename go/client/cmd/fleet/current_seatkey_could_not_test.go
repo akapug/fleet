@@ -27,7 +27,7 @@ func TestCurrentSeatkeySignLandIntentFixDoorCouldNot(t *testing.T) {
 				"remote": "origin", "branch": "main", "via": "plain push",
 				"identity": map[string]any{"seat": "actor-a"},
 				"cost": map[string]any{
-					"wall_s": 1.25,
+					"wall_s":   1.25,
 					"fix_door": fixDoor,
 					"verdict":  map[string]any{"exit": 0, "said": "PASS"},
 				},

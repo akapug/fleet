@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 use crate::projects::Standing;
-use crate::voice_lookups::spoken_project_name;
+use crate::voice::projects::spoken_project_name;
 
 pub const SAID_MAX_WORDS: usize = 25;
 

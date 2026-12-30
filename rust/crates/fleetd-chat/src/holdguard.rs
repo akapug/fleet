@@ -26,7 +26,7 @@ pub fn accepted(door: Door) -> &'static str {
 never the author's) and run: fleet chat post 'MELD AGREE <cure-sha>, author: are these changes good enough?' — or paste the exact \
 tested unified diff into this row — or add the flag `--hold-why design-fork|owner|large|in-progress` to your post.",
         Door::Meld => "Accepted: commit the tested cure as a child of the exact tip (push it to review/<lane> or your own lane, \
-never the author's) and run: fleet chat meld say <room> --class silent 'MELD AGREE <cure-sha>, author: are these changes good enough?' \
+never the author's) and run: fleet chat meld say <room> 'MELD AGREE <cure-sha>, author: are these changes good enough?' \
 — or paste the exact tested unified diff into this row — or add the flag `--hold-why design-fork|owner|large|in-progress` to your say.",
     }
 }

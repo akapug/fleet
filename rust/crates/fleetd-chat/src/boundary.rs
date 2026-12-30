@@ -175,14 +175,14 @@ fn helper_to_mark_seen(store: &ChatStore, seat: &str, helper_to: &str, id: &str)
     let _ = crate::store::atomic_write(&helper_to_seen_path(store, seat, helper_to), body.as_bytes());
 }
 
-fn helper_addressed_to(stamp: &str, seat: &str, to: &str, others: &BTreeSet<String>) -> bool {
+pub(crate) fn helper_addressed_to(stamp: &str, seat: &str, to: &str, others: &BTreeSet<String>) -> bool {
     if stamp.eq_ignore_ascii_case(to) { return true; }
     let short = helper_short_id(seat, to);
     stamp.eq_ignore_ascii_case(&short)
         && !others.iter().any(|other| !other.eq_ignore_ascii_case(to) && helper_short_id(seat, other).eq_ignore_ascii_case(&short))
 }
 
-fn lane_helper_ids(path: &std::path::Path) -> BTreeSet<String> {
+pub(crate) fn lane_helper_ids(path: &std::path::Path) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     let Ok(bytes) = fleetd_infra::filecache::read_bounded(path, 1 << 24) else { return ids };
     for line in bytes.split(|b| *b == b'\n') {
@@ -303,12 +303,242 @@ pub fn pass_on(
 pub fn his_words(store: &ChatStore, seat: &str, session: &str, primary: &str) -> (Vec<String>, Vec<Value>) {
     let (settings, sc) = (store.settings(), delivery::seat_scope(store, seat));
     let (names, lane) = (deliverable::seat_names(seat, &sc), crate::store::dm_room(seat));
-    [lane.as_str(), primary].iter().filter(|room| owes(store, room, seat, session)).filter_map(|room| {
-        match room_event(store, &settings, room, seat, session, &sc, &names, room.starts_with(DM_PREFIX), 0, true, false, true) {
+    let rooms: Vec<&str> = if primary == lane { vec![lane.as_str()] } else { vec![lane.as_str(), primary] };
+    rooms.into_iter().filter(|room| owes(store, room, seat, session)).filter_map(|room| {
+        match room_event(store, &settings, room, seat, session, &sc, &names, room.starts_with(DM_PREFIX), 0, true, false, true, None) {
             RoomCheck::Said(line, event) => Some((line, event.to_value(seat, session))),
             _ => None,
         }
     }).unzip()
+}
+
+/// Resolve `seat`'s declared role from its roster entry or seat registry record. Called lazily only when a room row
+/// does not already match by name, reply, DM, pair/meeting, owner, or broadcast.
+fn seat_role(store: &ChatStore, seat: &str) -> Option<String> {
+    let roster = crate::roster::load_roster_shared(store);
+    if let Some(role) = crate::roster::seat_row(seat, &roster)
+        .and_then(|r| r.get("role"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        return Some(role.to_string());
+    }
+    let register = fleetd_seats::record::Register::new(
+        store.global_dir.join("seats"),
+        store.fleet_global().join("seats"),
+    )
+    .with_global_dir(store.fleet_global().to_path_buf());
+    register
+        .get_map(seat)
+        .ok()
+        .flatten()
+        .and_then(|m| m.get("role").and_then(Value::as_str).map(str::trim).filter(|r| !r.is_empty()).map(str::to_string))
+}
+
+fn direct_at_boundary(
+    store: &ChatStore,
+    settings: &Settings,
+    row: &Row,
+    room: &str,
+    seat: &str,
+    names: &[String],
+    role_cache: &mut Option<Option<String>>,
+) -> bool {
+    if crate::needs_act::for_seat_at_boundary(settings, row, room, names, None) {
+        return true;
+    }
+    let role = role_cache.get_or_insert_with(|| seat_role(store, seat)).as_deref();
+    role.is_some() && crate::needs_act::for_seat_at_boundary(settings, row, room, names, role)
+}
+
+fn format_turn_bundle_line(settings: &Settings, room: &str, seat: &str, rows: &[Row]) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for row in rows {
+        let sender = row
+            .get("from")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("?");
+        let safe = crate::names::sentence_safe(sender);
+        if !counts.contains_key(&safe) {
+            order.push(safe.clone());
+        }
+        *counts.entry(safe).or_insert(0) += 1;
+    }
+    const MAX_SENDERS: usize = 4;
+    let shown: Vec<String> = order
+        .iter()
+        .take(MAX_SENDERS)
+        .map(|s| match counts.get(s).copied().unwrap_or(1) {
+            1 => s.clone(),
+            n => format!("{s} \u{00d7}{n}"),
+        })
+        .collect();
+    let mut summary = shown.join(", ");
+    if order.len() > MAX_SENDERS {
+        let more = order.len() - MAX_SENDERS;
+        summary.push_str(&format!(", +{more} other{}", if more == 1 { "" } else { "s" }));
+    }
+    let where_ = where_of(settings, room);
+    let read_cmd = if room == "main" {
+        "fleet chat read".to_string()
+    } else {
+        format!("fleet chat read --room {}", crate::roomname::shown(settings, room))
+    };
+    let n = rows.len();
+    let plural = if n == 1 { "" } else { "s" };
+    format!("[fleet chat{where_} \u{2192} {seat}] {n} room row{plural} since last turn ({summary}) \u{2014} {read_cmd}")
+}
+
+fn extend_handed_acked(store: &ChatStore, settings: &Settings, seat: &str, entries: &[(Option<Row>, u64, u64)], acked: &mut BTreeSet<u64>) {
+    let handed = delivery::handed_ids(store, seat);
+    if !handed.is_empty() {
+        acked.extend(entries.iter().filter_map(|(row, start, _)| {
+            let row = row.as_ref().filter(|r| !crate::needs_act::owner_message(r, settings))?;
+            let id = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
+            handed.contains(&id.unwrap_or_else(|| delivery::row_key(row))).then_some(*start)
+        }));
+    }
+}
+
+pub fn turn_room_bundle(
+    store: &ChatStore,
+    seat: &str,
+    session: &str,
+    primary: &str,
+    skip_rooms: &BTreeSet<String>,
+) -> (Option<String>, Vec<Value>) {
+    if seat.is_empty() || session.is_empty() {
+        return (None, Vec::new());
+    }
+    let now = now_secs();
+    if crate::look::restarting(store, seat)
+        || crate::look::moving(store, seat).is_some()
+        || crate::look::rest_of(store, seat, now).0
+    {
+        return (None, Vec::new());
+    }
+    let (settings, sc) = (store.settings(), delivery::seat_scope(store, seat));
+    let names = deliverable::seat_names(seat, &sc);
+    let mut role_cache: Option<Option<String>> = None;
+    let mut rooms: Vec<String> = Vec::new();
+    let mut seen_slugs: BTreeSet<String> = BTreeSet::new();
+    for room in [sc.home.as_deref(), Some(primary)].into_iter().flatten() {
+        if room.is_empty()
+            || room.starts_with(DM_PREFIX)
+            || room.starts_with("meld-")
+            || crate::meld::is_pair(room)
+        {
+            continue;
+        }
+        let rk = slug(room);
+        if skip_rooms.contains(&rk) || !seen_slugs.insert(rk) {
+            continue;
+        }
+        rooms.push(room.to_string());
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut moves: Vec<Value> = Vec::new();
+    for room in rooms {
+        if !owes(store, &room, seat, session) {
+            continue;
+        }
+        let delivery_cur = cursor::checked(store, &room, seat, Some(session), false).0;
+        let wake_cur = cursor::checked(store, &room, seat, Some(session), true).0;
+        if delivery_cur.is_none() || wake_cur.is_none() {
+            // Only initialize from carried position or join baseline — never backfill ancient history.
+            if crate::wake::carried_position(store, &room, seat, Some(session)).is_none()
+                && crate::wake::joined_at(store, seat, Some(session)).is_none()
+            {
+                continue;
+            }
+            if !crate::wake::init_cursor(store, &room, seat, Some(session), false, None).unwrap_or(false) {
+                continue;
+            }
+        }
+        let Ok(_room_lock) = cursor::lock_room(store, &room) else { continue };
+        let Some(delivery_cur) = cursor::checked(store, &room, seat, Some(session), false).0 else {
+            continue;
+        };
+        let Some(wake_cur) = cursor::checked(store, &room, seat, Some(session), true).0 else {
+            continue;
+        };
+        let Ok(Some(got)) = delivery::window(store, &room, &delivery_cur, None) else {
+            continue;
+        };
+        let (dev, ino) = (got.dev.unwrap_or(0), got.ino.unwrap_or(0));
+        let mut reach = Reaching::new(
+            dev, ino, &wake_cur, seat, &room, &settings, &sc, BTreeSet::new(), true, false, got.replaced, None, false,
+        );
+        let mut acked = if got.entries.iter().any(|(row, start, end)| reach.needs_acked(row.as_ref(), *start, *end)) {
+            delivery::acked_at(store, &room, &got.entries, seat, &SessionKey::Of(Some(session.to_string())))
+        } else {
+            BTreeSet::new()
+        };
+        extend_handed_acked(store, &settings, seat, &got.entries, &mut acked);
+        reach.set_acked(acked.clone());
+        let at = Stood { got: &got, from: &delivery_cur, wake: &wake_cur, reach: &reach, acked: &acked };
+        let mut crossed: Vec<(Option<Row>, u64, u64)> = Vec::new();
+        let mut last_end = got.base;
+        let mut last_rid = got.ground.clone();
+        let mut last_key = if got.anchor_unknown {
+            Key2::Unknown
+        } else {
+            got.anchor.clone().map_or(Key2::Start, Key2::Row)
+        };
+        let mut saw_direct = false;
+        let mut bundled: Vec<Row> = Vec::new();
+        let mut done_after_direct: Vec<u64> = Vec::new();
+        for (row, start, end) in &got.entries {
+            if reach.reaches(row.as_ref(), *start, *end) {
+                if let Some(r) = row.as_ref() {
+                    if direct_at_boundary(store, &settings, r, &room, seat, &names, &mut role_cache) {
+                        saw_direct = true;
+                        continue;
+                    }
+                    bundled.push(r.clone());
+                    if saw_direct {
+                        done_after_direct.push(*start);
+                        continue;
+                    }
+                }
+            }
+            if !saw_direct {
+                crossed.push((row.clone(), *start, *end));
+                last_end = *end;
+                last_rid = row_id(row.as_ref()).or(last_rid);
+                if let Some(r) = row {
+                    last_key = Key2::Row(delivery::row_key(r));
+                }
+            }
+        }
+        if bundled.is_empty() {
+            continue;
+        }
+        lines.push(format_turn_bundle_line(&settings, &room, seat, &bundled));
+        let active = truthy(delivery_cur.get("active")) || !got.entries.is_empty();
+        let mut mv = at.write(
+            &room,
+            last_end,
+            last_rid.as_deref(),
+            &last_key,
+            active,
+            &crossed,
+            got.skip.as_deref(),
+            Vec::new(),
+        );
+        for start in done_after_direct {
+            let occ = cursor::occurrence(dev, ino, start);
+            mv.cleared.insert(occ.clone());
+            mv.done.insert(occ);
+        }
+        moves.push(mv.to_value(seat, session));
+    }
+    let line = (!lines.is_empty()).then(|| lines.join("\n"));
+    (line, moves)
 }
 
 /// `_spend`'s work: every move a pass staged, in order, once its answer is final. One that fails leaves the others to
@@ -332,12 +562,21 @@ pub fn spend(store: &ChatStore, moves: &[Value]) -> Result<(), String> {
     failed.map_or(Ok(()), Err)
 }
 
+fn boundary_budget_ms(store: &ChatStore) -> i64 {
+    let mut env = std::collections::BTreeMap::new();
+    fleetd_infra::scoped_env::apply(store.settings_root(), &mut env);
+    env.get("FLEETD_TEST_BOUNDARY_BUDGET_MS")
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&ms| ms > 0)
+        .unwrap_or(BOUNDARY_BUDGET_MS)
+}
+
 /// `boundary.deliver(seat, session, primary, after)`: at most one event. -> (its line, moves, optional quiet deadline).
 #[allow(clippy::too_many_arguments)]
 fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatch>, settings: &Settings,
            seat: &str, session: &str, primary: &str, key: &Key, resting: bool, stamps: Option<&RoomStamps>)
            -> (Option<String>, Vec<Move>, Option<f64>) {
-    let give_up = Instant::now() + fleetd_infra::time::safe_duration_secs(BOUNDARY_BUDGET_MS.max(1) as f64 / 1000.0);
+    let give_up = Instant::now() + fleetd_infra::time::safe_duration_secs(boundary_budget_ms(store).max(1) as f64 / 1000.0);
     let restart_hold = crate::look::restarting(store, seat);
     let hold = resting || restart_hold;
     let sc = delivery::seat_scope(store, seat);
@@ -382,7 +621,10 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
                 }
             }
         }
-        if !hold && (probing || floor.is_some()) && owes(store, room, seat, session) {
+        let room_owes = owes(store, room, seat, session);
+        let mut probed_owed: Option<Owed> = None;
+        let mut probed_ran = false;
+        if !hold && (probing || floor.is_some()) && room_owes {
             match recover_event(store, settings, room, seat, session, &sc, &names, floor) {
                 Recover::Said(line, event) => {
                     dirty_rooms.push(rk);
@@ -402,7 +644,12 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
                     revisit.push(room.clone());
                     continue;
                 }
-                Recover::No => {}
+                Recover::No(owed) => {
+                    if floor.is_none() {
+                        probed_ran = true;
+                        probed_owed = owed;
+                    }
+                }
             }
         }
         // A recovery answer above consumes its probe only on spend: a dropped move must retry.
@@ -411,7 +658,7 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
                 scan.probe.remove(&rk);
             }
         }
-        if !owes(store, room, seat, session) {
+        if !room_owes {
             if let Some(Some(s)) = stamps.and_then(|st| st.get(&rk)) { newly_clean.push((rk, *s)); }
             continue;
         }
@@ -427,13 +674,18 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
         if !hold && probing && matches!(cursor::checked(store, room, seat, Some(session), false), (None, None))
             && matches!(cursor::checked(store, room, seat, Some(session), true), (None, None))
         {
-            let (rows, whole) = pending_rows(store, settings, room, seat, session, &sc, None, None);
-            if whole && rows.is_empty() {
+            let quiet = if probed_ran {
+                probed_owed.as_ref().is_some_and(|o| o.whole && o.entries.is_empty())
+            } else {
+                let (rows, whole) = pending_rows(store, settings, room, seat, session, &sc, None, None);
+                whole && rows.is_empty()
+            };
+            if quiet {
                 if let Some(Some(s)) = stamps.and_then(|st| st.get(&rk)) { newly_clean.push((rk, *s)); }
                 continue;
             }
         }
-        match room_event(store, settings, room, seat, session, &sc, &names, backfill, window_s, resting, restart_hold, false) {
+        match room_event(store, settings, room, seat, session, &sc, &names, backfill, window_s, resting, restart_hold, false, probed_owed.as_ref()) {
             RoomCheck::Said(line, event) => {
                 dirty_rooms.push(rk);
                 // One wake can cover several rows. Recheck behind the unvisited rooms:
@@ -454,7 +706,7 @@ fn deliver(store: &ChatStore, plane: Option<&WakePlane>, watch: Option<&RoomWatc
                 held_rooms.insert(rk.clone());
                 dirty_rooms.push(rk);
             }
-            RoomCheck::RestHeld => {
+            RoomCheck::RestHeld | RoomCheck::TurnHeld => {
                 held_rooms.insert(rk.clone());
                 dirty_rooms.push(rk);
                 continue;
@@ -728,13 +980,21 @@ fn owed_window(store: &ChatStore, settings: &Settings, room: &str, seat: &str, s
         let resume = Value::Object(cursor::state(dev, ino, off, None, None, true, 0, Anchor::Unknown));
         cur.filter(|c| cursor::behind(at_of(c), at_of(&resume))).or(Some(resume))
     } else { cur };
-    let carried = (cur.is_none() && start.is_none() && cursor::checked(store, room, seat, Some(session), true).0.is_none())
+    let wake_checked = cursor::checked(store, room, seat, Some(session), true);
+    let carried = (cur.is_none() && start.is_none() && wake_checked.0.is_none())
         .then(|| crate::wake::carried_position(store, room, seat, Some(session)).map(Value::Object))
         .flatten();
     let cur = match cur.or(start).or(carried) {
         Some(cur) => cur,
         None => {
             let since = if room.starts_with(DM_PREFIX) { None } else { crate::wake::joined_at(store, seat, Some(session)) };
+            if wake_checked.0.is_none() && wake_checked.1.is_none() {
+                if let Some(at) = since {
+                    if crate::wake::quiet_since_join(store, room, seat, Some(session), Some((at as i64) as f64)) {
+                        return Ok(Owed { dev: 0, ino: 0, entries: Vec::new(), end: 0, whole: true });
+                    }
+                }
+            }
             let base = match since {
                 None => crate::wake::baseline(store, room, true, None),
                 Some(at) => crate::wake::baseline(store, room, false, Some(at as i64)),
@@ -751,7 +1011,7 @@ fn owed_window(store: &ChatStore, settings: &Settings, room: &str, seat: &str, s
         Err(_) => return Err(()),
     };
     let (dev, ino) = (got.dev.unwrap_or(0), got.ino.unwrap_or(0));
-    let wake_cur = cursor::checked(store, room, seat, Some(session), true).0.unwrap_or(Value::Null);
+    let wake_cur = wake_checked.0.unwrap_or(Value::Null);
     let mut size = None;
     if (wake_cur.get("dev").and_then(Value::as_u64), wake_cur.get("ino").and_then(Value::as_u64)) == (Some(dev), Some(ino)) {
         if let Ok(st) = fs::metadata(store.room_path(room)) {
@@ -804,8 +1064,7 @@ enum Recover {
     Said(String, Box<Move>),
     /// Nothing to say past the floor; it now stands here.
     Floor(u64),
-    /// Not a recovery: the room is read as any other.
-    No,
+    No(Option<Owed>),
 }
 
 /// A room the restart snapshot fed (or one a recovery already announced, read past its `floor`): rows older than
@@ -816,14 +1075,20 @@ enum Recover {
 #[allow(clippy::too_many_arguments)]
 fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: &str, sc: &Scope, names: &[String],
                  floor: Option<(u64, u64, u64)>) -> Recover {
-    let Ok(owed) = owed_window(store, settings, room, seat, session, sc, None, floor) else { return Recover::No };
+    let Ok(owed) = owed_window(store, settings, room, seat, session, sc, None, floor) else { return Recover::No(None) };
     let cutoff = now_secs() - RECOVER_INLINE_MAX_AGE_S;
     let old = |row: &Row| row.get("ts").and_then(Value::as_str).and_then(crate::readop::parse_ts_epoch).is_some_and(|at| (at as f64) < cutoff);
-    let olds: Vec<&Row> = owed.entries.iter().map(|(r, _, _)| r).filter(|r| old(r)).collect();
-    if floor.is_none() && (owed.entries.len() < 2 || olds.is_empty()) {
-        return Recover::No;
+    let mut role_cache: Option<Option<String>> = None;
+    let direct_entries: Vec<&(Row, u64, u64)> = owed
+        .entries
+        .iter()
+        .filter(|(r, _, _)| direct_at_boundary(store, settings, r, room, seat, names, &mut role_cache))
+        .collect();
+    let olds: Vec<&Row> = direct_entries.iter().map(|(r, _, _)| r).filter(|r| old(r)).collect();
+    if floor.is_none() && (direct_entries.len() < 2 || olds.is_empty()) {
+        return Recover::No(Some(owed));
     }
-    let fresh: Vec<&(Row, u64, u64)> = owed.entries.iter().filter(|(r, _, _)| !old(r)).collect();
+    let fresh: Vec<&(Row, u64, u64)> = direct_entries.into_iter().filter(|(r, _, _)| !old(r)).collect();
     let cap = WAKE_BATCH_MAX;
     let shown = &fresh[..fresh.len().min(cap)];
     let to = if fresh.len() > cap { shown.last().map_or(owed.end, |e| e.2) } else { owed.end };
@@ -844,10 +1109,9 @@ fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str,
         ));
     }
     let rows: Vec<Row> = shown.iter().map(|(r, _, _)| r.clone()).collect();
-    let (rendered, complete) = render_group(&rows, &where_, seat, names, settings);
-    let budget = crate::wake::seat_word(settings, "chat.broadcast_budget_bytes_by_seat", seat)
-        .unwrap_or(BROADCAST_BUDGET_BYTES);
-    let (kept, _, kept_ids) = broadcast_budget(settings, &rows, rendered, names, budget, room.starts_with(DM_PREFIX));
+    let (rendered, complete) = render_group(&rows, room, &where_, seat, names, settings);
+    let budget = BROADCAST_BUDGET_BYTES;
+    let (kept, _, kept_ids) = broadcast_budget(settings, &rows, rendered, room, seat, names, budget);
     lines.extend(kept);
     if fresh.len() > shown.len() {
         let behind = fresh[shown.len()..].iter().map(|(r, _, _)| r);
@@ -871,16 +1135,23 @@ fn recover_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str,
     }))
 }
 
-/// `_held_back`: if the rows owed in `room` are young enough that the coalesce window holds them back, return when the
-/// eldest leaves the window.
+/// `_held_back`: if the direct rows owed in `room` are young enough that the coalesce window holds them back, return
+/// when the eldest leaves the window.
 #[allow(clippy::too_many_arguments)]
 fn held_back(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: &str, sc: &Scope, names: &[String],
              _backfill: bool) -> Option<f64> {
     let (rows, read) = pending_rows(store, settings, room, seat, session, sc, None, None);
-    read.then(|| hold_until(settings, &rows, names, now_secs())).flatten()
+    read.then(|| hold_until(settings, &ours(store, settings, rows, room, seat, names), names, now_secs())).flatten()
 }
 
 use fleetd_infra::time::now_epoch as now_secs;
+
+/// The rows of `room` that belong beside `seat`'s tool calls: the ones a boundary may say or wait for.
+fn ours(store: &ChatStore, settings: &Settings, mut rows: Vec<Row>, room: &str, seat: &str, names: &[String]) -> Vec<Row> {
+    let mut role_cache: Option<Option<String>> = None;
+    rows.retain(|row| direct_at_boundary(store, settings, row, room, seat, names, &mut role_cache));
+    rows
+}
 
 /// `boundary.hold_until`: when the eldest of these all-FYI rows leaves `chat.wake_coalesce_s`, or None.
 pub fn hold_until(settings: &Settings, rows: &[Row], names: &[String], now: f64) -> Option<f64> {
@@ -907,13 +1178,22 @@ pub fn hold_until(settings: &Settings, rows: &[Row], names: &[String], now: f64)
     (eldest < window_s as f64).then_some(now + (window_s as f64 - eldest))
 }
 
-/// `boundary.batch`: the rows after `entries[i]` that ride its event, oldest first. At most one ACT row rides, and a
-/// reaction ends it.
-fn batch(settings: &Settings, entries: &[(Option<Row>, u64, u64)], i: usize, reach: &Reaching<'_>, names: &[String])
-         -> Vec<usize> {
+/// `boundary.batch`: the direct rows after `entries[i]` that ride its event, oldest first. At most one ACT row rides,
+/// and a reaction ends it. Also reports whether any non-direct reaching row was skipped between `entries[i]` and the
+/// last picked row so `delivery_cur` stays before it for the next turn's bundled line.
+fn batch(
+    settings: &Settings,
+    entries: &[(Option<Row>, u64, u64)],
+    i: usize,
+    reach: &Reaching<'_>,
+    names: &[String],
+    mut is_direct: impl FnMut(&Row) -> bool,
+) -> (Vec<usize>, bool) {
     let cap = WAKE_BATCH_MAX;
     let mut acts = entries[i].0.as_ref().is_some_and(|row| crate::needs_act::needs_act(settings, row, names));
     let mut picked = Vec::new();
+    let mut skipped_before_pick = false;
+    let mut saw_non_direct = false;
     for (k, (row, start, end)) in entries.iter().enumerate().skip(i + 1) {
         if picked.len() + 1 >= cap {
             break;
@@ -922,15 +1202,22 @@ fn batch(settings: &Settings, entries: &[(Option<Row>, u64, u64)], i: usize, rea
         if !reach.reaches(Some(r), *start, *end) {
             continue;
         }
+        if !is_direct(r) {
+            saw_non_direct = true;
+            continue;
+        }
         let react = truthy(r.get("react"));
         let act = react || crate::needs_act::needs_act(settings, r, names);
         if act && (acts || react) {
             break;
         }
         acts = acts || act;
+        if saw_non_direct {
+            skipped_before_pick = true;
+        }
         picked.push(k);
     }
-    picked
+    (picked, skipped_before_pick)
 }
 
 /// `address._BROADCAST` (`@all`, `@fleet`, `@everyone`, any case, never inside a name) cut out of `text`.
@@ -958,20 +1245,36 @@ fn strip_broadcast(text: &str) -> String {
     out
 }
 
+/// What the rows that name the seat may take of one group of rows at a seat of `chat.whole_rows`.
+const WHOLE_GROUP_BYTES: usize = 6000;
+
+/// Does the row name this seat itself, an @all aside?
+fn names_seat(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    let text = row.get("text").filter(|v| truthy(Some(v))).map(py_str).unwrap_or_default();
+    let mut stripped = row.clone();
+    stripped.insert("text".into(), Value::String(strip_broadcast(&text)));
+    crate::needs_act::addresses(settings, &stripped, names)
+}
+
+/// Is the seat one of `chat.whole_rows`?
+fn gets_whole_rows(settings: &Settings, seat: &str) -> bool {
+    settings.words("chat.whole_rows").iter().any(|w| w == seat)
+}
+
+/// Does the row name this seat, here?
+fn names_seat_in(settings: &Settings, row: &Row, room: &str, seat: &str, names: &[String]) -> bool {
+    names_seat(settings, row, names) || gets_whole_rows(settings, seat) && crate::deliverable::pair_row(settings, row, room, names)
+}
+
 /// `boundary.broadcast_budget`: (the lines that render, how many broadcast rows were held back, the row ids that rendered).
 /// A DM, a row that names this seat and a row that needs its ACT are never budgeted; a row that does not fit makes no room for a later one.
-fn broadcast_budget(settings: &Settings, rows: &[Row], lines: Vec<String>, names: &[String], budget: usize, dm: bool)
-                    -> (Vec<String>, usize, Vec<String>) {
+fn broadcast_budget(settings: &Settings, rows: &[Row], lines: Vec<String>, room: &str, seat: &str, names: &[String],
+                    budget: usize) -> (Vec<String>, usize, Vec<String>) {
+    let dm = room.starts_with(DM_PREFIX);
     let (mut out, mut held_back, mut left, mut kept_ids) = (Vec::new(), 0usize, budget, Vec::new());
     for (row, line) in rows.iter().zip(lines) {
         let rid = row_id(Some(row)).unwrap_or_else(|| delivery::row_key(row));
-        let text = match row.get("text") {
-            Some(v) if truthy(Some(v)) => py_str(v),
-            _ => String::new(),
-        };
-        let mut stripped = row.clone();
-        stripped.insert("text".into(), Value::String(strip_broadcast(&text)));
-        if dm || crate::needs_act::addresses(settings, &stripped, names) || crate::needs_act::needs_act(settings, row, names) {
+        if dm || names_seat_in(settings, row, room, seat, names) || crate::needs_act::needs_act(settings, row, names) {
             out.push(line);
             kept_ids.push(rid);
             continue;
@@ -990,11 +1293,18 @@ fn broadcast_budget(settings: &Settings, rows: &[Row], lines: Vec<String>, names
 }
 
 /// Previews belong in the trace, but only complete renders kept by the budget can settle asks.
-fn render_group(rows: &[Row], where_: &str, seat: &str, names: &[String], settings: &Settings)
+fn render_group(rows: &[Row], room: &str, where_: &str, seat: &str, names: &[String], settings: &Settings)
                 -> (Vec<String>, BTreeSet<String>) {
     let mut complete = BTreeSet::new();
+    let mut left = if gets_whole_rows(settings, seat) { WHOLE_GROUP_BYTES } else { 0 };
     let lines = rows.iter().map(|row| {
-        let (line, whole) = crate::wake::render_delivery(row, where_, seat, names, settings);
+        let from = row.get("from").and_then(Value::as_str).unwrap_or_default();
+        let short = crate::store::is_service_name(settings, from) && !crate::needs_act::from_fleet(settings, row, "OWNER");
+        let roomy = (left > 0 && !short && names_seat_in(settings, row, room, seat, names))
+            .then(|| crate::wake::render_delivery_to(row, where_, seat, names, settings, Some(crate::wake::ACT_ROW_CHARS)))
+            .filter(|(line, _)| line.len() <= left);
+        left = left.saturating_sub(roomy.as_ref().map_or(0, |(line, _)| line.len()));
+        let (line, whole) = roomy.unwrap_or_else(|| crate::wake::render_delivery(row, where_, seat, names, settings));
         if whole {
             complete.extend(row_id(Some(row)));
         }
@@ -1081,6 +1391,7 @@ enum RoomCheck {
     Crossed(Move),
     Held(f64),
     RestHeld,
+    TurnHeld,
     Quiet,
     Uncertain,
 }
@@ -1091,14 +1402,14 @@ enum RoomCheck {
 /// single `delivery::window` already read under the room lock instead of running a duplicate `pending_rows` pass.
 #[allow(clippy::too_many_arguments)]
 fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, session: &str, sc: &Scope, names: &[String],
-              backfill: bool, window_s: i64, resting: bool, restart_hold: bool, his: bool) -> RoomCheck {
+              backfill: bool, window_s: i64, resting: bool, restart_hold: bool, his: bool, pre_owed: Option<&Owed>) -> RoomCheck {
     let now = now_secs();
     let hold = resting || restart_hold;
     // A move into another folder holds the owner's rows too, on the prompt's path as at a boundary.
     let moving = crate::look::moving(store, seat).is_some();
     let rest_admits = |r: &Row| {
         if moving { return crate::look::passes_restart(store, settings, seat, r, now); }
-        if his { return crate::needs_act::bears_owner_name(r, &crate::needs_act::owner_names(settings)); }
+        if his { return crate::needs_act::owner_message(r, settings); }
         if restart_hold { return crate::look::passes_restart(store, settings, seat, r, now); }
         crate::needs_act::owner_message(r, settings) || crate::restroute::admits(store, settings, seat, r, now)
     };
@@ -1113,7 +1424,14 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
             if rows.is_empty() { return RoomCheck::Quiet; }
             if !rows.iter().any(&rest_admits) { return RoomCheck::RestHeld; }
         } else if window_s > 0 {
-            if let Some(until) = held_back(store, settings, room, seat, session, sc, names, backfill) {
+            let until = match pre_owed {
+                Some(owed) => owed.whole.then(|| {
+                    let rows: Vec<Row> = owed.entries.iter().map(|(r, _, _)| r.clone()).collect();
+                    hold_until(settings, &ours(store, settings, rows, room, seat, names), names, now_secs())
+                }).flatten(),
+                None => held_back(store, settings, room, seat, session, sc, names, backfill),
+            };
+            if let Some(until) = until {
                 return RoomCheck::Held(until);
             }
         }
@@ -1147,17 +1465,11 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
         BTreeSet::new()
     };
     // A row this seat's wait already printed is passed like an acked one. The owner's stays: the boundary says his whole.
-    let handed = delivery::handed_ids(store, seat);
-    if !handed.is_empty() {
-        acked.extend(got.entries.iter().filter_map(|(row, start, _)| {
-            let row = row.as_ref().filter(|r| !crate::needs_act::owner_message(r, settings))?;
-            let id = row.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_string);
-            handed.contains(&id.unwrap_or_else(|| delivery::row_key(row))).then_some(*start)
-        }));
-    }
+    extend_handed_acked(store, settings, seat, &got.entries, &mut acked);
     reach.set_acked(acked.clone());
     let entries = &got.entries;
     let at = Stood { got: &got, from: &delivery_cur, wake: &wake_cur, reach: &reach, acked: &acked };
+    let mut role_cache: Option<Option<String>> = None;
     let mut crossed: Vec<(Option<Row>, u64, u64)> = Vec::new();
     let mut last_end = got.base;
     let mut last_rid = got.ground.clone();
@@ -1166,7 +1478,11 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
     let mut hit = None;
     for (i, (row, start, end)) in entries.iter().enumerate() {
         if reach.reaches(row.as_ref(), *start, *end) {
-            if !hold || row.as_ref().is_some_and(&rest_admits) {
+            let admitted = row.as_ref().is_some_and(|r| {
+                let direct = his || direct_at_boundary(store, settings, r, room, seat, names, &mut role_cache);
+                direct && (!hold || rest_admits(r))
+            });
+            if admitted {
                 hit = Some(i);
                 break;
             }
@@ -1194,13 +1510,23 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
                 );
                 entries
                     .iter()
-                    .filter(|(row, start, end)| row.is_some() && reach_sized.reaches(row.as_ref(), *start, *end))
+                    .filter(|(row, start, end)| {
+                        row.as_ref().is_some_and(|r| {
+                            reach_sized.reaches(Some(r), *start, *end)
+                                && direct_at_boundary(store, settings, r, room, seat, names, &mut role_cache)
+                        })
+                    })
                     .filter_map(|(row, _, _)| row.clone())
                     .collect()
             } else if let Some(hit_idx) = hit {
                 entries[hit_idx..]
                     .iter()
-                    .filter(|(row, start, end)| row.is_some() && reach.reaches(row.as_ref(), *start, *end))
+                    .filter(|(row, start, end)| {
+                        row.as_ref().is_some_and(|r| {
+                            reach.reaches(Some(r), *start, *end)
+                                && direct_at_boundary(store, settings, r, room, seat, names, &mut role_cache)
+                        })
+                    })
                     .filter_map(|(row, _, _)| row.clone())
                     .collect()
             } else {
@@ -1212,8 +1538,17 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
         }
     }
     let Some(hit) = hit else {
-        if hold && (!got.truncated || saw_held) {
-            return if got.truncated { RoomCheck::Uncertain } else { RoomCheck::RestHeld };
+        if saw_held {
+            return if got.truncated {
+                RoomCheck::Uncertain
+            } else if hold {
+                RoomCheck::RestHeld
+            } else {
+                RoomCheck::TurnHeld
+            };
+        }
+        if hold && !got.truncated {
+            return RoomCheck::RestHeld;
         }
         let active = truthy(delivery_cur.get("active")) || !entries.is_empty();
         return RoomCheck::Crossed(at.write(room, last_end, last_rid.as_deref(), &last_key, active, &crossed, got.skip.as_deref(), Vec::new()));
@@ -1221,10 +1556,12 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
     let (row, start, end) = (&entries[hit].0, entries[hit].1, entries[hit].2);
     let Some(first) = row.clone() else { return RoomCheck::Uncertain };
     let mut grouped = vec![first.clone()];
+    let mut delivered_starts = vec![start];
     let (mut last_i, mut cursor_end) = (hit, end);
     let mut cursor_rid = row_id(Some(&first));
     let mut cursor_key = Key2::Row(delivery::row_key(&first));
     let react = truthy(first.get("react"));
+    let mut skipped_in_batch = false;
     if !saw_held {
         crossed.push((row.clone(), start, end));
     }
@@ -1233,12 +1570,18 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
             for (j, (other, o_start, o_end)) in entries.iter().enumerate().skip(hit + 1) {
                 let yes = reach.reaches(other.as_ref(), *o_start, *o_end);
                 let o = other.as_ref();
+                if yes && !o.is_some_and(|r| direct_at_boundary(store, settings, r, room, seat, names, &mut role_cache)) {
+                    break;
+                }
                 if yes && (!o.is_some_and(|o| truthy(o.get("react"))) || !o.is_some_and(|o| same_target(&first, o))) {
                     break;
                 }
-                crossed.push((other.clone(), *o_start, *o_end));
+                if !saw_held {
+                    crossed.push((other.clone(), *o_start, *o_end));
+                }
                 if yes {
                     grouped.extend(other.clone());
+                    delivered_starts.push(*o_start);
                 }
                 last_i = j;
                 cursor_end = *o_end;
@@ -1248,11 +1591,19 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
                 }
             }
         } else {
-            let picked = batch(settings, entries, hit, &reach, names);
+            let (picked, skipped) = batch(settings, entries, hit, &reach, names, |r| {
+                direct_at_boundary(store, settings, r, room, seat, names, &mut role_cache)
+            });
+            skipped_in_batch = skipped;
             if let Some(&last) = picked.last() {
-                crossed.extend(entries[hit + 1..=last].iter().cloned());
+                if !saw_held && !skipped_in_batch {
+                    crossed.extend(entries[hit + 1..=last].iter().cloned());
+                }
                 last_i = last;
-                grouped.extend(picked.iter().filter_map(|&j| entries[j].0.clone()));
+                for &j in &picked {
+                    grouped.extend(entries[j].0.clone());
+                    delivered_starts.push(entries[j].1);
+                }
                 cursor_end = entries[last].2;
                 let last_row = entries[last].0.as_ref();
                 cursor_rid = row_id(last_row).or(cursor_rid);
@@ -1264,7 +1615,13 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
     }
     let waiting = entries[last_i + 1..]
         .iter()
-        .filter(|(r, s, e)| reach.reaches(r.as_ref(), *s, *e) && (!hold || r.as_ref().is_some_and(&rest_admits)))
+        .filter(|(r, s, e)| {
+            reach.reaches(r.as_ref(), *s, *e)
+                && r.as_ref().is_some_and(|row| {
+                    let direct = his || direct_at_boundary(store, settings, row, room, seat, names, &mut role_cache);
+                    direct && (!hold || rest_admits(row))
+                })
+        })
         .count();
     let dm = room.starts_with(DM_PREFIX);
     let where_ = where_of(settings, room);
@@ -1281,39 +1638,57 @@ fn room_event(store: &ChatStore, settings: &Settings, room: &str, seat: &str, se
             ids,
         )
     } else {
-        let budget = crate::wake::seat_word(settings, "chat.broadcast_budget_bytes_by_seat", seat)
-            .unwrap_or(BROADCAST_BUDGET_BYTES);
+        let budget = BROADCAST_BUDGET_BYTES;
         let owners = crate::needs_act::owner_names(settings);
         grouped.sort_by_key(|row| !crate::needs_act::bears_owner_name(row, &owners));
-        let (rendered, complete) = render_group(&grouped, &where_, seat, names, settings);
-        let (kept, held_back, kept_ids) = broadcast_budget(settings, &grouped, rendered, names, budget, dm);
+        let (rendered, complete) = render_group(&grouped, room, &where_, seat, names, settings);
+        let (kept, held_back, kept_ids) = broadcast_budget(settings, &grouped, rendered, room, seat, names, budget);
         whole = kept_whole(&kept_ids, &complete);
         let mut line = kept.join("\n");
         if held_back > 0 {
             line.push_str(&format!(
-                " (+{held_back} broadcast row{} held back \u{2014} broadcast budget {budget} B, setting chat.broadcast_budget_bytes_by_seat; fleet chat read --room {})",
+                " (+{held_back} broadcast row{} held back \u{2014} broadcast budget {budget} B; fleet chat read --room {})",
                 if held_back != 1 { "s" } else { "" },
                 crate::roomname::shown(settings, room)
             ));
         }
         (line, kept_ids)
     };
-    let behind = entries[last_i + 1..]
+    let behind: Vec<&Row> = entries[last_i + 1..]
         .iter()
-        .filter(|(r, s, e)| reach.reaches(r.as_ref(), *s, *e) && (!hold || r.as_ref().is_some_and(&rest_admits)))
-        .filter_map(|(r, _, _)| r.as_ref());
-    line = his_first(settings, behind, &where_, seat, names, line);
+        .filter(|(r, s, e)| {
+            reach.reaches(r.as_ref(), *s, *e)
+                && r.as_ref().is_some_and(|row| {
+                    let direct = his || direct_at_boundary(store, settings, row, room, seat, names, &mut role_cache);
+                    direct && (!hold || rest_admits(row))
+                })
+        })
+        .filter_map(|(r, _, _)| r.as_ref())
+        .collect();
+    line = his_first(settings, behind.into_iter(), &where_, seat, names, line);
     if waiting > 0 {
         let read = if dm { " --dm".to_string() } else if room == "main" { String::new() } else { format!(" --room {}", crate::roomname::shown(settings, room)) };
         line.push_str(&format!(" (+{waiting} waiting \u{2014} fleet chat read{read})"));
     }
-    let mut event = if saw_held {
-        // Non-admitted rows precede this admitted row: keep delivery_cur before them and mark this row in wake.done.
+    let mut event = if saw_held || skipped_in_batch {
+        // Non-admitted or non-direct rows precede a delivered row: keep delivery_cur before them and mark delivered
+        // rows in wake.done so they are not repeated while held rows stay for the next turn's bundled line.
+        let hit_rid = row_id(Some(&first));
+        let hit_key = Key2::Row(delivery::row_key(&first));
+        let (target_end, target_rid, target_key) = if saw_held {
+            (last_end, last_rid.as_deref(), &last_key)
+        } else {
+            // `hit` itself was before the first skipped non-direct row; advance through `hit` and mark later picked rows in done.
+            (end, hit_rid.as_deref(), &hit_key)
+        };
         let active = truthy(delivery_cur.get("active")) || !entries.is_empty();
-        let mut mv = at.write(room, last_end, last_rid.as_deref(), &last_key, active, &crossed, None, delivered_ids);
-        let occ = cursor::occurrence(dev, ino, start);
-        mv.cleared.insert(occ.clone());
-        mv.done.insert(occ);
+        let mut mv = at.write(room, target_end, target_rid, target_key, active, &crossed, None, delivered_ids);
+        let mark_from = if saw_held { 0 } else { 1 };
+        for &occ_start in &delivered_starts[mark_from..] {
+            let occ = cursor::occurrence(dev, ino, occ_start);
+            mv.cleared.insert(occ.clone());
+            mv.done.insert(occ);
+        }
         mv
     } else {
         at.write(room, cursor_end, cursor_rid.as_deref(), &cursor_key, true, &crossed, None, delivered_ids)
@@ -1650,6 +2025,63 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_names_a_seat_of_whole_rows_comes_whole() {
+        let (root, store) = scratch("whole-rows");
+        let names = vec![SEAT.to_string()];
+        let long = "x".repeat(900);
+        let rows = [
+            plant(&store, "ops", "seat-b", &format!("@{SEAT} {long}"), 600),
+            plant(&store, "ops", "seat-b", &format!("@seat-c {long}"), 600),
+            plant(&store, "ops", "seat-b", &format!("@all {long}"), 600),
+        ];
+        let whole = |seats: serde_json::Value| {
+            fs::create_dir_all(root.join("global")).unwrap();
+            fs::write(root.join("global/settings.json"), serde_json::json!({"chat.whole_rows": seats}).to_string()).unwrap();
+            render_group(&rows, "ops", " #ops", SEAT, &names, &Settings::new(&root.join("global"))).0.iter().map(|l| l.contains(&long)).collect::<Vec<_>>()
+        };
+        assert_eq!(whole(serde_json::json!([])), [false, false, false]);
+        assert_eq!(whole(serde_json::json!([SEAT])), [true, false, false]);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_pair_room_row_comes_whole_at_a_seat_of_whole_rows_and_a_service_row_stays_short() {
+        let other = "fleet-demozb-claude-32";
+        let pair = deliverable::room_for(SEAT, other);
+        let foreign = deliverable::room_for("seat-c", "seat-d");
+        let said = |listed: bool, room: &str, from: &str, text: String| {
+            let (root, store) = scratch("whole-pair");
+            let seats: &[&str] = if listed { &[SEAT] } else { &["seat-c"] };
+            fs::create_dir_all(&store.global_dir).unwrap();
+            fs::write(store.global_dir.join("settings.json"), json!({"chat.whole_rows": seats}).to_string()).unwrap();
+            fs::write(store.chat_dir.join(".roster.json"), json!({SEAT: {"session": SESSION, "home_room": "ops"}, other: {}}).to_string()).unwrap();
+            let id = plant(&store, room, from, &text, 600)["id"].as_str().unwrap().to_string();
+            let got = pass(&store, &ask(room), false);
+            let _ = fs::remove_dir_all(root);
+            let line = match got.outcome {
+                Outcome::Said(line) => line,
+                _ => String::new(),
+            };
+            assert!(line.contains(&id[..8]), "{room} {from}: the row is not said: {line:?}");
+            line.contains(&text)
+        };
+        let long = "x".repeat(900);
+        assert!(said(true, &pair, other, long.clone()), "the other seat's row with no @ comes cut");
+        assert!(said(true, &pair, other, format!("[FYI] {long}")), "its [FYI] row comes cut or is held back");
+        assert!(!said(true, &pair, other, "x".repeat(2000)), "a row past the cap comes cut");
+        for service in ["bones", "beacons", "ask-close", "goal-steps"] {
+            assert!(!said(true, &pair, service, format!("@{SEAT} {long}")), "{service} in the pair room comes whole");
+            assert!(!said(true, "ops", service, format!("@{SEAT} {long}")), "{service} comes whole");
+        }
+        assert!(said(true, "ops", "bones", format!("@{SEAT} [OWNER] {long}")), "a service's [OWNER] line comes cut");
+        assert!(!said(false, &pair, other, long.clone()), "a seat not listed");
+        assert!(!said(true, "ops", other, format!("@all {long}")), "a room that is no standing pair");
+        // A third seat's row reaches the seat there only with an @, so these two come by @all.
+        assert!(!said(true, &pair, "seat-c", format!("@all {long}")), "a third seat in the pair room");
+        assert!(!said(true, &foreign, "seat-c", format!("@all {long}")), "a pair room of two other seats");
+    }
+
+    #[test]
     fn whole_ids_follow_kept_lines_not_the_broadcast_budget_or_crop() {
         let (root, store) = scratch("whole-budget");
         let settings = store.settings();
@@ -1659,8 +2091,8 @@ mod tests {
             plant(&store, "ops", "seat-b", &format!("@seat-a {}", "x".repeat(4096)), 600),
             plant(&store, "ops", "seat-b", "@seat-a whole…", 600),
         ];
-        let (rendered, complete) = render_group(&rows, " #ops", SEAT, &names, &settings);
-        let (lines, held, delivered) = broadcast_budget(&settings, &rows, rendered, &names, 0, false);
+        let (rendered, complete) = render_group(&rows, "ops", " #ops", SEAT, &names, &settings);
+        let (lines, held, delivered) = broadcast_budget(&settings, &rows, rendered, "ops", SEAT, &names, 0);
         let whole = kept_whole(&delivered, &complete);
         assert_eq!(held, 1);
         assert_eq!(lines.len(), 2);
@@ -1669,6 +2101,149 @@ mod tests {
         assert_eq!(delivered, [rows[1]["id"].as_str().unwrap(), rows[2]["id"].as_str().unwrap()]);
         assert_eq!(whole, [rows[2]["id"].as_str().unwrap()]);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_row_for_other_seats_is_passed_and_no_row_of_the_seat_is_lost() {
+        use std::io::Write;
+        let to = |name: &str| json!({"raw": name, "canonical": name, "membership": "JOINED"});
+        let gone = json!({"raw": "seat-x", "error": "unknown"});
+        let row = |id: &str, text: &str, caps: Vec<Value>, extra: Value| {
+            let mut row = json!({"ts":"2026-01-02T03:04:05Z", "from":"seat-b", "text": text, "id": id, "addressees": caps});
+            row.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            row
+        };
+        let said = |room: &str, rows: &[Value]| {
+            let (root, store) = scratch("for-others");
+            fs::write(
+                store.chat_dir.join(".roster.json"),
+                json!({SEAT: {"session": SESSION, "home_room": "ops", "role": "lead", "renamed": {"old": "seat-old", "until": "2999-01-01T00:00:00Z"}}}).to_string(),
+            ).unwrap();
+            plant(&store, room, SEAT, "my own row", 600);
+            let mut file = fs::OpenOptions::new().append(true).open(store.room_path(room)).unwrap();
+            for row in rows {
+                writeln!(file, "{row}").unwrap();
+            }
+            let got = pass(&store, &ask(room), false);
+            spend(&store, &got.moves).unwrap();
+            let (bundle, bmoves) = turn_room_bundle(&store, SEAT, SESSION, room, &BTreeSet::new());
+            spend(&store, &bmoves).unwrap();
+            let off = cursor::checked(&store, room, SEAT, Some(SESSION), false).0.and_then(|c| c.get("off").and_then(Value::as_u64));
+            let end = fs::metadata(store.room_path(room)).unwrap().size();
+            let _ = fs::remove_dir_all(root);
+            let line = match got.outcome {
+                Outcome::Said(line) => line,
+                _ => String::new(),
+            };
+            (line, bundle.unwrap_or_default(), off == Some(end))
+        };
+        let his = crate::needs_act::owner_names(&scratch("for-others-his").1.settings())[0].clone();
+        let others = [
+            row("a0010000", "@seat-c [ACT] take the next row", vec![to("seat-c")], json!({})),
+            row("a0020000", "@seat-c @seat-d the figures are in", vec![to("seat-c"), to("seat-d")], json!({})),
+            row("a0030000", "[ACT] @seat-c read lane x", vec![to("seat-c")], json!({})),
+            row("a0040000", "@seat-c the build is broken, the gate is blocked", vec![to("seat-c")], json!({})),
+            row("a0050000", "[ACT] somebody take this", vec![], json!({})),
+            row("a0060000", "the figures of @seat-c are in", vec![to("seat-c")], json!({})),
+            row("a0070000", "@seat-x @seat-c [ACT] yours", vec![gone, to("seat-c")], json!({})),
+        ];
+        let (boundary_line, bundled, at_end) = said("ops", &others);
+        assert!(boundary_line.is_empty(), "no line beside tool calls for unrelated room rows: {boundary_line:?}");
+        assert!(bundled.contains("7 room rows since last turn") && bundled.contains("fleet chat read --room ops"),
+            "all unrelated rows bundle into one line at next turn: {bundled:?}");
+        assert!(at_end, "next-turn bundle advances the delivery cursor past them");
+        for (why, text, caps, extra) in [
+            ("names the seat", "@seat-c [ACT] ask @seat-a first", vec![to("seat-c")], json!({})),
+            ("names it bare", "@seat-c [ACT] take seat-a's row", vec![to("seat-c")], json!({})),
+            ("addressed to it too", "@seat-c @seat-a [ACT] both", vec![to("seat-c"), to("seat-a")], json!({})),
+            ("an old name of the seat", "@seat-c [ACT] ask @seat-old", vec![to("seat-c")], json!({})),
+            ("the owner's own", "@seat-c [ACT] go", vec![to("seat-c")], json!({"from": his, "origin": crate::owneraway::OWNER_RAILS[0]})),
+            ("@all", "@all @seat-c [ACT] pull", vec![to("seat-c")], json!({})),
+            ("@here", "@here @seat-c [ACT] pull", vec![to("seat-c")], json!({})),
+            ("asks its role @lead", "@lead please decide", vec![], json!({})),
+            ("asks its role in prose", "Question for the lead, not a gate: what is the cap?", vec![], json!({})),
+            ("main is red", "@seat-c [ACT] main is RED since noon", vec![to("seat-c")], json!({})),
+            ("P0", "@seat-c [ACT] P0: the hub is down", vec![to("seat-c")], json!({})),
+            ("a reply to the seat", "@seat-c [ACT] see that", vec![to("seat-c")], json!({"rfrom": "seat-a"})),
+        ] {
+            let (line, bundled, _) = said("ops", &[others[0].clone(), row("b0010000", text, caps, extra)]);
+            assert!(line.contains("b0010000"), "{why}: not said: {line:?}");
+            assert!(!line.contains("a0010000"), "{why}: another seat's row is said: {line:?}");
+            assert!(!line.contains("waiting") && !line.contains("held back"), "{why}: another seat's row is counted: {line:?}");
+            assert!(bundled.contains("1 room row since last turn"), "{why}: held unrelated row still bundles at next turn: {bundled:?}");
+        }
+        let mut private = others[0].clone();
+        private["dm"] = json!(SEAT);
+        assert!(said(&crate::store::dm_room(SEAT), &[private]).0.contains("a0010000"), "a private lane says all it holds");
+    }
+
+    #[test]
+    fn turn_bundle_preserves_unread_direct_rows_in_any_order() {
+        use std::io::Write;
+        let setup = |label: &str, rows: &[Value]| {
+            let (root, store) = scratch(label);
+            fs::write(
+                store.chat_dir.join(".roster.json"),
+                json!({SEAT: {"session": SESSION, "home_room": "ops", "role": "expert"}}).to_string(),
+            ).unwrap();
+            plant(&store, "ops", SEAT, "seed", 600);
+            let mut file = fs::OpenOptions::new().append(true).open(store.room_path("ops")).unwrap();
+            for row in rows {
+                writeln!(file, "{row}").unwrap();
+            }
+            (root, store)
+        };
+        let r = |id: &str, from: &str, text: &str| {
+            json!({"ts": "2026-01-02T03:04:05Z", "from": from, "id": id, "text": text})
+        };
+
+        // Case 1: [non-direct, direct, non-direct] -> tool call says direct only; turn bundle says both non-direct rows and advances to EOF.
+        let (root1, store1) = setup("t17468-sandwiched", &[
+            r("c0010001", "fab-queue-alarm-native", "CLEARED: gate-blocked:1"),
+            r("c0010002", "seat-b", "@seat-a [ACT] direct middle"),
+            r("c0010003", "sibling-peer-claude", "[FYI] @auto-land cured"),
+        ]);
+        let p1 = pass(&store1, &ask("ops"), false);
+        assert!(matches!(&p1.outcome, Outcome::Said(l) if l.contains("direct middle") && !l.contains("CLEARED") && !l.contains("@auto-land") && !l.contains("waiting")), "{:?}", p1.outcome);
+        spend(&store1, &p1.moves).unwrap();
+        assert_eq!(pass(&store1, &ask("ops"), false).outcome, Outcome::Quiet, "second tool call stays quiet");
+        let (b1, bm1) = turn_room_bundle(&store1, SEAT, SESSION, "ops", &BTreeSet::new());
+        let b1 = b1.expect("next turn bundles both non-direct rows");
+        assert!(b1.contains("2 room rows since last turn") && b1.contains("fab-queue-alarm-native") && b1.contains("sibling-peer-claude"), "{b1}");
+        spend(&store1, &bm1).unwrap();
+        assert_eq!(turn_room_bundle(&store1, SEAT, SESSION, "ops", &BTreeSet::new()).0, None, "bundle does not repeat");
+        let _ = fs::remove_dir_all(root1);
+
+        // Case 2: [unread-direct, non-direct] when next turn starts BEFORE any tool call ->
+        // turn_room_bundle bundles non-direct into wake.done while preserving unread-direct for the next tool call.
+        let (root2, store2) = setup("t17468-direct-first", &[
+            r("c0020001", "seat-b", "@seat-a [ACT] still unread"),
+            r("c0020002", "fab-queue-alarm-native", "CLEARED: gate-blocked:2"),
+        ]);
+        let (b2, bm2) = turn_room_bundle(&store2, SEAT, SESSION, "ops", &BTreeSet::new());
+        assert!(b2.as_deref().is_some_and(|l| l.contains("1 room row since last turn")), "{b2:?}");
+        spend(&store2, &bm2).unwrap();
+        assert_eq!(turn_room_bundle(&store2, SEAT, SESSION, "ops", &BTreeSet::new()).0, None, "non-direct already marked done");
+        let p2 = pass(&store2, &ask("ops"), false);
+        assert!(matches!(&p2.outcome, Outcome::Said(l) if l.contains("still unread") && !l.contains("CLEARED")), "{:?}", p2.outcome);
+        spend(&store2, &p2.moves).unwrap();
+        assert_eq!(pass(&store2, &ask("ops"), false).outcome, Outcome::Quiet);
+        let _ = fs::remove_dir_all(root2);
+
+        // Case 3: [non-direct, unread-direct] when next turn starts ->
+        // turn_room_bundle bundles non-direct and stops delivery_cur before unread-direct.
+        let (root3, store3) = setup("t17468-direct-second", &[
+            r("c0030001", "fab-queue-alarm-native", "CLEARED: gate-blocked:3"),
+            r("c0030002", "seat-b", "@seat-a [ACT] still unread after"),
+        ]);
+        let (b3, bm3) = turn_room_bundle(&store3, SEAT, SESSION, "ops", &BTreeSet::new());
+        assert!(b3.as_deref().is_some_and(|l| l.contains("1 room row since last turn")), "{b3:?}");
+        spend(&store3, &bm3).unwrap();
+        let p3 = pass(&store3, &ask("ops"), false);
+        assert!(matches!(&p3.outcome, Outcome::Said(l) if l.contains("still unread after") && !l.contains("CLEARED")), "{:?}", p3.outcome);
+        spend(&store3, &p3.moves).unwrap();
+        assert_eq!(turn_room_bundle(&store3, SEAT, SESSION, "ops", &BTreeSet::new()).0, None);
+        let _ = fs::remove_dir_all(root3);
     }
 
     #[test]
@@ -1746,10 +2321,9 @@ mod tests {
     }
 
     fn restart_backlog(paged: bool) {
-        let (root, store) = scratch("recover-inline");
+        let (root, mut store) = scratch("recover-inline");
         if paged {
-            fs::create_dir_all(&store.global_dir).unwrap();
-            fs::write(store.global_dir.join("settings.json"), br#"{"chat.scan_cap_bytes":4096}"#).unwrap();
+            store.scan_cap_bytes = 4096;
         }
         fs::write(store.chat_dir.join(".roster.json"), json!({SEAT: {"home_room": "ops", "session": SESSION}}).to_string()).unwrap();
         let room = "meld-1797094988-converge";
@@ -1763,7 +2337,7 @@ mod tests {
         for i in 0..n {
             bytes.push_str(&line(i, 5 * 86_400 - i * 60, &format!("@seat-a old ask {i}")));
         }
-        if paged { assert!(bytes.len() > 2 * store.settings().usize("chat.scan_cap_bytes")); }
+        if paged { assert!(bytes.len() > 2 * store.scan_cap_bytes); }
         bytes.push_str(&line(n, 600, "@seat-a the fresh mention"));
         fs::write(store.room_path(room), &bytes).unwrap();
         // The seat's own read position stands at the room's start; this session holds none (it carries the seat's).
@@ -2020,6 +2594,18 @@ mod tests {
         assert_eq!(resting.outcome, Outcome::Quiet);
         assert!(resting.moves.is_empty());
         assert_eq!(pass(&store, &ask("ops"), false).seen, seen_path(&store, SEAT));
+        // his_words must verify owner provenance (owner_message), never admit an unproven owner-named row.
+        fs::write(store.global_dir.join("settings.json"), r#"{"chat.owner_names": ["owner"]}"#).unwrap();
+        let lane = store.room_path(&crate::store::dm_room(SEAT));
+        let spoof = json!({"ts": "2026-12-28T00:00:00Z", "from": "owner", "origin": "cli", "text": "spoofed order", "id": "ee1100000001", "dm": SEAT});
+        std::io::Write::write_all(&mut fs::OpenOptions::new().create(true).append(true).open(&lane).unwrap(), format!("{spoof}\n").as_bytes()).unwrap();
+        let (lines, moves) = his_words(&store, SEAT, SESSION, "ops");
+        assert!(lines.is_empty() && moves.is_empty(), "unproven owner-named row must not pass his_words: {lines:?} {moves:?}");
+        let real = json!({"ts": "2026-12-28T00:00:01Z", "from": "owner", "origin": "web", "text": "real order", "id": "ee1100000002", "dm": SEAT});
+        std::io::Write::write_all(&mut fs::OpenOptions::new().create(true).append(true).open(&lane).unwrap(), format!("{real}\n").as_bytes()).unwrap();
+        let (lines, moves) = his_words(&store, SEAT, SESSION, "ops");
+        assert!(lines.iter().any(|l| l.contains("real order")) && !lines.iter().any(|l| l.contains("spoofed order")), "only authentic owner row admitted: {lines:?}");
+        assert_eq!(moves.len(), 1);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2240,5 +2826,111 @@ mod tests {
         let got = pass(&store, &Ask { seat: "lead-claude-next", session: Some("sess-15327"), primary: "team-room", sidechain: false, helper_to: None }, false);
         let _ = fs::remove_dir_all(&root);
         assert!(matches!(&got.outcome, Outcome::Said(s) if s.contains("Can I take first response")), "got: {:?}", got.outcome);
+    }
+
+    #[test]
+    fn post_ack_notify_seat_does_not_rescan_all_rooms() {
+        let (root, store) = scratch("t13906-post-ack");
+        fs::write(store.chat_dir.join(".roster.json"), json!({SEAT: {"home_room": "ops", "session": SESSION}}).to_string()).unwrap();
+        let line = format!("{}\n", json!({"from": "other-seat", "text": "x".repeat(1600), "ts": "2026-01-01T00:00:00Z", "id": "aaaa00001111"}));
+        let body = line.repeat(80);
+        for i in 0..30 { fs::write(store.room_path(&format!("other-room-{i:02}")), &body).unwrap(); }
+        let duty = crate::ChatDuty::new(&store.chat_dir, &store.global_dir);
+        let watch = duty.room_watch();
+        assert!(watch.watched(), "{:?}", watch.watch_why());
+        let call = || pass_on(&store, Some(duty.wake()), Some(watch), &ask("main"), false, None);
+        let _ = call();
+        assert_eq!(call().outcome, Outcome::Quiet);
+
+        duty.wake().notify_seat(BTreeSet::from([SEAT.to_string()]));
+        let before = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let after_ack = call();
+        let delta = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before);
+        eprintln!("[METRIC task_13906 post_ack_boundary] rchar={delta} B");
+        assert_eq!(after_ack.outcome, Outcome::Quiet);
+        assert!(delta < 256 * 1024, "post-ack boundary pass re-scanned unrelated rooms: read {delta} B");
+
+        plant(&store, "meld-notify-after-ack", "seat-b", "@seat-a ping after ack", 600);
+        watch.drain();
+        duty.wake().notify_room("meld-notify-after-ack");
+        let ping = call();
+        assert!(matches!(&ping.outcome, Outcome::Said(l) if l.contains("ping after ack")), "{:?}", ping.outcome);
+        spend(&store, &ping.moves).unwrap();
+
+        plant(&store, "meld-outage-after-ack", "seat-b", "@seat-a during outage", 600);
+        duty.wake().notify();
+        let rec = call();
+        assert!(matches!(&rec.outcome, Outcome::Said(l) if l.contains("during outage")), "{:?}", rec.outcome);
+        spend(&store, &rec.moves).unwrap();
+        for _ in 0..4 {
+            if matches!(call().outcome, Outcome::Quiet) { break; }
+        }
+
+        plant(&store, "meld-0-standing-seat-a-seat-b", "seat-b", "@seat-a standing after join", 600);
+        duty.wake().notify_seat_join(BTreeSet::from([SEAT.to_string()]));
+        let mut joined_said = None;
+        for _ in 0..4 {
+            let p = call();
+            if let Outcome::Said(l) = p.outcome {
+                joined_said = Some(l);
+                spend(&store, &p.moves).unwrap();
+                break;
+            }
+        }
+        assert!(joined_said.as_deref().is_some_and(|l| l.contains("standing after join")), "{joined_said:?}");
+        drop(duty);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn first_pass_skips_quiet_since_join_and_no_dup_owed_window() {
+        let (root_a, store_a) = scratch("t13906-quiet-join");
+        let joined = now_secs() + 3600.0;
+        fs::write(store_a.chat_dir.join(".roster.json"), json!({
+            SEAT: {"home_room": "ops", "session": SESSION, "runtime_sessions": {SESSION: {"joined_at": joined}}}
+        }).to_string()).unwrap();
+        let line = format!("{}\n", json!({"from": "other-seat", "text": "q".repeat(1600), "ts": "2026-01-01T00:00:00Z", "id": "bbbb00001111"}));
+        let body_a = line.repeat(80);
+        for i in 0..30 { fs::write(store_a.room_path(&format!("old-room-{i:02}")), &body_a).unwrap(); }
+        let duty_a = crate::ChatDuty::new(&store_a.chat_dir, &store_a.global_dir);
+        let watch_a = duty_a.room_watch();
+        assert!(watch_a.watched(), "{:?}", watch_a.watch_why());
+        let _ = store_a.settings().int("chat.wake_coalesce_s"); // warm process-wide shipped catalog OnceLock
+        let before_a = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let got_a = pass_on(&store_a, Some(duty_a.wake()), Some(watch_a), &ask("main"), false, None);
+        let delta_a = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before_a);
+        eprintln!("[METRIC task_13906 cold_quiet_join] rchar={delta_a} B");
+        assert_eq!(got_a.outcome, Outcome::Quiet);
+        assert!(delta_a < 128 * 1024, "cold first pass over 30 quiet-since-join rooms read {delta_a} B");
+
+        let target = root_a.join("sym-target.jsonl");
+        fs::write(&target, &line).unwrap();
+        std::os::unix::fs::symlink(&target, store_a.room_path("sym-room")).unwrap();
+        let sc_a = delivery::seat_scope(&store_a, SEAT);
+        assert!(owed_window(&store_a, &store_a.settings(), "sym-room", SEAT, SESSION, &sc_a, None, None).is_err());
+        drop(duty_a);
+        let _ = fs::remove_dir_all(&root_a);
+
+        let (root_b, store_b) = scratch("t13906-no-dup-owed");
+        fs::write(store_b.global_dir.join("settings.json"), r#"{"chat.wake_coalesce_s":300}"#).unwrap();
+        fs::write(store_b.chat_dir.join(".roster.json"), json!({SEAT: {"home_room": "ops", "session": SESSION}}).to_string()).unwrap();
+        let body_b = line.repeat(100);
+        let total_bytes = (body_b.len() * 10) as u64;
+        for i in 0..10 {
+            let room = format!("unjoined-room-{i:02}");
+            fs::write(store_b.room_path(&room), &body_b).unwrap();
+            let _ = crate::wake::mark(&store_b, &room);
+        }
+        let duty_b = crate::ChatDuty::new(&store_b.chat_dir, &store_b.global_dir);
+        let watch_b = duty_b.room_watch();
+        assert!(watch_b.watched(), "{:?}", watch_b.watch_why());
+        let before_b = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let got_b = pass_on(&store_b, Some(duty_b.wake()), Some(watch_b), &ask("main"), false, None);
+        let delta_b = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(before_b);
+        eprintln!("[METRIC task_13906 cold_unjoined] rchar={delta_b} B (total_room_bytes={total_bytes} B)");
+        assert_eq!(got_b.outcome, Outcome::Quiet);
+        assert!(delta_b < total_bytes + total_bytes / 3 + 256 * 1024, "cold unjoined read {delta_b} B for {total_bytes} B");
+        drop(duty_b);
+        let _ = fs::remove_dir_all(&root_b);
     }
 }

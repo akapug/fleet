@@ -46,12 +46,12 @@ pub const STATE_NAME: &str = "leftovers.json";
 
 const ENABLED_KEY: &str = "bones.leftovers.enabled";
 const ACT_FROM_KEY: &str = "bones.leftovers.act_from";
-const PANE_IDLE_S_KEY: &str = "bones.leftovers.pane_idle_s";
 
 const DEFAULT_EVERY_S: f64 = 600.0;
 const DEFAULT_HUNG_STDIN_S: f64 = 1800.0;
 const DEFAULT_ORPHAN_S: f64 = 3600.0;
 const DEFAULT_PROBE_S: f64 = 1800.0;
+/// Seconds a bare-shell pane must be silent before closing; formerly `bones.leftovers.pane_idle_s`.
 const DEFAULT_PANE_IDLE_S: f64 = 86_400.0;
 const DEFAULT_SCRATCHPAD_RE: &str = r"/claude-\d+/[^/]+/(?P<session>[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})(?:/|$)";
 const DEFAULT_AGENT_NAMES: &[&str] = &[
@@ -606,12 +606,6 @@ pub struct ResolvedConfig {
 impl ResolvedConfig {
     pub fn from_setting(setting: &Setting) -> Self {
         let bool_of = |key: &str, default: bool| setting(key).as_bool().unwrap_or(default);
-        let num_of = |key: &str, default: f64| {
-            setting(key)
-                .as_f64()
-                .filter(|v| v.is_finite())
-                .unwrap_or(default)
-        };
         let text_of = |key: &str, default: &str| {
             setting(key)
                 .as_str()
@@ -625,7 +619,7 @@ impl ResolvedConfig {
             hung_stdin_s: DEFAULT_HUNG_STDIN_S,
             orphan_s: DEFAULT_ORPHAN_S,
             probe_s: DEFAULT_PROBE_S,
-            pane_idle_s: num_of(PANE_IDLE_S_KEY, DEFAULT_PANE_IDLE_S),
+            pane_idle_s: DEFAULT_PANE_IDLE_S,
             scratchpad_re: DEFAULT_SCRATCHPAD_RE.to_owned(),
             agent_names: DEFAULT_AGENT_NAMES.iter().map(|s| (*s).to_owned()).collect(),
             probe_env: DEFAULT_PROBE_ENV.iter().map(|s| (*s).to_owned()).collect(),
@@ -679,6 +673,25 @@ pub fn candidates(
     panes: Option<&dyn PaneSource>,
     fresh_panes: bool,
 ) -> (Vec<Candidate>, Vec<String>) {
+    candidates_in(None, table, cfg, panes, fresh_panes)
+}
+
+/// [`candidates`], resolving each process's frozen `FLEET_CHAT_NAME` through `<global>/.state/actors.json` when `global` is known.
+pub fn candidates_in(
+    global: Option<&Path>,
+    table: &ProcTable,
+    cfg: &ResolvedConfig,
+    panes: Option<&dyn PaneSource>,
+    fresh_panes: bool,
+) -> (Vec<Candidate>, Vec<String>) {
+    let front = global.map(|g| g.join("fleetd-front"));
+    let seat_now = |row: &ProcRow| -> Option<String> {
+        let raw = row.seat()?;
+        Some(match (global, front.as_deref()) {
+            (Some(g), Some(f)) => fleetd_seats::record::current_name(g, f, raw.to_owned()),
+            _ => raw.to_owned(),
+        })
+    };
     let mut notes = Vec::new();
 
     // 1. Cheap-filter hung-stdin candidates and load deep fields only for them + their ancestors.
@@ -772,7 +785,7 @@ pub fn candidates(
                 argv: row.argv.clone(),
                 age_s: row.age_s,
                 seat: if load_deep_here || dead_orphans.contains_key(&row.pid) {
-                    row.seat().map(str::to_owned)
+                    seat_now(row)
                 } else {
                     None
                 },
@@ -913,7 +926,7 @@ pub fn candidates(
     // 5. Append seat-probe candidates (topmost only): stop if maker session gone, else report.
     for (pid, sess) in probes {
         let Some(row) = table.get(&pid) else { continue };
-        let Some(seat) = row.seat() else { continue };
+        let Some(seat) = seat_now(row) else { continue };
         let live = named.contains(&sess);
         let (act, why) = if live {
             (
@@ -936,7 +949,7 @@ pub fn candidates(
             pid: row.pid,
             start: row.start,
             handle: None,
-            owner: Some(seat.to_owned()),
+            owner: Some(seat),
             age_s: row.age_s.max(0.0) as u64,
             what: format_what(row),
             act,
@@ -1063,7 +1076,7 @@ impl LeftoversTick {
 
     fn act_on(&self, item: &Candidate, cfg: &ResolvedConfig, now: f64) -> String {
         let fresh_table = (self.read)(&self.proc_root);
-        let (fresh, _) = candidates(&fresh_table, cfg, self.panes.as_deref(), true);
+        let (fresh, _) = candidates_in(Some(&self.global), &fresh_table, cfg, self.panes.as_deref(), true);
         let still_matches = fresh
             .iter()
             .any(|c| c.key == item.key && c.act == item.act);
@@ -1120,7 +1133,7 @@ impl LeftoversTick {
         let mut acted = map_field(&prior, "acted");
 
         let table = (self.read)(&self.proc_root);
-        let (mut items, notes) = candidates(&table, &cfg, self.panes.as_deref(), false);
+        let (mut items, notes) = candidates_in(Some(&self.global), &table, &cfg, self.panes.as_deref(), false);
         let acting = parse_act_from(&cfg.act_from_raw).is_some_and(|start| now >= start);
 
         for item in &mut items {

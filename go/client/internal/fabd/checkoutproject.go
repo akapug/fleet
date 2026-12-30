@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/akapug/fleet/client/internal/envhome"
 )
 
 // Remote is one of a checkout's remotes: its name and the first address its config holds.
@@ -53,7 +55,7 @@ func Remotes(common string) []Remote {
 
 // addresses is what a registered checkout is known by: its origin; with none, every remote it has; with no remote, its
 // git folder.
-func addresses(real string) []string {
+func addresses(real string, same SameAddress) []string {
 	common := CommonGitDir(real)
 	if common == "" {
 		return []string{real}
@@ -64,7 +66,7 @@ func addresses(real string) []string {
 	}
 	var out []string
 	for _, r := range remotes {
-		if norm := NormalizeRemote(r.URL); norm != "" {
+		if norm := same.First(NormalizeRemote(r.URL)); norm != "" {
 			out = append(out, norm)
 		}
 	}
@@ -105,20 +107,21 @@ func MatchProject(records []RegistryRecord, root string) (string, *NoProject) {
 		reals = append(reals, real)
 	}
 	known := map[string][]string{} // address -> project names
+	var same SameAddress
 	read := false
 	match := func(r Remote) []string {
 		if !read {
-			read = true
+			read, same = true, SameAddresses()
 			for _, real := range reals {
 				if info, err := os.Stat(real); err != nil || !info.IsDir() {
 					continue
 				}
-				for _, at := range addresses(real) {
+				for _, at := range addresses(real, same) {
 					known[at] = append(known[at], byReal[real])
 				}
 			}
 		}
-		return known[NormalizeRemote(r.URL)]
+		return known[same.First(NormalizeRemote(r.URL))]
 	}
 	var why *NoProject
 	for hop := 0; hop < projectHops; hop++ {
@@ -155,6 +158,9 @@ func MatchProject(records []RegistryRecord, root string) (string, *NoProject) {
 			return found[0], nil
 		}
 		if len(found) > 1 {
+			if name := landStoreOf(common); hop == 0 && slices.Contains(found, name) {
+				return name, nil
+			}
 			why.Matched = found
 			break
 		}
@@ -163,9 +169,20 @@ func MatchProject(records []RegistryRecord, root string) (string, *NoProject) {
 			break
 		}
 		// The path as it is spelled: a normalized one is lowercased, and a folder's name need not be.
-		here = resolver.Real(strings.TrimSuffix(strings.TrimRight(ExpandUser(path), "/"), ".git"))
+		here = resolver.Real(strings.TrimSuffix(strings.TrimRight(envhome.ExpandUser(path), "/"), ".git"))
 	}
 	return "", why
+}
+
+// landStoreOf is the project whose landing engine keeps its store at this git folder, <fleet home>/_global/land/NAME: where one
+// repository is registered under two names, its remotes match both, and the engine's tests ran as no project at all.
+func landStoreOf(common string) string {
+	at := strings.TrimSuffix(common, "/.git")
+	dir := filepath.Dir(at)
+	if filepath.Base(dir) != "land" || filepath.Base(filepath.Dir(dir)) != routeGlobalDir {
+		return ""
+	}
+	return filepath.Base(at)
 }
 
 // shownAddress is a remote's host and path, never a user name, token or password.

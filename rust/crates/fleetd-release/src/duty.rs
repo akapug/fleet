@@ -154,7 +154,7 @@ pub fn release_writes(request: &Map<String, Value>) -> bool {
 
 /// The `cli.run` verbs this duty answers, each the first words of a CLI ledger row naming duty 7
 /// (`invocation:routes:fab release`, the nightly rows spelled beneath it, and `invocation:routes:fleet pieces`).
-pub const VERBS: [&str; 2] = ["release", "pieces"];
+pub const VERBS: &[&str] = &["release", "pieces"];
 
 impl Duty for ReleaseDuty {
     fn number(&self) -> u8 {
@@ -166,7 +166,7 @@ impl Duty for ReleaseDuty {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -696,22 +696,6 @@ fn execute_parsed_release(
         ParsedReleaseCommand::DoorRollbackHold { channel, target_sha, reason, expires_at, clear } => {
             RouteCommand::Door(DoorCommand::RollbackHold { channel, target_sha, reason, expires_at, clear })
         }
-        ParsedReleaseCommand::DoorForkWatch { channel, forks_per_sec } => {
-            let parsed_rate = forks_per_sec.as_deref().map(|raw| {
-                raw.parse::<f64>().map_err(|_| ReleaseError::Usage(format!("invalid --forks-per-sec value: {raw}")))
-            }).transpose()?;
-            RouteCommand::Door(DoorCommand::ForkWatch { channel, forks_per_sec: parsed_rate })
-        }
-        ParsedReleaseCommand::DoorSettingCanaryOpen { key, old_value_json, new_value_json, actor, reason, incarnation, release_sha } => {
-            RouteCommand::Door(DoorCommand::SettingCanaryOpen {
-                key, old_value: serde_json::from_str(&old_value_json)?, new_value: serde_json::from_str(&new_value_json)?,
-                actor, reason, incarnation, release_sha,
-            })
-        }
-        ParsedReleaseCommand::DoorSettingCanaryTick { settings_file } => {
-            RouteCommand::Door(DoorCommand::SettingCanaryTick { settings_file: settings_file.map(std::path::PathBuf::from) })
-        }
-        ParsedReleaseCommand::DoorSettingCanaryStatus => RouteCommand::Door(DoorCommand::SettingCanaryStatus),
         ParsedReleaseCommand::DoorInstallUnits { channel, sha, scope, unit_dir } => {
             RouteCommand::Door(DoorCommand::InstallUnits { channel, sha, scope, unit_dir: unit_dir.map(PathBuf::from) })
         }

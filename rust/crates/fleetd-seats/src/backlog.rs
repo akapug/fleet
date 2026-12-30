@@ -73,7 +73,6 @@ pub trait Rooms {
     fn pair(&self, room: &str, seat: &str, session: &str) -> Result<Pair, String>;
     fn window(&self, room: &str, at: &RoomStat, pos: u64, cap: u64) -> Option<Window>;
     fn deliverable(&self, row: &Row, seat: &str, room: &str, scope: &Self::Scope) -> bool;
-    fn acks(&self, row: &Row, seat: &str, session: &str) -> Vec<String>;
     fn recorded(&self, room: &str, seat: &str, session: &str) -> Result<(BTreeSet<String>, Value), String>;
     /// The ack state's stamp alone, for the race recheck.
     fn ack_stamp(&self, room: &str) -> Result<Value, String>;
@@ -111,7 +110,7 @@ impl Owed {
         Owed { id: get("id"), ts: get("ts"), from: get("from"), text: row.get("text").and_then(Value::as_str).map(str::to_owned),
                origin: row.get("origin").and_then(Value::as_str).map(str::to_owned),
                foreign: row.get("foreign").is_some_and(|v| !v.is_null()),
-               dm: row.get("dm").is_some_and(truthy), meld: py_str(row.get("text")).contains("[MELD "),
+               dm: row.get("dm").is_some_and(truthy), meld: fleetd_infra::chat_lead::heard(row).is_some_and(|t| t.contains("[MELD ")),
                routed: caps.collect(), routed_to }
     }
 
@@ -527,10 +526,6 @@ impl<R: Rooms> Backlog<R> {
                         m.cands.clear();
                         m.found = Some(end);
                         continue;
-                    }
-                    let acked: BTreeSet<String> = self.rooms.acks(row, seat, session).into_iter().collect();
-                    if !acked.is_empty() {
-                        m.cands.retain(|c| c.row.id.as_str().is_none_or(|id| !acked.contains(id)));
                     }
                     if self.admits(seen, row, at, end, seat, room, scope, work) {
                         m.cands.push(intern(work, &st, row, at, end));

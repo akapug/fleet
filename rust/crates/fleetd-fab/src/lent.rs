@@ -12,6 +12,7 @@
 //! off a lost node. Then `lent_leave.sh` takes fab's folder, its processes and its line in authorized_keys away and looks what is left.
 //! One that has not answered for [`SILENT_S`] is dropped, and its last word says what could not be removed there.
 
+use crate::fit;
 use crate::requirements::{evidence, Evidence};
 use crate::store::{JobState, NodeRecord, StoreSnapshot};
 use crate::{now_ms, ErrorCode, FabConfig, FabError, FabService};
@@ -34,12 +35,11 @@ const LOOK_EVERY: Duration = Duration::from_secs(5);
 /// Removing a folder with a big build in it, over a slow disk.
 const LEAVE_TIMEOUT: Duration = Duration::from_secs(900);
 const REPLY_CAP: usize = 256 << 10;
-/// Under these a machine starts no ordinary job (one that names no memory is given 6 GB), so it is refused at the door and not
-/// left idle.
-const LEAST_MEMORY_KB: u64 = 7_500_000;
+/// Under this, and under crate::fit::LEAST_KB of memory, a machine starts no ordinary job, so it is refused at the door and not left idle.
 const LEAST_DISK_FREE_KB: u64 = 10 << 20;
 
-const CHECK_SH: &str = include_str!("lent_check.sh");
+/// What is asked of a machine before anything is changed there: what fab needs, then what its plan is made of.
+pub(crate) const LOOK_SH: &str = concat!(include_str!("lent_check.sh"), include_str!("lent_look.sh"), "say checked yes\n");
 const SETUP_SH: &str = include_str!("lent_setup.sh");
 const LEAVE_SH: &str = include_str!("lent_leave.sh");
 
@@ -69,6 +69,8 @@ pub(crate) struct Lent {
     /// its administrator had allowed.
     #[serde(default)] pub boxes: bool,
     #[serde(default)] pub no_box: Option<String>,
+    /// The settings its plan gave it; None on a row an earlier fab wrote.
+    #[serde(default)] pub fit: Option<fit::Settings>,
 }
 
 fn home(cfg: &FabConfig) -> PathBuf { cfg.data_dir.join("lent") }
@@ -131,12 +133,25 @@ impl Lent {
 
     fn leave_script(&self, cfg: &FabConfig) -> String {
         let slice = cfg.extra.get("node.compute_slice").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(crate::node_runner::DEFAULT_COMPUTE_SLICE);
-        with_vars(LEAVE_SH, &[("FOLDER", &folder(&self.name)), ("TAG", &self.tag), ("SLICE", slice)])
+        with_vars(LEAVE_SH, &[("FOLDER", &folder(&self.name)), ("TAG", &self.tag), ("SLICE", slice), SWAP_FILE, SWAP_NOW])
     }
 
     /// The fields its node is registered with: what the machine measured itself.
     pub(crate) fn node_fields(&self) -> Value {
-        json!({ "host": self.name, "executor": EXECUTOR, "total_cores": self.cores, "ram_gb": self.ram_gb, "node_root": self.root })
+        let mut fields = json!({ "host": self.name, "executor": EXECUTOR, "total_cores": self.cores, "ram_gb": self.ram_gb, "node_root": self.root });
+        let reserve = self.reserve();
+        if let Some(n) = reserve.threads { fields["reserve_threads"] = json!(n); }
+        if let Some(n) = reserve.ram_gb { fields["reserve_ram_gb"] = json!(n); }
+        if let Some(caps) = self.capabilities() { fields["capabilities"] = caps; }
+        fields
+    }
+
+    /// What it keeps back, and its light profile, as its plan says: read again at each pass over the inventory.
+    pub(crate) fn reserve(&self) -> crate::store::NodeReserve {
+        self.fit.as_ref().map_or_else(Default::default, |f| crate::store::NodeReserve { threads: Some(f.reserve_threads), ram_gb: Some(f.reserve_ram_gb as f64), situational: None })
+    }
+    pub(crate) fn capabilities(&self) -> Option<Value> {
+        self.fit.as_ref()?.light.as_ref().map(|light| json!({ crate::light_node::PROFILE_KEY: light }))
     }
 
     fn end_words(&self) -> String {
@@ -153,7 +168,7 @@ impl Lent {
     pub(crate) fn doc(&self) -> Value {
         json!({ "node": self.name, "root": self.root, "projects": self.projects,
             "cores": self.cores, "ram_gb": self.ram_gb, "disk_free_gb": self.disk_free_gb, "joined_s": self.joined_ms / 1000,
-            "until": self.until_ms.map(|u| u / 1000), "idle_min": self.idle_ms.map(|i| i / 60_000), "leaving": self.leaving.as_ref().map(|l| &l.why), "end": self.end_words() })
+            "until": self.until_ms.map(|u| u / 1000), "idle_min": self.idle_ms.map(|i| i / 60_000), "leaving": self.leaving.as_ref().map(|l| &l.why), "end": self.end_words(), "fit": self.fit })
     }
 }
 
@@ -227,17 +242,18 @@ pub(crate) fn disk_bars(node: &NodeRecord, min_free_gb: u64, expected_gb: u64) -
 
 // --- the join -----------------------------------------------------------------------------------------------------------
 
-/// What lent_check.sh said.
+/// What LOOK_SH said.
 #[derive(Default)]
-struct Facts(BTreeMap<String, Vec<String>>);
+pub(crate) struct Facts(BTreeMap<String, Vec<String>>);
 impl Facts {
-    fn read(text: &str) -> Self {
+    pub(crate) fn read(text: &str) -> Self {
         let mut all = BTreeMap::<String, Vec<String>>::new();
         for (k, v) in text.lines().filter_map(|l| l.split_once('=')) { all.entry(k.to_owned()).or_default().push(v.trim().to_owned()); }
         Self(all)
     }
-    fn one(&self, key: &str) -> &str { self.0.get(key).and_then(|v| v.first()).map_or("", String::as_str) }
-    fn num(&self, key: &str, at: usize) -> u64 { self.one(key).split_whitespace().nth(at).and_then(|w| w.parse().ok()).unwrap_or(0) }
+    pub(crate) fn all(&self, key: &str) -> &[String] { self.0.get(key).map_or(&[], Vec::as_slice) }
+    pub(crate) fn one(&self, key: &str) -> &str { self.all(key).first().map_or("", String::as_str) }
+    pub(crate) fn num(&self, key: &str, at: usize) -> u64 { self.one(key).split_whitespace().nth(at).and_then(|w| w.parse().ok()).unwrap_or(0) }
     /// Its host keys that read as one, for known_hosts.
     fn host_keys(&self) -> Vec<&str> {
         self.0.get("host_key").into_iter().flatten().map(String::as_str).filter(|k| {
@@ -253,7 +269,8 @@ impl Facts {
         if self.one("checked") != "yes" { return vec!["the check did not run to its end there".to_owned()]; }
         if self.one("os") != "Linux" { return vec![format!("it runs {}; fab takes Linux machines this way", self.one("os"))]; }
         if !self.one("home").starts_with('/') { wrong.push("its login has no home folder".to_owned()); }
-        if self.num("memory_kb", 0) < LEAST_MEMORY_KB { wrong.push(format!("it has {} MB of memory; the least is 8 GB", self.num("memory_kb", 0) / 1024)); }
+        // Nothing else is asked for on a machine that can never be taken.
+        if self.num("memory_kb", 0) < fit::LEAST_KB { return vec![format!("it has {} MB of memory; the least is 8 GB", self.num("memory_kb", 0) / 1024)]; }
         if self.num("disk_kb", 1) < LEAST_DISK_FREE_KB { wrong.push(format!("its home folder's disk has {} GB free; the least is 10 GB", self.num("disk_kb", 1) >> 20)); }
         if self.host_keys().is_empty() { wrong.push("it shows no ssh host key under /etc/ssh, so fab could not tell it from another machine later".to_owned()); }
         if !self.one("folder").is_empty() { wrong.push("a folder fab-lent-NAME is there already, from a join that was cut off or a machine fab dropped. Pick another name, or remove that folder and the line of the same name in ~/.ssh/authorized_keys".to_owned()); }
@@ -279,6 +296,37 @@ impl Facts {
     }
     /// bubblewrap is not there, and can be had without root: the machine's own package, unpacked in fab's folder.
     fn fetches(&self, boxed: bool) -> bool { boxed && self.one("bwrap").is_empty() && self.one("packages") == "apt-get" && self.one("spaces") == "yes" }
+}
+
+/// The plan for the machine these facts are of. The person may say whether somebody works at it, which a look at night misses.
+fn plan_of(facts: &Facts, params: &Value) -> fit::Plan {
+    let mut computer = fit::Computer::read(facts);
+    if let Some(p) = params.get("person").and_then(Value::as_bool) { computer.person = p; }
+    fit::plan(&computer, false)
+}
+
+/// Whether the client says the plan before it asks for the yes. One from before the plans does not, so its machine is set up
+/// as it was then: nothing is done there that nobody was told of.
+fn planned(params: &Value) -> bool { params.get("plan").and_then(Value::as_bool) == Some(true) }
+
+/// What makes the folder in memory, as its administrator types it; lent_setup.sh runs the same where the login may.
+fn ram_command(at: &str, gb: u64, uid: &str) -> String {
+    format!("sudo mount -t tmpfs -o size={gb}G,mode=0700,uid={uid} fab-builds {}", crate::node_runner::shell_quote(at))
+}
+/// Where it lies in fab's folder: the whole work folder, or the place in it for warm builds.
+fn ram_at(plan: &fit::Settings) -> &'static str { if plan.whole_in_ram { "hot" } else { "hot/target-ram" } }
+
+/// Where a build machine is told to drop cached files before it writes memory out: for its next start, and now.
+const SWAP_FILE: (&str, &str) = ("SWAP_FILE", "/etc/sysctl.d/90-fab-build-swap.conf");
+const SWAP_NOW: (&str, &str) = ("SWAP_NOW", "/proc/sys/vm/swappiness");
+/// What that file holds: whose it is and what stood before, which lent_leave.sh puts back.
+fn swap_text(folder: &str) -> String {
+    format!("# {folder}\n# before: {}. By Fab, gone again with fab node remove\nvm.swappiness = {}", fit::SWAPPINESS_SHIPPED, fit::SWAPPINESS_BUILDS)
+}
+/// The same as its administrator types it; lent_setup.sh does it where the login may.
+fn swap_command(text: &str) -> String {
+    let lines: Vec<String> = text.lines().map(crate::node_runner::shell_quote).collect();
+    format!("printf '%s\\n' {} | sudo tee {file} && sudo sysctl -p {file}", lines.join(" "), file = SWAP_FILE.1)
 }
 
 fn word<'a>(params: &'a Value, key: &str) -> Result<&'a str, FabError> {
@@ -310,7 +358,7 @@ pub(crate) fn op_join(cfg: &FabConfig, store: &Arc<std::sync::Mutex<Box<dyn crat
         "ask" => {
             may_join(cfg, lock()?.snapshot(), params)?;
             ends(params)?;
-            Ok(json!({ "ok": true, "check_sh": with_vars(CHECK_SH, &[("FOLDER", &folder(name))]) }))
+            Ok(json!({ "ok": true, "check_sh": with_vars(LOOK_SH, &[("FOLDER", &folder(name))]) }))
         }
         "key" => {
             let boxed = {
@@ -322,7 +370,25 @@ pub(crate) fn op_join(cfg: &FabConfig, store: &Arc<std::sync::Mutex<Box<dyn crat
             let mut wrong = facts.wrong(boxed);
             // On a tailnet the console must know the machine, or it could not tell it from its owner's own laptop.
             if facts.one("tailnet") == "yes" { wrong.extend(crate::server::enrol_refusal(cfg, name, Some("node-runner"))); }
-            if !wrong.is_empty() { return Err(FabError::new(ErrorCode::Conflict, format!("{name} cannot be taken as it is:\n  - {}", wrong.join("\n  - ")))); }
+            let plan = plan_of(&facts, params);
+            if !wrong.is_empty() {
+                // What it would be good for is worth knowing before its administrator is asked for anything.
+                let worth = if facts.one("checked") == "yes" && facts.one("os") == "Linux" { plan.lines.join("\n  ") } else { String::new() };
+                return Err(FabError::new(ErrorCode::Conflict, format!("{name} cannot be taken as it is:\n  - {}{}{worth}", wrong.join("\n  - "), if worth.is_empty() { "" } else { "\nWhat it is:\n  " })));
+            }
+            let mut fit_doc = plan.doc();
+            let mut settings = Some(plan.settings).filter(|_| planned(params));
+            let swap_text = if settings.as_ref().is_some_and(|s| s.swap_last) { swap_text(&folder(name)) } else { String::new() };
+            let mut commands = Vec::new();
+            if let Some(plan) = settings.as_ref().filter(|s| s.ram_folder_gb > 0) {
+                commands.push(ram_command(&format!("{}/{}/{}", facts.one("home"), folder(name), ram_at(plan)), plan.ram_folder_gb, facts.one("uid")));
+            }
+            if !swap_text.is_empty() { commands.push(swap_command(&swap_text)); }
+            // Said in full before the yes, whoever runs them.
+            if !commands.is_empty() { fit_doc[if facts.one("root").is_empty() { "for_its_administrator" } else { "runs_as_root" }] = json!(commands); }
+            if params.get("preview").and_then(Value::as_bool) == Some(true) {
+                return Ok(json!({ "ok": true, "fit": fit_doc }));
+            }
             let _ = std::fs::remove_dir_all(&at); // a join that did not end
             fleetd_infra::fs::create_private_dirs(&at)?;
             let tag = format!("{}-{}", folder(name), fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::random_bytes::<4>()?));
@@ -334,8 +400,10 @@ pub(crate) fn op_join(cfg: &FabConfig, store: &Arc<std::sync::Mutex<Box<dyn crat
             write_file(&at.join("known_hosts"), facts.host_keys().iter().map(|k| format!("{name} {k}\n")).collect::<String>().as_bytes())?;
             let fetch = if facts.fetches(boxed) { "1" } else { "0" };
             Ok(json!({ "ok": true, "tag": tag,
-                "setup_sh": with_vars(SETUP_SH, &[("FOLDER", &folder(name)), ("TAG", &tag), ("KEY", &public), ("FETCH_BWRAP", fetch)]),
-                "leave_sh": with_vars(LEAVE_SH, &[("FOLDER", &folder(name)), ("TAG", &tag), ("SLICE", "")]) }))
+                "setup_sh": with_vars(SETUP_SH, &[("FOLDER", &folder(name)), ("TAG", &tag), ("KEY", &public), ("FETCH_BWRAP", fetch),
+                    ("RAM_GB", &settings.as_ref().map_or(0, |s| s.ram_folder_gb).to_string()), ("RAM_AT", settings.as_ref().map_or("", ram_at)), ("ROOT_BY", facts.one("root")), ("SWAP_TEXT", &swap_text), SWAP_FILE, SWAP_NOW, ("WORK_AT", &settings.as_mut().and_then(|s| s.work_at.take()).unwrap_or_default())]),
+                "fit": fit_doc,
+                "leave_sh": with_vars(LEAVE_SH, &[("FOLDER", &folder(name)), ("TAG", &tag), ("SLICE", ""), SWAP_FILE, SWAP_NOW]) }))
         }
         "join" => {
             let projects = may_join(cfg, lock()?.snapshot(), params)?;
@@ -352,11 +420,11 @@ pub(crate) fn op_join(cfg: &FabConfig, store: &Arc<std::sync::Mutex<Box<dyn crat
                 name: name.to_owned(), user: user.to_owned(), address: address.to_owned(), port, root: root.to_owned(), tag: tag.to_owned(), projects,
                 cores: u32::try_from(facts.num("cores", 0)).unwrap_or(1).max(1), ram_gb: facts.num("memory_kb", 0).div_ceil(1 << 20), disk_free_gb: facts.num("disk_kb", 1) >> 20,
                 tailnet: facts.one("tailnet") == "yes", by: actor.to_owned(), joined_ms: now, until_ms: hours.map(|h| now + h * 3_600_000), idle_ms: idle.map(|m| m * 60_000),
-                busy_ms: now, silent_since_ms: None, leaving: None, took: None, boxes: false, no_box: None,
+                busy_ms: now, silent_since_ms: None, leaving: None, took: None, boxes: false, no_box: None, fit: planned(params).then(|| plan_of(&facts, params).settings),
             };
             let said = row.run(cfg, "[ \"$(head -n 1 -- \"$HOME/$FOLDER/.fab-lent\")\" = \"$TAG\" ] && echo here".replace("$FOLDER", &folder(name)).replace("$TAG", tag).as_str(), Duration::from_secs(45));
             if said.as_deref().map(str::trim) != Ok("here") {
-                return Err(FabError::new(ErrorCode::Unavailable, format!("fab itself cannot sign in at {user}@{address} port {port}: {}. Your own ssh may go through another machine or an address only you have; fab goes straight there", said.err().unwrap_or_else(|| "its folder is not there".to_owned()))));
+                return Err(FabError::new(ErrorCode::Unavailable, format!("fab itself cannot sign in at {user}@{address} port {port}: {}. Your own ssh may go through another machine or an address only you have; fab goes straight there. The way on is one Tailscale network for both (docs/other-computers.md)", said.err().unwrap_or_else(|| "its folder is not there".to_owned()))));
             }
             row.save(cfg)?;
             learn(cfg);
@@ -463,7 +531,8 @@ pub(crate) fn round(svc: &FabService) -> Result<(), FabError> {
         })? else { continue };
         if row.silent_since_ms.is_some_and(|s| now.saturating_sub(s) >= SILENT_S * 1000) {
             svc.engine().end_pins_on(&row.name, &format!("{} was dropped: it gave no answer for {}", row.name, span(SILENT_S * 1000)));
-            let left = [format!("it gave no answer for {}, so nothing could be taken off it. If it still runs, it holds the folder {} and one line in ~/.ssh/authorized_keys that ends with {}; the key to that line is gone here, so it opens nothing", span(SILENT_S * 1000), row.root, row.tag)];
+            let swap = if row.fit.as_ref().is_some_and(|f| f.swap_last) { format!(", and {}, if Fab or its administrator made that", SWAP_FILE.1) } else { String::new() };
+            let left = [format!("it gave no answer for {}, so nothing could be taken off it. If it still runs, it holds the folder {} and one line in ~/.ssh/authorized_keys that ends with {}; the key to that line is gone here, so it opens nothing{swap}", span(SILENT_S * 1000), row.root, row.tag)];
             drop_row(svc, &row, &[], &left)?;
             continue;
         }
@@ -533,7 +602,7 @@ mod tests {
     fn row(name: &str, projects: &[&str]) -> Lent {
         Lent { name: name.into(), user: "me".into(), address: "192.0.2.7".into(), port: 2222, root: format!("/home/op/fab-lent-{name}"), tag: format!("fab-lent-{name}-00aa"),
             projects: projects.iter().map(|p| (*p).to_owned()).collect(), cores: 2, ram_gb: 4, disk_free_gb: 20, tailnet: false, by: "root".into(), joined_ms: 1, until_ms: None, idle_ms: None,
-            busy_ms: 1, silent_since_ms: None, leaving: None, took: None, boxes: true, no_box: None }
+            busy_ms: 1, silent_since_ms: None, leaving: None, took: None, boxes: true, no_box: None, fit: None }
     }
 
     /// danger: login: a key line of ours stays on a machine that is not ours, or a folder of its owner goes.
@@ -542,17 +611,37 @@ mod tests {
     fn the_leave_script_takes_only_what_the_setup_made() {
         let home = &fresh("leave");
         std::fs::create_dir(home.join(".ssh")).unwrap();
+        let other = &home.join("other drive"); // the drive its plan put the work folder on
+        std::fs::create_dir(other).unwrap();
+        std::fs::write(other.join("theirs"), "x").unwrap();
+        // The kernel's own value and the folder its start reads, as plain files.
+        let (swap_file, swap_now) = (&home.join("90-fab.conf"), &home.join("swappiness"));
+        std::fs::write(swap_now, "60\n").unwrap();
         let keys = home.join(".ssh/authorized_keys");
         let theirs = "ssh-ed25519 AAAAtheirs me@laptop\nssh-ed25519 AAAAx fab-lent-rented-00aab\n";
         std::fs::write(&keys, theirs).unwrap();
-        let vars = [("FOLDER", "fab-lent-rented"), ("TAG", "fab-lent-rented-00aa"), ("KEY", "ssh-ed25519 AAAAours"), ("FETCH_BWRAP", "0"), ("SLICE", "")];
-        assert!(sh(home, &with_vars(SETUP_SH, &vars)).contains("ready=yes"));
+        let vars = [("FOLDER", "fab-lent-rented"), ("TAG", "fab-lent-rented-00aa"), ("KEY", "ssh-ed25519 AAAAours"), ("FETCH_BWRAP", "0"), ("RAM_GB", "0"), ("ROOT_BY", "self"), ("WORK_AT", other.to_str().unwrap()), ("SLICE", ""),
+            ("SWAP_TEXT", &swap_text("fab-lent-rented")), ("SWAP_FILE", swap_file.to_str().unwrap()), ("SWAP_NOW", swap_now.to_str().unwrap())];
+        let said = sh(home, &with_vars(SETUP_SH, &vars));
+        assert!(said.contains("ready=yes") && said.contains("said=vm.swappiness 10"), "{said}");
+        assert_eq!(std::fs::read_to_string(swap_now).unwrap(), "10\n");
         assert_eq!(std::fs::read_to_string(&keys).unwrap(), format!("{theirs}restrict ssh-ed25519 AAAAours fab-lent-rented-00aa\n"));
         std::fs::create_dir_all(home.join("fab-lent-rented/hot/jobs")).unwrap();
         let said = sh(home, &with_vars(LEAVE_SH, &vars));
         assert!(said.ends_with("clean=yes\n"), "{said}");
         assert!(!home.join("fab-lent-rented").exists());
+        assert_eq!(std::fs::read_dir(other).unwrap().flatten().map(|e| e.file_name()).collect::<Vec<_>>(), ["theirs"]);
         assert_eq!(std::fs::read_to_string(&keys).unwrap(), theirs);
+        assert_eq!((swap_file.exists(), std::fs::read_to_string(swap_now).unwrap().as_str()), (false, "60\n"), "the value before is back");
+
+        // Another machine's file stays, and so does a value somebody has set since.
+        std::fs::write(swap_file, swap_text("fab-lent-other")).unwrap();
+        sh(home, &with_vars(LEAVE_SH, &vars));
+        assert!(swap_file.exists());
+        std::fs::write(swap_file, swap_text("fab-lent-rented")).unwrap();
+        std::fs::write(swap_now, "30\n").unwrap();
+        sh(home, &with_vars(LEAVE_SH, &vars));
+        assert_eq!((swap_file.exists(), std::fs::read_to_string(swap_now).unwrap().as_str()), (false, "30\n"));
 
         std::fs::create_dir(home.join("fab-lent-rented")).unwrap();
         std::fs::write(home.join("fab-lent-rented/theirs"), "x").unwrap();
@@ -587,5 +676,43 @@ mod tests {
             &format!("userknownhostsfile {}", at.join("known_hosts").display())] {
             assert!(said.lines().any(|l| l == line), "{line} not in\n{said}");
         }
+    }
+
+    /// danger: lost-data: a preview run of `fab node add` wrote keys and cleared an existing unfinished join directory before consent.
+    #[test]
+    fn preview_key_returns_fit_without_writing_or_clearing_local_state() {
+        struct Mem(StoreSnapshot);
+        impl crate::store::FabStore for Mem {
+            fn writer_epoch(&self) -> u64 { self.0.writer_epoch }
+            fn writer_instance(&self) -> &str { &self.0.writer_instance }
+            fn snapshot(&self) -> &StoreSnapshot { &self.0 }
+            fn snapshot_mut(&mut self) -> &mut StoreSnapshot { &mut self.0 }
+            fn commit(&mut self) -> Result<(), FabError> { Ok(()) }
+            fn append_audit(&mut self, _: &str, _: &str, _: &str) -> Result<crate::store::AuditEntry, FabError> { unreachable!() }
+            fn verify_audit_chain(&self) -> Result<u64, FabError> { Ok(0) }
+        }
+        let mut snap = StoreSnapshot::new("test", 1, "test".into());
+        snap.projects.insert("app".into(), serde_json::from_value(json!({"name": "app", "description": "", "created_ms": 0})).unwrap());
+        let store: Arc<std::sync::Mutex<Box<dyn crate::store::FabStore>>> = Arc::new(std::sync::Mutex::new(Box::new(Mem(snap))));
+        let cfg = FabConfig { data_dir: fresh("preview"), job_sandbox: "none".into(), ..FabConfig::default() };
+        let facts = "checked=yes\nos=Linux\nhome=/home/op\nuid=1000\ncores=4\nmemory_kb=16777216\nmemory_free_kb=12582912\ndisk_kb=50000000 40000000\n\
+            swappiness=60\nswap=nvme0n1 0 nvme\nroot=sudo\nhost_key=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockHostKeyForPreviewTestOnly0123456789\n";
+        let params = json!({ "action": "key", "node": "old-pc", "projects": ["app"], "facts": facts, "plan": true, "preview": true });
+        let at = dir(&cfg, "old-pc");
+
+        // Fresh state: preview returns the plan (with root commands) and creates no directory or keys.
+        let reply = op_join(&cfg, &store, "tester", &params, |_| Ok(())).unwrap();
+        assert!(reply.get("fit").is_some() && reply["fit"].get("runs_as_root").is_some(), "{reply}");
+        assert!(reply.get("tag").is_none() && reply.get("setup_sh").is_none(), "preview must not mint key or setup: {reply}");
+        assert!(!at.exists(), "preview created {}", at.display());
+
+        // Existing unfinished join directory: preview must leave it intact.
+        std::fs::create_dir_all(&at).unwrap();
+        std::fs::write(at.join("marker"), "keep").unwrap();
+        let reply = op_join(&cfg, &store, "tester", &params, |_| Ok(())).unwrap();
+        assert!(reply.get("fit").is_some(), "{reply}");
+        assert_eq!(std::fs::read_to_string(at.join("marker")).unwrap(), "keep");
+        assert!(!at.join("key").exists() && !at.join("known_hosts").exists());
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
     }
 }

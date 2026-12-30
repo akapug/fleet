@@ -6,12 +6,17 @@ use super::val::{self, Value};
 pub const INT_STR_DIGITS: usize = 4300;
 
 /// Grammar names a catalog entry's `word_grammar` may carry.
-pub(crate) const GRAMMARS: [&str; 21] = [
-    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "waiting_ceiling_x", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "dont_ask_tools", "project_pages", "lend_projects", "door_b_lead_model_roof", "door_b_timed_bounds", "door_b_card_gates", "owner_turn_pass_kind",
+pub(crate) const GRAMMARS: [&str; 22] = [
+    "capword", "family_lanes", "plan_lanes", "outward_allowed", "job_kind", "fraction", "profile", "profile_of", "rules_of", "engine_of", "role_traits", "launch_env", "launch_flags", "dont_ask_tools", "project_pages", "lend_projects", "door_b_lead_model_roof", "door_b_timed_bounds", "door_b_card_gates", "owner_turn_pass_kind", "foreign_turn_kind", "same_address",
 ];
 
 pub const OWNER_TURN_PASS_KINDS: [&str; 8] = [
     "cost", "file", "git", "landing", "delete", "login", "public", "money",
+];
+
+/// What a turn that somebody outside the Fleet called for may do (`hooks.foreign_turn_allows`).
+pub const FOREIGN_TURN_KINDS: [&str; 9] = [
+    "read", "write", "git", "test", "chat", "tasks", "fleet", "helpers", "repl",
 ];
 
 const WORD_UNTIL: [&str; 2] = ["valid_until", "until"];
@@ -99,7 +104,6 @@ fn form(grammar: &str) -> &'static str {
         "outward_allowed" => "<owner>/<repo> | push:<owner>/<repo>[@<RFC3339>] | release:<owner>/<repo>#<tag>:commit=<40-hex>:sums=<64-hex>@<RFC3339> | public:<owner>/<repo>@<RFC3339>",
         "job_kind" => "<kind>={\"<column>\":<value>,...} (e.g. timed-test={\"own_cores\":1})",
         "fraction" => "<seat, @seat, family or *>=<a number above 0 and below 1> (e.g. qwen4=0.25)",
-        "waiting_ceiling_x" => "<seat, @seat, family, tier or *>=<a number from 1 to 16> (e.g. *=2, fleet-demoqc-qwen-2=1)",
         "profile" => "<profile>:<key>=<value> (e.g. short:compaction.carry_max_pct=27)",
         "launch_env" => "<family>:<NAME>=<VALUE> or @<seat>:<NAME>=<VALUE>",
         "launch_flags" => "<seat>=<flag> (e.g. flexy=--debug-file={seat_dir}/d-{start}.log)",
@@ -114,6 +118,8 @@ fn form(grammar: &str) -> &'static str {
         "door_b_timed_bounds" => "<seat, family or *><=N@<unix|RFC3339> | <seat, family or *>>=N@<unix|RFC3339>",
         "door_b_card_gates" => "<family>=<budget_tokens>[:<min_helper_tokens>]@http://<host:port>[/path][,...]",
         "owner_turn_pass_kind" => "one of: cost, file, git, landing, delete, login, public, money",
+        "foreign_turn_kind" => "one of: read, write, git, test, chat, tasks, fleet, helpers",
+        "same_address" => fleetd_infra::same_address::FORM,
         _ => "<family>=<N>[:basis=<slug>]",
     }
 }
@@ -219,10 +225,6 @@ fn tag_ok(s: &str) -> bool {
         })
 }
 
-fn lower_hex_len(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
 fn rfc3339_with_offset_ok(val: &str) -> bool {
     fleetd_infra::time::UtcTimestamp::parse_rfc3339(val).is_some()
 }
@@ -317,7 +319,7 @@ fn outward_allowed_why(word: &str) -> Option<String> {
                     r(word)
                 ));
             };
-            if !lower_hex_len(commit, 40) {
+            if !fleetd_infra::crypto::is_lower_hex(commit, 40) {
                 return Some(format!(
                     "the release commit {} is not 40 lowercase hex chars",
                     r(commit)
@@ -329,7 +331,7 @@ fn outward_allowed_why(word: &str) -> Option<String> {
                     r(word)
                 ));
             };
-            if !lower_hex_len(sums, 64) {
+            if !fleetd_infra::crypto::is_lower_hex(sums, 64) {
                 return Some(format!(
                     "the release sums {} is not 64 lowercase hex chars",
                     r(sums)
@@ -361,11 +363,6 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
             Some((_, value)) => fleetd_infra::scoped_words::fraction(value.trim()).is_none().then(|| format!("{} is no number above 0 and below 1", r(value))),
             None => Some("the word gives no value".to_string()),
         },
-        "waiting_ceiling_x" => match word.split_once('=') {
-            Some((who, _)) if who.trim().trim_start_matches('@').is_empty() => Some("the word names no seat, family or tier".to_string()),
-            Some((_, value)) => fleetd_infra::scoped_words::waiting_ceiling_x(value.trim()).is_none().then(|| format!("{} is no number from 1 to 16", r(value))),
-            None => Some("the word gives no value".to_string()),
-        },
         "profile" => fleetd_infra::scoped_words::profile_row(word).err(),
         "profile_of" => match word.split_once('=') {
             Some((who, name)) if !who.trim().trim_start_matches('@').is_empty() && !name.trim().is_empty() => None,
@@ -388,6 +385,7 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
         "launch_flags" => fleetd_infra::launchflags::word_error(word),
         "dont_ask_tools" => fleetd_infra::startmode::word_error(word),
         "project_pages" => fleetd_infra::startmode::project_page_error(word),
+        "same_address" => fleetd_infra::same_address::word_error(word),
         "lend_projects" => lend_projects_why(word),
         "door_b_lead_model_roof" => door_b_lead_model_roof_why(word),
         "door_b_timed_bounds" => door_b_timed_bounds_why(word),
@@ -398,6 +396,9 @@ pub fn word_error(grammar: &str, word: &str) -> Option<String> {
                 r(word),
                 OWNER_TURN_PASS_KINDS.join(", ")
             )
+        }),
+        "foreign_turn_kind" => (!FOREIGN_TURN_KINDS.contains(&word)).then(|| {
+            format!("the kind {} is not one of {}", r(word), FOREIGN_TURN_KINDS.join(", "))
         }),
         _ => plan_lanes_why(word),
     }

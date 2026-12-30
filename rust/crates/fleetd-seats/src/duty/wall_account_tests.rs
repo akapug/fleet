@@ -305,7 +305,7 @@ fn a_pool_seat_rests_until_the_soonest_account_and_never_by_a_pool_that_did_not_
 /// A real pool reset measures the work to offer. A poll, even one as far off as a real reset, does not.
 #[test]
 fn pool_cover_uses_the_actual_reset_but_not_the_next_look() {
-    use walldoor::{PoolLook, Wall, COVER_AFTER_KEY};
+    use walldoor::{PoolLook, Wall};
     let now = t("00:45:00");
     let lanes = |_: &str| (vec![json!({"branch":"lane/asked"}), json!({"branch":"lane/quiet"})], None);
     let seams = Seams { lanes: &lanes, tickets: &|_| (Some(Vec::new()), None), stop: None, resume: None,
@@ -321,7 +321,6 @@ fn pool_cover_uses_the_actual_reset_but_not_the_next_look() {
         for delay in [0, 300] {
             if delay == 0 && later.is_some() { continue; }
             let e = Estate::new(yesterday(), false);
-            fs::write(e.global.join("settings.json"), json!({(COVER_AFTER_KEY): delay}).to_string()).unwrap();
             let rows: crate::healthtick::RowsFn = Arc::new(|| {
                 let rows = [
                     ("task/1", json!({"status":"open", "owner":SEAT, "project":"alpha"})),
@@ -332,11 +331,11 @@ fn pool_cover_uses_the_actual_reset_but_not_the_next_look() {
             });
             let sink = Arc::clone(&e.posts);
             let (initial, next) = (first.clone(), later.clone());
-            let door = e.door.clone().with_rows(rows, Arc::new(move |_, text, _| { sink.lock().unwrap().push(text.into()); Ok(()) }))
+            let door = e.door.clone().with_cover_after(f64::from(delay)).with_rows(rows, Arc::new(move |_, text, _| { sink.lock().unwrap().push(text.into()); Ok(()) }))
                 .with_pool(Arc::new(move |_, _, at| if at == now { initial.clone() } else { next.clone().unwrap() }));
             let home = e.root.join("fleet-claude-home");
             let wall = Wall { since: now, until: now + 90.0 * 60.0, reading: PAGE, login: Some((home.to_str().unwrap(), OLD)),
-                meter: &|| panic!("pool seat") };
+                meter: &|| panic!("pool seat"), refused_at: None };
             let said = door.enter(&seams, SEAT, &wall, now);
             if delay > 0 {
                 if later.is_some() { door.tick(&seams, now + 240.0); }
@@ -365,4 +364,36 @@ fn a_refusal_after_the_move_on_an_unknown_login_is_asked_not_dated() {
     for now in ["00:48:51", "00:49:49", "00:52:51", "00:53:40"] { e.look(t(now)); }
     assert_eq!(e.lines().len(), 1, "one line asks: {:?}", e.lines());
     assert!(e.resting(t("00:53:40")) && !e.lines()[0].contains("alled until"), "{:?}", e.lines());
+}
+
+/// Rollback: `seats.wall_move_all_min_s=0` moves every unfinished lane and row even on a 45-minute wall
+/// (below the 3600 s default where only waited-on work moves).
+#[test]
+fn wall_move_all_min_s_zero_moves_all_unfinished_work_on_short_wall() {
+    use walldoor::{PoolLook, Wall, MOVE_ALL_KEY};
+    let now = t("00:45:00");
+    let lanes = |_: &str| (vec![json!({"branch":"lane/asked"}), json!({"branch":"lane/quiet"})], None);
+    let seams = Seams { lanes: &lanes, tickets: &|_| (Some(Vec::new()), None), stop: None, resume: None,
+        waker: None, quiet: None, tell: &|_, _, _| {}, hands: None };
+    let e = Estate::new(yesterday(), false);
+    fs::write(e.global.join("settings.json"), json!({(MOVE_ALL_KEY): 0}).to_string()).unwrap();
+    let rows: crate::healthtick::RowsFn = Arc::new(|| {
+        let rows = [
+            ("task/1", json!({"status":"open", "owner":SEAT, "project":"alpha"})),
+            ("task/2", json!({"status":"open", "owner":SEAT, "project":"alpha"})),
+            ("task/3", json!({"status":"open", "owner":"next", "after":["task/1"], "waits_for":"the asked lane"})),
+        ];
+        Ok(Arc::new(rows.into_iter().map(|(id, row)| (id.into(), Arc::new(row.as_object().unwrap().clone()))).collect()))
+    });
+    let sink = Arc::clone(&e.posts);
+    let door = e.door.clone()
+        .with_cover_after(0.0)
+        .with_rows(rows, Arc::new(move |_, text, _| { sink.lock().unwrap().push(text.into()); Ok(()) }))
+        .with_pool(Arc::new(move |_, _, _| Ok(PoolLook::Walled(now + 44.0 * 60.0))));
+    let home = e.root.join("fleet-claude-home");
+    let wall = Wall { since: now, until: now + 90.0 * 60.0, reading: PAGE, login: Some((home.to_str().unwrap(), OLD)),
+        meter: &|| panic!("pool seat"), refused_at: None };
+    let said = door.enter(&seams, SEAT, &wall, now);
+    let entry = door.held().unwrap()[SEAT].clone();
+    assert_eq!((e.posted(), entry["rerouted"].as_array().unwrap().len()), (2, 2), "move_all_min_s=0 must move all work: {said} {entry}");
 }

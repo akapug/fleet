@@ -37,13 +37,10 @@ pub(super) struct Snapshot {
 
 impl Snapshot {
     pub(super) fn read(global: &Path, seat: Option<&str>, session: &str) -> Self {
-        let key = seat.filter(|s| !s.is_empty()).map_or_else(
-            || format!("session:{}", session.chars().take(8).collect::<String>()),
-            str::to_string,
-        );
+        let store = read_store(&state_path(global));
         Self {
-            key,
-            store: read_store(&state_path(global)),
+            key: crate::powercompact::resume_key(global, store.as_ref(), seat, session),
+            store,
         }
     }
 

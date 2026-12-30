@@ -43,6 +43,9 @@ type ResidentProcIo = (Option<u64>, Option<u64>);
 type ResidentProcIoMap = BTreeMap<(u32, u64), ResidentProcIo>;
 type ChildrenCpuLook = BTreeMap<(u32, u64), (String, Option<u64>)>;
 
+/// Below this a difference between the two disk counts of a unit is noise and is not said.
+const CGROUP_SAID_FROM_MBPS: f64 = 0.5;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResidentUnitSample {
     pub identity: Option<Vec<(u32, u64)>>,
@@ -51,6 +54,9 @@ pub struct ResidentUnitSample {
     pub smaps_rss_kb: Option<u64>,
     /// The resident's processes' summed disk writes, from the same /proc/<pid>/io read as `read_bytes`; None where it did not read, never a zero. The `resident write rate` item's counter.
     pub write_bytes: Option<u64>,
+    /// Disk (read, written) bytes the unit's own cgroup counted (`io.stat`, every device): the kernel's second count beside
+    /// the per-process one above, ended children included. None where it did not read.
+    pub cgroup_io: Option<(u64, u64)>,
     #[allow(clippy::type_complexity)]
     pub procs: Option<BTreeMap<(u32, u64), (Option<u64>, Option<u64>)>>,
     /// Per-process `(pid, start_ticks) -> (read, written)` bytes read between two reads of that process's own start ticks so a
@@ -84,10 +90,19 @@ pub struct ResidentGrowth {
     pub mb_h: Option<f64>,
     /// (status VmRSS, `smaps_rollup` Rss) floor slopes over the looks that read both ([`ResidentState::smaps_due`]).
     pub checked: Option<(f64, f64)>,
+    /// (older, newer) half's floor slope, MiB/h ([`floor_halves`]).
+    pub halves: Option<(f64, f64)>,
     pub span: f64,
     pub pid: Option<u32>,
     pub floors: usize,
     pub peak_mb: Option<f64>,
+}
+
+impl ResidentGrowth {
+    /// Whether the floor rose at `bar` MiB/h or more in both halves of the window, not in one of them alone.
+    fn held(&self, bar: f64) -> bool {
+        self.halves.is_some_and(|(older, newer)| older >= bar && newer >= bar)
+    }
 }
 
 /// Snapshot of cumulative isolated check-child counters (`fleetd_infra::child::check_children`) taken on one hub look.
@@ -165,28 +180,23 @@ pub struct ResidentState {
     pub children_cpu: Option<Vec<ChildrenCpu>>,
 }
 
-fn floor_slope_bounded(
-    points: &[(f64, f64)],
-    window: f64,
-    min_x: f64,
-    end: f64,
-) -> (Option<f64>, usize, Option<f64>) {
+fn floors_bounded(points: &[(f64, f64)], window: f64, min_x: f64, end: f64) -> Option<(Vec<(f64, f64)>, f64)> {
     if points.is_empty() {
-        return (None, 0, None);
+        return None;
     }
     let mut peak = f64::NEG_INFINITY;
     for &(_, y) in points {
         if !y.is_finite() {
-            return (None, 0, None);
+            return None;
         }
         peak = peak.max(y);
     }
     if window <= 0.0 || !window.is_finite() || !end.is_finite() || !min_x.is_finite() || end <= min_x {
-        return (None, 0, Some(peak));
+        return Some((Vec::new(), peak));
     }
     let full = ((end - min_x) / window).floor() as i64;
     if full < 3 {
-        return (None, 0, Some(peak));
+        return Some((Vec::new(), peak));
     }
     let cutoff = (full as f64) * window;
     let mut least: BTreeMap<i64, f64> = BTreeMap::new();
@@ -212,19 +222,30 @@ fn floor_slope_bounded(
         .map(|(slot, y)| (end - (slot as f64 + 0.5) * window, y))
         .collect();
     found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    Some((found, peak))
+}
+
+/// The least-squares slope through `points`; None under two places in time.
+fn slope_of(points: &[(f64, f64)]) -> Option<f64> {
+    let n = points.len() as f64;
+    let mx = points.iter().map(|(x, _)| *x).sum::<f64>() / n;
+    let my = points.iter().map(|(_, y)| *y).sum::<f64>() / n;
+    let sxx: f64 = points.iter().map(|(x, _)| (x - mx).powi(2)).sum();
+    (sxx > 0.0).then(|| points.iter().map(|(x, y)| (x - mx) * (y - my)).sum::<f64>() / sxx)
+}
+
+fn floor_slope_bounded(points: &[(f64, f64)], window: f64, min_x: f64, end: f64) -> (Option<f64>, usize, Option<f64>) {
+    let Some((found, peak)) = floors_bounded(points, window, min_x, end) else { return (None, 0, None) };
     let n = found.len();
-    if n < 3 {
-        return (None, n, Some(peak));
-    }
-    let nf = n as f64;
-    let mx = found.iter().map(|(x, _)| *x).sum::<f64>() / nf;
-    let my = found.iter().map(|(_, y)| *y).sum::<f64>() / nf;
-    let sxx: f64 = found.iter().map(|(x, _)| (x - mx).powi(2)).sum();
-    if sxx == 0.0 {
-        return (None, n, Some(peak));
-    }
-    let sxy: f64 = found.iter().map(|(x, y)| (x - mx) * (y - my)).sum();
-    (Some(sxy / sxx), n, Some(peak))
+    (slope_of(&found).filter(|_| n >= 3), n, Some(peak))
+}
+
+/// The slopes of the older and the newer half of the floors, which share the middle floor and no step between two.
+/// A cache that filled once lifts one half; what keeps growing lifts both.
+fn floor_halves(points: &[(f64, f64)], window: f64, min_x: f64, end: f64) -> Option<(f64, f64)> {
+    let (found, _) = floors_bounded(points, window, min_x, end)?;
+    let mid = found.len().checked_sub(1)? / 2;
+    slope_of(&found[..=mid]).zip(slope_of(&found[mid..]))
 }
 
 pub fn floor_slope(points: &[(f64, f64)], window: f64) -> (Option<f64>, usize, Option<f64>) {
@@ -520,6 +541,7 @@ impl ResidentState {
                     span_s: f64,
                     rss_mb_h: f64,
                     checked: Option<(f64, f64)>,
+                    halves: (f64, f64),
                     floors: usize,
                     peak_mb: f64,
                 }
@@ -574,11 +596,15 @@ impl ResidentState {
                         slope.filter(|_| n == floors).map(|v| v * 3600.0 / 1024.0)
                     };
                     let checked = slope(&both_rss).zip(slope(&both_smaps));
+                    let Some((older, newer)) = floor_halves(&pts_rss, settings.growth_floor_s, min_x, end_x) else {
+                        continue;
+                    };
                     qualified.push(ProcGrowth {
                         pid,
                         span_s,
                         rss_mb_h: rss_slope * 3600.0 / 1024.0,
                         checked,
+                        halves: (older * 3600.0 / 1024.0, newer * 3600.0 / 1024.0),
                         floors,
                         peak_mb: peak_kb.unwrap_or(0.0) / 1024.0,
                     });
@@ -589,6 +615,7 @@ impl ResidentState {
                         ResidentGrowth {
                             mb_h: None,
                             checked: None,
+                            halves: None,
                             span: 0.0,
                             pid: None,
                             floors: 0,
@@ -614,6 +641,7 @@ impl ResidentState {
                         ResidentGrowth {
                             mb_h: Some(total_mb_h),
                             checked,
+                            halves: Some(qualified.iter().fold((0.0, 0.0), |sum, p| (sum.0 + p.halves.0, sum.1 + p.halves.1))),
                             span,
                             pid: Some(top.pid),
                             floors: top.floors,
@@ -810,6 +838,16 @@ impl ResidentState {
         }
     }
 
+    /// `unit`'s cgroup disk rate over the newest `span` seconds of the ring, MB/s; None where either end did not read.
+    fn cgroup_mbps(&self, unit: &str, span: f64, write: bool) -> Option<f64> {
+        let of = |units: &BTreeMap<String, ResidentUnitSample>| {
+            units.get(unit)?.cgroup_io.map(|(read, written)| if write { written } else { read })
+        };
+        let (end, last) = self.ring.last().and_then(|(at, units)| Some((*at, of(units)?)))?;
+        let (start, first) = self.ring.iter().filter(|(at, _)| end - at <= span + 1.0).find_map(|(at, units)| Some((*at, of(units)?)))?;
+        (end > start).then(|| last.checked_sub(first).map(|bytes| bytes as f64 / (end - start) / MB))?
+    }
+
     pub fn items(&self, settings: &ResidentSettings) -> Vec<StackItem> {
         let mut out = Vec::new();
         let need = settings.read_window_s / 2.0;
@@ -853,10 +891,14 @@ impl ResidentState {
             } else {
                 LayerState::Ok
             };
+            let system = if of == "MB/s" { self.cgroup_mbps(unit, span, write) } else { None };
+            let parted = system
+                .filter(|cg| (cg - mbps).abs() > cg.max(mbps) / 3.0 && cg.max(mbps) >= CGROUP_SAID_FROM_MBPS)
+                .map_or_else(String::new, |cg| format!("; the system counted {cg:.1} {of} for its cgroup, commands included"));
             out.push(StackItem::new(
                 name,
                 state,
-                format!("{unit} {mbps:.1} {of} over {}m ({coverage})", (span / 60.0) as i64),
+                format!("{unit} {mbps:.1} {of} over {}m ({coverage}){parted}", (span / 60.0) as i64),
                 bar,
             ));
         }
@@ -989,7 +1031,7 @@ impl ResidentState {
             let leaks: Vec<(&String, &ResidentGrowth)> = measured
                 .iter()
                 .copied()
-                .filter(|(_, g)| g.mb_h.is_some_and(|v| v >= settings.growth_mb_h))
+                .filter(|(_, g)| g.mb_h.is_some_and(|v| v >= settings.growth_mb_h) && g.held(settings.growth_mb_h))
                 .collect();
             let pool = if leaks.is_empty() { &measured } else { &leaks };
             let worst = pool
@@ -1036,11 +1078,17 @@ impl ResidentState {
                     let raw = g.mb_h.unwrap_or(0.0);
                     let shown = if raw.abs() < 0.5 { 0.0 } else { raw };
                     let pid = g.pid.unwrap_or(0);
+                    let rise = match g.halves {
+                        Some((older, newer)) if raw >= settings.growth_mb_h && !g.held(settings.growth_mb_h) => {
+                            format!("; not held: older half {older:+.0}, newer half {newer:+.0} MB/h")
+                        }
+                        _ => String::new(),
+                    };
                     out.push(StackItem::new(
                         "resident memory growth",
                         state,
                         format!(
-                            "{unit} pid {pid} floor {shown:+.0} MB/h RSS over {}m ({} sub-windows of {}s, peaks to {:.0} MB; {coverage})",
+                            "{unit} pid {pid} floor {shown:+.0} MB/h RSS over {}m ({} sub-windows of {}s, peaks to {:.0} MB; {coverage}){rise}",
                             (g.span / 60.0) as i64,
                             g.floors,
                             settings.growth_floor_s as i64,
@@ -1146,7 +1194,7 @@ mod resident_growth_tests {
                     read_bytes: Some(0),
                     rss_kb,
                     smaps_rss_kb,
-                    write_bytes: Some(0),
+                    write_bytes: Some(0), cgroup_io: None,
                     procs: Some(procs),
                     proc_io: None,
                     proc_cpu: None,
@@ -1403,10 +1451,10 @@ mod resident_growth_tests {
         assert_eq!(item.state, LayerState::Ok, "{item:?}");
         assert!(item.reading.contains("over 15m"), "{item:?}");
 
-        // Without warm-up (growth_warmup_s = 0), the same fill reads Broken.
+        // Without warm-up (growth_warmup_s = 0), the same fill reads Broken while it runs.
         let no_warmup = ResidentSettings { growth_warmup_s: 0.0, ..settings };
         let mut st_no_warm = ResidentState::default();
-        for age in (90..=2700u64).step_by(30) {
+        for age in (90..=1290u64).step_by(30) {
             let kb = front_fill_kb(age);
             let up = 100.0 + age as f64;
             push_look(
@@ -1529,6 +1577,28 @@ mod resident_growth_tests {
     }
 
     #[test]
+    fn a_fill_that_came_once_reads_ok_and_a_leak_in_steps_reads_broken() {
+        let settings = ResidentSettings::default();
+        // One floor per 300 s window, oldest first, MiB.
+        let read = |floors: [u64; 6]| {
+            let mut st = ResidentState::default();
+            for i in 0..=60u64 {
+                let kb = floors[(i.saturating_sub(1) / 10) as usize] * 1024;
+                let at = T0 + (i as f64) * STEP;
+                let up = WARM_UPTIME + (i as f64) * STEP;
+                push_look(&mut st, &settings, at, Some(up), vec![(RS, vec![(42, 100, Some(kb), Some(kb))])]);
+            }
+            growth_item(&st, &settings)
+        };
+        let fill = read([1315, 1321, 1341, 1352, 1406, 1397]);
+        assert_eq!(fill.state, LayerState::Ok, "{fill:?}");
+        assert!(fill.reading.contains("not held"), "{fill:?}");
+        // A planted leak of 300 MB/h that comes in uneven steps.
+        let leak = read([1315, 1346, 1361, 1392, 1412, 1441]);
+        assert_eq!(leak.state, LayerState::Broken, "{leak:?}");
+    }
+
+    #[test]
     fn c57407c49026_case3_under_window_unread_or_under_three_floors_stays_unmeasured() {
         let settings = ResidentSettings::default();
         // Arm 1: 570s of samples
@@ -1590,7 +1660,7 @@ mod resident_growth_tests {
                 ResidentUnitSample {
                     identity: Some(vec![(10, 100)]),
                     read_bytes: Some(rchar),
-                    write_bytes: Some(wchar),
+                    write_bytes: Some(wchar), cgroup_io: None,
                     rss_kb: Some(100_000),
                     smaps_rss_kb: Some(100_000),
                     procs: Some(BTreeMap::from([((10, 100), (Some(100_000), Some(100_000)))])),
@@ -1646,6 +1716,60 @@ mod resident_growth_tests {
             items[check_idx].reading,
             "3.0 MB/s read, 1.0 MB/s write over 10m (5 runs: editcheck x3, tick-release-export-check x2, 1 unmeasured)"
         );
+    }
+
+    #[test]
+    fn a_resident_disk_line_says_the_cgroups_count_when_the_two_part() {
+        let settings = ResidentSettings {
+            read_window_s: 600.0,
+            read_mbps: 2.0,
+            cores: 1.5,
+            read_warmup_s: 0.0,
+            write_mbps: 2.0,
+            growth_window_s: 3600.0,
+            growth_min_s: 900.0,
+            growth_floor_s: 300.0,
+            growth_mb_h: 200.0,
+            growth_warmup_s: 0.0,
+            call_cores_pct: 50.0,
+            children_cpu_window_s: 1800.0,
+            children_cpu_bars: vec![],
+        };
+        let mb = 1024 * 1024u64;
+        let written = |cgroup_per_s: u64| {
+            let mut st = ResidentState::default();
+            for (at, n) in [(1000.0, 0u64), (1600.0, 600 * mb)] {
+                let sample = ResidentUnitSample {
+                    identity: Some(vec![(10, 100)]),
+                    read_bytes: Some(0),
+                    write_bytes: Some(n),
+                    cgroup_io: Some((0, n * cgroup_per_s)),
+                    rss_kb: None,
+                    smaps_rss_kb: None,
+                    procs: None,
+                    proc_io: Some(BTreeMap::from([((10, 100), (Some(0), Some(n)))])),
+                    proc_cpu: None,
+                    own_cpu: None,
+                };
+                let snap = ResidentSnapshot {
+                    at,
+                    cores: 4,
+                    residents: Some(BTreeMap::from([("fleet-fleetd-dev.service".to_string(), sample)])),
+                    call_usec: None,
+                    call_tracked: None,
+                    uptime_s: Some(5000.0),
+                };
+                st.derive(&snap, &settings);
+            }
+            let items = st.items(&settings);
+            items.into_iter().find(|i| i.item == "resident write rate").map(|i| i.reading).unwrap_or_default()
+        };
+        assert!(
+            written(4).contains("1.0 MB/s over 10m (worst of 1); the system counted 4.0 MB/s for its cgroup"),
+            "{}",
+            written(4)
+        );
+        assert!(!written(1).contains("system counted"), "{}", written(1));
     }
 
     #[test]

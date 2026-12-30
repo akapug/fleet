@@ -14,6 +14,7 @@ use fleetd_infra::fs::read_regular;
 use fleetd_infra::programtext::{fleet_nudge, UPKEEP_WIRES};
 pub(crate) use fleetd_infra::programtext::{machine_words, opens_a_machine_envelope, paste_inner, poster_mark};
 use fleetd_infra::pyjson::{self, PyJson};
+use fleetd_infra::shell::is_py_space as py_space;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{Map, Value};
 
@@ -34,11 +35,6 @@ enum Provenance {
 pub(crate) const OWNER_PROMPT_SOURCES: &[&str] = &["typed", "queued", "suggestion_accepted"];
 const TYPED_WINDOW_S: f64 = 3600.0;
 const RELAY_WINDOW_S: f64 = 600.0;
-
-/// Python's `str.isspace` for one character (Rust's white space plus the four separators U+001C..U+001F).
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
 
 fn lstrip(s: &str) -> &str {
     s.trim_start_matches(py_space)
@@ -82,12 +78,9 @@ enum Lead<'a> {
 }
 
 /// Do these words open with a start's first turn as fleetd-seats composes it (`fleet_wake.first_turn_line` or `fleet_wake.spawn_first_turn_line`, else the default fleetd_seats::duty::FIRST_TURN_LINES names; duty.rs `first_turn_of` folds its whitespace)?
-fn first_turn(words: &str, settings: &Settings) -> bool {
+fn first_turn(words: &str, _settings: &Settings) -> bool {
     let words = folded(words);
-    fleetd_seats::duty::FIRST_TURN_LINES.iter().any(|(key, default)| {
-        let template = settings.get(*key).and_then(Value::as_str).unwrap_or(default);
-        lead_matches(&folded(template), &words)
-    })
+    fleetd_seats::duty::FIRST_TURN_LINES.iter().any(|template| lead_matches(&folded(template), &words))
 }
 
 fn lead_matches(template: &str, words: &str) -> bool {
@@ -164,17 +157,50 @@ pub(crate) fn prompt_words(content: Option<&Value>) -> Option<String> {
     (!words.trim_matches(py_space).is_empty()).then_some(words)
 }
 
-/// promptshape.py `pane_prompt_session`: affirmative native human-pane input.
+pub(crate) fn human_prompt_fields(d: &Object) -> bool {
+    let flags = ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"];
+    let msg = d.get("message").and_then(Value::as_object);
+    let refused = flags.iter().any(|k| d.get(*k).is_some_and(|v| !v.is_boolean() || truthy(v)))
+        || ["agentId", "agent_id"].iter().any(|k| d.get(*k).is_some_and(truthy))
+        || d.get("type").and_then(Value::as_str) != Some("user")
+        || msg.and_then(|m| m.get("role")).and_then(Value::as_str) != Some("user")
+        || d.contains_key("toolUseResult")
+        || d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
+        || text(d, "promptId").is_none()
+        || text(d, "sessionId").is_none();
+    !refused
+}
+
+/// promptshape.py `pane_prompt_session`: affirmative native human-pane input — the one field gate
+/// ([`human_prompt_fields`]) and the two the record's reader stands on its own: a listed `promptSource`, and words that
+/// open no machine envelope.
 fn pane_prompt(d: &Object) -> bool {
     let msg = d.get("message").and_then(Value::as_object);
-    d.get("type").and_then(Value::as_str) == Some("user")
-        && !["isSidechain", "isMeta", "isCompactSummary", "isSynthetic", "agentId", "agent_id"].iter().any(|k| d.get(*k).is_some_and(truthy))
-        && d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) == Some("human")
+    human_prompt_fields(d)
         && d.get("promptSource").and_then(Value::as_str).is_some_and(|s| OWNER_PROMPT_SOURCES.contains(&s))
-        && text(d, "sessionId").is_some()
-        && msg.and_then(|m| m.get("role")).and_then(Value::as_str) == Some("user")
-        && !d.contains_key("toolUseResult")
         && prompt_words(msg.and_then(|m| m.get("content"))).is_some_and(|w| !opens_a_machine_envelope(&w))
+}
+
+pub(crate) fn queued_command_prompt(d: &Object) -> Option<(&Object, Option<String>)> {
+    fn named(v: Option<&Value>) -> Option<&str> {
+        v.filter(|v| truthy(v)).and_then(Value::as_str).filter(|s| !s.is_empty())
+    }
+    if d.get("type").and_then(Value::as_str) != Some("attachment") || d.get("isSidechain") != Some(&Value::Bool(false)) {
+        return None;
+    }
+    if ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"].iter().any(|k| d.get(*k).is_some_and(truthy)) {
+        return None;
+    }
+    let att = d.get("attachment").and_then(Value::as_object)?;
+    if att.get("type").and_then(Value::as_str) != Some("queued_command")
+        || att.get("commandMode").and_then(Value::as_str) != Some("prompt")
+        || att.get("humanTurn") != Some(&Value::Bool(true))
+        || att.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
+        || att.get("isMeta").is_some_and(truthy)
+    {
+        return None;
+    }
+    Some((att, named(att.get("delivery_id")).or_else(|| named(d.get("uuid"))).map(str::to_owned)))
 }
 
 /// drain.py `_injected_prompt`: a record the harness marks machine-originated, or whose words carry fleet's poster mark.
@@ -695,7 +721,7 @@ impl ScratchRoots {
         if let Some(work_tmp) = setting_text(settings, "ram.work_tmp").filter(|s| !s.trim().is_empty()) {
             raw.push(PathBuf::from(work_tmp));
         }
-        for key in ["disk.class.seat_scratch.paths", "disk.class.job_scratch.paths", "disk.class.ram_scratch.paths"] {
+        for key in ["disk.class.seat_scratch.paths", "disk.class.ram_scratch.paths"] {
             for pattern in setting_words(settings, key) {
                 if let Some(prefix) = glob_literal_prefix(&pattern) {
                     raw.push(prefix);
@@ -778,35 +804,10 @@ fn claude_encoded_project_dir(path: &Path) -> Option<&str> {
 /// never unrelated assistant/sidechain/tool lines.
 fn is_human_prompt_candidate(d: &Object) -> bool {
     if d.get("type").and_then(Value::as_str) == Some("attachment") {
-        let stamped = ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"]
-            .iter()
-            .any(|k| d.get(*k).is_some_and(truthy));
-        if d.get("isSidechain") != Some(&Value::Bool(false)) || stamped {
-            return false;
-        }
-        let Some(att) = d.get("attachment").and_then(Value::as_object) else { return false };
-        return att.get("type").and_then(Value::as_str) == Some("queued_command")
-            && att.get("commandMode").and_then(Value::as_str) == Some("prompt")
-            && att.get("humanTurn") == Some(&Value::Bool(true))
-            && att.get("origin") == Some(&serde_json::json!({"kind": "human"}))
-            && !att.get("isMeta").is_some_and(truthy)
-            && prompt_words(att.get("prompt")).is_some();
+        return queued_command_prompt(d).is_some_and(|(att, _)| prompt_words(att.get("prompt")).is_some());
     }
-    let flags = ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"];
-    let msg = d.get("message").and_then(Value::as_object);
-    if flags.iter().any(|k| d.get(*k).is_some_and(|v| !v.is_boolean() || truthy(v)))
-        || ["agentId", "agent_id"].iter().any(|k| d.get(*k).is_some_and(truthy))
-        || d.get("type").and_then(Value::as_str) != Some("user")
-        || d.get("turnOrigin").and_then(Value::as_str) != Some("human")
-        || msg.and_then(|m| m.get("role")).and_then(Value::as_str) != Some("user")
-        || d.contains_key("toolUseResult")
-        || d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
-        || text(d, "promptId").is_none()
-        || text(d, "sessionId").is_none()
-    {
-        return false;
-    }
-    prompt_words(msg.and_then(|m| m.get("content"))).is_some()
+    human_prompt_fields(d) && d.get("turnOrigin").and_then(Value::as_str) == Some("human")
+        && prompt_words(d.get("message").and_then(Value::as_object).and_then(|m| m.get("content"))).is_some()
 }
 
 /// The send records fleet's typing leaves under `<global>/.state`, read strictly: a record that does not read proves
@@ -828,6 +829,7 @@ pub(crate) struct Ledgers<'a> {
     // The last None came from a send whose words did not read: it will answer the same for ever, unlike a record that
     // does not read.
     blind: Cell<bool>,
+    blind_send: RefCell<Option<(Option<String>, Option<String>)>>,
 }
 
 struct RelayRecord {
@@ -848,6 +850,15 @@ struct PaneSend {
     digest: Option<String>,
     chars: Option<usize>,
     from_start: bool,
+    via: Option<String>,
+}
+
+impl PaneSend {
+    fn is_tmux(&self) -> bool {
+        self.via
+            .as_deref()
+            .is_some_and(|v| v == "hand/tmux" || v.starts_with("tmux/") || v.starts_with("tmux@"))
+    }
 }
 
 /// Maximum cached entries per ledger type so tests with many temp dirs never leak unbounded RAM.
@@ -1036,11 +1047,9 @@ fn parse_pane_lines(bytes: &[u8], out: &mut Vec<PaneSend>) -> Result<(), ()> {
             Some(PyJson::Int(n)) => n.parse().ok(),
             _ => None,
         };
-        let from_start = row
-            .get("via")
-            .and_then(PyJson::as_str)
-            .is_some_and(|v| v.ends_with("/start"));
-        out.push(PaneSend { at, to, digest, chars, from_start });
+        let via = row.get("via").and_then(PyJson::as_str).map(str::to_owned);
+        let from_start = via.as_deref().is_some_and(|v| v.ends_with("/start"));
+        out.push(PaneSend { at, to, digest, chars, from_start, via });
     }
     Ok(())
 }
@@ -1049,7 +1058,11 @@ fn approx_sends_bytes(path: &Path, sends: &[PaneSend]) -> usize {
     let base = path.as_os_str().len() + 128;
     let rows: usize = sends
         .iter()
-        .map(|s| 64 + s.to.as_ref().map_or(0, String::len) + s.digest.as_ref().map_or(0, String::len))
+        .map(|s| {
+            64 + s.to.as_ref().map_or(0, String::len)
+                + s.digest.as_ref().map_or(0, String::len)
+                + s.via.as_ref().map_or(0, String::len)
+        })
         .sum();
     base.saturating_add(rows)
 }
@@ -1123,6 +1136,7 @@ impl<'a> Ledgers<'a> {
             scratch_skips: RefCell::new(BTreeMap::new()),
             unconfirmed: Cell::new(false),
             blind: Cell::new(false),
+            blind_send: RefCell::new(None),
         }
     }
 
@@ -1463,6 +1477,37 @@ impl<'a> Ledgers<'a> {
         })
     }
 
+    /// Whether a blind (unread-text, `digest: None`) pane send could have typed into `session`'s pane: - When `to` is absent (`None`), the target pane cannot be known -> applies (UNKNOWN, recorded in the unknown sidecar rather than silently skipped).
+    fn blind_send_applies(&self, send: &PaneSend, session: Option<&str>) -> bool {
+        let Some(sess) = session.filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let Some(to) = send.to.as_deref().filter(|t| !t.is_empty()) else {
+            return true;
+        };
+        let known = self.recipients();
+        if to == sess || known.get(to).map(String::as_str) == Some(sess) {
+            return true;
+        }
+        if send.is_tmux() {
+            let base = to.split(':').next().unwrap_or(to);
+            if !base.is_empty() && (base == sess || known.get(base).map(String::as_str) == Some(sess)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// If the most recent `backfill_row_at` call returned `Ok(None)` because a blind pane send shadowed the
+    /// candidate prompt, returns `Some((via, to))` of that blind send so callers write it down as unknown.
+    pub(crate) fn last_blind_send(&self) -> Option<(Option<String>, Option<String>)> {
+        if self.unconfirmed.get() && self.blind.get() {
+            self.blind_send.borrow().clone()
+        } else {
+            None
+        }
+    }
+
     fn applies(&self, to: Option<&str>, session: Option<&str>) -> bool {
         let (Some(session), Some(to)) = (session.filter(|s| !s.is_empty()), to.filter(|t| !t.is_empty())) else { return true };
         let known = self.recipients();
@@ -1515,11 +1560,16 @@ impl<'a> Ledgers<'a> {
         let (records, horizons) = self.relays().ok()?;
         let typed_window = TYPED_WINDOW_S;
         let sends = self.pane_sends().ok()?;
-        let reaches = |to: &Option<String>| self.applies(to.as_deref(), session);
         let blind = typed_window.min(relay_window);
-        if epoch.is_some() && sends.iter().any(|s| s.digest.is_none() && near(epoch, Some(s.at), blind) && reaches(&s.to)) {
-            self.blind.set(true);
-            return None;
+        if epoch.is_some() {
+            if let Some(hit) = sends
+                .iter()
+                .find(|s| s.digest.is_none() && near(epoch, Some(s.at), blind) && self.blind_send_applies(s, session))
+            {
+                self.blind.set(true);
+                self.blind_send.replace(Some((hit.via.clone(), hit.to.clone())));
+                return None;
+            }
         }
         let Some(ts) = epoch else { return Some(false) };
         let tomb = horizons.iter().any(|(to, at)| ts <= at + relay_window && self.applies(Some(to), session))
@@ -1565,33 +1615,41 @@ impl<'a> Ledgers<'a> {
         self.pane_sends().map_or_else(|_| BTreeSet::new(), |sends| sends.iter().filter_map(|s| s.digest.clone()).collect())
     }
 
-    fn after_typed(&self, words: &str, ts: Option<&Value>, session: Option<&str>) -> Option<String> {
+    pub(crate) fn after_typed(&self, words: &str, ts: Option<&Value>, session: Option<&str>) -> Option<String> {
         let window = TYPED_WINDOW_S;
         let anywhere = RELAY_WINDOW_S.min(window);
         let epoch = ts.and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
         if self.whole_prompt_sent(words, epoch, session) != Some(false) {
             return None;
         }
-        let cuts: Vec<usize> = words.char_indices().map(|(i, _)| i).collect();
-        let cut = self
-            .pane_sends()
-            .ok()?
-            .iter()
-            .filter(|s| {
-                if s.from_start {
-                    return false;
-                }
-                let one_pane = s.to.as_deref().is_some_and(|to| self.recipients().contains_key(to));
-                let span = if one_pane { window } else { anywhere };
-                near(epoch, Some(s.at), span) && self.applies(s.to.as_deref(), session)
-            })
-            .filter_map(|s| {
-                let cut = *cuts.get(s.chars?)?;
-                (cut > 0 && s.digest.as_deref() == Some(sha256_hex(folded(&words[..cut]).as_bytes()).as_str())).then_some(cut)
-            })
-            .max()?;
-        let rest = words[cut..].trim_matches(py_space);
-        (!rest.is_empty()).then(|| rest.to_owned())
+        let mut rest = words.to_owned();
+        loop {
+            let cuts: Vec<usize> = rest.char_indices().map(|(i, _)| i).collect();
+            let cut = self
+                .pane_sends()
+                .ok()?
+                .iter()
+                .filter(|s| {
+                    if s.from_start {
+                        return false;
+                    }
+                    let one_pane = s.to.as_deref().is_some_and(|to| self.recipients().contains_key(to));
+                    let span = if one_pane { window } else { anywhere };
+                    near(epoch, Some(s.at), span) && self.applies(s.to.as_deref(), session)
+                })
+                .filter_map(|s| {
+                    let cut = *cuts.get(s.chars?)?;
+                    (cut > 0 && s.digest.as_deref() == Some(sha256_hex(folded(&rest[..cut]).as_bytes()).as_str())).then_some(cut)
+                })
+                .max()?;
+            rest = rest[cut..].trim_matches(py_space).to_owned();
+            if rest.is_empty() {
+                return None;
+            }
+            if !machine_words(&rest) {
+                return Some(rest);
+            }
+        }
     }
 
     /// The prompt record `d` with its words cut to what follows a line fleet typed ([`Ledgers::after_typed`]), when that
@@ -1605,17 +1663,8 @@ impl<'a> Ledgers<'a> {
     }
 
     pub(crate) fn human_user_record(&self, d: &Object) -> bool {
-        let flags = ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"];
         let msg = d.get("message").and_then(Value::as_object);
-        let refused = flags.iter().any(|k| d.get(*k).is_some_and(|v| !v.is_boolean() || truthy(v)))
-            || ["agentId", "agent_id"].iter().any(|k| d.get(*k).is_some_and(truthy))
-            || d.get("type").and_then(Value::as_str) != Some("user")
-            || msg.and_then(|m| m.get("role")).and_then(Value::as_str) != Some("user")
-            || d.contains_key("toolUseResult")
-            || d.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
-            || text(d, "promptId").is_none()
-            || text(d, "sessionId").is_none();
-        if refused {
+        if !human_prompt_fields(d) {
             return false;
         }
         let content = msg.and_then(|m| m.get("content"));
@@ -1647,29 +1696,36 @@ impl<'a> Ledgers<'a> {
     }
 
     pub(crate) fn delivered_owner(&self, d: &Object) -> Option<String> {
+        self.delivered_owner_words(d).map(|(ident, ..)| ident)
+    }
+
+    /// THE WORDS OF A MID-TURN DELIVERY THAT ARE THE OWNER'S: `(delivery id, its stamp, the words)`.
+    fn delivered_owner_words(&self, d: &Object) -> Option<(String, String, String)> {
         let session = d.get("sessionId").cloned().unwrap_or(Value::Null);
-        let stamped = ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"].iter().any(|k| d.get(*k).is_some_and(truthy));
-        if d.get("type").and_then(Value::as_str) != Some("attachment") || d.get("isSidechain") != Some(&Value::Bool(false)) || stamped {
-            return None;
-        }
-        let att = d.get("attachment").and_then(Value::as_object)?;
-        let human = att.get("origin") == Some(&serde_json::json!({"kind": "human"}));
-        if att.get("type").and_then(Value::as_str) != Some("queued_command")
-            || att.get("commandMode").and_then(Value::as_str) != Some("prompt")
-            || att.get("humanTurn") != Some(&Value::Bool(true))
-            || !human
-            || att.get("isMeta").is_some_and(truthy)
-        {
-            return None;
-        }
-        let ident = att.get("delivery_id").filter(|v| truthy(v)).or_else(|| d.get("uuid")).and_then(Value::as_str).filter(|i| !i.is_empty())?;
-        let stamp = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp")).and_then(Value::as_str)?;
+        let (att, ident) = queued_command_prompt(d)?;
+        let ident = ident?;
+        let stamp = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp")).and_then(Value::as_str)?.to_owned();
         let shaped = serde_json::json!({"type": "user", "isSidechain": false, "sessionId": session, "promptId": ident,
-                                        "uuid": d.get("uuid"), "timestamp": stamp, "origin": {"kind": "human"},
+                                        "uuid": d.get("uuid"), "timestamp": stamp.clone(), "origin": {"kind": "human"},
                                         "promptSource": "queued", "turnOrigin": "human",
                                         "message": {"role": "user", "content": att.get("prompt")}});
         let Value::Object(shaped) = shaped else { return None };
-        (self.provenance(Some(&shaped)) == Provenance::Owner).then(|| ident.to_owned())
+        let words = self.owner_prompt_words(&shaped)?;
+        (!words.trim().is_empty()).then_some((ident, stamp, words))
+    }
+
+    /// THE WORDS OF A PROMPT RECORD THAT ARE THE OWNER'S: the classifier's answer over the record
+    /// ([`Ledgers::provenance`]), or, when the whole opens with a line fleet left in the box, what follows that line
+    /// ([`Ledgers::after_typed`]) read by the same classifier.
+    fn owner_prompt_words(&self, d: &Object) -> Option<String> {
+        let words_of = |rec: &Object| prompt_words(rec.get("message").and_then(Value::as_object).and_then(|m| m.get("content")));
+        if self.provenance(Some(d)) == Provenance::Owner {
+            return words_of(d);
+        }
+        if self.unconfirmed.get() {
+            return None;
+        }
+        words_of(&self.owner_after_typed(d)?)
     }
 
     #[allow(dead_code)]
@@ -1683,6 +1739,7 @@ impl<'a> Ledgers<'a> {
     pub(crate) fn backfill_row_at(&self, record: &Value, transcript_path: Option<&Path>) -> Result<Option<Object>, ()> {
         self.unconfirmed.set(false);
         self.blind.set(false);
+        self.blind_send.replace(None);
         if let Some(d) = record.as_object() {
             if is_human_prompt_candidate(d) {
                 if let Some(reason) = self.scratch_skip_reason(Some(d), None, transcript_path) {
@@ -1692,16 +1749,15 @@ impl<'a> Ledgers<'a> {
             }
         }
         let row = self.owner_row(record);
-        // A prompt in a blind send's window is not proven his and never will be: it is passed over, not asked again.
+        // A prompt in a blind send's window is not proven his and never will be: callers record it in the unknown
+        // sidecar (`last_blind_send()`) rather than silently skipping it, while the checkpoint moves on.
         if self.unconfirmed.get() && !self.blind.get() { Err(()) } else { Ok(row) }
     }
 
-    /// One row of agy's own list of the prompts typed into its box (`history.jsonl`: `display`, `timestamp` in ms,
-    /// `conversationId`) as a record row, or None: a slash or shell command (it has a `type`), a row with no conversation,
-    /// a session under a scratch or temp folder, or words fleet typed there. Err: the typed record does not read, so the row is asked again. agy's transcript stamps
-    /// no human origin (a scripted `-p` prompt reads like a typed one). The list says what stood in the box, never who typed it,
-    /// so the row is context and proves nothing (`fleetd_infra::ownerwords::attributed`).
     pub(crate) fn agy_typed_row_at(&self, record: &Value, transcript_path: Option<&Path>) -> Result<Option<Object>, ()> {
+        self.unconfirmed.set(false);
+        self.blind.set(false);
+        self.blind_send.replace(None);
         let text = |k: &str| record.get(k).and_then(Value::as_str).unwrap_or("");
         let (words, conversation) = (text("display"), text("conversationId"));
         let Some(ms) = record.get("timestamp").and_then(Value::as_u64) else { return Ok(None) };
@@ -1733,28 +1789,23 @@ impl<'a> Ledgers<'a> {
             return row_of(&self.owner_after_typed(d)?, None, self.settings);
         }
         // A message he typed while a turn ran, after a line fleet typed into the same box, is his from where the line ends.
-        let cut;
-        let (d, ident) = match self.delivered_owner(d) {
-            Some(ident) => (d, ident),
+        let (ident, at, words) = match self.delivered_owner_words(d) {
+            Some(found) => found,
             None => {
                 if self.unconfirmed.get() {
                     return None;
                 }
                 let att = d.get("attachment").and_then(Value::as_object)?;
-                let words = prompt_words(att.get("prompt"))?;
+                let prompt = prompt_words(att.get("prompt"))?;
                 let at = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp"));
-                let rest = self.after_typed(&words, at, text(d, "sessionId"))?;
+                let rest = self.after_typed(&prompt, at, text(d, "sessionId"))?;
                 let mut shaped = d.clone();
                 shaped.get_mut("attachment")?.as_object_mut()?.insert("prompt".into(), Value::String(rest));
-                cut = shaped;
-                (&cut, self.delivered_owner(&cut)?)
+                self.delivered_owner_words(&shaped)?
             }
         };
-        let att = d.get("attachment").and_then(Value::as_object)?;
-        // The attachment's words, stamp and id onto row_of's fields: its id is the delivery's, its at the queue time.
-        let at = att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp")).cloned().unwrap_or(Value::Null);
         let shaped = serde_json::json!({"uuid": ident, "timestamp": at, "sessionId": d.get("sessionId"),
-                                        "message": {"content": att.get("prompt")}});
+                                        "message": {"content": words}});
         row_of(shaped.as_object()?, None, self.settings)
     }
 }
@@ -1878,11 +1929,11 @@ mod first_turn_tests {
 
     #[test]
     fn a_start_first_turn_is_fleets_from_its_template_and_nothing_else_is() {
-        for (_, shipped) in fleetd_seats::duty::FIRST_TURN_LINES {
+        for shipped in fleetd_seats::duty::FIRST_TURN_LINES {
             assert_eq!(fleetd_infra::programtext::typed_part(&composed(shipped, "seat-a")), None, "the record's proof knows the shipped first turn");
         }
         let none = Settings::new();
-        for (_, template) in fleetd_seats::duty::FIRST_TURN_LINES {
+        for template in fleetd_seats::duty::FIRST_TURN_LINES {
             let line = composed(template, "demo-expert");
             assert!(upkeep_prompt(&line, &none), "{line}");
             assert!(upkeep_prompt(&format!("{line}\n\nSTANDING GRANTS: x"), &none), "a card after it");
@@ -1895,13 +1946,7 @@ mod first_turn_tests {
         assert!(upkeep_prompt(&boot, &none), "the boot watch's typed line is fleet's: {boot}");
         assert!(upkeep_prompt(&format!("[from fleet] {boot}"), &none), "a poster label before it");
         assert!(!upkeep_prompt(&format!("he wrote: {boot}"), &none), "quoted inside his words");
-        // A configured template is the one recognised; a lead too short to be a mark recognises nothing.
-        let mut set = Settings::new();
-        set.insert("fleet_wake.first_turn_line".into(), Value::from("Hello again {seat}, the pass restarted you. {purpose}"));
-        set.insert("fleet_wake.spawn_first_turn_line".into(), Value::from("{purpose} hi"));
-        assert!(upkeep_prompt("Hello again neon, the pass restarted you. Hold the fold.", &set));
-        assert!(!upkeep_prompt(&composed(fleetd_seats::duty::RESTART_FIRST_TURN_DEFAULT, "x"), &set), "the default no longer runs");
-        assert!(!upkeep_prompt("Hold the fold. hi", &set));
+        assert!(!upkeep_prompt("Hold the fold. hi", &none));
     }
 }
 

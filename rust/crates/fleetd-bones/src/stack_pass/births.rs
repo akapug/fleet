@@ -114,7 +114,7 @@ impl BirthsSettings {
             poll_ms: 10.0,
             slice_cpu_ms: 50.0,
             top: 3,
-            seat_bar_per_s: BIRTHS_SEAT_BAR_PER_S,
+            seat_bar_per_s: num("stack.hub.births_seat_bar_per_s")?,
             seat_window_s: BIRTHS_SEAT_WINDOW_S,
             seat_stop: value(values, "stack.hub.births_seat_stop")?.as_bool().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("stack.hub.births_seat_stop")),
             seat_stop_s: BIRTHS_SEAT_STOP_S,
@@ -129,14 +129,13 @@ impl BirthsSettings {
                 minutes: BIRTHS_RISE_MINUTES,
                 trailing_min: BIRTHS_RISE_TRAILING_MIN,
                 cores_floor: BIRTHS_RISE_CORES_FLOOR,
+                sustained_bar: num("stack.hub.births_per_s_bar")?,
             },
         })
     }
 
 }
 
-/// One seat cgroup's births/s bar.
-const BIRTHS_SEAT_BAR_PER_S: f64 = 100.0;
 /// Seconds a seat run must hold over the bar before the seat is asked.
 const BIRTHS_SEAT_WINDOW_S: f64 = 60.0;
 /// Seconds a spawner must hold over the bar before SIGSTOP.
@@ -1118,7 +1117,8 @@ pub fn seat_runs(
                 continue;
             }
             let run = prior.get(unit).filter(|r| 0.0 < at - r.seen && at - r.seen <= s.gap_s);
-            let seat = run.map_or_else(|| seat_of.and_then(|f| f(unit)), |r| r.seat.clone());
+            // A run nobody could name yet is asked again: the pane census behind `seat_of` is held for up to 30 s.
+            let seat = run.and_then(|r| r.seat.clone()).or_else(|| seat_of.and_then(|f| f(unit)));
             let seat_mains: std::collections::BTreeSet<u64> = if any_parent_candidate {
                 seat.as_deref().and_then(|name| mains.map(|m| m(name))).unwrap_or_default()
             } else {
@@ -1505,8 +1505,12 @@ fn stop_targets(s: &BirthsSettings, run: &SeatRun, proc: &Path, mains: Option<&M
     if pid <= 1 || pid == me || pid > i32::MAX as u64 {
         return Err(format!("pid {pid} is init or this resident"));
     }
+    // The switch may have changed since either bar queued the stop.
+    if !s.seat_stop {
+        return Err("stack.hub.births_seat_stop is off".into());
+    }
     let seat_held = run.spawner_held().is_some_and(|held| held >= s.seat_stop_s);
-    let parent_held = s.seat_stop && run.parent_held().is_some_and(|held| held >= s.seat_stop_s);
+    let parent_held = run.parent_held().is_some_and(|held| held >= s.seat_stop_s);
     if !seat_held && !parent_held {
         return Err(format!("pid {pid} did not hold the bar itself for {}s", s.seat_stop_s as i64));
     }

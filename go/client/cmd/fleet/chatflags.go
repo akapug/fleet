@@ -25,8 +25,17 @@ func (known chatFlags) with(more chatFlags) chatFlags {
 	return out
 }
 
-// chatUnknownFlagLine is the one refusal for a flag `prog` does not read: the flag exactly as typed, the nearest flag it
-// does read, and the whole set, so a seat that mistyped one word learns the words that exist.
+// unknownFlagWays maps a verb and a flag word to the way on, for words that name no flag this client reads but that
+// agents bring to it (`fleet chat read --unread`, `--from`): the call that does it. It stands before "it takes ...".
+var unknownFlagWays = map[string]string{
+	"fleet chat read --unread": "your unread rows are `fleet chat read --dm`",
+	"fleet chat read --from":   "rows of one seat are `fleet chat search WORDS --seat SEAT`",
+}
+
+// chatUnknownFlagLine is the one refusal for a flag `prog` does not read: the flag exactly as typed, the way on where
+// the verb has one for this word, and the whole set, so a seat that mistyped one word learns the words that exist.
+// The nearest flag the verb does read is named only when one is near (flagIsNear); a flag far from every other gets
+// none, never a false one.
 func chatUnknownFlagLine(prog, word string, known chatFlags) string {
 	name := strings.TrimLeft(strings.TrimLeft(word, "-"), "-")
 	name, _, _ = strings.Cut(name, "=")
@@ -39,16 +48,50 @@ func chatUnknownFlagLine(prog, word string, known chatFlags) string {
 		}
 	}
 	slices.Sort(names)
-	nearest, best := "", len(name)+1
-	for flagName := range known {
-		if d := flagDistance(name, flagName); d < best {
-			nearest, best = "--"+flagName, d
+	takes := "it takes " + strings.Join(names, ", ")
+	if way, ok := unknownFlagWays[prog+" --"+name]; ok {
+		return fmt.Sprintf("%s: unknown flag %s; %s; %s\n", prog, word, way, takes)
+	}
+	if nearest := nearestFlag(name, known); nearest != "" {
+		return fmt.Sprintf("%s: unknown flag %s; the nearest is %s; %s\n", prog, word, nearest, takes)
+	}
+	return fmt.Sprintf("%s: unknown flag %s; %s\n", prog, word, takes)
+}
+
+// nearestFlag names the flag of known that is nearest to the typed name, or "" when none is near. A beginning beats
+// distance; two alike: by the alphabet (known is a map, so without this the choice changes from call to call).
+func nearestFlag(name string, known chatFlags) string {
+	if name == "" {
+		return "" // "--" and "-" are text, as unknownChatFlagWord has it
+	}
+	bestName, bestBeginning, bestDistance := "", false, 0
+	for flag := range known {
+		if !flagIsNear(name, flag) {
+			continue
+		}
+		beginning := strings.HasPrefix(name, flag) || strings.HasPrefix(flag, name)
+		d := flagDistance(name, flag)
+		if bestName == "" || (beginning && !bestBeginning) ||
+			(beginning == bestBeginning && (d < bestDistance || (d == bestDistance && flag < bestName))) {
+			bestName, bestBeginning, bestDistance = flag, beginning, d
 		}
 	}
-	if nearest == "" {
-		return fmt.Sprintf("%s: unknown flag %s; it takes %s\n", prog, word, strings.Join(names, ", "))
+	if bestName == "" {
+		return ""
 	}
-	return fmt.Sprintf("%s: unknown flag %s; the nearest is %s; it takes %s\n", prog, word, nearest, strings.Join(names, ", "))
+	return "--" + bestName
+}
+
+// flagIsNear tells whether a typed flag name is near a flag the verb reads: one is the beginning of the other, or the
+// edit distance is at most a third of the typed name's length, at least 1. A one-letter flag is near only by beginning.
+func flagIsNear(name, flag string) bool {
+	if strings.HasPrefix(name, flag) || strings.HasPrefix(flag, name) {
+		return true
+	}
+	if len(name) < 2 {
+		return false
+	}
+	return flagDistance(name, flag) <= max(1, len(name)/3)
 }
 
 // chatRefuseUnknownFlag answers chatUnknownFlagLine and exits, before any call is sent: a refused flag does nothing.

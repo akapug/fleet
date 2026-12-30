@@ -329,16 +329,16 @@ fn a_version_alone_never_cuts_a_helper_and_says_once_a_day_that_it_waits() {
 fn never_cuts(tag: &str, why: &str) {
     let mut env = Env::claude(tag, &quiet_session());
     one_helper(&env);
-    version_days(&env, 0.0);
+    version_days(&mut env, 0.0);
     let told = told(&mut env);
     let (rc, text) = env.relaunch(&["--why", why]);
-    assert!(rc == 0 && text.contains("seats.version_restart_days"), "{text}");
+    assert!(rc == 0 && text.contains("its lead is told from day 0"), "{text}");
     for _ in 0..3 {
         time_is_up(&env);
         env.tick();
     }
     let (_, status) = env.seat(&["status", "me"]);
-    assert!(env.queued() && !door_open(&env, "me") && !typed(&env) && status.contains("seats.version_restart_days"), "{status} {:?}", env.events());
+    assert!(env.queued() && !door_open(&env, "me") && !typed(&env) && status.contains("its lead is told from day 0"), "{status} {:?}", env.events());
     assert_eq!(told.lock().unwrap().iter().map(|(to, _)| to.clone()).collect::<Vec<_>>(), ["me", "operator"], "once a day each");
     // Days later nothing is cut either.
     redo(&env, "me.relaunch.queued", |q| (q["queued_at"], q["said_at"]) = (json!(now() - 4.0 * 86_400.0), json!(1.0)));
@@ -357,12 +357,8 @@ fn never_cuts(tag: &str, why: &str) {
     assert!(typed(&env), "{said:?} {:?}", env.events());
 }
 
-// writes: fleet's own
-fn version_days(env: &Env, days: f64) {
-    let path = env.root.join("_global/settings.json");
-    let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings["seats.version_restart_days"] = json!(days);
-    fs::write(&path, settings.to_string()).unwrap();
+fn version_days(env: &mut Env, days: f64) {
+    env.duty.timings.version_restart_days = Some(days);
 }
 
 /// What was said, and to whom.
@@ -373,7 +369,7 @@ fn aged_ask(tag: &str, age_s: f64, days: Option<f64>) -> (Env, Told) {
     let armed = launched("toolu_cron", "CronCreate", json!({"cron": "7 * * * *", "prompt": "the hourly check", "recurring": true}), json!({"id": "c1"}));
     let mut env = Env::claude(tag, &(quiet_session() + &armed));
     one_helper(&env);
-    if let Some(days) = days { version_days(&env, days); }
+    if let Some(days) = days { version_days(&mut env, days); }
     let told = told(&mut env);
     assert_eq!(env.relaunch(&["--why", &version_ask()]).0, 0);
     redo(&env, "me.relaunch.queued", |q| q["queued_at"] = json!(now() - age_s));
@@ -731,7 +727,7 @@ fn a_cut_helper_is_told_the_fab_jobs_of_its_lane() {
     let line = first_turn(&env);
     let call = line.lines().find(|l| l.contains("SendMessage") && l.contains(EDITS)).unwrap_or_default();
     assert!(call.contains("job_running RUNNING tree abcdef012345: cargo test -p x, by name : --lib")
-        && call.contains("job_ended SUCCEEDED") && call.contains("Do not start these again, read them"), "{line}");
+        && call.contains("job_ended SUCCEEDED") && call.contains("Do not start these again: run `fab job wait JOB`"), "{line}");
     assert!(!["job_other", "job_old", "RAW-WORDS"].iter().any(|w| line.contains(w)), "{line}");
 }
 
@@ -1177,12 +1173,11 @@ fn a_wall_park_that_stops_the_pane_leaves_the_list_the_wake_carries() {
     env.panes.lock().unwrap().push(PaneInfo { handle: "pane-1".to_owned(), alive: true, leader: Some(LEADER), title: None });
     let path = env.root.join("_global/settings.json");
     let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-    settings["seats.pane_list_max_age_s"] = json!(0);
+    env.duty.timings.pane_list_max_age_s = Some(0.0);
     settings["bones.seathealth.wall_door"] = json!(true);
     settings["bones.seathealth.wall_door_min_s"] = json!(0);
     settings["bones.seathealth.wall_door_stop_min_s"] = json!(0);
     settings["seats.integrator_seat"] = json!("operator");
-    settings["seats.wall_regex_by_harness"] = json!(["claude-native=(?i)you(?:'|’)?ve hit your [\\w-]+ limit\\b"]);
     fs::write(&path, settings.to_string()).unwrap();
     let chat = env.root.join("chat");
     fs::create_dir_all(&chat).unwrap();
@@ -1241,10 +1236,7 @@ fn an_ordinary_node_relaunch_waits_for_helpers_through_the_helper_door() {
     };
     let node = |tag: &str, wait_s: f64, cut_s: f64| {
         let mut env = lead(tag, wait_s, cut_s);
-        let path = env.root.join("_global/settings.json");
-        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        settings["seats.relaunch_drain_s"] = json!(0.5);
-        fs::write(&path, settings.to_string()).unwrap();
+        env.duty.timings.relaunch_drain_s = Some(0.5);
         closing(&mut env);
         env.transcript(&quiet_session());
         bound(&env);
@@ -1412,7 +1404,7 @@ fn relaunch_log_and_status_say_waits_for_helpers_when_only_helpers_run_and_turn_
     assert!(said.iter().any(|s| s.contains("waits for 2 helpers")), "{said:?}");
     assert!(status.contains("waits for 2 helpers") && !status.contains("its turn has not ended"), "{status}");
 
-    // 1 helper left, and past seats.relaunch_drain_s (600s) -> STILL "waits for 1 helper", never "its turn has not ended within seats.relaunch_drain_s".
+    // 1 helper left, and past 600 s -> STILL "waits for 1 helper", never "its turn has not ended within 600s".
     meta(&env, EDITS, "cure the parser", true);
     redo(&env, "me.relaunch.queued", |q| q["queued_at"] = json!(now() - 700.0));
     let said = env.tick();
@@ -1486,12 +1478,12 @@ fn a_restart_without_helpers_goes_at_the_first_turn_end() {
 // danger: reached-people: a mid-turn version-only relaunch says "asked for its version alone..., so its turn has not ended" and prints the version clause twice
 #[test]
 fn version_only_mid_turn_hold_does_not_blame_version_or_duplicate_until() {
-    let env = Env::claude("version-mid-turn", &(quiet_session() + &agent_running()));
+    let mut env = Env::claude("version-mid-turn", &(quiet_session() + &agent_running()));
     one_helper(&env);
-    version_days(&env, 0.0);
+    version_days(&mut env, 0.0);
     let (rc, text) = env.relaunch(&["--why", &version_ask()]);
     assert_eq!(rc, 0, "{text}");
-    // Age past seats.relaunch_drain_s (600s) while its own turn is open.
+    // Age past 600 s while its own turn is open.
     redo(&env, "me.relaunch.queued", |q| q["queued_at"] = json!(now() - 700.0));
     let said = env.tick();
     let line = said.iter().find(|s| s.contains("its queued relaunch waits")).unwrap_or_else(|| panic!("{said:?}"));
@@ -1536,7 +1528,7 @@ fn promise_counts_from_later_of_quiet_turn_and_helper_door_end() {
     assert!(!said2.iter().any(|s| s.contains("took back its word")), "word stays standing after /exit typed: {said2:?}");
     assert!(q::promised(&records, "me"), "promised stays true while exit dialog / turn end finishes");
 
-    // Only if stuck past seats.restart_promise_s (600s) AFTER door_end does promise_step finally take back the word.
+    // Only if stuck past 600 s AFTER door_end does promise_step finally take back the word.
     redo(&env, "me.helpers.json", |door| {
         door["until"] = json!(now() - 605.0);
     });
@@ -1574,6 +1566,86 @@ fn devin_fixture(tag: &str, initial: i64, settings: Value) -> (Env, rusqlite::Co
         u64::try_from(count.load(Ordering::SeqCst)).map_err(|_| "sessions.db did not read".to_owned())
     }));
     (env, con, helpers)
+}
+
+// danger: lost-data: an over-limit restart leaves the fresh seat unable to identify unfinished work.
+#[test]
+fn outgrown_devin_names_only_unfinished_helpers_on_the_fresh_turn() {
+    let (mut env, con, helpers) = devin_fixture("devin-outgrown-door", 3, json!({
+        "seat.devin_resume_max_nodes": 1, "seats.restart_helpers_wait_s": 900, "seats.restart_helpers_cut_s": 120
+    }));
+    con.execute("insert into message_nodes values (?1, 2, 1, '{}', 0)", [SID]).unwrap();
+    let folder = env.root.join("lane");
+    fs::create_dir_all(folder.join(".git")).unwrap();
+    fs::write(folder.join(".git/HEAD"), "ref: refs/heads/lane/toy").unwrap();
+    let brief = crate::devinlive::Brief { agent: EDITS.into(), title: "Repair drain".into(), task: format!("PRIVATE TASK {} {JOB}", folder.display()) };
+    let live = Arc::clone(&helpers);
+    let incomplete = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let partial = Arc::clone(&incomplete);
+    env.duty.helper_lines = Some(Arc::new(move |record, pids, _| {
+        use crate::helperdoor::devin_line;
+        assert_eq!(record["session"], SID);
+        assert!(pids.contains(&OLD_PID));
+        if partial.load(Ordering::SeqCst) { return Ok(Vec::new()); }
+        let mut rows = vec![devin_line(SID, EDITS, Some(&brief)), devin_line(SID, WAITS, None)];
+        if live.load(Ordering::SeqCst) == 3 { rows.insert(0, devin_line(SID, DONE, None)); }
+        Ok(rows)
+    }));
+    let seats = env.root.join("_global/fleetd-front/seats");
+    let knobs = crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 };
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc == 0 && env.queued() && env.old_alive() && door_open(&env, "me"), "{rc} {text}");
+    assert!(crate::helperdoor::refusal(&seats, "me", crate::seathooks::DEVIN_SPAWN, now(), knobs).is_some());
+    // An empty list contradicting the live count, or losing the named reader, proves no finish.
+    incomplete.store(true, Ordering::SeqCst);
+    for missing in [false, true] {
+        let saved = missing.then(|| env.duty.helper_lines.take().unwrap());
+        env.tick();
+        let door = crate::helperdoor::read(&seats, "me").unwrap();
+        assert!(!door.unread.is_empty() && door.helpers.len() == 3 && door.helpers.iter().all(|h| h.fate == crate::helperdoor::Fate::Running), "{door:?}");
+        if saved.is_some() { env.duty.helper_lines = saved; }
+    }
+    incomplete.store(false, Ordering::SeqCst);
+    helpers.store(2, Ordering::SeqCst);
+    env.tick();
+    assert!(env.queued() && env.old_alive());
+    time_is_up(&env);
+    env.tick();
+    assert!(env.queued() && env.old_alive());
+    time_is_up(&env);
+    let said = env.tick();
+    assert!(!env.queued() && !env.old_alive(), "{said:?}");
+    let line = first_turn(&env);
+    assert!(line.contains("You are starting fresh as seat me") && !line.contains(&format!("-r {SID}")), "{line}");
+    for word in ["2 of your 3 helper(s)", "1 finished", EDITS, WAITS, "Repair drain", folder.to_str().unwrap(), JOB, SID] {
+        assert!(line.contains(word), "missing {word}: {line}");
+    }
+    let (unfinished, finished) = line.split_once("Check outcomes separately").unwrap();
+    assert!(!unfinished.contains(DONE) && finished.contains(DONE) && !finished.contains(EDITS) && !finished.contains(WAITS), "{line}");
+    for word in ["PRIVATE TASK", "send_message", "invoke_subagent", "devin-helper-"] {
+        assert!(!line.contains(word), "unexpected {word}: {line}");
+    }
+}
+
+// danger: lost-data: a helper stopped reporting before the fresh start but its parent got only a partial note.
+#[test]
+fn outgrown_devin_checks_the_missing_result_even_when_none_were_cut() {
+    let (mut env, con, helpers) = devin_fixture("devin-one-ended", 1, json!({"seat.devin_resume_max_nodes": 1}));
+    con.execute("insert into message_nodes values (?1, 2, 1, '{}', 0)", [SID]).unwrap();
+    let live = Arc::clone(&helpers);
+    env.duty.helper_lines = Some(Arc::new(move |_, _, _| {
+        Ok(if live.load(Ordering::SeqCst) == 1 { vec![crate::helperdoor::devin_line(SID, DONE, None)] } else { Vec::new() })
+    }));
+    let (rc, text) = env.relaunch(&[]);
+    assert!(rc == 0 && env.queued() && env.old_alive(), "{rc} {text}");
+    helpers.store(0, Ordering::SeqCst);
+    let said = env.tick();
+    assert!(!env.queued() && !env.old_alive(), "{said:?}");
+    let line = first_turn(&env);
+    for word in ["You are starting fresh as seat me", "cut none", DONE, SID, "no longer observed running", "does not prove a final result", "recover the brief"] {
+        assert!(line.contains(word), "missing {word}: {line}");
+    }
+    assert!(!line.contains("each cut helper") && !line.contains("resume="), "{line}");
 }
 
 // danger: stuck: a busy Devin or agy seat's queued restart never opens the helper door, lets new helpers spawn, and waits without bound
@@ -1638,10 +1710,10 @@ fn a_busy_agy_seat_opens_the_helper_door_and_refuses_new_helpers() {
     for fresh in [false, true] { agy_door_arm(fresh); }
 }
 
+/// A seat of agy whose turn has ended, holding its conversation by the lock that names it: the env and that lock.
 // writes: fleet's own
-fn agy_door_arm(fresh: bool) {
-    use std::sync::atomic::AtomicI64;
-    let mut env = Env::new("agy-door", "", true, true, json!({"seats.restart_helpers_wait_s": 900.0, "seats.restart_helpers_cut_s": 120.0}));
+fn agy_seat(tag: &str) -> (Env, PathBuf) {
+    let env = Env::new(tag, "", true, true, json!({"seats.restart_helpers_wait_s": 900.0, "seats.restart_helpers_cut_s": 120.0}));
     let agy_home = env.root.join("agy-home/.gemini/antigravity-cli");
     fs::create_dir_all(agy_home.join("presence")).unwrap();
     let transcript = agy_home.join("brain").join(SID).join(".system_generated/logs/transcript.jsonl");
@@ -1659,6 +1731,13 @@ fn agy_door_arm(fresh: bool) {
     rec["config_home"] = json!(agy_home.to_string_lossy());
     fs::write(&rec_path, rec.to_string()).unwrap();
     turn_ended(&env);
+    (env, lock_file)
+}
+
+// writes: fleet's own
+fn agy_door_arm(fresh: bool) {
+    use std::sync::atomic::AtomicI64;
+    let (mut env, lock_file) = agy_seat("agy-door");
 
     let helpers = Arc::new(AtomicI64::new(2));
     let (count_hc, count_live) = (Arc::clone(&helpers), Arc::clone(&helpers));
@@ -1717,10 +1796,103 @@ fn agy_door_arm(fresh: bool) {
     assert!(said.iter().any(|s| s.contains("2 cut") && s.contains("0 running after")), "fresh={fresh}: {said:?}");
 }
 
+// danger: lost-data: an agy helper that works is ended because another only waits, or a restart for memory stands idle while its helpers only wait for a job
+#[test]
+fn a_restart_does_not_wait_for_helpers_that_only_wait_for_a_fab_job() {
+    for (tag, job_only, call, at_once) in [
+        ("both-wait", [true, true], "cd /room && fab test -- bash -c 'cargo test'", true),
+        ("one-works", [true, false], "fab job wait job_0123456789abcdef01234567", false),
+        ("call-works", [true, true], "fab test -- true && git push", false),
+        ("cancels", [true, true], "fab test --cancel-on-exit -- true", false),
+    ] {
+        let (mut env, _lock) = agy_seat(tag);
+        env.duty.helper_census = Some(crate::atrest::HelperCensus {
+            claude_rows: Arc::new(|_| Ok(Vec::new())),
+            devin_sessions: Arc::new(|_, _, _| Ok(Default::default())),
+            seat_helpers: Arc::new(|_, _, _| Ok(2)),
+        });
+        env.duty.live_subagents = Some(Arc::new(|_, _, _| Ok(2)));
+        env.duty.helper_lines = Some(Arc::new(move |_, _, _| Ok(["one", "two"].iter().zip(job_only).map(|(n, job_only)| json!({
+            "id": format!("agy-child-{n}"), "label": format!("Build {n}"), "job_only": job_only,
+            "brief": format!("/brain/agy-child-{n}/transcript.jsonl"), "folder": "/room",
+        })).collect())));
+        process(&env, 890, OLD_PID, OLD_PID, &["bash", "/g/.state/hooks/.state/hub-cost/scripts/call_9f3a01.sh", call], "pipe:[1]");
+        let (rc, text) = env.relaunch(&["--why", "memory bound: 12000 MB over 10000 MB (seats.memory_ceiling_mb)"]);
+        if !at_once {
+            env.tick();
+            assert!(rc == 0 && env.queued() && env.old_alive(), "{tag}: {rc} {text}");
+            continue;
+        }
+        assert!(rc == 0 && !env.queued() && !env.old_alive(), "{tag}: {rc} {text}");
+        let line = first_turn(&env);
+        for word in ["[agy-child-one]", "[agy-child-two]", "send_message", "fab job wait"] {
+            assert!(line.contains(word), "{tag} {word}: {line}");
+        }
+    }
+}
+
+// danger: lost-data: a Claude Code helper that works is ended because another only waits, or a restart for memory stands idle while its helpers only wait for a job
+#[test]
+fn a_restart_does_not_wait_for_claude_helpers_that_only_wait_for_a_fab_job() {
+    let answer = |id: &str| row("user", json!([{"type": "tool_result", "tool_use_id": id, "content": "ok"}]));
+    let bash = |id: &str, cmd: &str| row("assistant", json!([{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}}]));
+    let dispatched = |code: &str| row("assistant", json!([{"type": "tool_use", "id": "s1", "name": "REPL", "input": {"code": code}}]))
+        + &row("user", json!([{"type": "tool_result", "tool_use_id": "s1", "content": "(dispatched #1)"}]));
+    let poll = || row("assistant", json!([{"type": "tool_use", "id": "p1", "name": "Poll", "input": {}}]));
+    let shell = |cmd: &str| launched("w2", "Bash", json!({"command": cmd, "run_in_background": true}), json!({"backgroundTaskId": "bsh1"}))
+        + &tline(json!({"type": "assistant", "timestamp": crate::record::epoch_ts(now()).unwrap(), "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "I wait."}]}}));
+    let script = "const r = await $`cd ${W}; fab test -p x 2>&1 | tail -30`.nothrow().timeout(600000); r.output";
+    let command = "cd /room && fab test -- bash -c 'cargo test' 2>&1 | tail -40";
+    let cargo = "cargo build";
+    for (tag, one, two, beside, at_once) in [
+        ("cl-both", bash("w1", command), dispatched(script) + &poll(), None, true),
+        ("cl-shell", bash("w1", command), shell("fab job wait job_0123456789abcdef01234567"), None, true),
+        ("cl-thinks", bash("w1", command), dispatched(script), None, false),
+        ("cl-more", bash("w1", command), dispatched("await $`fab test`; await edit('a', 'b', 'c')") + &poll(), None, false),
+        ("cl-hidden", bash("w1", command), dispatched("await $`fab test ${await write('a', 'b')}`") + &poll(), None, false),
+        ("cl-tail", bash("w1", command), dispatched("const r = await $`fab test`; r.output, cleanUp()") + &poll(), None, false),
+        ("cl-chain", bash("w1", command), bash("w3", "fab test -- true && git push"), None, false),
+        ("cl-edits", row("assistant", json!([{"type": "tool_use", "id": "w4", "name": "Edit", "input": {"file_path": "/work/x"}}])), bash("w3", command), None, false),
+        ("cl-server", bash("w1", command), shell("npm run dev"), None, false),
+        ("cl-lead", bash("w1", command), bash("w3", command), Some(cargo), false),
+    ] {
+        let env = lead(tag, 900.0, 120.0);
+        meta(&env, DONE, "read the log", true);
+        add(&env, EDITS, &(answer("t2") + &one));
+        add(&env, WAITS, &(answer("t3") + &two));
+        // As Claude Code runs a call: its own shell over the hub-cost script, which is given the whole command.
+        for (pid, cmd) in [(890, command), (892, beside.unwrap_or(command))] {
+            let path = format!("/g/.state/hooks/.state/hub-cost/scripts/toolu_{pid}.sh");
+            let outer = format!("source /h/shell-snapshots/snapshot-bash-x.sh && eval 'bash {path} ...'");
+            process(&env, pid, OLD_PID, OLD_PID, &["/bin/bash", "-c", &outer], "pipe:[1]");
+            process(&env, pid + 1, pid, OLD_PID, &["bash", &path, cmd], "pipe:[1]");
+        }
+        let (rc, text) = env.relaunch(&[]);
+        assert_eq!(rc, 0, "{tag}: {text}");
+        if !at_once {
+            env.tick();
+            assert!(env.queued() && !typed(&env), "{tag}: {text} {:?}", env.events());
+            continue;
+        }
+        assert!(typed(&env), "{tag}: {text} {:?}", env.events());
+        env.screen(EXIT_DIALOG);
+        env.tick();
+        env.exit();
+        let said = env.tick();
+        assert!(said.iter().any(|s| s.contains("queued relaunch fired")), "{tag}: {said:?} {:?}", env.events());
+        let line = first_turn(&env);
+        for id in [EDITS, WAITS] {
+            let call = line.lines().find(|l| l.contains("SendMessage(") && l.contains(id)).unwrap_or_default();
+            assert!(call.contains("You only waited on a fab job: run `fab job wait JOB`") && call.contains("about 10 minutes"), "{tag} {id}: {line}");
+        }
+    }
+}
+
 // danger: lost-data: a version-only ask on a vendor seat cuts helpers, or an unreadable helper count is treated as 0
 #[test]
 fn a_vendor_version_only_ask_cuts_no_helper_and_unread_is_never_none() {
-    let (env, _c1, helpers) = devin_fixture("devin-ver-only", 2, json!({"seats.version_restart_days": 0.0}));
+    let (mut env, _c1, helpers) = devin_fixture("devin-ver-only", 2, json!({}));
+    env.duty.timings.version_restart_days = Some(0.0);
     let (rc, text) = env.relaunch(&["--why", &version_ask()]);
     assert!(rc == 0 && env.queued() && !door_open(&env, "me") && env.old_alive(), "{rc} {text}");
     for _ in 0..3 { env.tick(); }

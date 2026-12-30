@@ -62,13 +62,6 @@ impl MergeOutcome {
             Self::Pinned(_) | Self::Refused(_) => None,
         }
     }
-
-    pub fn pinned(&self) -> Option<&str> {
-        match self {
-            Self::Pinned(sha) => Some(sha.as_str()),
-            Self::Merged(_) | Self::Refused(_) => None,
-        }
-    }
 }
 
 /// Config-driven table mapping repo-relative paths to structured merge rules.
@@ -486,11 +479,7 @@ fn require_non_empty_string(
 }
 
 fn is_exact_40_hex_lower(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        && !value.bytes().all(|byte| byte == b'0')
+    fleetd_infra::crypto::is_lower_hex(value, 40) && !value.bytes().all(|byte| byte == b'0')
 }
 
 fn is_safe_repo_relative_path(path: &str) -> bool {

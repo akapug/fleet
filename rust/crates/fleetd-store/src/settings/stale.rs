@@ -1,5 +1,5 @@
 //! `settings stale [--days N]`: read-only report of the host overrides that outlived their reason: a key of no
-//! catalog entry of this release, a value equal to its shipped default, one older than `settings.stale_days` whose
+//! catalog entry of this release, a value equal to its shipped default, one older than 14 days (or `--days N`) whose
 //! latest ledger reason names a condition (`settings.condition_words`) or trial (`settings.temporary_words`), or one
 //! with no ledger row. Timed (`--until`) writes are skipped. An override that looks like one of the first two and still
 //! decides is named apart, so a sweep of the report never takes it ([`Product::still_decides`]).
@@ -13,12 +13,12 @@ use fleetd_infra::time::UtcTimestamp;
 
 use super::changes_cache::{self, LedgerErr, LedgerRead};
 use super::products::{read_file, Product};
-use super::products_write::{temporary_phrase, TEMPORARY_WORDS};
+use super::products_write::{temporary_phrase, temporary_word_values};
 use super::timed;
 use super::val::{self, Value};
 
-/// The days past which a conditional override is listed.
-pub const STALE_DAYS: &str = "settings.stale_days";
+/// The default days past which a conditional override is listed (`--days N` overrides per read).
+pub const DEFAULT_STALE_DAYS: f64 = 14.0;
 /// The phrases that mark a reason as ending on a condition rather than a time (the write side asks the same
 /// words for an end at the door: products_write.rs `unnamed_end_refusal`).
 pub use super::products_write::{condition_word_values, CONDITION_WORDS};
@@ -36,10 +36,6 @@ fn clip(text: &str, n: usize) -> String {
 }
 
 impl Product {
-    fn phrases(&self, key: &str) -> Vec<Value> {
-        self.lookup(key, None).and_then(|(v, _)| val::as_list(&v).map(<[Value]>::to_vec)).unwrap_or_default()
-    }
-
     /// Why the override `k` still decides although the catalog has no entry of it or its value is the default, or None:
     /// an old name whose successor is not set, a key read through another, one a program reads by itself, or one that
     /// counts because it is set at all (the entry's `set_counts`).
@@ -58,9 +54,9 @@ impl Product {
         self.cat.read_elsewhere.get(k).map(|place| format!("read in another place: {place}"))
     }
 
-    /// `settings stale [--days N]` at `now` (unix seconds); `days` None reads `settings.stale_days`.
+    /// `settings stale [--days N]` at `now` (unix seconds); `days` None defaults to 14 days.
     pub fn stale_lines(&self, days: Option<f64>, now: f64) -> Vec<String> {
-        let days = days.or_else(|| self.lookup(STALE_DAYS, None).and_then(|(v, _)| val::as_f64(&v))).unwrap_or(14.0);
+        let days = days.unwrap_or(DEFAULT_STALE_DAYS);
         let head = format!("{} settings stale", self.name);
         let (raw_doc, why) = read_file(&self.own_path);
         if let Some(w) = why {
@@ -128,7 +124,7 @@ impl Product {
         cached: Option<&changes_cache::CachedChanges>,
     ) -> Vec<String> {
         let condition = condition_word_values();
-        let temporary = product.phrases(TEMPORARY_WORDS);
+        let temporary = temporary_word_values();
         let mut keys: Vec<(&str, &Value)> = pairs.iter().filter(|(k, _)| !k.starts_with('_')).map(|(k, v)| (k.as_str(), v)).collect();
         keys.sort_unstable_by_key(|(k, _)| *k);
         let mut listed = Vec::new();
@@ -149,7 +145,7 @@ impl Product {
                 let why = match cat.resolve_key(k) {
                     Some(canon) => format!("the old name of {canon}, which is set by its own name; `settings revert {k}` takes out this one alone"),
                     None => {
-                        let why = product.known_elsewhere(k).unwrap_or_else(|| "no reader is known here; look for the name before you revert it".to_string());
+                        let why = product.known_elsewhere(k, "revert").unwrap_or_else(|| "no reader is known here; look for the name before you revert it".to_string());
                         format!("{why}; `settings revert {k}` ends it")
                     }
                 };
@@ -183,7 +179,7 @@ impl Product {
         }
         let mut out = vec![format!(
             "{head}: {} of {} host overrides to review: a reason that names a condition or a trial older than {days} \
-             days ({STALE_DAYS}), or no ledger row; read only, nothing is reverted",
+             days (--days N overrides), or no ledger row; read only, nothing is reverted",
             listed.len(),
             keys.len()
         )];
@@ -218,12 +214,12 @@ mod fail_closed_tests {
         let dir = std::env::temp_dir().join(format!("g5-stale-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let doc = serde_json::json!({"console.chat_rooms_shown": 17});
+        let doc = serde_json::json!({"stack.look_s": 17});
         std::fs::write(dir.join("settings.json"), doc.to_string()).unwrap();
         let product = Product::fleet(&dir, None, crate::settings::catalog::Catalog::shipped_fleet());
 
         let out = product.stale_lines(None, 1796688000.0);
-        assert!(out.iter().any(|l| l.contains("console.chat_rooms_shown") && l.contains("no ledger row")), "{out:?}");
+        assert!(out.iter().any(|l| l.contains("stack.look_s") && l.contains("no ledger row")), "{out:?}");
 
         let target = dir.join("real-changes.jsonl");
         std::fs::write(&target, "").unwrap();

@@ -4,15 +4,15 @@
 //! the Tick ran 82-92 s of each 60 s look on the bones clock, 78 seats naming an Orca pane of which 29 existed and
 //! 8 had written in the last minute. The host's pane list carries each pane's last output (Orca's `lastOutputAt`),
 //! which is the pane's cursor: a pane whose last output has not moved since its tail was read shows that same tail,
-//! so it is answered from what was read. One list serves every read for `seats.pane_list_max_age_s`.
+//! so it is answered from what was read. One list serves every read for 5 s (`PANE_LIST_MAX_AGE_S`).
 //!
 //! A pane the list does not hold, or holds dead, is answered without a call (its seat's pane does not read). A host that
 //! names no last output, or a list that does not read, reads the pane as before. `fresh` reads the pane whatever its
 //! cursor says: the seat-health pane sensor's one confirming look before it pages.
 //!
 //! A pane the list read and names no last output for is read as a look ([`PaneHost::tail_held`]): Orca answers it
-//! from the process's screen cache when a screen younger than `seats.pane_tail_ttl_s` is held. A pane that wrote is
-//! read now, and that read is the one the cache then holds for the process's other looks.
+//! from the process's screen cache when a screen younger than `PANE_TAIL_TTL_DEFAULT_S` (60 s) is held. A pane that
+//! wrote is read now, and that read is the one the cache then holds for the process's other looks.
 
 use crate::host::{Pane, PaneHost};
 use std::collections::BTreeMap;
@@ -39,7 +39,7 @@ pub struct PaneTails {
     pub kept_answers: u64,
 }
 
-fn last_lines(text: &str, lines: usize) -> String {
+pub(crate) fn last_lines(text: &str, lines: usize) -> String {
     let all: Vec<&str> = text.split('\n').collect();
     all[all.len().saturating_sub(lines)..].join("\n")
 }
@@ -106,7 +106,7 @@ impl PaneTails {
         // A pane whose last output the list names is read now: it wrote since its kept tail, and a screen the host holds
         // from before that output is not the pane after it (kept under the output, it would answer for as long as the
         // pane then stayed quiet). The read now is held for the process's other readers. Only a pane the list read and
-        // names no output for is a plain look (PaneHost::tail_held: Orca's screen cache, seats.pane_tail_ttl_s): a list
+        // names no output for is a plain look (PaneHost::tail_held: Orca's screen cache, 60 s): a list
         // that did not read says nothing of the pane, and a held screen from before a write would answer the trust-dialog
         // fact and the seat-health sensor for as long as the list failed.
         let held = !fresh && stamp.is_none() && row.is_some();

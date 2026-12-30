@@ -82,96 +82,16 @@ pub fn words_blob_str(text: &str) -> Vec<u8> {
 }
 
 
-/// CPython `repr(float)` / `json.dumps(float)` formatting, std-only. `json.dumps` writes a float
-/// with `float_repr_style == "short"`: the shortest digit string that round-trips, laid out fixed
-/// when the decimal point lands in `-4 < decpt <= 16` and exponential otherwise, with the exponent
-/// signed and padded to at least two digits (`1e-05`, `1e+16`, `100.0`, `-0.0`). Rust's `{:+e}`
-/// gives the same shortest digits; this module re-lays them out the way `pystrtod.format_float_short`
-/// does.
-mod pyfloat {
-    /// `repr(x)` for a finite f64, Python style.
-    pub fn repr(x: f64) -> String {
-        if x.is_nan() {
-            return "NaN".to_string();
-        }
-        if x.is_infinite() {
-            return if x < 0.0 { "-Infinity" } else { "Infinity" }.to_string();
-        }
-        if x == 0.0 {
-            // Python keeps the sign of zero: repr(-0.0) == '-0.0'.
-            return if x.is_sign_negative() { "-0.0" } else { "0.0" }.to_string();
-        }
-        let neg = x < 0.0;
-        // {:e} is the shortest round-trip mantissa: "d", "d.ddd", "1.5e-7".
-        let sci = format!("{:e}", x.abs());
-        let (mantissa, exp) = sci.split_once('e').unwrap();
-        let exp: i32 = exp.parse().unwrap();
-        let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
-        // value = 0.digits * 10^decpt  (mantissa d.ddd * 10^exp = digits * 10^(exp+1-len))
-        let decpt = exp + 1;
-        let body = if decpt <= -4 || decpt > 16 {
-            // exponential: d[.ddd]e±XX, exponent at least two digits
-            let mut out = String::new();
-            out.push_str(&digits[..1]);
-            if digits.len() > 1 {
-                out.push('.');
-                out.push_str(&digits[1..]);
-            }
-            let e = decpt - 1;
-            out.push('e');
-            out.push(if e < 0 { '-' } else { '+' });
-            let ae = e.abs();
-            if ae < 10 {
-                out.push('0');
-            }
-            out.push_str(&ae.to_string());
-            out
-        } else if decpt <= 0 {
-            // 0.000ddd
-            let mut out = String::from("0.");
-            for _ in 0..-decpt {
-                out.push('0');
-            }
-            out.push_str(&digits);
-            out
-        } else if decpt as usize >= digits.len() {
-            // ddd000.0
-            let mut out = digits.clone();
-            for _ in 0..(decpt as usize - digits.len()) {
-                out.push('0');
-            }
-            out.push_str(".0");
-            out
-        } else {
-            // dd.ddd
-            let at = decpt as usize;
-            format!("{}.{}", &digits[..at], &digits[at..])
-        };
-        if neg {
-            format!("-{}", body)
-        } else {
-            body
-        }
-    }
-}
-
-
 /// `parse_ts_epoch(value)`: the epoch, or None. Only a JSON string is a timestamp; every other
 /// value is None, as `isinstance(value, str)` gates it in Python.
 pub fn parse_ts_epoch(value: Option<&Value>) -> Option<i64> {
     let Some(Value::String(s)) = value else { return None };
-    fleetd_infra::time::parse_ts_epoch(s.trim_matches(py_space)).map(|epoch| epoch as i64)
+    fleetd_infra::time::parse_ts_epoch(s.trim_matches(fleetd_infra::shell::is_py_space)).map(|epoch| epoch as i64)
 }
 
 /// `parse_ts_epoch` on an already-extracted string (the chat fold's `m.get("ts")` Str arm).
 pub fn parse_ts_epoch_str(s: &str) -> Option<i64> {
-    fleetd_infra::time::parse_ts_epoch(s.trim_matches(py_space)).map(|epoch| epoch as i64)
-}
-
-/// `str.strip`'s character set: Python `isspace` is Unicode White_Space plus `\x1c`-`\x1f` (which
-/// Rust's `char::is_whitespace` lacks).
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
+    fleetd_infra::time::parse_ts_epoch(s.trim_matches(fleetd_infra::shell::is_py_space)).map(|epoch| epoch as i64)
 }
 
 
@@ -335,7 +255,7 @@ fn scalar_str(value: Option<&Value>) -> Option<Cow<'_, str>> {
     }
 }
 
-/// `str(float)`: Python prints `nan`, `inf`, `-inf` where `json.dumps` (and pyfloat::repr's JSON
+/// `str(float)`: Python prints `nan`, `inf`, `-inf` where `json.dumps` (and `float_repr`'s JSON
 /// arm) writes `NaN`/`Infinity`.
 fn py_str_float(f: f64) -> String {
     if f.is_nan() {
@@ -345,6 +265,6 @@ fn py_str_float(f: f64) -> String {
     } else if f == f64::NEG_INFINITY {
         "-inf".to_string()
     } else {
-        pyfloat::repr(f)
+        fleetd_infra::pyjson::float_repr(f)
     }
 }

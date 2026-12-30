@@ -447,31 +447,8 @@ fn read_bounded_no_follow(path: &Path, cap: u64) -> Option<Vec<u8>> {
 fn common_of_checkout(path: &Path) -> Option<PathBuf> {
     let mut here = path.to_path_buf();
     for _ in 0..8 {
-        let dot = here.join(".git");
-        if let Ok(meta) = std::fs::symlink_metadata(&dot) {
-            if meta.is_file() {
-                let bytes = read_bounded_no_follow(&dot, 4096)?;
-                let text = String::from_utf8(bytes).ok()?;
-                let got = text.trim().strip_prefix("gitdir:")?.trim().to_owned();
-                let gitdir = if got.starts_with('/') {
-                    PathBuf::from(got)
-                } else {
-                    here.join(got)
-                };
-                let common_bytes = read_bounded_no_follow(&gitdir.join("commondir"), 4096).unwrap_or_default();
-                let common = String::from_utf8_lossy(&common_bytes);
-                let common = common.trim();
-                return Some(if common.is_empty() {
-                    gitdir
-                } else if common.starts_with('/') {
-                    PathBuf::from(common)
-                } else {
-                    gitdir.join(common)
-                });
-            }
-            if meta.is_dir() {
-                return Some(dot);
-            }
+        if let Some((_gitdir, common)) = crate::gitread::git_dirs(&here) {
+            return Some(common);
         }
         here = here.parent()?.to_path_buf();
     }
@@ -526,7 +503,7 @@ fn packed_refs(common: &Path) -> Arc<BTreeMap<String, String>> {
         if let Some((sha, name)) = line.split_once(' ') {
             let name = name.trim();
             if (name.starts_with("refs/heads/lane/") || name.starts_with("refs/remotes/origin/lane/"))
-                && sha_like(sha)
+                && crate::gitread::oid(sha)
             {
                 out.entry(name.to_owned()).or_insert_with(|| sha.to_owned());
             }
@@ -550,19 +527,13 @@ fn packed_refs(common: &Path) -> Arc<BTreeMap<String, String>> {
     refs
 }
 
-fn sha_like(s: &str) -> bool {
-    (40..=64).contains(&s.len())
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn ref_sha(common: &Path, packed: &BTreeMap<String, String>, name: &str) -> Option<String> {
     let loose = is_safe_rel_ref(name)
         .then(|| read_bounded_no_follow(&common.join(name), 128))
         .flatten()
         .map(|b| String::from_utf8_lossy(&b).trim().to_owned());
     match loose {
-        Some(sha) if sha_like(&sha) => Some(sha),
+        Some(sha) if crate::gitread::oid(&sha) => Some(sha),
         _ => packed.get(name).cloned(),
     }
 }
@@ -958,6 +929,40 @@ mod tests {
         assert!(!lines.iter().any(|l| l.contains("codex-seat") && l.contains("no family read")), "the fine seat must not read UNKNOWN: {lines:?}");
         assert!(!lines.iter().any(|l| l.contains("claude-seat") && l.contains("no family read")), "the dry seat must not read UNKNOWN: {lines:?}");
     }
+
+    #[test]
+    fn the_paused_sweep_reads_the_common_dir_the_estates_one_reader_answers() {
+        let dir = std::env::temp_dir().join(format!("g5-paused-commondir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+
+        // A linked worktree: `.git` names the plain checkout's admin, whose `commondir` is the `..` git writes.
+        let admin = dir.join("repo").join(".git").join("worktrees").join("wt");
+        std::fs::create_dir_all(&admin).unwrap();
+        std::fs::write(admin.join("commondir"), "../..\n").unwrap();
+        let wt = dir.join("wt");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", admin.display())).unwrap();
+
+        let one = crate::gitread::commondir_of(&crate::gitread::gitdir_of(&wt).unwrap());
+        assert_eq!(
+            common_of_checkout(&wt).as_ref(),
+            Some(&one),
+            "a linked worktree's common dir is the path the estate's one reader answers"
+        );
+
+        // A plain checkout: `.git` is the admin and its `commondir` is nothing at all, so it is itself.
+        let plain = dir.join("repo");
+        let one = crate::gitread::commondir_of(&crate::gitread::gitdir_of(&plain).unwrap());
+        assert_eq!(
+            common_of_checkout(&plain).as_ref(),
+            Some(&one),
+            "a plain checkout's common dir is the path the estate's one reader answers"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(test)]
@@ -977,6 +982,29 @@ mod hardening_w2_tests {
         let got = ref_sha(&common, &BTreeMap::new(), "refs/remotes/origin/lane/../../../../../../secret");
         let _ = std::fs::remove_dir_all(&outer);
         assert_eq!(got, None, "ref_sha must reject .. traversal outside common dir");
+    }
+
+    #[test]
+    fn paused_ref_sha_reads_only_an_id_the_estates_one_reader_answers() {
+        let pid = std::process::id();
+        let outer = std::env::temp_dir().join(format!("g5-paused-ref-sha-{pid}"));
+        let _ = std::fs::remove_dir_all(&outer);
+        let common = outer.join("repo/.git");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let cases = [
+            ("a".repeat(40), true),
+            ("b".repeat(64), true),
+            ("c".repeat(50), false),
+            ("d".repeat(39), false),
+        ];
+        for (i, (body, reads)) in cases.iter().enumerate() {
+            let name = format!("refs/heads/case{i}");
+            std::fs::write(common.join(&name), format!("{body}\n")).unwrap();
+            let got = ref_sha(&common, &BTreeMap::new(), &name);
+            assert_eq!(got.is_some(), *reads, "{name} holds {} chars", body.len());
+            assert_eq!(got.as_deref(), reads.then_some(body.as_str()), "{name} reads the id it holds");
+        }
+        let _ = std::fs::remove_dir_all(&outer);
     }
 
     #[test]

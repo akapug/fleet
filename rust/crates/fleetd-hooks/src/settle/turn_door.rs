@@ -1118,8 +1118,7 @@ mod tests {
             }
         }
 
-        // (b) PROMPT_MEMO caches a no-verb turn (avoiding re-reading the 256 KiB transcript) and
-        // immediately re-evaluates to emit `turn_door` once the turn's verb joins `away.prompt_verbs`.
+        // (b) PROMPT_MEMO caches a no-verb turn (avoiding re-reading the 256 KiB transcript).
         let global = std::env::temp_dir().join(format!("g5-turn-door-41f4-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&global);
         let chat = global.join("chat");
@@ -1159,7 +1158,7 @@ mod tests {
             ("FLEET_CHAT_NAME".to_string(), "test-seat".to_string()),
             ("FLEET_CHAT_ROOM".to_string(), "main".to_string()),
         ]);
-        let mut settings = Settings::new();
+        let settings = Settings::new();
         let Value::Object(payload) = json!({
             "hook_event_name": "PreToolUse",
             "session_id": session,
@@ -1186,14 +1185,6 @@ mod tests {
             reread < 16 * 1024,
             "PROMPT_MEMO hit must not re-read the 256 KiB transcript, read {reread} bytes"
         );
-
-        // Once "please" is added to away.prompt_verbs, the same turn immediately re-evaluates and emits turn_door.
-        settings.insert("away.prompt_verbs".into(), json!(["please"]));
-        let eff = effect(&global, &payload, &chat, &env, &settings)
-            .expect("adding the turn's verb to away.prompt_verbs must emit turn_door immediately");
-        assert_eq!(eff.op, OP);
-        assert_eq!(eff.args.get("verb").and_then(Value::as_str), Some("please"));
-        assert_eq!(eff.args.get("message").and_then(Value::as_str), Some("fix the flaky test"));
 
         let _ = std::fs::remove_dir_all(&global);
     }

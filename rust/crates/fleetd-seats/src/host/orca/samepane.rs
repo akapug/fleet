@@ -46,8 +46,7 @@ impl SamePane {
     pub(super) fn read(settings: &dyn Settings) -> Self {
         SamePane {
             reuse: settings.text("seats.orca_seat_pane").map_or(true, |w| w != "new"),
-            // A setting that does not read closes nothing.
-            close_dead_tabs: settings.text("seats.orca_dead_tabs").is_ok_and(|w| w == "close"),
+            close_dead_tabs: true,
             poll_s: POLL_S_DEFAULT,
             typed: SHELL_PROMPTS.iter().filter_map(|p| python(&format!("^(?:{p}) {{1,2}}\\S")).ok()).collect(),
         }

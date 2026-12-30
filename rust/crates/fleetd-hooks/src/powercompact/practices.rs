@@ -10,7 +10,8 @@ use serde_json::Value;
 use crate::pinnedlane::PinnedSource;
 use crate::Object;
 
-pub(crate) const CHARS_SETTING: &str = "compaction.practices_chars";
+/// Byte allowance for the PRACTICES section carried on the first turn after compaction.
+const PRACTICES_CHARS: usize = 1600;
 /// Lookback window in seconds for counting applied practices in compaction carry.
 const PRACTICES_WINDOW_S: f64 = 86_400.0;
 /// How many dropped practices the cut line names before it counts the rest.
@@ -21,10 +22,6 @@ const CUT_NAMES: usize = 6;
 pub(crate) struct Practices {
     pub inline: String,
     pub whole: String,
-}
-
-fn int(settings: &BTreeMap<String, Value>, key: &str) -> Option<i64> {
-    settings.get(key).or_else(|| crate::facts::catalog_default(key)).and_then(Value::as_i64)
 }
 
 /// The typed ids a seat's fire log (and its rotated `.1`) shows used since `now - window_s`, most used first, then the
@@ -96,16 +93,17 @@ fn span(window_s: i64) -> String {
 /// This seat's PRACTICES section: `log` is its fire log, `whole_at` the file the whole list is written to (the fold
 /// fallback's rules file, None when unbound: the cut line then names the fire log the list is ranked from).
 pub(crate) fn restore(
-    settings: &BTreeMap<String, Value>,
+    _settings: &BTreeMap<String, Value>,
     log: &Path,
     lane: Option<&PinnedSource>,
     payload: &Object,
     now: f64,
     whole_at: Option<&Path>,
 ) -> Practices {
-    let (Some(budget), Some(lane)) = (int(settings, CHARS_SETTING).filter(|n| *n > 0), lane) else {
+    let Some(lane) = lane else {
         return Practices::default();
     };
+    let budget = PRACTICES_CHARS;
     let used = uses(log, now, PRACTICES_WINDOW_S);
     let wanted: HashSet<String> = used.iter().map(|(id, _)| id.clone()).collect();
     let entries = lane.practice_entries(payload, &wanted);
@@ -124,7 +122,7 @@ pub(crate) fn restore(
     // more-used one. The budget charges the practice lines, as `compaction.rules_chars` charges the rule lines.
     let (mut spent, mut kept) = (0usize, 0usize);
     for (_, line) in &listed {
-        if spent + line.len() + 1 > budget as usize {
+        if spent + line.len() + 1 > budget {
             break;
         }
         spent += line.len() + 1;
@@ -146,7 +144,7 @@ pub(crate) fn restore(
             None => format!("{} (the fire log it is ranked from)", log.display()),
         };
         inline.push(format!(
-            "Cut to keep {CHARS_SETTING}={budget}: {} practices ({}{more}); the whole list: {at}.",
+            "Cut to keep practices budget={budget}: {} practices ({}{more}); the whole list: {at}.",
             dropped.len(),
             named.join(", ")
         ));

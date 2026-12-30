@@ -13,9 +13,7 @@
         "fleetd",
         "settings",
         "argv",
-        "freetext",
         "fleet",
-        "replica",
         "alive",
         "actuators",
         "override",
@@ -60,6 +58,7 @@
         "fleet skills",
         "fleet culture",
         "fleet jobs",
+        "fleet programs",
         "fleet help",
         "fleet door"
       ],
@@ -78,7 +77,6 @@
       "settings": [
         "hooks",
         "judge",
-        "hooktext",
         "friction",
         "punt",
         "seat_reading",
@@ -184,7 +182,6 @@
         "chat",
         "chat_signing",
         "beacon_doorbell",
-        "beacons",
         "wake",
         "pull_delivery",
         "meld"
@@ -218,7 +215,6 @@
         "contextcost",
         "agentcost",
         "tokencost",
-        "claudepace",
         "clock",
         "lane_plan",
         "proxywatch",
@@ -307,14 +303,12 @@
         "seat",
         "harness",
         "proxy",
-        "fleet_reboot",
         "fleet_wake",
         "mcp",
         "agentmint",
         "launch.workspace_",
         "seathooks",
-        "seatevents",
-        "review"
+        "seatevents"
       ],
       "members": {
         "judge.rungs": [
@@ -602,7 +596,6 @@
       "settings": [
         "slicelimits",
         "tierguard",
-        "servicetier",
         "fabunits",
         "box_weight"
       ],
@@ -635,7 +628,6 @@
       ],
       "settings": [
         "project_move",
-        "project_state",
         "projects",
         "ship.mode_by_project",
         "ship.carveouts_by_project",
@@ -656,17 +648,10 @@
         "fleetd"
       ],
       "settings": [
-        "work.git_kept_bytes",
         "work.git_kept_s",
-        "work.board_kept_s",
-        "work.board_stale_max_s",
-        "work.stale_behind",
-        "work.stale_idle_days",
-        "work.git_watch_max",
         "identity_guard",
         "private_names",
-        "retired_word",
-        "hardcode"
+        "retired_word"
       ],
       "routes": [
         "fab work"
@@ -684,8 +669,7 @@
         "tasks",
         "taskkey",
         "read.budget_bytes",
-        "lanes",
-        "task_mirror"
+        "lanes"
       ],
       "routes": [
         "fab task",
@@ -842,7 +826,6 @@
         "gcloop",
         "disk",
         "gc.protected_paths",
-        "gc.moves_ledger",
         "trash",
         "memory"
       ],
@@ -889,7 +872,6 @@
       ],
       "settings": [
         "console",
-        "user",
         "web"
       ],
       "routes": []
@@ -946,7 +928,6 @@
         "push.lease_fence",
         "push.lane_base",
         "land.fast.fab_cancel_wait_s",
-        "shared_history.catch_up_timeout_s",
         "pushhook.freeze_hooks_dir",
         "keeper_lag",
         "land.run.",
@@ -1245,7 +1226,7 @@
     },
     "spawn-lastgood": {
       "kind": "plug-in",
-      "doc": "The spawn door's last-good note (rules/spawn_lastgood.ts over the git.path_log fact): a build or fix brief that names repository paths gets one note with the last commits on each, a revert marked; it never refuses and never waits (spawn_door.lastgood.budget_ms). On through the arc culture's adds; spawn_door.lastgood.enabled is its rollback",
+      "doc": "The spawn door's last-good note (rules/spawn_lastgood.ts over the git.path_log fact): a build or fix brief that names repository paths gets one note with the last commits on each, a revert marked; it never refuses and never waits (300 ms wall budget). On through the arc culture's adds; spawn_door.lastgood.enabled is its rollback",
       "needs": [
         "hooks"
       ],
@@ -1261,7 +1242,7 @@
     },
     "angle-wait": {
       "kind": "plug-in",
-      "doc": "The angle-wait rung: a session waiting on one job past angles.wait_s reads one line naming the diagnosis angles its own calls have not used this hour, with the command for each; on through the arc culture's adds. docs/hook-rungs.md records its scope",
+      "doc": "The angle-wait rung: a session waiting on one job past 600 s reads one line naming the diagnosis angles its own calls have not used this hour, with the command for each; on through the arc culture's adds. docs/hook-rungs.md records its scope",
       "needs": [
         "hooks"
       ],
@@ -1285,9 +1266,12 @@
         "judge.check_ignore_timeout_ms",
         "judge.protected_write_paths",
         "judge.authorized_write_paths",
+        "judge.task_grant_scope",
         "judge.node_host_writes",
+        "judge.administered_hosts",
         "judge.hub_host_writes",
         "judge.whole_delete_roots",
+        "judge.stale_git_lock_min_age_s",
         "instructions.max_lines"
       ],
       "routes": [],
@@ -1359,7 +1343,7 @@
     },
     "stop-quiet": {
       "kind": "plug-in",
-      "doc": "the stop-quiet rung: a TaskStop on a lane that said something inside lane_ledger.stop_quiet_min is refused, naming its last line and that line's age, unless the stop carries --force; docs/hook-rungs.md says why it is on",
+      "doc": "the stop-quiet rung: a TaskStop on a lane that said something inside the 10-min quiet window is refused, naming its last line and that line's age, unless the stop carries --force; docs/hook-rungs.md says why it is on",
       "needs": [
         "hooks"
       ],
@@ -1425,8 +1409,7 @@
         "hooks"
       ],
       "settings": [
-        "skills",
-        "door.skill_rows"
+        "skills"
       ],
       "routes": [],
       "members": {
@@ -1536,9 +1519,7 @@
       "needs": [
         "hooks"
       ],
-      "settings": [
-        "seats_advice"
-      ],
+      "settings": [],
       "routes": [],
       "members": {
         "judge.rungs": [
@@ -1616,7 +1597,6 @@
         "runnext",
         "custody",
         "plan",
-        "planner",
         "places"
       ],
       "routes": [

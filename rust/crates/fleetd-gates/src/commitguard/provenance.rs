@@ -185,7 +185,7 @@ pub fn destination_private(repo: &Repo, private: PrivateRepos) -> (bool, Option<
     (true, None)
 }
 
-fn records_dir(repo: &Repo, global: &Path) -> PathBuf {
+pub(super) fn records_dir(repo: &Repo, global: &Path) -> PathBuf {
     match repo.var("FLEETD_SOCK") {
         Some(sock) => {
             let sock = PathBuf::from(sock);

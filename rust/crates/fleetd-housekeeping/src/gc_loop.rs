@@ -38,8 +38,10 @@ pub const DISK_AUTO_APPLY: &str = "disk.auto_apply";
 pub const SLICES_AUTO_APPLY: &str = "disk.slices.auto_apply";
 /// Cadence in seconds for rare full-tree trash size audit walks (7 days).
 const TRASH_SIZE_AUDIT_EVERY_S: i64 = 604_800;
-/// Per-step CPU budget in seconds; exceeding it emits one `[ALARM]` row per pass (0 disables).
-pub const STEP_CPU_BUDGET_KEY: &str = "gcloop.step_cpu_budget_s";
+/// Per-step CPU budget in seconds; exceeding it emits one `[ALARM]` row per pass.
+pub const STEP_CPU_BUDGET_S: f64 = 30.0;
+/// Follow cap in seconds for `fleet gc --wait` (bounded below the 30 s handler timeout).
+pub const WAIT_S: f64 = 25.0;
 /// Maximum seconds a gc step whose inputs read unchanged is skipped before it runs anyway (6 h).
 pub const MAX_SKIP_S: f64 = 21_600.0;
 /// Seconds between cold from-byte-0 ledger-verify proofs while scheduled passes extend the proven seal in memory (24 h).
@@ -82,7 +84,7 @@ pub const GC_USAGE: &str = concat!(
     "  the file carries the gist and nothing of a test, a commit, a job or a room.\n",
     "  A step runs under the resident that owns gc: the verb answers a receipt at once (`started`, or `joined` the\n",
     "  pass already running) and never waits for work that outlasts the request. --wait follows the pass's events up\n",
-    "  to gcloop.wait_s and prints its verdicts if it ends in time; --pass ID reads a pass's result after it ends."
+    "  to 25 s and prints its verdicts if it ends in time; --pass ID reads a pass's result after it ends."
 );
 
 pub const INSTALL_TIMER_MSG: &str = "fleet gc: no timer to install — the resident runs the pass once an hour; the standalone fleet-gc.timer is retired";
@@ -269,7 +271,7 @@ pub fn render_status_text(doc: &Map<String, Value>, period: i64, scheduled: &str
                 bits.push(format!("{acts} acted; {cpu:.2} CPU-s {wall:.1} s"));
                 if let Some(alarm) = rec.get("cpu_budget_alarm").and_then(Value::as_object) {
                     let b = alarm.get("budget_s").and_then(Value::as_f64).unwrap_or(0.0);
-                    bits.push(format!("ALARM cpu {cpu:.2} CPU-s > {STEP_CPU_BUDGET_KEY} ({}s)", crate::py_g(b)));
+                    bits.push(format!("ALARM cpu {cpu:.2} CPU-s > step CPU budget ({}s)", crate::py_g(b)));
                 }
                 if let Some(slices) = rec.get("slices") {
                     let n = |key: &str| slices.get(key).and_then(Value::as_u64).unwrap_or(0);
@@ -331,7 +333,7 @@ pub fn apply_cpu_budget_alarm(out: &mut StepOutcome, budget_s: f64) -> bool {
         json!({"cpu_s": out.cpu_s, "budget_s": budget_s, "wall_s": out.wall_s}),
     );
     out.lines.push(format!(
-        "{}: ALARM cpu {:.2} CPU-s exceeded {STEP_CPU_BUDGET_KEY} ({}s)",
+        "{}: ALARM cpu {:.2} CPU-s exceeded step CPU budget ({}s)",
         out.step,
         out.cpu_s,
         crate::py_g(budget_s)
@@ -366,7 +368,7 @@ fn count_lines(counts: &Map<String, Value>) -> Vec<String> {
         }).unwrap_or_else(|| "none".to_string());
         let mut line = format!("    {repo}: {rooms} rooms; collected {collected}, would-reap {report}, deferred {deferred}; kept: {kept}; {git_calls} git call(s), {wall_s:.1} s");
         if let Some(limit) = obj.get("alarm").and_then(Value::as_u64).filter(|&n| n > 0) {
-            line.push_str(&format!("; ALARM past work.reap.alarm_rooms ({limit})"));
+            line.push_str(&format!("; ALARM past alarm threshold ({limit})"));
         }
         Some(line)
     }).collect()
@@ -525,6 +527,9 @@ pub struct GcHome {
     /// his-asks' reader of which words were answered, handed in the same way.
     pub answered: Option<Arc<crate::his_asks::AnsweredFn>>,
     pub proven: ProvenLedgers,
+    /// Test-only overrides for the disk slice cgroup dir and stop command; `None` in production.
+    pub slice_dir: Option<PathBuf>,
+    pub stop_cmd: Option<Vec<String>>,
 }
 
 impl GcHome {
@@ -546,6 +551,8 @@ impl GcHome {
             owner_push: None,
             answered: None,
             proven: load_proven(&fleet_global),
+            slice_dir: None,
+            stop_cmd: None,
         }
     }
 
@@ -777,7 +784,7 @@ const PASS_EVERY_S: i64 = 3600;
         Ctx::new(settings, &self.global, &self.chat_dir, &self.fab_global, liveness, roster, now, home)
     }
 
-    fn ledger_verify(&self, settings: &Settings, now: f64, force_full: bool) -> (Vec<String>, Vec<String>) {
+    fn ledger_verify(&self, now: f64, force_full: bool) -> (Vec<String>, Vec<String>) {
         let (mut lines, mut errors) = (Vec::new(), Vec::new());
         let full_verify_s = LEDGER_FULL_VERIFY_S;
         match verify_ledger(&self.fab_global.join("tasks.jsonl"), None, &self.proven, now, full_verify_s, force_full) {
@@ -785,8 +792,7 @@ const PASS_EVERY_S: i64 = 3600;
             Ok(VerifyMode::Incremental) => lines.push("ledger-verify: tasks incremental prefix verification passed".to_string()),
             Err(e) => errors.push(format!("tasks UNKNOWN: OSError: {e}")),
         }
-        let name = settings.value("follow.ledger_file").as_str().unwrap_or("follow.jsonl").to_string();
-        let follow = self.global.join(name);
+        let follow = self.global.join(fleetd_tasks::settings::FOLLOW_LEDGER_FILE);
         match verify_ledger(&follow, Some(Duration::from_secs(30)), &self.proven, now, full_verify_s, force_full) {
             Ok(VerifyMode::Cold) => lines.push("ledger-verify: follow cold prefix verification passed".to_string()),
             Ok(VerifyMode::Incremental) => lines.push("ledger-verify: follow incremental prefix verification passed".to_string()),
@@ -814,13 +820,13 @@ const PASS_EVERY_S: i64 = 3600;
                 out.ok = false;
                 out.cpu_s = round3(thread_time() - began_cpu);
                 out.wall_s = round3(began_wall.elapsed().as_secs_f64());
-                apply_cpu_budget_alarm(&mut out, settings.number(STEP_CPU_BUDGET_KEY));
+                apply_cpu_budget_alarm(&mut out, STEP_CPU_BUDGET_S);
                 return out;
             }
         }
         match step {
             "ledger-verify" => {
-                let (lines, errors) = self.ledger_verify(settings, now, explicit);
+                let (lines, errors) = self.ledger_verify(now, explicit);
                 out.lines = lines;
                 if !errors.is_empty() {
                     out.error = Some(errors.join("; "));
@@ -868,7 +874,7 @@ const PASS_EVERY_S: i64 = 3600;
                 let reap = crate::gc_trash::Opts {
                     released_only: armed,
                     fill_state: reap.fill_state.clone()
-                        .or_else(|| Some(crate::gc_trash::manifest_dir(settings, &self.global).join(crate::disk_fill::STATE_NAME))),
+                        .or_else(|| Some(crate::gc_trash::manifest_dir(&self.global).join(crate::disk_fill::STATE_NAME))),
                     ..reap.clone()
                 };
                 let got = crate::gc_trash::run(settings, live, now, &self.global, &reap, None);
@@ -884,9 +890,9 @@ const PASS_EVERY_S: i64 = 3600;
                 out.extra.insert("approved".into(), got.approved.unwrap_or(Value::Null));
                 let mut errors = got.errors;
                 if armed {
-                    // The apply is bounded by the step's CPU budget as well as trash.per_pass: once gcloop.step_cpu_budget_s
+                    // The apply is bounded by the step's CPU budget as well as trash.per_pass: once STEP_CPU_BUDGET_S
                     // CPU-s have gone into deleting, it stops before its next entry and the rest wait for the next pass.
-                    let budget = settings.number(STEP_CPU_BUDGET_KEY);
+                    let budget = STEP_CPU_BUDGET_S;
                     let bounded = crate::gc_trash::Opts { cpu_until: (budget > 0.0).then(|| thread_time() + budget), ..reap.clone() };
                     let applied = crate::gc_trash::apply_own_pass(settings, now, &self.global, &bounded, out.extra["roots"].as_array().map(Vec::as_slice).unwrap_or_default());
                     out.extra.insert("applied".into(), Value::Array(applied.iter().map(|a| json!({"manifest": a.manifest, "approved": a.approved, "totals": a.totals, "refused": a.refused})).collect()));
@@ -917,7 +923,17 @@ const PASS_EVERY_S: i64 = 3600;
                 let files_said = (files == crate::gc_disk::Files::Report).then(|| if explicit { "no reviewed plan is named".to_string() } else { format!("{DISK_AUTO_APPLY} is off") });
                 let live = crate::gc_disk::Live { files, slices: gate(SLICES_AUTO_APPLY) };
                 let slices = live.slices;
-                let got = crate::gc_disk::run(settings, live, now, &self.global);
+                let got = if self.slice_dir.is_none() && self.stop_cmd.is_none() {
+                    crate::gc_disk::run(settings, live, now, &self.global)
+                } else {
+                    let stop_refs: Option<Vec<&str>> = self.stop_cmd.as_ref().map(|v| v.iter().map(String::as_str).collect());
+                    let hooks = crate::gc_disk::EstateHooks {
+                        slice_dir: self.slice_dir.as_deref(),
+                        stop_cmd: stop_refs.as_deref(),
+                        ..Default::default()
+                    };
+                    crate::gc_disk::run_with(settings, live, now, &self.global, Path::new("/proc"), &hooks)
+                };
                 out.acts = got.acts;
                 out.would = got.would;
                 out.lines = got.lines;
@@ -1161,7 +1177,7 @@ const PASS_EVERY_S: i64 = 3600;
         out.ok = out.error.is_none();
         out.cpu_s = round3(thread_time() - began_cpu);
         out.wall_s = round3(began_wall.elapsed().as_secs_f64());
-        apply_cpu_budget_alarm(&mut out, settings.number(STEP_CPU_BUDGET_KEY));
+        apply_cpu_budget_alarm(&mut out, STEP_CPU_BUDGET_S);
         out
     }
 
@@ -1345,7 +1361,7 @@ const PASS_EVERY_S: i64 = 3600;
                 got.lines.pop();
             }
             got.cpu_s = round3(cpu_now() - step_began_cpu);
-            apply_cpu_budget_alarm(&mut got, settings.number(STEP_CPU_BUDGET_KEY));
+            apply_cpu_budget_alarm(&mut got, STEP_CPU_BUDGET_S);
             got.witness_cpu_s = Some(witness_cpu);
             let partial = got.extra.contains_key("partial");
             got.failed_again = partial && got.extra.get("failed") == kept.get("failed");
@@ -1646,7 +1662,7 @@ const PASS_EVERY_S: i64 = 3600;
         );
     }
 
-    /// Emit ONE `[ALARM]` row per pass whenever one or more steps exceeded `gcloop.step_cpu_budget_s`.
+    /// Emit ONE `[ALARM]` row per pass whenever one or more steps exceeded `STEP_CPU_BUDGET_S`.
     fn announce_cpu_budget(&self, settings: &Settings, outcomes: &[StepOutcome]) -> Option<Value> {
         let breached: Vec<(&StepOutcome, &Map<String, Value>)> = outcomes
             .iter()
@@ -1661,7 +1677,7 @@ const PASS_EVERY_S: i64 = 3600;
             .map(|(o, alarm)| {
                 let budget = alarm.get("budget_s").and_then(Value::as_f64).unwrap_or(0.0);
                 format!(
-                    "{} {:.2} CPU-s > {STEP_CPU_BUDGET_KEY} ({}s, wall {:.1}s)",
+                    "{} {:.2} CPU-s > step CPU budget ({}s, wall {:.1}s)",
                     o.step,
                     o.cpu_s,
                     crate::py_g(budget),
@@ -2272,7 +2288,7 @@ impl GcCli {
         }
         let started = met == Admit::Started;
         const RECEIPT_WAIT_S: f64 = 5.0;
-        let bound = if has_wait { settings.number("gcloop.wait_s").max(0.0) } else { RECEIPT_WAIT_S };
+        let bound = if has_wait { WAIT_S } else { RECEIPT_WAIT_S };
         if let Some(result) = self.wait(&pass, bound) {
             return format_outcomes(&pass, &result, as_json, !started);
         }

@@ -29,6 +29,8 @@
         "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
         "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (p90 of 12; bar 2x): cargo test -p x",
         "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (p90 of 12; bar 2x): argv UNKNOWN",
+        "overrun job_live6: proj-b job on node-b has run 12h00m, holding 9 of its 9 cores: 108 core-hours (bar 5); sh -c cargo test",
+        "overrun job_live8: proj-a job on node-a has run 12h00m, 24.0x its kind's usual 30m (p90 of 12; bar 2x): cargo test -p x",
         "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab; job_d1 seat unknown; job_d2 seat unknown): cargo build"
       ],
       "table": [
@@ -53,6 +55,8 @@
         "load node-a",
         "overrun job_live1",
         "overrun job_live5",
+        "overrun job_live6",
+        "overrun job_live8",
         "runaway node-a ninfer.service",
         "runaway node-b x.scope",
         "runaway node-d z.scope"
@@ -71,6 +75,8 @@
         "runaway node-d z.scope: 50.0 cores outside fab (busiest pid 5 llama); fab bookings on node-d hold 0 cores (bar 8 unbooked)",
         "overrun job_live1: proj-a job on node-a has run 2h00m, 4.0x its kind's usual 30m (p90 of 12; bar 2x): cargo test -p x",
         "overrun job_live5: proj-a job on node-a has run 1h06m, 2.2x its kind's usual 30m (p90 of 12; bar 2x): argv UNKNOWN",
+        "overrun job_live6: proj-b job on node-b has run 12h00m, holding 9 of its 9 cores: 108 core-hours (bar 5); sh -c cargo test",
+        "overrun job_live8: proj-a job on node-a has run 12h00m, 24.0x its kind's usual 30m (p90 of 12; bar 2x): cargo test -p x",
         "duplicate job_d1,job_d2: proj-a has 2 identical jobs queued or running (ref 0123456789ab; job_d1 seat unknown; job_d2 seat unknown): cargo build",
         "cleared: load node-z"
       ]
@@ -372,7 +378,9 @@
         "node": "node-a",
         "kind": "cargo-build",
         "since": 1796980000.0,
-        "argv": "cargo build --release"
+        "argv": "cargo build --release",
+        "kind_word": "TEST",
+        "cores": 9
       },
       {
         "live": "job_r2",

@@ -10,7 +10,7 @@
 use super::history::{self, Commit};
 use super::{held, squash, Door, Record, Way, RECORD};
 use crate::desk::branch_of;
-use crate::enter_merge::{Call, Called, Merge, Merged, Said, Take};
+use crate::enter_merge::{only_blind, Call, Called, Merge, Merged, Said, Take};
 use crate::kinds::{Change, Commits, Fault, Oid, Place, Refusal, Request};
 use crate::seams::{Forge, Pull, Stands};
 use crate::words::REQUEST;
@@ -182,9 +182,12 @@ impl Call for Way<'_> {
         let (Some(c), Some(asked)) = (self.change, self.request()) else { return Err("this change is no request".into()) };
         let (git, number, trunk) = (&door.git, asked.number, &door.project.trunk);
         let forge = door.forge().map_err(|e| e.0)?;
+        if let Some(words) = git.kept()? {
+            return self.no(Refusal::NotAllowed(words));
+        }
         // No push goes out, so the hooks that see every push are asked by one that is sent nowhere.
         if let Some(words) = git.hooks_say(&place.parent, &place.commit)? {
-            return self.no(Refusal::Hook(words));
+            return if only_blind(&words) { Err(words) } else { self.no(Refusal::Hook(words)) };
         }
         let message = history::commit(git, &place.commit)?.message;
         let (title, text) = message.split_once("\n\n").ok_or("a landing without words")?;
@@ -210,6 +213,10 @@ impl Call for Way<'_> {
         }
         if git.head()? != place.parent {
             return Ok(Called::Again);
+        }
+        // The hook and forge reads can outlast a change of policy.
+        if let Some(words) = git.kept()? {
+            return self.no(Refusal::NotAllowed(words));
         }
         let said = forge.merge(asked, &c.tip, title, text);
         let mut seen = Seen::Nothing(String::new());

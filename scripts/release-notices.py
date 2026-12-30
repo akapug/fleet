@@ -26,6 +26,8 @@ CHOICES = {
     'BSD-2-Clause OR Apache-2.0 OR MIT': ('MIT',),
     'Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT': ('MIT',),
     'MIT OR Apache-2.0 OR Zlib': ('MIT',),
+    'MIT OR Zlib OR Apache-2.0': ('MIT',),
+    '0BSD OR MIT OR Apache-2.0': ('MIT',),
     'Zlib OR Apache-2.0 OR MIT': ('MIT',),
     'Unlicense OR MIT': ('MIT',),
     '(MIT OR Apache-2.0) AND Unicode-3.0': ('MIT', 'Unicode-3.0'),

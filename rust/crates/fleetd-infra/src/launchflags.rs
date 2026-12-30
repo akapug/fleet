@@ -7,9 +7,8 @@
 
 /// The words setting: `<seat>=<flag>` words, one flag a word.
 pub const KEY: &str = "seat.launch_flags";
-/// The keep-days word the per-start sweep reads: files a `{start}` flag pattern names are removed
-/// once they are older than this many days.
-pub const KEEP_DAYS_KEY: &str = "seat.launch_flags_keep_days";
+/// Days files a `{start}` flag pattern names live under the seat's folder before a real start sweeps them.
+pub const KEEP_DAYS: i64 = 14;
 /// The seat's own folder placeholder.
 pub const SEAT_DIR: &str = "{seat_dir}";
 /// The per-start token placeholder.

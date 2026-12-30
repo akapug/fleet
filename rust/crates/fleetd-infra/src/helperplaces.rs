@@ -3,9 +3,9 @@
 
 use serde_json::Value;
 
-/// How many times its width a seat's working and parked helpers may reach together (`subagent_cap.waiting_ceiling_x`); 1 where a
-/// parked one holds a lane (`subagent_cap.waiting_holds_lane`). Accepts the shipped keyed words list
-/// (`["*=2", "qwen4=1", "fleet-demoqc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
+/// How many times its width a seat's working and parked helpers may reach together; 1 where a
+/// parked one holds a lane. Accepts a keyed words list
+/// (`["*=2", "qwen4=1", "fleet-demotc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > default 2) or a legacy scalar.
 pub fn parked_x(holds_lane: bool, raw: &Value, seat: Option<&str>, family: Option<&str>, family_word: impl Fn(&str) -> String) -> f64 {
     if holds_lane {
         return 1.0;
@@ -198,6 +198,42 @@ pub fn row_keys_conflict(held: &str, asked: &str) -> bool {
         (None, Some(_)) => false,
         _ => true,
     }
+}
+
+/// The one rule, here below both its callers (fleetd-chat `render::helper_short_id`, fleetd-bones `stack_pass::look`),
+/// so a seat's two helpers read apart in the parent's page and no second copy drifts (the brief names render.rs:339).
+pub fn helper_short_id(seat: &str, helper_id: &str) -> String {
+    let trimmed = helper_id.trim();
+    let seat_trim = seat.trim();
+    let prefix = format!("helper-{}-", seat_trim.to_lowercase());
+    let lowered = trimmed.to_lowercase();
+    let stripped = if !seat_trim.is_empty() && lowered.starts_with(&prefix) && trimmed.len() > prefix.len() {
+        &trimmed[prefix.len()..]
+    } else {
+        trimmed
+    };
+    let is_uuid = stripped.len() == 36
+        && stripped.as_bytes()[8] == b'-'
+        && stripped.as_bytes()[13] == b'-'
+        && stripped.as_bytes()[18] == b'-'
+        && stripped.as_bytes()[23] == b'-'
+        && stripped
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
+    let cap = if is_uuid {
+        8
+    } else if stripped.len() != trimmed.len() {
+        24
+    } else {
+        12
+    };
+    let clean: String = crate::text::launder(stripped)
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':')
+        .take(cap)
+        .collect();
+    if clean.is_empty() { "?".to_owned() } else { clean }
 }
 
 #[cfg(test)]

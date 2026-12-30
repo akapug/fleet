@@ -32,7 +32,7 @@ pub struct Limit {
     pub file: PathBuf,
     /// How long one latch relaunch stands before the remedy may restart the same seat again (86,400 s).
     pub again_s: Arc<dyn Fn() -> f64 + Send + Sync>,
-    /// `bones.latch.outcome_window`, read at each ask: 0 turns the detector's outcome check off, so no seat it governs
+    /// Outcome window count, read at each ask: 0 turns the detector's outcome check off, so no seat it governs
     /// can read LATCHED and an empty plan is no all-clear.
     pub outcome_window: Arc<dyn Fn() -> f64 + Send + Sync>,
 }
@@ -196,12 +196,12 @@ impl Projection {
     /// cursor), so a WOULD is the decision up to that look.
     fn would(&self, now: f64) -> Vec<String> {
         let seats: Vec<(String, LatchEntry)> = hold(&self.state).seats.iter().map(|(s, e)| (s.clone(), e.clone())).collect();
-        // bones.latch.outcome_window 0 turns the detector's outcome check off: nothing can read LATCHED, so an empty
+        // An outcome window of 0 turns the detector's outcome check off: nothing can read LATCHED, so an empty
         // list is the check being off, never an all-clear.
         let window = (self.limit.outcome_window)();
         let off = window <= 0.0;
         let mut out = vec![if off {
-            format!("latch would: the detector is off (bones.latch.outcome_window is {window:.0}): no seat reads LATCHED, so this plan is no all-clear")
+            format!("latch would: the detector is off (outcome window is {window:.0}): no seat reads LATCHED, so this plan is no all-clear")
         } else {
             format!("latch would: {} seat(s) LATCHED; it acts only on an ended turn, after one fresh look at the transcript (not run by this read)", seats.len())
         }];
@@ -439,7 +439,7 @@ mod tests {
         st
     }
 
-    /// The projection read at now=1000 over `window` (`bones.latch.outcome_window`) and a day's relaunch limit. Returns the
+    /// The projection read at now=1000 over `window` (the latch outcome window) and a day's relaunch limit. Returns the
     /// plan lines and the limit record's path, so a test can prove the read wrote nothing.
     fn plan_with(root: &std::path::Path, state: LatchState, live: Option<u32>, window: f64) -> (Vec<String>, PathBuf) {
         let file = root.join("latch-relaunch.json");
@@ -461,7 +461,7 @@ mod tests {
         let root = scratch("off");
         let (lines, _file) = plan_with(&root, LatchState::default(), Some(4242), 0.0);
         assert!(lines[0].contains("the detector is off"), "{lines:?}");
-        assert!(lines[0].contains("bones.latch.outcome_window"), "{lines:?}");
+        assert!(lines[0].contains("outcome window is 0"), "{lines:?}");
         assert!(!lines.iter().any(|l| l.contains("the latch would do nothing")), "{lines:?}");
     }
 

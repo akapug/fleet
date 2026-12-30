@@ -179,11 +179,13 @@ pub fn reading(capacity: Option<&Value>, status: Option<&Value>) -> (Vec<Value>,
             .unwrap_or_default();
         let state = get(cap, "state").clone();
         let roles: Vec<Value> = arr(cap.get("roles")).to_vec();
+        // The utilization ring and its text display use whole MiB, not the Fab wire unit.
+        let mem_mb = probe.as_object().and_then(fleetd_housekeeping::vitals::capacity_available_bytes).map(|b| b >> 20);
         let row = json!({
             "host": host, "state": state, "roles": roles, "claim_cores": claim, "running_cores": cores,
             "running_jobs": get(&running, "jobs"), "util_pct": util, "free_cores": get(&free, "cores"),
             "load": get(&probe, "load"), "load_per_thread": get(&probe, "load_per_thread"),
-            "mem_mb": get(&probe, "mem_mb"), "cpu_pressure_pct": get(&probe, "cpu_pressure_pct"), "gpus": gpus, "jobs": jobs,
+            "mem_mb": mem_mb, "cpu_pressure_pct": get(&probe, "cpu_pressure_pct"), "gpus": gpus, "jobs": jobs,
         });
         if state.as_str() == Some("LATE") {
             let mut age = get(&probe, "stale_s");

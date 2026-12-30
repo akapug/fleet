@@ -26,7 +26,7 @@ const (
 	gcUsage          = "usage: fab gc HOST [DAYS] [--client-root DIR] [--own-connection]\n" +
 		"a node's old refs, logs, results and idle targets; FAB_GC_DRY=1 says what it would do\n" +
 		"--own-connection uses a private gateway connection, never a shared master; it does not make GC dry"
-	killUsage      = "usage: fab kill [HOST] JOB_ID [--project P] [--key K] [--reason TEXT] [--client-root DIR]"
+	killUsage      = "usage: fab kill [HOST] JOB_ID [--project P] [--key K] [--client-root DIR]"
 	artifactsUsage = "usage: fab artifacts [HOST] JOB_ID [--project P] [--client-root DIR]"
 )
 
@@ -396,7 +396,8 @@ func cmdMaintReboot(b *fabd.Binding, args []string) int {
 			fmt.Fprintln(os.Stderr, maintRebootUsage)
 			return 1
 		}
-		lines, err := fabd.RebootLines(b)
+		// The boxes first, then the policy they are read under: what fabd read, not what it would guess.
+		lines, policy, err := fabd.RebootStatus(b)
 		if err != nil {
 			return maintRebootAnswerErr(err)
 		}
@@ -405,6 +406,9 @@ func cmdMaintReboot(b *fabd.Binding, args []string) int {
 		}
 		for _, line := range lines {
 			fmt.Println(line)
+		}
+		if policy != "" {
+			fmt.Println(policy)
 		}
 		return 0
 	}
@@ -514,7 +518,7 @@ func cmdOldJobForm(verb, usage string, args []string) int {
 	}
 	argv := append([]string(nil), args...)
 	var flags []string
-	for _, name := range []string{"--client-root", "--project", "--key", "--reason", "--generation"} {
+	for _, name := range []string{"--client-root", "--project", "--key", "--generation"} {
 		val, found, rest, err := takeFlag(argv, name)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err.Error())
@@ -591,7 +595,7 @@ func renderNodes(nodes []any) string {
 			threads = fabd.OrDash(row, "total_cores")
 		}
 		fmt.Fprintf(&b, nodesRow, nodeName, upWord, threads, fabd.OrDash(row, "load"),
-			fabd.GBWord(row, "mem_free_mb"), fabd.GBWord(row, "disk_free_mb"), fabd.HotWord(row), fabd.GBWord(row, "scratch_free_mb"),
+			fabd.MemoryGBWord(row), fabd.GBWord(row, "disk_free_mb"), fabd.HotWord(row), fabd.GBWord(row, "scratch_free_mb"),
 			fabd.OrDash(row, "jobs"), fabd.HoldWord(row), last)
 		if fabd.Truthy(row["probe_pending"]) && !late {
 			fmt.Fprintf(&b, "  %s %s\n", nodeName, fabd.PyStr(row["probe_pending_reason"]))

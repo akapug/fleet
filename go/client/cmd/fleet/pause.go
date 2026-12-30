@@ -20,7 +20,7 @@ func runPause(args []string) {
 	}
 	sockPath, timeoutMs, keyFile, tail := sock.SplitClientFlags(args)
 	data := chatCall(*sockPath, chatKeyPath(*keyFile), *timeoutMs,
-		"pause.cmd", map[string]any{"args": tail})
+		"pause.cmd", map[string]any{"args": tail}, false)
 	chatPrint(data)
 	os.Exit(data.RC)
 }

@@ -3,7 +3,7 @@
 //! seat that holds `layer:<layer>` (holder.rs) while it can answer, land's path owner then meter seat standing in where none
 //! is named, else on the lead (`stack.lead_seat`, else `seats.integrator_seat`, else
 //! `tasks.trunk_keeper.escalation_seat`), told why. The seat is chosen again as each page goes. Each wake is due
-//! `stack.wake_min` after the onset and discharged when the layer no longer reads broken. Its remedy pages the seat ONCE:
+//! 10 min (`WAKE_MIN_DEFAULT`) after the onset and discharged when the layer no longer reads broken. Its remedy pages the seat ONCE:
 //! the layer, how long it has been broken and its broken items, then the frame card (`framecard::for_items`): each broken
 //! item's number by its own parts, then FRAME. A hub obligation takes the front's thread read as it opens
 //! (`framecard::sample`), so the page reads the front's CPU parts over the breach's own window and never waits. Every
@@ -14,6 +14,7 @@
 //! and retries an undelivered page on the same obligation and delivery key.
 
 use super::births::{self, BirthsSettings, SeatBar, SeatRun, Storm};
+use super::rise::{Median, Rise, RiseKind};
 use super::framecard::{for_items, sample, Facts, FrameCardSettings, FrontRead, Sample};
 use super::layers::P50_LEG;
 use super::look::{safe_duration_secs, Held as Hub, LookSettings, LOOK};
@@ -38,7 +39,9 @@ const REMEDY: &str = "stack-wake";
 const OWES_SAY_KIND: &str = "stack-owes";
 pub const ONSET_FILE: &str = "stack-onsets.json";
 const ONSET_MAX_BYTES: u64 = 4 << 20;
-/// Seconds in the units the `stack.breach.*` and `stack.wake_min` settings are written in.
+/// Minutes a stack layer stays broken before its one wake (fixed 10 min).
+pub const WAKE_MIN_DEFAULT: f64 = 10.0;
+/// Seconds in the units the breach and wake defaults are written in.
 const MINUTE_S: f64 = 60.0;
 const HOUR_S: f64 = 3600.0;
 /// How many times what its last notice said a measured leg reads before the breach is worse: half as much again, a step a
@@ -51,14 +54,14 @@ fn safe_epoch_time(epoch_s: f64) -> SystemTime {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WakeSettings {
-    /// `stack.wake_min` (10, 0..10080): minutes a layer stays broken before its one wake.
+    /// Minutes a layer stays broken before its one wake (fixed 10 min).
     pub wake_min: f64,
     /// The wake's seat, in order: `stack.lead_seat`, `seats.integrator_seat`, `tasks.trunk_keeper.escalation_seat`.
     pub seats: [String; 3],
     pub holders: Holders,
     /// `land.late.path_seat`, else `land.meter.seat`: who holds land where `holders` names nobody.
     pub land_owner: Option<String>,
-    /// `stack.land.p50_page_min` (60, 0..10080): minutes the typical wait to main stands over its bar before it is told.
+    /// Minutes the typical wait to main stands over its bar before it is told (fixed 60 min).
     pub p50_page_min: f64,
     pub breach: BreachSettings,
     pub card: FrameCardSettings,
@@ -147,7 +150,7 @@ struct LandPages {
     /// When `P50_LEG` first read broken; a look that does not read it keeps this, one that reads it ok ends it.
     #[serde(default)]
     p50_since: Option<f64>,
-    /// `P50_LEG` is broken for less than `stack.land.p50_page_min`: judged at each look, so never kept in the file.
+    /// `P50_LEG` is broken for less than 60 min: judged at each look, so never kept in the file.
     #[serde(skip)]
     p50_young: bool,
     /// The latest look's `layers::land_measures`: read again at each look, so never kept in the file.
@@ -156,7 +159,7 @@ struct LandPages {
 }
 
 impl LandPages {
-    /// When the next notice is due: `stack.wake_min` after the onset, then `repeat_min` (6 h) after each one, or at
+    /// When the next notice is due: `wake_min` (10 min) after the onset, then `repeat_min` (6 h) after each one, or at
     /// once when the breach is worse than the last one said.
     fn due(&self, s: &WakeSettings) -> f64 {
         if self.sent == 0 { self.at as f64 + s.wake_min * MINUTE_S }
@@ -209,18 +212,17 @@ impl LandPages {
 impl WakeSettings {
     pub fn from_values(values: &Map<String, Value>) -> Self {
         let now = crate::settings::now_secs();
-        let wake_min = values.get("stack.wake_min").and_then(Value::as_f64).filter(|v| (0.0..=10080.0).contains(v));
         let text = |key: &str| {
             fleetd_infra::settings_until::over(values, key, now)
                 .and_then(Value::as_str)
                 .map_or(String::new(), |s| s.trim().to_owned())
         };
         Self {
-            wake_min: wake_min.unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stack.wake_min")),
+            wake_min: WAKE_MIN_DEFAULT,
             seats: [text("stack.lead_seat"), text("seats.integrator_seat"), text("tasks.trunk_keeper.escalation_seat")],
             holders: Holders::read(values, now),
             land_owner: [text("land.late.path_seat"), text("land.meter.seat")].iter().map(|s| norm_seat(s)).find(|s| !s.is_empty()),
-            p50_page_min: values.get("stack.land.p50_page_min").and_then(Value::as_f64).filter(|v| (0.0..=10080.0).contains(v)).unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("stack.land.p50_page_min")),
+            p50_page_min: 60.0,
             breach: BreachSettings::shipped(),
             card: FrameCardSettings::from_values(values),
         }
@@ -311,6 +313,8 @@ struct Episodes {
     threads: BTreeMap<String, Sample>,
     storm: Option<Storm>,
     opened: Option<i64>,
+    /// The births median as the onset file holds it (rise.rs): its 30 minutes and whether its page was delivered.
+    median: Median,
 }
 
 impl Episodes {
@@ -322,6 +326,7 @@ impl Episodes {
             Err(_) => None,
         };
         let Some(doc) = doc else { return Some("onset file unreadable; current breaks start in memory".into()) };
+        self.median = doc.get("births_median").and_then(|m| serde_json::from_value(m.clone()).ok()).unwrap_or_default();
         self.storm = doc
             .get("storm")
             .and_then(|s| serde_json::from_value::<Storm>(s.clone()).ok())
@@ -391,6 +396,9 @@ impl Episodes {
         if self.debt.iter().any(|d| d.last.is_some()) {
             doc["settings_debt"] = json!(self.debt);
         }
+        if !self.median.minutes.is_empty() {
+            doc["births_median"] = json!(self.median);
+        }
         if let Some(storm) = &self.storm {
             doc["storm"] = json!(storm);
         }
@@ -420,6 +428,8 @@ struct Front {
     proc_root: PathBuf,
     duties: Duties,
     job_parts: crate::PassPartsRead,
+    /// Test-only override for [`WAKE_MIN_DEFAULT`].
+    wake_min_override: Option<f64>,
 }
 
 struct Wake {
@@ -435,7 +445,10 @@ impl Body for Wake {
     /// layer's obligation (one already open is left as it is).
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
-        let settings = WakeSettings::load(&self.state_root);
+        let mut settings = WakeSettings::load(&self.state_root);
+        if let Some(m) = self.front.wake_min_override {
+            settings.wake_min = m;
+        }
         let stormed = self.storm(&settings);
         let (page, counts) = {
             let hub = hold(&self.hub);
@@ -444,6 +457,9 @@ impl Body for Wake {
         let rows: Vec<LayerRow> = page.into_iter().filter(|r| r.layer != "work").collect();
         let mut ep = hold(&self.episodes);
         let mut moved = false;
+        if let Some(born) = hold(&self.hub).births.as_mut() {
+            moved |= carry_median(&mut ep.median, &mut born.rise);
+        }
         // Reserve half the onset file for the other layers and storm. Each pending JSON entry
         // has three u64s (at most 60 digits) plus punctuation. Never grow past our own read cap.
         const MAX_PENDING: usize = ONSET_MAX_BYTES as usize / 2 / COUNTERS.len() / 80;
@@ -689,7 +705,21 @@ fn storm_page(hub: &Hub, episodes: &Mutex<Episodes>, tell: &Tell, b: &Breach, se
     Answer::Done(format!("woke @{seat} for the storm"))
 }
 
-fn births_rise_page(state_root: &Path, tell: &Tell, kind: &str, b: &Breach) -> Answer {
+/// The median between the look's memory and the onset file: a new process takes the file's, and from then on the file
+/// follows the look. `told` is set by the page's delivery and dropped when the median falls. True: write the file.
+fn carry_median(kept: &mut Median, rise: &mut Rise) -> bool {
+    if !rise.holds(kept) {
+        rise.restore(kept);
+        return false;
+    }
+    let mut now = rise.median();
+    now.told &= kept.told;
+    let moved = now != *kept;
+    *kept = now;
+    moved
+}
+
+fn births_rise_page(state_root: &Path, tell: &Tell, bar: &SeatBar, kind: &str, b: &Breach) -> Answer {
     let (Some(seat), Some(minute), Some(said)) = (
         b.args["seat"].as_str(),
         b.args["minute"].as_i64(),
@@ -697,8 +727,12 @@ fn births_rise_page(state_root: &Path, tell: &Tell, kind: &str, b: &Breach) -> A
     ) else {
         return Answer::Done("not woken: the births-rise obligation names no seat, minute or text".into());
     };
+    // The median page is for whose script it is: the lead of the seat that runs the top spawner, where one is read.
+    let lead = b.args["about"].as_str().and_then(|about| bar.leads.as_ref().and_then(|leads| leads(about).into_iter().next()));
+    let seat = lead.as_deref().unwrap_or(seat);
+    let what = if b.args.get("about").is_some() || kind == "births-sustained" { "births over the bar" } else { "a births rise" };
     let text = format!(
-        "@{seat} layer 1 hub: a births rise since {}: {said}. Name what spawns it and put a fixer on it. fleet q stack",
+        "@{seat} layer 1 hub: {what} since {}: {said}. Name what spawns it and put a fixer on it. fleet q stack",
         clock_hm(Some(minute as f64 * 60.0))
     );
     match tell(seat, &text, &format!("bones/stack/births-rise/{kind}/{minute}")) {
@@ -757,7 +791,15 @@ fn wake_at(
     }
     // A births rise over the trailing hour (rise.rs): the look read it and named its parents; this sends it.
     if let Some(kind) = b.args["births_rise"].as_str() {
-        return births_rise_page(state_root, tell, kind, b);
+        let answer = births_rise_page(state_root, tell, bar, kind, b);
+        if kind == RiseKind::Sustained.as_str() && matches!(answer, Answer::Done(_)) {
+            let mut ep = hold(episodes);
+            ep.median.told = true;
+            let said = ep.save_onsets();
+            drop(ep);
+            hold(hub).wake_error = said;
+        }
+        return answer;
     }
     // A tool call at its memory line (toolcall.rs): the look worded it for the call's own seat.
     if let Some(text) = b.args["tool_call"].as_str() {
@@ -799,7 +841,10 @@ fn wake_at(
         }
         return Answer::Done(format!("not woken: {layer} reads {state}"));
     };
-    let settings = WakeSettings::load(state_root);
+    let mut settings = WakeSettings::load(state_root);
+    if let Some(m) = front.wake_min_override {
+        settings.wake_min = m;
+    }
     let (notice, episode) = (b.args["notice"].as_u64().unwrap_or(1), format!("stack/{layer}/{at}"));
     if layer == "land" {
         // Read outside both locks: the routes are duty 8's record. One that does not read holds nothing.
@@ -1050,6 +1095,19 @@ pub fn mount_with(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u
 }
 
 pub fn mount_bar(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u32, bar: SeatBar) -> Result<(), String> {
+    mount_with_wake_min(bones, tell, hub, proc_root, pid, bar, None)
+}
+
+/// As [`mount_bar`], with a test-only override for [`WAKE_MIN_DEFAULT`] (minutes).
+pub fn mount_with_wake_min(
+    bones: &Bones,
+    tell: Tell,
+    hub: &Hub,
+    proc_root: &Path,
+    pid: u32,
+    bar: SeatBar,
+    wake_min: Option<f64>,
+) -> Result<(), String> {
     let state_root = bones.state_root().to_path_buf();
     let mut held = Episodes { onset_path: state_root.join(".state").join(ONSET_FILE), ..Episodes::default() };
     {
@@ -1067,6 +1125,7 @@ pub fn mount_bar(bones: &Bones, tell: Tell, hub: &Hub, proc_root: &Path, pid: u3
         proc_root: proc_root.to_path_buf(),
         duties: bones.duties(),
         job_parts: bones.pass_parts_reader(),
+        wake_min_override: wake_min,
     };
     let (ground, eps, root, wake_front, bar, opener) =
         (Arc::clone(hub), Arc::clone(&episodes), state_root.clone(), front.clone(), bar, bones.opener());
@@ -1126,6 +1185,43 @@ mod rise_tests {
         assert!(obs[2].why.contains("overdue rose from 1 to 2"));
     }
 
+    /// fleetd restarts with every release: a median held only in memory never had its 30 minutes, and one that did
+    /// would be told again after each.
+    #[test]
+    fn the_births_median_neither_blanks_nor_repeats_across_restarts() {
+        use super::super::rise::{MinuteSample, RiseSettings};
+        let dir = std::env::temp_dir().join(format!("g5-births-median-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let s = RiseSettings { sustained_bar: 350.0, ..BirthsSettings::read(&serde_json::Map::new()).unwrap().rise };
+        // One process: it reads the file, then a look and a wake a minute; a page is delivered at once.
+        let process = |from: i64, to: i64, births: f64| {
+            let mut ep = Episodes { onset_path: dir.join(ONSET_FILE), ..Episodes::default() };
+            assert_eq!(ep.read_onsets(), None);
+            let (mut rise, mut pages) = (Rise::default(), 0);
+            for m in from..to {
+                carry_median(&mut ep.median, &mut rise);
+                let sample = MinuteSample { at: m as f64 * 60.0, births_per_s: Some(births), ..MinuteSample::default() };
+                if rise.observe(&sample, &s).iter().any(|p| p.kind == RiseKind::Sustained) {
+                    pages += 1;
+                    ep.median.told = true;
+                }
+                carry_median(&mut ep.median, &mut rise);
+                assert_eq!(ep.save_onsets(), None);
+            }
+            pages
+        };
+        assert_eq!(process(1000, 1015, 600.0), 0, "15 minutes are not yet 30");
+        assert_eq!(process(1016, 1031, 600.0), 1, "the 15 before the restart count");
+        assert_eq!(process(1032, 1090, 600.0), 0, "told before the restart, not fallen");
+        assert_eq!(process(1091, 1130, 100.0), 0);
+        assert_eq!(process(1131, 1170, 600.0), 1, "it fell, so it is told again");
+        // A restart inside a minute: the new process's first look reads that minute again, and the kept reading stands.
+        assert_eq!(process(1970, 2012, 100.0), 0);
+        assert_eq!(process(2012, 2027, 700.0), 1);
+        assert_eq!(process(2026, 2027, 100.0), 0);
+        assert_eq!(process(2027, 2028, 700.0), 0, "one reading of a minute, however often it restarts");
+    }
+
     #[test]
     fn settings_rise_retries_across_restart_then_stays_quiet() {
         let dir = std::env::temp_dir().join(format!("g5-settings-rise-{}", std::process::id()));
@@ -1146,7 +1242,7 @@ mod rise_tests {
             assert!(!restored.debt[0].observe(Some(1), 101.0));
             let ob = restored.settings_rises(Some("lead"), SystemTime::UNIX_EPOCH).pop().unwrap();
             let breach = Breach { id: &ob.id, owner: &ob.owner, args: &ob.args, why: &ob.why };
-            let front = Front { pid: 1, proc_root: dir.clone(), duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)), job_parts: Arc::new(|_| Vec::new()) };
+            let front = Front { pid: 1, proc_root: dir.clone(), duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)), job_parts: Arc::new(|_| Vec::new()), wake_min_override: None };
             let bar = SeatBar::default();
             wake(&Hub::default(), &Mutex::new(restored), &dir, &front, &tell, &bar, &breach)
         };
@@ -1181,8 +1277,8 @@ mod rise_tests {
             args: &args,
             why: "rise qualified",
         };
-        let first = births_rise_page(&dir, &tell, "births", &breach);
-        let second = births_rise_page(&dir, &tell, "births", &breach);
+        let first = births_rise_page(&dir, &tell, &SeatBar::default(), "births", &breach);
+        let second = births_rise_page(&dir, &tell, &SeatBar::default(), "births", &breach);
         std::fs::remove_dir_all(&dir).unwrap();
 
         assert!(matches!(first, Answer::Retry { why, after }
@@ -1249,6 +1345,7 @@ mod hardening_w2_tests {
                 proc_root: dir.join("proc"),
                 duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)),
                 job_parts: Arc::new(|_| Vec::new()),
+                wake_min_override: None,
             },
         };
         let mut ctx = Ctx::for_test(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000));
@@ -1297,6 +1394,7 @@ mod hardening_w2_tests {
                 proc_root: dir.join("proc"),
                 duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)),
                 job_parts: Arc::new(|_| Vec::new()),
+                wake_min_override: None,
             };
             let args = json!({"seat": "node-b", "layer": "comms", "at": now as i64, "notice": 1});
             let breach = Breach { id: "stack/comms/1", owner: "node-b", args: &args, why: "broken" };
@@ -1332,7 +1430,7 @@ mod hardening_w2_tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("settings.json"),
-            json!({"stack.breach_breakdown": false, "stack.wake_min": 10}).to_string(),
+            json!({"stack.breach_breakdown": false}).to_string(),
         )
         .unwrap();
         let t0 = 1_798_400_000.0;
@@ -1371,6 +1469,7 @@ mod hardening_w2_tests {
             proc_root: dir.join("proc"),
             duties: Duties::new(&dir, Arc::new(|_| None), Arc::new(|_| None)),
             job_parts: Arc::new(|_| Vec::new()),
+            wake_min_override: None,
         };
         let episodes = Mutex::new(Episodes::default());
         let args = json!({"seat": "node-b", "layer": "comms", "at": onset, "notice": 1});

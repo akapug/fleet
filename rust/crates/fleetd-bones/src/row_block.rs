@@ -197,11 +197,27 @@ pub fn is_row_owner_or_extra(row: &impl RowMapView, by: &str, extra: &[String]) 
 }
 
 pub fn after_wait(row: &impl RowMapView) -> Option<String> {
+    after_wait_at(row, f64::NAN)
+}
+
+pub fn after_wait_at(row: &impl RowMapView, now: f64) -> Option<String> {
     if row.field("after_freed").is_some_and(|v| !v.is_null()) {
         return None;
     }
     let items: Vec<&str> = row.field("after")?.as_array()?.iter().filter_map(Value::as_str).collect();
-    (!items.is_empty()).then(|| format!("waits for {}", items.join(", ")))
+    if items.is_empty() {
+        return None;
+    }
+    if now.is_finite()
+        && items.iter().all(|item| {
+            item.strip_prefix("at:")
+                .and_then(fleetd_infra::time::UtcTimestamp::parse_iso_utc)
+                .is_some_and(|ts| ts.as_unix_f64() <= now)
+        })
+    {
+        return None;
+    }
+    Some(format!("waits for {}", items.join(", ")))
 }
 
 /// The standing `BLOCKED:` of a row: its reason, who wrote it and when (both empty for one that opens the `next` act).
@@ -226,7 +242,17 @@ pub fn active_row_block(
     archived_events: &[CommentEvent],
     can_unblock: impl Fn(&str) -> bool,
 ) -> Option<String> {
-    after_wait(row).or_else(|| {
+    active_row_block_at(row, archived_events, can_unblock, f64::NAN)
+}
+
+/// [`active_row_block`] at wall clock `now`: passes `now` to [`after_wait_at`] so passed `at:STAMP` waits clear immediately.
+pub fn active_row_block_at(
+    row: &impl RowMapView,
+    archived_events: &[CommentEvent],
+    can_unblock: impl Fn(&str) -> bool,
+    now: f64,
+) -> Option<String> {
+    after_wait_at(row, now).or_else(|| {
         active_block(row, archived_events, can_unblock).map(|b| match b.refused_unblock_by {
             Some(by) => {
                 let reason = b.reason.trim_end_matches(['.', '!', '?']);

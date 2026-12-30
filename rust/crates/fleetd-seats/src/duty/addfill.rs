@@ -42,8 +42,8 @@ fn usual_places(user_home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 /// Claude Code and every CLI `seats.vendor_cli_cmd` has a launch line for, and where each was found.
-fn programs(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option<&str>) -> Vec<Program> {
-    let user_home = duty.global_dir.parent().and_then(Path::parent);
+fn programs(global_dir: &Path, settings: &Map<String, Value>, caller_path: Option<&str>) -> Vec<Program> {
+    let user_home = global_dir.parent().and_then(Path::parent);
     let claude = settings.get("seats.claude_exe").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("claude");
     let words: Vec<String> = words_of(settings, "seats.vendor_cli_cmd").map(|(cli, _)| cli.to_owned()).collect();
     let named = |cli: &str| word_of(settings, crate::recipe::VENDOR_BIN_KEY, cli).map(|bin| fleetd_infra::fs::configwrite::expand_path(bin, user_home));
@@ -69,6 +69,11 @@ fn programs(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option
     }
     // Neither PATH holds one: the folders an install uses that no shell profile puts on PATH.
     gather(&|cli| usual_places(user_home).into_iter().find(|dir| dir.join(cli).is_file()))
+}
+
+pub fn agent_programs(global_dir: &Path) -> Result<Vec<(String, bool)>, String> {
+    let settings = start_settings_map(global_dir).map_err(|e| format!("the settings did not read ({e})"))?;
+    Ok(programs(global_dir, &settings, None).into_iter().map(|p| (p.cli, p.found.is_some())).collect())
 }
 
 /// Whether `model` is one `cli` may start on (`seats.vendor_cli_model_regex`; a CLI with no word takes any).
@@ -119,7 +124,7 @@ fn program(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option<
             return Ok(());
         }
         None => {
-            let all = programs(duty, settings, caller_path);
+            let all = programs(&duty.global_dir, settings, caller_path);
             let named: Vec<&Program> = all.iter().filter(|p| answers(settings, &table, &p.cli, word)).collect();
             let pool: Vec<&Program> = if named.is_empty() { all.iter().collect() } else { named.clone() };
             let found: Vec<&Program> = pool.into_iter().filter(|p| p.found.is_some()).collect();
@@ -174,7 +179,7 @@ fn program(duty: &SeatsDuty, settings: &Map<String, Value>, caller_path: Option<
         // A bare tier word (`opus`) names the exact id `seat.model_tier_models` gives it, as the start resolves it.
         let tier_models: Vec<String> = settings.get(super::model::TIER_MODELS_KEY).and_then(Value::as_array).into_iter().flatten()
             .filter_map(Value::as_str).map(str::to_owned).collect();
-        let suffix = settings.get(crate::recipe::MODEL_WINDOW_SUFFIX_KEY).and_then(Value::as_str).unwrap_or_default();
+        let suffix = crate::recipe::MODEL_WINDOW_SUFFIX;
         let model = super::model::tier_model_id(&tier_models, suffix, word);
         said.push(format!("model {model}: from seat.start_model at each start (--model)"));
         return Ok(());

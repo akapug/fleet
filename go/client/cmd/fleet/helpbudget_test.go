@@ -26,13 +26,10 @@ func TestSourceFrontHelpBudgetAndOfflineResident(t *testing.T) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"help.max_bytes":256,"help.max_lines":4}`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	budget := commandhelp.Budget{Bytes: 256, Lines: 4}
+	budget := commandhelp.DefaultBudget()
 	for _, args := range [][]string{{"chat", "--help"}, {"help", "chat"}, {"chat", "wait", "--help"}, {"help", "chat", "wait"}, {"seat", "add", "--help"}, {"seat", "mood", "--help"}, {"seat", "rest", "--help"}, {"seat", "rest", "fixture-seat", "--owner-page", "--help"}} {
 		out, stderr, code := runEntry(t, home, entry, []string{"FLEET_HOME=" + home, "FLEETD_SOCK=" + filepath.Join(home, "absent.sock")}, args...)
-		if code != 0 || stderr != "" || !budget.Fits(out) || !strings.Contains(out, "usage:") || strings.Contains(out, "needs a seat key") {
+		if code != 0 || stderr != "" || !budget.Fits(out) || !strings.Contains(out, "usage:") || strings.Contains(out, "this call needs a seat key") {
 			t.Errorf("%q: code=%d bytes=%d lines=%d out=%q err=%q", args, code, len(out), commandhelp.Measure(out).Lines, out, stderr)
 		}
 	}

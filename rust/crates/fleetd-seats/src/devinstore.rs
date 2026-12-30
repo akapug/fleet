@@ -2,9 +2,9 @@
 //! `devin-cli` folder its record's `config_home` sits in. Several seats may share one data home, so a read is scoped to
 //! the seat's own worktree, and a session last active before the seat's live process started died with an earlier run.
 
+use crate::connpool::{self, CachedStore, Pool};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -109,28 +109,8 @@ struct CachedDevinDb {
 }
 
 impl CachedDevinDb {
-    fn new(ino: (u64, u64), conn: rusqlite::Connection) -> Self {
-        Self {
-            ino,
-            conn,
-            data_version: None,
-            holds: BTreeMap::new(),
-            nodes: BTreeMap::new(),
-            in_dir: BTreeMap::new(),
-            newest: BTreeMap::new(),
-            tick: 0,
-        }
-    }
-
     fn query_count(&self) -> usize {
         self.holds.len() + self.nodes.len() + self.in_dir.len() + self.newest.len()
-    }
-
-    fn clear_queries(&mut self) {
-        self.holds.clear();
-        self.nodes.clear();
-        self.in_dir.clear();
-        self.newest.clear();
     }
 
     fn trim_queries_for_insert(&mut self) {
@@ -141,15 +121,63 @@ impl CachedDevinDb {
 
 }
 
-#[derive(Default)]
-struct DevinConnPool {
-    tick: u64,
-    entries: BTreeMap<PathBuf, CachedDevinDb>,
+impl CachedStore for CachedDevinDb {
+    fn new(ino: (u64, u64), conn: rusqlite::Connection) -> Self {
+        Self { ino, conn, data_version: None, holds: BTreeMap::new(), nodes: BTreeMap::new(), in_dir: BTreeMap::new(), newest: BTreeMap::new(), tick: 0 }
+    }
+
+    fn conn(&mut self) -> &mut rusqlite::Connection {
+        &mut self.conn
+    }
+
+    fn ino(&self) -> (u64, u64) {
+        self.ino
+    }
+
+    fn data_version(&self) -> Option<i64> {
+        self.data_version
+    }
+
+    fn set_data_version(&mut self, dv: i64) {
+        self.data_version = Some(dv);
+    }
+
+    fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    fn set_tick(&mut self, tick: u64) {
+        self.tick = tick;
+    }
+
+    fn clear_queries(&mut self) {
+        self.holds.clear();
+        self.nodes.clear();
+        self.in_dir.clear();
+        self.newest.clear();
+    }
+
+    fn not_regular(store: &Path) -> String {
+        format!("{} is not a regular file", store.to_string_lossy())
+    }
+
+    fn stat_error(store: &Path, e: &std::io::Error) -> String {
+        let shown = store.to_string_lossy();
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{shown} is absent")
+        } else {
+            format!("{shown} did not open (OperationalError)")
+        }
+    }
+
+    fn read_error(store: &Path, _e: &rusqlite::Error) -> String {
+        format!("{} did not read (DatabaseError)", store.to_string_lossy())
+    }
 }
 
-static DEVIN_CONNS: OnceLock<Mutex<DevinConnPool>> = OnceLock::new();
+static DEVIN_CONNS: OnceLock<Mutex<Pool<CachedDevinDb>>> = OnceLock::new();
 
-fn devin_conns() -> &'static Mutex<DevinConnPool> {
+fn devin_conns() -> &'static Mutex<Pool<CachedDevinDb>> {
     DEVIN_CONNS.get_or_init(Default::default)
 }
 
@@ -364,69 +392,9 @@ fn open_store(store: &Path) -> Result<rusqlite::Connection, String> {
     Ok(con)
 }
 
-fn stat_regular_ino(store: &Path) -> Result<(u64, u64), String> {
-    let shown = store.to_string_lossy();
-    match std::fs::symlink_metadata(store) {
-        Ok(m) if m.file_type().is_file() => Ok((m.dev(), m.ino())),
-        Ok(_) => Err(format!("{shown} is not a regular file")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!("{shown} is absent")),
-        Err(_) => Err(format!("{shown} did not open (OperationalError)")),
-    }
-}
-
-/// Run a read-only query against a pooled, `(dev, ino)` + `PRAGMA data_version`-validated SQLite handle.
-/// Checks out the handle so the pool lock is never held across SQLite I/O; drops the handle on any error.
+/// Run a read-only query against this store's pooled, `(dev, ino)` + `PRAGMA data_version`-validated handle.
 fn with_cached_db<T>(store: &Path, f: impl FnOnce(&mut CachedDevinDb) -> Result<T, String>) -> Result<T, String> {
-    let key = PathBuf::from(crate::pytext::abs_normpath(&store.to_string_lossy()));
-    let ino = match stat_regular_ino(store) {
-        Ok(ino) => ino,
-        Err(err) => {
-            if let Ok(mut pool) = devin_conns().lock() {
-                pool.entries.remove(&key);
-            }
-            return Err(err);
-        }
-    };
-    let cached = devin_conns()
-        .lock()
-        .ok()
-        .and_then(|mut pool| {
-            let matches = pool.entries.get(&key).is_some_and(|e| e.ino == ino);
-            if matches {
-                pool.entries.remove(&key)
-            } else {
-                pool.entries.remove(&key);
-                None
-            }
-        });
-    let mut db = match cached {
-        Some(db) => db,
-        None => CachedDevinDb::new(ino, open_store(store)?),
-    };
-    let shown = store.to_string_lossy();
-    let dv = db
-        .conn
-        .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-        .map_err(|_| format!("{shown} did not read (DatabaseError)"))?;
-    if db.data_version != Some(dv) {
-        db.clear_queries();
-        db.data_version = Some(dv);
-    }
-    let out = f(&mut db)?;
-    if let Ok(mut pool) = devin_conns().lock() {
-        if !pool.entries.contains_key(&key) {
-            while pool.entries.len() >= DEVIN_CONN_CAP {
-                let Some(oldest) = pool.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                    break;
-                };
-                pool.entries.remove(&oldest);
-            }
-        }
-        pool.tick = pool.tick.wrapping_add(1);
-        db.tick = pool.tick;
-        pool.entries.insert(key, db);
-    }
-    Ok(out)
+    connpool::with_cached_db(devin_conns(), DEVIN_CONN_CAP, store, open_store, f)
 }
 
 /// Whether the seat's store holds `session`, whichever folder it ran in; Err when the store does not read.

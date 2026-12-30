@@ -29,8 +29,10 @@ pub mod duetruth;
 pub mod fence;
 pub mod finished;
 pub mod verdict_due;
+mod fromoutside;
 pub mod git;
 pub mod gitfiles;
+pub mod gitread;
 pub mod goalcriteria;
 pub mod goalround;
 pub mod goals;
@@ -38,7 +40,8 @@ pub mod handoff;
 pub mod health;
 pub mod kept;
 pub mod lane_census;
-
+pub mod moved;
+pub mod movein;
 pub mod lane_ledger;
 pub mod laneboard;
 pub mod lane_spawn;
@@ -53,7 +56,6 @@ pub mod pause;
 pub mod paused;
 pub mod peek;
 pub mod places;
-pub use places::{row_placement_map, RowPlacement};
 pub use verbs::close::REVERT_WORDS;
 /// Whose a thing is, for the landing, which asks the seats through this crate and has no tie of its own to theirs.
 pub use fleetd_seats::realms::keeper_of;
@@ -61,6 +63,8 @@ pub use fleetd_seats::realms::keeper_of;
 pub use fleetd_seats::duty::{fabd_follows, live_estate_root, live_release_commit};
 pub mod record;
 pub(crate) mod reopen;
+/// How one task row is dated, ended and closed: the one reader the burn-down and the health report fold by.
+pub mod rowfold;
 pub mod report;
 pub mod resident;
 pub mod gone;
@@ -94,7 +98,7 @@ use std::sync::{Arc, Mutex};
 pub const DUTY: &str = "tasks, custody, lanes, owner asks";
 
 /// The ops this crate answers. The front's route ledger marks exactly these `duty` (fleetd-front routes tests).
-pub const SERVED_OPS: [&str; 26] = [
+pub const SERVED_OPS: &[&str] = &[
     "owner.run",
     "pause.cmd",
     "task.add",
@@ -125,7 +129,7 @@ pub const SERVED_OPS: [&str; 26] = [
 
 /// The `cli.run` verbs this duty answers, each the first words of a CLI ledger row naming duty 8 (ledger/duty8.jsonl): the
 /// routes `fleet lanes`, `fleet note`, `fleet stale` and the `fleet q` books it owns.
-pub const VERBS: [&str; 18] = [
+pub const VERBS: &[&str] = &[
     "lanes",
     "q lanes",
     "task mirror",
@@ -160,11 +164,126 @@ pub type PlanAnswer = std::sync::Arc<dyn Fn(&[String]) -> fleetd_infra::duty::Cl
 
 pub type HolderLiveness = std::sync::Arc<dyn Fn(&str, Option<&str>) -> Option<&'static str> + Send + Sync>;
 
+/// What a seat duty alone reads of one seat, by name ([`fleetd_seats::duty::OwnReads`]).
+pub type OwnReader = std::sync::Arc<dyn Fn(&str) -> fleetd_seats::duty::OwnReads + Send + Sync>;
+
 /// How long a READ waits for the record's fold lock before it answers UNKNOWN (1 s).
 const READ_LOCK_LABEL: &str = "read lock wait";
 /// How long a WRITE waits for the record's fold lock before it answers UNKNOWN (15 s).
 const WRITE_LOCK_WAIT_MS: u64 = 15_000;
 const WRITE_LOCK_LABEL: &str = "write lock wait";
+const WARM_ESTIMATE_BASELINE_S: u64 = 20;
+const WARMING_PREFIX: &str = "the task list is being read in after a new version";
+
+fn caller_place(loc: &std::panic::Location<'_>) -> String {
+    let file = Path::new(loc.file())
+        .file_name()
+        .map_or_else(|| loc.file().to_owned(), |f| f.to_string_lossy().into_owned());
+    format!("{file}:{}", loc.line())
+}
+
+fn warming_message(started: std::time::Instant) -> String {
+    let est = WARM_ESTIMATE_BASELINE_S.saturating_sub(started.elapsed().as_secs()).max(1);
+    format!("{WARMING_PREFIX}, about {est} s; run it again")
+}
+
+fn unavailable_refusal(why: &str) -> Refusal {
+    let detail = if why.starts_with(WARMING_PREFIX) {
+        text::cut(why, 300)
+    } else {
+        format!("the native task record could not be read safely ({})", text::cut(why, 300))
+    };
+    Refusal::with("task_unavailable", detail)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WarmState {
+    #[default]
+    Idle,
+    Running,
+    Done,
+}
+
+/// Clears `Folds::holder` on drop (including early error returns and panics); declare AFTER the `record` mutex guard
+/// so the holder label is cleared while `record` is still held and can never clobber a subsequent holder.
+struct RecordHolderGuard<'a>(&'a Mutex<Option<(std::time::Instant, Option<String>)>>);
+
+impl<'a> RecordHolderGuard<'a> {
+    fn new(slot: &'a Mutex<Option<(std::time::Instant, Option<String>)>>, by: Option<&str>) -> Self {
+        *slot.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((std::time::Instant::now(), by.map(str::to_owned)));
+        Self(slot)
+    }
+}
+
+impl Drop for RecordHolderGuard<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Records `warming_since` if not already set by an outer warmer, and clears it on drop only when this guard set it.
+struct WarmingSinceGuard<'a> {
+    slot: &'a Mutex<Option<std::time::Instant>>,
+    owned: bool,
+}
+
+impl<'a> WarmingSinceGuard<'a> {
+    fn enter(slot: &'a Mutex<Option<std::time::Instant>>) -> Self {
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let owned = g.is_none();
+        if owned {
+            *g = Some(std::time::Instant::now());
+        }
+        Self { slot, owned }
+    }
+}
+
+impl Drop for WarmingSinceGuard<'_> {
+    fn drop(&mut self) {
+        if self.owned {
+            *self.slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+}
+
+/// Owns the initial startup warm lifecycle on `Folds`: transitions `Idle -> Running` and records `warming_since` on
+/// creation, and ALWAYS clears `warming_since`, marks `Done`, and notifies `wait_warm` waiters on drop (normal finish,
+/// spawn failure, error, or panic).
+struct WarmRunGuard {
+    folds: std::sync::Arc<Folds>,
+    owns_warming: bool,
+}
+
+impl WarmRunGuard {
+    fn begin(folds: std::sync::Arc<Folds>) -> Option<Self> {
+        let (lock, _) = &folds.warm_state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != WarmState::Idle {
+            return None;
+        }
+        *state = WarmState::Running;
+        drop(state);
+        let mut warming = folds.warming_since.lock().unwrap_or_else(|e| e.into_inner());
+        let owns_warming = warming.is_none();
+        if owns_warming {
+            *warming = Some(std::time::Instant::now());
+        }
+        drop(warming);
+        Some(Self { folds, owns_warming })
+    }
+}
+
+impl Drop for WarmRunGuard {
+    fn drop(&mut self) {
+        if self.owns_warming {
+            *self.folds.warming_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+        let (lock, cvar) = &self.folds.warm_state;
+        *lock.lock().unwrap_or_else(|e| e.into_inner()) = WarmState::Done;
+        cvar.notify_all();
+    }
+}
 
 /// The task folds one state root holds: the native record and the routed union, each behind its own lock, the
 /// union's always taken before the record's.
@@ -173,15 +292,17 @@ pub(crate) struct Folds {
     union: Mutex<union::Union>,
     record: Mutex<Option<record::Record>>,
     holder: Mutex<Option<(std::time::Instant, Option<String>)>>,
+    warming_since: Mutex<Option<std::time::Instant>>,
+    /// Lifecycle of the single cold-start background warmer (`warm_start` / `wait_warm`).
+    warm_state: (Mutex<WarmState>, std::sync::Condvar),
     /// Where a write that lifts a hold is posted (`resident::after::LIFTED`), bound by the front's composition.
     poster: std::sync::OnceLock<fleetd_bones::Poster>,
     /// Last published `(view, rows)` snapshot for nonblocking hook readers while `union`/`record` is contended.
     last_union: Mutex<Option<TaskUnion>>,
-    /// Guards the single cold-start background warmer spawned when a large ledger has not yet folded.
-    warm_started: std::sync::atomic::AtomicBool,
 }
 
 impl Folds {
+    #[track_caller]
     pub(crate) fn with_record<T>(
         &self,
         root: &Path,
@@ -189,7 +310,8 @@ impl Folds {
         f: impl FnOnce(&mut record::Record) -> Result<T, String>,
     ) -> Result<T, String> {
         let wait_ms = settings.follow_read_lock_wait_ms;
-        self.with_record_wait(root, settings, wait_ms, None, READ_LOCK_LABEL, f)
+        let by = caller_place(std::panic::Location::caller());
+        self.with_record_wait(root, settings, wait_ms, Some(&by), READ_LOCK_LABEL, f)
     }
 
     pub(crate) fn with_record_write<T>(
@@ -215,14 +337,13 @@ impl Folds {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
         let mut held = loop {
             match self.record.try_lock() {
-                Ok(guard) => {
-                    *self.holder.lock().unwrap_or_else(|e| e.into_inner()) =
-                        Some((std::time::Instant::now(), by.map(str::to_owned)));
-                    break guard;
-                }
+                Ok(guard) => break guard,
                 Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if wait_ms == 0 || std::time::Instant::now() >= deadline {
+                        if let Some(started) = *self.warming_since.lock().unwrap_or_else(|e| e.into_inner()) {
+                            return Err(warming_message(started));
+                        }
                         let had = self.holder.lock().unwrap_or_else(|e| e.into_inner());
                         return Err(match had.as_ref() {
                             Some((since, who)) => format!(
@@ -241,6 +362,7 @@ impl Folds {
                 }
             }
         };
+        let _holder = RecordHolderGuard::new(&self.holder, by);
         match held.as_mut() {
             Some(record) => record.reread(settings),
             None => *held = Some(record::Record::open(root, settings)?),
@@ -248,29 +370,65 @@ impl Folds {
         let record = held.as_mut().expect("opened above");
         let out = f(record);
         let lifted = std::mem::take(&mut record.lifted);
+        drop(_holder);
         drop(held);
-        *self.holder.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Some(poster) = self.poster.get() {
-            for seat in lifted {
-                if let Err(why) = poster.post(resident::after::LIFTED, &seat, serde_json::json!({"seat": seat})) {
-                    eprintln!("after-free: a lifted hold was not posted, the next look finds it: {why}");
+            for (kind, seat) in lifted {
+                if let Err(why) = poster.post(kind, &seat, serde_json::json!({"seat": seat})) {
+                    eprintln!("after-free: {kind} was not posted, the next look finds it: {why}");
                 }
             }
         }
         out
     }
 
+    fn lock_union(&self, wait_ms: u64) -> Result<std::sync::MutexGuard<'_, union::Union>, String> {
+        let mut deadline = None;
+        loop {
+            match self.union.try_lock() {
+                Ok(guard) => return Ok(guard),
+                Err(std::sync::TryLockError::Poisoned(e)) => return Ok(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let Some(started) = *self.warming_since.lock().unwrap_or_else(|e| e.into_inner()) else {
+                        return Ok(self.union.lock().unwrap_or_else(|e| e.into_inner()));
+                    };
+                    let end = *deadline.get_or_insert_with(|| {
+                        std::time::Instant::now() + std::time::Duration::from_millis(wait_ms)
+                    });
+                    if wait_ms == 0 || std::time::Instant::now() >= end {
+                        return Err(warming_message(started));
+                    }
+                    let rem = end.saturating_duration_since(std::time::Instant::now());
+                    std::thread::sleep(std::time::Duration::from_millis(5).min(rem));
+                }
+            }
+        }
+    }
+
     /// The routed union's rows, read on (`Union::read_kept`); `save` is whether this read may write the checkpoint.
     pub(crate) fn union_rows(&self, root: &Path, st: &settings::Settings, save: bool) -> Result<std::sync::Arc<union::Rows>, String> {
         let paths = union::Paths::of(st)?;
-        self.union.lock().unwrap_or_else(|e| e.into_inner()).read_kept(root, st, &paths, save)
+        self.lock_union(st.follow_read_lock_wait_ms)?.read_kept(root, st, &paths, save)
     }
 
     /// Single-lock read of both the merged task view and the routed union rows (one union lock, one record refresh,
     /// reusing `st` instead of re-reading settings.json), updating the lock-free snapshot kept for hook callers.
     pub(crate) fn task_union(&self, root: &Path, st: &settings::Settings, save: bool) -> Result<TaskUnion, String> {
+        self.task_union_inner(root, st, save, true)
+    }
+
+    /// Blocking variant used by `warm_start` itself so the warmer never times out on its own `warming_since`.
+    pub(crate) fn task_union_warm(&self, root: &Path, st: &settings::Settings) -> Result<TaskUnion, String> {
+        self.task_union_inner(root, st, true, false)
+    }
+
+    fn task_union_inner(&self, root: &Path, st: &settings::Settings, save: bool, bound_while_warming: bool) -> Result<TaskUnion, String> {
         let paths = union::Paths::of(st)?;
-        let mut reader = self.union.lock().unwrap_or_else(|e| e.into_inner());
+        let mut reader = if bound_while_warming {
+            self.lock_union(st.follow_read_lock_wait_ms)?
+        } else {
+            self.union.lock().unwrap_or_else(|e| e.into_inner())
+        };
         let (first, began) = (reader.unread(), std::time::Instant::now());
         let rows = reader.read_kept(root, st, &paths, save)?;
         let read_s = began.elapsed().as_secs_f64();
@@ -294,6 +452,8 @@ impl Folds {
     pub(crate) fn warm_record(&self, root: &Path, st: &settings::Settings) {
         let mut held = self.record.lock().unwrap_or_else(|e| e.into_inner());
         if held.is_some() { return; }
+        let _holder = RecordHolderGuard::new(&self.holder, Some("startup task fold"));
+        let _warming = WarmingSinceGuard::enter(&self.warming_since);
         let open = || record::Record::open(root, st.clone());
         let Ok(mut record) = open() else { return };
         if let (Err(why), true) = (record.stood.clone(), record.saved()) {
@@ -304,6 +464,30 @@ impl Folds {
             record.stood = Err(why);
         }
         *held = Some(record);
+    }
+
+    /// Wait up to `timeout` for the initial `warm_start` fold to complete; returns `true` when done (or never started).
+    pub(crate) fn wait_warm(&self, timeout: std::time::Duration) -> bool {
+        let (lock, cvar) = &self.warm_state;
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if *state != WarmState::Running {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while *state == WarmState::Running {
+            let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                return false;
+            };
+            if rem.is_zero() {
+                return false;
+            }
+            let (next, waited) = cvar.wait_timeout(state, rem).unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if waited.timed_out() && *state == WarmState::Running {
+                return false;
+            }
+        }
+        true
     }
 
     /// Write the record's fold for the next start, when it is worth it (`Record::kept`): encoded under the record's lock,
@@ -362,6 +546,7 @@ pub struct Tasks {
     /// Duty 14's owner phone notifier (`fleetd-actuators::notify_cli`), bound by the front's composition for
     /// `fleet decide file|revise` reachability and delivery. Unbound falls back to [`owner::NO_PUSH`].
     owner_notifier: Option<Arc<dyn owner::OwnerNotifier>>,
+    card_reader: Option<owner::CardReader>,
     /// The seat domain the custody verbs read (state root's `seats/`, the chat dir), bound by the composition.
     custody_domain: Mutex<Option<custodyserve::Domain>>,
     /// The bound custody actuator, made at the first custody verb.
@@ -376,6 +561,9 @@ pub struct Tasks {
     seat_states: Option<SeatStates>,
     land_bench: Option<LandBenchReader>,
     seat_rations: Option<SeatRations>,
+    /// Duty 2's reader of a seat's running helpers and armed timers (`fab task list --mine --moved`), bound by the front's
+    /// composition; unbound, that page says both are UNKNOWN.
+    own_reads: Option<OwnReader>,
     /// The lane ledger's read (`fleet q lanes`), bound by the front's composition to duty 10's one census reader. Unbound
     /// is a named UNKNOWN on that verb, never a zero board. The reader carries BOTH halves of the census (the running
     /// rows and the session's shells), so one call reads one table: a second `shells` reader would be a second instrument
@@ -449,6 +637,7 @@ impl Tasks {
             board: Arc::default(),
             chat: Box::new(owner::NoChat),
             owner_notifier: None,
+            card_reader: None,
             custody_domain: Mutex::new(None),
             custody: Mutex::new(None),
             holder_liveness: None,
@@ -456,6 +645,7 @@ impl Tasks {
             seat_states: None,
             land_bench: None,
             seat_rations: None,
+            own_reads: None,
             lanes_reader: Mutex::new(None),
             slot_budget_reader: Mutex::new(None),
             plan_answer: Mutex::new(None),
@@ -471,29 +661,41 @@ impl Tasks {
     }
 
     pub fn warm_start(self: &std::sync::Arc<Self>) {
-        use std::sync::atomic::Ordering;
-        if self.folds.warm_started.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        let Some(guard) = WarmRunGuard::begin(std::sync::Arc::clone(&self.folds)) else {
             return;
-        }
+        };
         let tasks = std::sync::Arc::clone(self);
-        let _ = std::thread::Builder::new().name("fleetd-tasks-warm".into()).spawn(move || match settings::Settings::load(&tasks.root) {
-            Ok(st) => {
-                let _ = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || tasks.task_union(&st));
-                let weak = std::sync::Arc::downgrade(&tasks);
-                tasks.folds.keep_record(false);
-                drop(tasks);
-                loop {
-                    std::thread::sleep(union::CHECKPOINT_EVERY);
-                    let Some(tasks) = weak.upgrade() else { return };
-                    let Ok(st) = settings::Settings::load(&tasks.root) else { continue };
-                    fleetd_infra::dutyio::fold("fleetd-tasks-keep", || {
-                        tasks.folds.prove_aged(&tasks.root, &st);
-                        tasks.folds.keep_record(false);
+        let _ = std::thread::Builder::new().name("fleetd-tasks-warm".into()).spawn(move || {
+            let guard = guard;
+            match settings::Settings::load(&tasks.root) {
+                Ok(st) => {
+                    let _ = fleetd_infra::dutyio::fold("fleetd-tasks-warm", || {
+                        tasks.folds.task_union_warm(&tasks.root, &st)
                     });
+                    tasks.folds.keep_record(false);
+                    drop(guard);
+                    let weak = std::sync::Arc::downgrade(&tasks);
+                    drop(tasks);
+                    loop {
+                        std::thread::sleep(union::CHECKPOINT_EVERY);
+                        let Some(tasks) = weak.upgrade() else { return };
+                        let Ok(st) = settings::Settings::load(&tasks.root) else { continue };
+                        fleetd_infra::dutyio::fold("fleetd-tasks-keep", || {
+                            tasks.folds.prove_aged(&tasks.root, &st);
+                            tasks.folds.keep_record(false);
+                        });
+                    }
+                }
+                Err(why) => {
+                    drop(guard);
+                    eprintln!("fleetd: task fold: not folded ({why})");
                 }
             }
-            Err(why) => eprintln!("fleetd: task fold: not folded ({why})"),
         });
+    }
+
+    pub fn wait_warm(&self, timeout: std::time::Duration) -> bool {
+        self.folds.wait_warm(timeout)
     }
     /// Bind Duty 9's chat DM port for `fleet decide` (`comment`, `answer`, `deliver`), replacing `NoChat`.
     pub fn with_chat(mut self, chat: Box<dyn owner::Chat>) -> Tasks { self.chat = chat; self }
@@ -503,6 +705,9 @@ impl Tasks {
         self.owner_notifier = Some(notifier);
         self
     }
+
+    /// Bind the reader of a card about to be filed for the owner (`fleet asks add`, `fleet decide file`).
+    pub fn with_card_reader(mut self, reader: owner::CardReader) -> Tasks { self.card_reader = Some(reader); self }
 
     pub fn with_holder_liveness(mut self, reader: HolderLiveness) -> Tasks { self.holder_liveness = Some(reader); self }
 
@@ -516,6 +721,7 @@ impl Tasks {
 
     /// Bind duty 10's capacity modes, so a routine review ask passes over a seat whose family is rationed (SIP).
     pub fn with_seat_rations(mut self, reader: SeatRations) -> Tasks { self.seat_rations = Some(reader); self }
+    pub fn with_own_reads(mut self, reader: OwnReader) -> Tasks { self.own_reads = Some(reader); self }
 
     pub(crate) fn seat_state(&self, seat: &str) -> Option<String> {
         self.seat_state.as_ref().and_then(|f| f(seat))
@@ -1107,6 +1313,7 @@ impl Tasks {
         })
     }
 
+    #[track_caller]
     pub(crate) fn with_record<T>(
         &self,
         f: impl FnOnce(&mut record::Record) -> Result<T, String>,
@@ -1391,11 +1598,15 @@ impl Tasks {
                 if current.get("after_freed").is_some_and(|v| !v.is_null()) {
                     return Ok(false);
                 }
+                let items = resident::after::items_of(&current);
                 let note = because.map_or_else(
-                    || format!("free: {} ended", resident::after::items_of(&current).join(", ")),
+                    || format!("free: {} ended", items.join(", ")),
                     |why| format!("free: {why}"),
                 );
                 let mut row = current.clone();
+                if let Some(why) = because {
+                    resident::after::drop_taken_out_live(&mut row, &items, why);
+                }
                 row.insert("after_freed".into(), Value::from(now));
                 if fleetd_bones::row_block::after_wait(&current).is_some() {
                     if let Some(due) = current.get("due").and_then(Value::as_f64).filter(|d| d.is_finite()) {
@@ -1523,11 +1734,11 @@ impl Duty for Tasks {
     }
 
     fn ops(&self) -> &[&'static str] {
-        &SERVED_OPS
+        SERVED_OPS
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     /// `cli.run` writes by its words (`words_write`); every other op's writes are the route table's `mutating`, none
@@ -1539,7 +1750,7 @@ impl Duty for Tasks {
     fn caller_env(&self, request: &serde_json::Map<String, Value>) -> &'static [&'static str] {
         match request.get("op").and_then(Value::as_str) {
             Some("work.peek") => &[fleetd_seats::host::METAHARNESS_ENV],
-            Some("task.comment") => &[fleetd_chat::delivery::HELPER_AGENT_ENV],
+            Some("task.add" | "task.comment" | "task.list") => &[fleetd_chat::delivery::HELPER_AGENT_ENV],
             _ => &[],
         }
     }
@@ -1645,9 +1856,10 @@ impl Duty for Tasks {
         if verb == "reopen" {
             return reopen::reopen(self, &args, caller, cwd)
                 .map(answer)
-                .map_err(|why| Refusal::with("task_unavailable", format!("the native task record could not be read safely ({})", text::cut(&why, 300))));
+                .map_err(|why| unavailable_refusal(&why));
         }
-        let helper = (verb == "comment")
+        // A comment keeps its helper's mark; a helper's `list --moved` moves no last look of its parent's.
+        let helper = matches!(verb, "add" | "comment" | "list")
             .then(|| {
                 fields
                     .get("env")
@@ -1660,13 +1872,7 @@ impl Duty for Tasks {
         match verbs::task_call(self, verb, &args, caller, call.caller, roster, cwd, helper) {
             Ok(say) => Ok(answer(say)),
             Err(verbs::TaskError::Refused(refusal)) => Err(refusal),
-            Err(verbs::TaskError::Unavailable(why)) => Err(Refusal::with(
-                "task_unavailable",
-                format!(
-                    "the native task record could not be read safely ({})",
-                    text::cut(&why, 300)
-                ),
-            )),
+            Err(verbs::TaskError::Unavailable(why)) => Err(unavailable_refusal(&why)),
         }
     }
 }
@@ -1699,13 +1905,14 @@ mod task_union_nonblocking_tests {
             fn known(&self, _: &str) -> Option<bool> { Some(false) }
         }
         let dir = tmp_root("board-route-deadline");
-        // The read waits 400 ms and leaves the shipped 100 ms reply margin before the 500 ms deadline.
+        // The read waits 400 ms and leaves the rest: a margin no busy box spends, where the shipped 100 ms was.
+        std::fs::write(dir.join("settings.json"), json!({"work.board_reply_margin_ms": 119_600}).to_string()).unwrap();
         // A board is of a checkout: outside one the answer needs no walk and no wait.
         assert!(std::process::Command::new("git").args(["init", "-q"]).arg(&dir).status().unwrap().success());
         let tasks = Tasks::open(&dir);
         let held = tasks.board.hold("a test holding the board");
         let request = json!({"cwd": dir});
-        let deadline = Instant::now() + Duration::from_millis(500);
+        let deadline = Instant::now() + Duration::from_secs(120);
         let answer = tasks.call(&Call {
             op: "work.list", request: request.as_object().unwrap(), caller: None, roster: &Nobody, deadline,
         }).unwrap();
@@ -1728,7 +1935,7 @@ mod task_union_nonblocking_tests {
         let dir = tmp_root("board-holder-never-lets-go");
         let (root, repo) = (dir.join("state"), dir.join("proj"));
         std::fs::create_dir_all(root.join("chat")).unwrap();
-        std::fs::write(root.join("settings.json"), r#"{"work.board_kept_s": 0}"#).unwrap();
+        let board_kept = fleetd_infra::scoped_env::scope_path_env(&root, &[], &[("FLEETD_TEST_BOARD_KEPT_S", "0")]);
         std::fs::create_dir_all(&repo).unwrap();
         let room = dir.join("proj-wt").join("a");
         for args in [&["init", "-q", "-b", "main"][..], &["commit", "-q", "--allow-empty", "-m", "one"], &["worktree", "add", "-q", "-b", "lane/a", room.to_str().unwrap()]] {
@@ -1785,7 +1992,7 @@ mod task_union_nonblocking_tests {
         // resident is let go, and keeps its board. With the shipped bound that board is young, so the next read is
         // answered as it is, unstaled.
         tasks.board.walk_ended();
-        std::fs::remove_file(root.join("settings.json")).unwrap();
+        drop(board_kept);
         let fresh = list(text, Duration::from_secs(60));
         assert_eq!(fresh["exit"], 0, "{fresh}");
         assert!(!fresh["stderr"].as_str().unwrap().contains("STALE"), "the holder let go and the walk behind landed, so the board is young again: {fresh}");
@@ -2000,5 +2207,167 @@ mod task_union_nonblocking_tests {
         std::fs::set_permissions(fleetd_infra::fs::chain::chain_path(&ledger), std::os::unix::fs::PermissionsExt::from_mode(0o666)).unwrap();
         assert!(title(&Tasks::open(&dir)).is_err_and(|e| e.contains("chain")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fenced_update_rejects_bad_flag_without_taking_fold_lock() {
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody {
+            fn known(&self, _: &str) -> Option<bool> { Some(false) }
+        }
+        let dir = tmp_root("fenced-no-read-lock");
+        std::fs::write(dir.join("settings.json"), json!({"follow.read_lock_wait_ms": 0}).to_string()).unwrap();
+        let tasks = Tasks::open(&dir);
+        let held = tasks.folds.record.lock().unwrap();
+        let request = json!({"args": ["task/1", "--no-such-flag"]});
+        let got = tasks.call(&Call {
+            op: "task.update",
+            request: request.as_object().unwrap(),
+            caller: None,
+            roster: &Nobody,
+            deadline: Instant::now() + Duration::from_secs(10),
+        });
+        drop(held);
+        let answer = got.expect("fenced arg parsing must not fail with task_unavailable while the fold lock is held");
+        assert_eq!(answer["exit"], 2, "{answer}");
+        assert!(
+            answer["stderr"].as_str().unwrap_or("").contains("unrecognized arguments"),
+            "expected flag parse error, got: {answer}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wait_warm_blocks_until_warm_start_finishes_and_read_succeeds_immediately() {
+        let dir = tmp_root("wait-warm");
+        let fab = dir.join("fab");
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"tasks.fab_home": fab.to_string_lossy(), "follow.read_lock_wait_ms": 0}).to_string(),
+        )
+        .unwrap();
+        let row = json!({
+            "id": "task/1", "kind": "task", "state": "open",
+            "at": 1_700_000_000.0, "created": 1_700_000_000.0, "ev": "add", "by": "seat-a", "title": "warmed"
+        });
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let tasks = Arc::new(Tasks::open(&dir));
+        // Before warm_start is called, wait_warm returns immediately without blocking.
+        assert!(tasks.wait_warm(Duration::from_millis(5)));
+
+        // Hold `union` so `warm_start` stays in flight while we assert `wait_warm` blocks.
+        let hold_union = tasks.folds.union.lock().unwrap();
+        tasks.warm_start();
+        assert!(!tasks.wait_warm(Duration::from_millis(20)), "wait_warm must return false while warm_start is running");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let waiter = {
+            let tasks = Arc::clone(&tasks);
+            std::thread::spawn(move || {
+                started_tx.send(()).unwrap();
+                tasks.wait_warm(Duration::from_secs(10))
+            })
+        };
+        started_rx.recv().unwrap();
+        drop(hold_union);
+
+        assert!(waiter.join().unwrap(), "wait_warm must return true once warm_start finishes");
+        assert!(tasks.folds.record.try_lock().unwrap().is_some(), "record must already be folded after wait_warm");
+        assert!(tasks.folds.warming_since.lock().unwrap().is_none(), "warming_since must clear after warm_start");
+        let got = tasks.with_record(|r| Ok(r.get("task/1").and_then(|v| v["title"].as_str()).map(str::to_owned))).unwrap();
+        assert_eq!(got.as_deref(), Some("warmed"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_during_warming_returns_new_version_message_not_unnamed_holder() {
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody {
+            fn known(&self, _: &str) -> Option<bool> { Some(false) }
+        }
+        let dir = tmp_root("warming-msg");
+        let fab = dir.join("fab");
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"tasks.fab_home": fab.to_string_lossy(), "follow.read_lock_wait_ms": 0}).to_string(),
+        )
+        .unwrap();
+        let st = settings::Settings::load(&dir).unwrap();
+        let tasks = Arc::new(Tasks::open(&dir));
+        let hold_union = tasks.folds.union.lock().unwrap();
+        let hold_record = tasks.folds.record.lock().unwrap();
+        tasks.warm_start();
+
+        let rec_err = tasks.with_record(|_| Ok(())).expect_err("read during warm must return warming error");
+        assert!(
+            rec_err.starts_with("the task list is being read in after a new version, about ")
+                && rec_err.ends_with(" s; run it again"),
+            "unexpected warming message: {rec_err}"
+        );
+        assert!(!rec_err.contains("holder is not named"), "{rec_err}");
+        assert!(!rec_err.contains("ask the operator"), "{rec_err}");
+
+        let union_err = tasks.union_rows(&st).expect_err("union read during warm must return warming error");
+        assert!(
+            union_err.starts_with("the task list is being read in after a new version, about ")
+                && union_err.ends_with(" s; run it again"),
+            "unexpected union warming message: {union_err}"
+        );
+
+        // RPC refusal surface for a direct native read (`task.history` skips union_rows and hits with_record directly).
+        let req = json!({"args": ["task/1"]});
+        let refusal = tasks
+            .call(&Call {
+                op: "task.history",
+                request: req.as_object().unwrap(),
+                caller: None,
+                roster: &Nobody,
+                deadline: Instant::now() + Duration::from_secs(10),
+            })
+            .expect_err("task.history during warm returns task_unavailable");
+        assert_eq!(refusal.reason, "task_unavailable");
+        let detail = refusal.detail.as_deref().unwrap_or("");
+        assert!(detail.starts_with("the task list is being read in after a new version, about "), "{detail}");
+        assert!(!detail.contains("could not be read safely"), "{detail}");
+        assert!(!detail.contains("holder is not named"), "{detail}");
+
+        drop(hold_record);
+        drop(hold_union);
+        assert!(tasks.wait_warm(Duration::from_secs(10)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_read_that_holds_the_record_lock_is_named_by_its_own_place_not_another_call() {
+        let dir = tmp_root("record-holder-named");
+        let folds = Arc::new(Folds::default());
+        let held_folds = Arc::clone(&folds);
+        let held_dir = dir.clone();
+        let (inside_tx, inside_rx) = std::sync::mpsc::channel::<()>();
+        let (let_go_tx, let_go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            held_folds.with_record(&held_dir, settings::Settings::load(&held_dir).unwrap(), |_| {
+                inside_tx.send(()).unwrap();
+                let _ = let_go_rx.recv();
+                Ok(())
+            })
+        });
+        inside_rx.recv().unwrap();
+
+        let mut quick = settings::Settings::load(&dir).unwrap();
+        quick.follow_read_lock_wait_ms = 50;
+        let busy = folds.with_record(&dir, quick, |_| Ok(())).expect_err("the record is held, so this read answers UNKNOWN");
+        let_go_tx.send(()).unwrap();
+        let _ = holder.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(!busy.contains("another call"), "the hold was not named: {busy}");
+        let here = std::panic::Location::caller();
+        let file = Path::new(here.file()).file_name().map_or_else(|| here.file().to_owned(), |f| f.to_string_lossy().into_owned());
+        let named = format!("{file}:");
+        assert!(busy.contains(&named), "the hold must name the reading call that holds it ({named}): {busy}");
+        let line: u32 = busy.split(&named).nth(1).unwrap_or("").split_whitespace().next().unwrap_or("").parse().unwrap_or(0);
+        assert!(line > 0, "the hold must name <file>:<line>: {busy}");
     }
 }

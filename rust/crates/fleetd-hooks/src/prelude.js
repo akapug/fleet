@@ -55,9 +55,9 @@
   delete globalThis.queueMicrotask;
   // A pattern a rule builds from text (`new RegExp(source, flags)`: a setting's pattern, said-done's `pyRe`) is
   // compiled once per world and copied after: a copy of a compiled RegExp shares its compiled program, and is a new
-  // object with its own lastIndex, as a fresh construction is. Bounded by `hooks.rulehost.regexp_cache_max` patterns
-  // a world, emptied when full; a source that does not compile throws as it always did, and is not kept. Anything
-  // but a text source and text flags (a RegExp to copy, a subclass's construction) goes to the built-in unchanged.
+  // object with its own lastIndex, as a fresh construction is. Bounded by `regexpCacheMax` (64) patterns a world,
+  // emptied when full; a source that does not compile throws as it always did, and is not kept. Anything but a text
+  // source and text flags (a RegExp to copy, a subclass's construction) goes to the built-in unchanged.
   const BuiltinRegExp = RegExp;
   const construct = Reflect.construct;
   const apply = Reflect.apply;
@@ -94,7 +94,7 @@
     if (new.target === undefined) return apply(BuiltinRegExp, undefined, [pattern, flags]);
     return construct(BuiltinRegExp, [pattern, flags], ours ? BuiltinRegExp : new.target);
   };
-  // hooks.rulehost.regexp_cache_max 0 is the rollback: the built-in RegExp stays the world's, unwrapped, as before the cache.
+  // regexpCacheMax 0 disables the cache: the built-in RegExp stays the world's, unwrapped, as before the cache.
   if (cacheMax > 0) {
     KeptRegExp.prototype = BuiltinRegExp.prototype;
     Object.defineProperty(KeptRegExp, "prototype", { writable: false });

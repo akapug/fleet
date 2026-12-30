@@ -319,7 +319,7 @@ fn a_reading_landing_right_on_the_multiplier_end_skips_the_jump_on_either_side_a
         let used = if ts <= t_end { 6.0 + 2.0 * h } else { 36.0 + 2.0 * h };
         (ts, used, reset)
     }).collect();
-    let got_pre = crate::publisher::fold::window_pace(&pre_at_end, NOW, "24h", 86_400, 3600.0, 5.0, &[t_end]);
+    let got_pre = crate::publisher::fold::window_pace(&pre_at_end, NOW, "24h", 86_400, 3600.0, 5.0, &[t_end], 0.0);
     assert!((got_pre["pct_per_h"].as_f64().unwrap() - 2.0).abs() < 0.05 && got_pre["floor"] == false, "{got_pre}");
 
     // Post-jump reading lands at exact T_end (60%), previous at T_end - 0.5h is 29%: still 2.0%/h.
@@ -329,12 +329,12 @@ fn a_reading_landing_right_on_the_multiplier_end_skips_the_jump_on_either_side_a
         let used = if ts < t_end { 6.0 + 2.0 * h } else { 36.0 + 2.0 * h };
         (ts, used, reset)
     }).collect();
-    let got_post = crate::publisher::fold::window_pace(&post_at_end, NOW, "24h", 86_400, 3600.0, 5.0, &[t_end]);
+    let got_post = crate::publisher::fold::window_pace(&post_at_end, NOW, "24h", 86_400, 3600.0, 5.0, &[t_end], 0.0);
     assert!((got_post["pct_per_h"].as_f64().unwrap() - 2.0).abs() < 0.05 && got_post["floor"] == false, "{got_post}");
 
     // Only a single straddling pair across T_end: must return UNKNOWN (null pct_per_h), never 0.0 or a spike.
     let only_straddle = vec![(NOW - 24.0 * HOUR, 30.0, reset), (NOW, 60.0, reset)];
-    let got_unk = crate::publisher::fold::window_pace(&only_straddle, NOW, "24h", 86_400, 3600.0, 5.0, &[t_end]);
+    let got_unk = crate::publisher::fold::window_pace(&only_straddle, NOW, "24h", 86_400, 3600.0, 5.0, &[t_end], 0.0);
     assert!(got_unk["pct_per_h"].is_null(), "straddle-only window must be UNKNOWN: {got_unk}");
     assert!(got_unk["why"].as_str().unwrap_or_default().contains("usage multiplier end"), "{got_unk}");
 }

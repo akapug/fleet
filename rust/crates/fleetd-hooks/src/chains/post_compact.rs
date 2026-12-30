@@ -1,5 +1,14 @@
 use super::*;
 
+/// The folder a helper's transcript says it started in.
+fn first_cwd(transcript: &Path) -> Option<String> {
+    use std::io::{BufRead, Read};
+    let file = fleetd_infra::fs::open_no_follow(transcript, fs::OpenOptions::new().read(true), true).ok()?; // fail-open-allow: an unread transcript is asked again
+    let mut line = String::new();
+    std::io::BufReader::new(file.take(1 << 20)).read_line(&mut line).ok()?;
+    serde_json::from_str::<Value>(&line).ok()?.get("cwd")?.as_str().map(str::to_owned)
+}
+
 impl ProductionRuleHost {
     pub(super) fn deliver_post_compact_rules_on_tool(
         &self,
@@ -119,13 +128,10 @@ impl ProductionRuleHost {
             return Ok(());
         }
         let mut pinned_cfg = self.effective_pinned_config();
-        let prompt_budget_raw = crate::inject_format::prompt_budget(&self.config.settings);
-        let prompt_budget = if prompt_budget_raw > 0
-            && !(pinned_cfg.pinned_budget > crate::pinned::DEFAULT_PINNED_BUDGET && prompt_budget_raw == 2400)
-        {
-            prompt_budget_raw
-        } else {
+        let prompt_budget = if pinned_cfg.pinned_budget > crate::pinned::DEFAULT_PINNED_BUDGET {
             0
+        } else {
+            crate::inject_format::PROMPT_BUDGET
         };
         let Some(mut lane) = self.lane.build_pinned_lane(project) else {
             return Ok(());
@@ -249,6 +255,70 @@ impl ProductionRuleHost {
         Ok(())
     }
 
+    fn lent_project(&self, payload: &Map<String, Value>, own: Option<&str>) -> Option<Option<String>> {
+        let text = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let agent = text("agent_id")?;
+        let agy = text("transcript_path").or_else(|| text("transcriptPath")).filter(|_| text("agent_type") == Some("agy-subagent")).and_then(|p| {
+            let path = PathBuf::from(fleetd_tasks::lane_census::normalize_agy_transcript_path(p).as_ref());
+            fleetd_seats::census::agy_parent(&path).map(|(_, parent)| (path, parent))
+        });
+        let told = match agy {
+            Some((path, parent)) => crate::history::agy_told_again(&path, &parent, 0, usize::MAX),
+            None => crate::history::told_again(payload, 0, usize::MAX),
+        };
+        let brief = told.brief.filter(|_| !agent.trim().is_empty())?;
+        let said = brief.lines().map(|l| l.split("PRIOR-ART").next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+        let ids = said_task_ids(&said);
+        let Some(id) = explicit_worked_row(&said, &ids).or_else(|| ids.first().cloned()) else { return Some(None) };
+        let row = match self.config.tasks.get() {
+            Some(tasks) => tasks.row_strict(&id),
+            None => fleetd_tasks::Tasks::open(&self.config.global_dir).row_strict(&id),
+        };
+        let canon = |raw: &str| fleetd_tasks::custodyserve::project_key(&self.config.global_dir, Some(raw)).unwrap_or_else(|| raw.to_owned());
+        // fail-open-allow: a row that does not read moves no rules
+        let project = row.ok().flatten().and_then(|row| ["project", "about"].iter().find_map(|k| row.get(*k).and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).map(canon)));
+        Some(project.filter(|p| own.map(canon).as_deref() != Some(p.as_str())))
+    }
+
+    pub(super) fn deliver_lent_rules_on_tool(
+        &self,
+        call: &Call,
+        staged_notes: &mut Vec<String>,
+        after: &mut Vec<ValidatedEffect>,
+    ) {
+        let payload = call.payload();
+        let text = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
+        let (Some(sid), Some(agent)) = (text("session_id"), text("agent_id")) else { return };
+        let settings = self.live_settings.current();
+        if call.adapter() == Some("devin") || !settings.get("inject.enabled").and_then(Value::as_bool).unwrap_or(false) {
+            return;
+        }
+        let home = self.config.environ.get("HOME").map(String::as_str);
+        let seen_dir = crate::settle::inject_seen_dir(&self.config.global_dir, &settings, home);
+        let key = format!("lent-rules.{agent}.{sid}");
+        if !matches!(crate::settle::prompt::heard_pinned(&seen_dir, &key), Ok(None)) {
+            return;
+        }
+        // The folder the start chose the rules by: the helper may have moved into the row's own since.
+        let Some(started_in) = crate::history::transcript(payload, agent).and_then(|path| first_cwd(&path)) else { return };
+        let own = self.lane.project_for_cwd(&started_in);
+        let Some(lent) = self.lent_project(payload, own.as_deref()) else { return };
+        let mut said = String::new();
+        if let Some((project, mut lane)) = lent.and_then(|p| self.lane.build_pinned_lane(Some(&p)).map(|lane| (p, lane))) {
+            let heard: BTreeSet<String> = self.lane.build_pinned_lane(own.as_deref()).map(|own| own.always.into_iter().map(|rule| rule.id).collect()).unwrap_or_default();
+            lane.always.retain(|rule| !heard.contains(&rule.id));
+            let config = self.effective_pinned_config();
+            // fail-open-allow: rules that do not admit are tried again on the next tool call
+            let Ok(admitted) = pinned_admission(&lane, &[], &config) else { return };
+            let lines = render_pinned(&admitted, &config);
+            if !lane.always.is_empty() && !lines.is_empty() {
+                said = format!("This row belongs to project {project}; its rules:\n{}", lines.join("\n"));
+                staged_notes.push(said.clone());
+            }
+        }
+        after.extend(crate::settle::prompt::session_pinned_effect(&key, &crate::settle::prompt::pinned_digest(&said)));
+    }
+
     pub(super) fn enrich_subagent_start(
         &self,
         call: &Call,
@@ -268,6 +338,9 @@ impl ProductionRuleHost {
         inject_cfg.pinned = self.effective_pinned_config();
         let dir = call.payload().get("cwd").and_then(Value::as_str).map(std::path::Path::new);
         inject_cfg.subagent_helper_lines.push(fleetd_infra::helperplaces::helper_lessons(dir));
+        let text = |key| call.payload().get(key).and_then(Value::as_str);
+        let scratch = text("transcript_path").zip(text("agent_id"));
+        inject_cfg.subagent_helper_lines.extend(scratch.and_then(|(t, a)| crate::helperscratch::line(std::path::Path::new(t), a)));
         if let Some(own) = self.own_checkout_project(&settings) {
             if !inject_cfg.own_projects.contains(&own) {
                 inject_cfg.own_projects.push(own);
@@ -281,10 +354,10 @@ impl ProductionRuleHost {
         let seat = self.call_seat(call);
         if let Some(seat) = &seat {
             for line in &mut inject_cfg.subagent_helper_lines {
-                *line = line.replace("fleet dm SEAT ", &format!("fleet dm {seat} "));
+                *line = line.replace("fleet dm SEAT", &format!("fleet dm {seat}"));
             }
         }
-        let project = self
+        let mut project = self
             .lane
             .project_of(call.payload())
             .or_else(|| {
@@ -295,6 +368,10 @@ impl ProductionRuleHost {
                         .and_then(|s| self.seat_project(s))
                 }
             });
+        if let Some(lent) = self.lent_project(call.payload(), project.as_deref()).flatten() {
+            inject_cfg.subagent_helper_lines.push(format!("This row belongs to project {lent}; its rules:"));
+            project = Some(lent);
+        }
         let agent_type = call
             .payload()
             .get("agent_type")

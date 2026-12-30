@@ -60,6 +60,18 @@ pub trait TaskDoor: Send + Sync {
     fn row_state(&self, _global: &Path, _id: &str) -> Option<Result<super::handed_in::TaskRowState, String>> {
         None
     }
+    fn comment(&self, _id: &str, _text: &str) -> Result<(), String> {
+        Err("this task door writes no row comments".into())
+    }
+    /// Whether `id` currently grants `seat` the right to land its lane in `project` (backed by Duty 8's resident fold).
+    fn row_grants_land(&self, _global: &Path, _id: &str, _project: &str, _seat: &str) -> Option<bool> {
+        None
+    }
+    /// Whether `id` carries a genuine cross-project landing handoff from `project`'s lead or integrator to `seat`
+    /// (even after close, for post-land notification). Returns `Some(granter)` when served by this door.
+    fn row_handed_land_by(&self, _global: &Path, _id: &str, _project: &str, _seat: &str) -> Option<Option<String>> {
+        None
+    }
 }
 
 /// Duty 9's room post door for the land service (red-cap asks to the project's lead):

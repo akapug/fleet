@@ -6,6 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+
+	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 // Every other fleet call starts on the client its seat runs now: its pin's when it is held (followPin, route.go), else the
@@ -37,20 +40,32 @@ func carryBinary(release string, seats []string, to string) (string, string) {
 		return "", "this client runs from no estate's releases/"
 	}
 	root := filepath.Dir(filepath.Dir(release))
+	global, _ := envhome.GlobalDir()
 	link, what := filepath.Join(root, "front"), "front"
-	for _, seat := range seats {
-		if seat == "" || strings.ContainsAny(seat, "/\x00") || seat == "." || seat == ".." {
-			continue
+	for _, rawSeat := range seats {
+		candidates := []string{rawSeat}
+		if resolved := ownkey.CurrentName(global, rawSeat); resolved != rawSeat {
+			candidates = []string{resolved, rawSeat}
 		}
-		pin := filepath.Join(root, "front-seats", seat)
-		_, err := os.Readlink(pin)
-		if err == nil {
-			link, what = pin, "the pin"
+		found := false
+		for _, seat := range candidates {
+			if seat == "" || strings.ContainsAny(seat, "/\x00") || seat == "." || seat == ".." {
+				continue
+			}
+			pin := filepath.Join(root, "front-seats", seat)
+			_, err := os.Readlink(pin)
+			if err == nil {
+				link, what = pin, "the pin"
+				found = true
+				break
+			}
+			if !errors.Is(err, os.ErrNotExist) {
+				// A pin that is there and won't read is never "no pin" (route.go pinTarget): the wait stays where it is.
+				return "", "the pin " + pin + " is not a link: " + err.Error()
+			}
+		}
+		if found {
 			break
-		}
-		if !errors.Is(err, os.ErrNotExist) {
-			// A pin that is there and won't read is never "no pin" (route.go pinTarget): the wait stays where it is.
-			return "", "the pin " + pin + " is not a link: " + err.Error()
 		}
 	}
 	raw, err := os.Readlink(link)
@@ -81,7 +96,7 @@ func chatWaitCarry(seat, to string) string {
 	if err != nil {
 		return "cannot read which release this is: " + err.Error()
 	}
-	binary, why := carryBinary(release, []string{os.Getenv("FLEET_CHAT_NAME"), seat}, to)
+	binary, why := carryBinary(release, []string{ownkey.CurrentSeatEnv(), seat}, to)
 	if why != "" {
 		return why
 	}

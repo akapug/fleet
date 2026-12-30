@@ -14,8 +14,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::io::{Read as _, Seek as _, SeekFrom};
+#[cfg(test)]
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1432,21 +1433,8 @@ fn remember(global_dir: &Path, session: &str, k: usize, items: &[String]) -> Has
     .unwrap_or_default()
 }
 
-/// Append to a private ledger in the state dir, rolled to `.1` at its size bound.
 pub(crate) fn append_bounded(path: &Path, data: &[u8]) {
-    if fleetd_infra::fs::create_private_dirs(path.parent().unwrap_or(path)).is_err() {
-        return;
-    }
-    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len().saturating_add(data.len() as u64) > CUTS_MAX_BYTES) {
-        let _ = fs::rename(path, format!("{}.1", path.display()));
-    }
-    let mut options = OpenOptions::new();
-    options.append(true).create(true).mode(0o600);
-    if let Ok(mut f) = open_no_follow(path, &mut options, true) {
-        if f.metadata().is_ok_and(|m| m.is_file()) {
-            let _ = f.write_all(data);
-        }
-    }
+    let _ = crate::settle::append_log(path, data, Some(crate::settle::Roll::Before(CUTS_MAX_BYTES)), None);
 }
 
 /// The line the session's next prompt carries, with its id: a reading not yet delivered.

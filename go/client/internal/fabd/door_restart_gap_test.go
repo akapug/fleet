@@ -241,7 +241,7 @@ func TestACallSentOnceThenFindingTheDoorClosedNeverSaysItWasNotSent(t *testing.T
 		call func(*Binding, proto.Request) error
 	}{
 		{"job.submit", func(b *Binding, r proto.Request) error { _, err := CallRetrying(b, r, "k"); return err }},
-		{"node.gc", func(b *Binding, r proto.Request) error { _, err := Call(b, r, "", 0); return err }}, // ResendSafe: resending
+		{"job.artifacts", func(b *Binding, r proto.Request) error { _, err := Call(b, r, "", 0); return err }}, // ResendSafe: resending
 	} {
 		dir, err := os.MkdirTemp("/tmp", "fab-sentonce-")
 		if err != nil {
@@ -300,7 +300,7 @@ func TestACallSentOnceThenRefusedFullThenFindingTheDoorClosedNeverSaysItWasNotSe
 	shrinkRestartWait(t, 200*time.Millisecond)
 	t.Cleanup(SetRetryDelays([]time.Duration{time.Millisecond}))
 	oldFull := fullSleep
-	fullSleep = func(time.Duration) {}
+	fullSleep = func(context.Context, time.Duration) error { return nil }
 	t.Cleanup(func() { fullSleep = oldFull })
 	for _, op := range []string{"job.submit", "source.check"} {
 		dir, err := os.MkdirTemp("/tmp", "fab-sentfull-")
@@ -396,7 +396,7 @@ func TestFullRefusalsRunningOutBeforeAnyDialWentOutReadFull(t *testing.T) {
 func callRetryingIntoFull(t *testing.T, takeFirst bool) (sent, full int32, err error) {
 	t.Cleanup(SetRetryDelays([]time.Duration{time.Millisecond}))
 	oldFull := fullSleep
-	fullSleep = func(time.Duration) {}
+	fullSleep = func(context.Context, time.Duration) error { return nil }
 	t.Cleanup(func() { fullSleep = oldFull })
 	dir, err := os.MkdirTemp("/tmp", "fab-fullrunout-")
 	if err != nil {

@@ -57,7 +57,8 @@ pub fn for_seats(global_dir: &Path, chat_dir: &Path, seats: &[String], now: f64)
         let mut reading = Reading::default();
         // Read melds FIRST so a meld room's rows from `comms_owed_rows` are not counted a second time.
         let mut meld_rooms: Vec<String> = Vec::new();
-        for meld in fleetd_chat::meld::owed_melds(&store, &chat, seat, take_after, now as i64) {
+        let (melds, meld_faults) = fleetd_chat::meld::owed_melds(&store, &chat, seat, take_after, now as i64);
+        for meld in melds {
             meld_rooms.push(meld.room.clone());
             reading.waits.push(Wait {
                 kind: Kind::Meld,
@@ -65,6 +66,7 @@ pub fn for_seats(global_dir: &Path, chat_dir: &Path, seats: &[String], now: f64)
                 at: now - meld.waited_m as f64 * 60.0,
             });
         }
+        reading.faults.extend(meld_faults);
         // INBOUND `fleet chat pending`: rows the seat owes an answer to.
         match owed.remove(seat).unwrap_or_else(|| Err("the owed rows did not read".into())) {
             Ok((_, rows, _)) => {
@@ -82,8 +84,9 @@ pub fn for_seats(global_dir: &Path, chat_dir: &Path, seats: &[String], now: f64)
 }
 
 /// Everything waiting on `seat` at `now` (epoch seconds), oldest first, with outbound asks and own
-/// past-due tasks kept apart, plus any arm that did not read.
-pub fn on_seat(global_dir: &Path, chat_dir: &Path, seat: &str, now: f64) -> Reading {
+/// past-due tasks kept apart, plus any arm that did not read. Reuses `tasks` when its root matches
+/// `global_dir` so warm resident callers do not reopen and re-fold the task ledger on every refresh.
+pub fn on_seat(global_dir: &Path, chat_dir: &Path, seat: &str, now: f64, tasks: Option<&crate::Tasks>) -> Reading {
     let seat = seat.trim();
     if seat.is_empty() {
         return Reading::default();
@@ -96,14 +99,22 @@ pub fn on_seat(global_dir: &Path, chat_dir: &Path, seat: &str, now: f64) -> Read
     let pending = fleetd_chat::pending::Pending { store: &store, settings: &chat };
 
     // OUTBOUND `OWED` asks the seat sent (recipient owes ME): kept apart from `waits`.
-    for ask in pending.owed_asks(seat, now) {
+    let (asks, ask_faults) = pending.owed_asks(seat, now);
+    for ask in asks {
         let at = ask.ts.as_ref().and_then(|ts| fleetd_chat::pending::epoch(Some(ts)));
         let waited = at.map(|t| format!(" {}", fleetd_infra::time::ago_words(now as i64 - t))).unwrap_or_default();
         reading.outbound_asks.push(Wait { kind: Kind::Ask, what: format!("{} → {}{}", id8(&ask.id), ask.to, waited), at: at.map_or(now, |t| t as f64) });
     }
+    for fault in ask_faults {
+        reading.faults.push(format!("your asks that wait an answer did not read: {} {} {}", fault.kind, fault.r#where, fault.reason));
+    }
 
     // Active (non-held, non-stood-down) open rows past their due stay apart from `waits`.
-    match crate::Tasks::open(global_dir).open_rows_of(seat) {
+    let rows_res = match tasks {
+        Some(t) if t.root() == global_dir => t.open_rows_of(seat),
+        _ => crate::Tasks::open(global_dir).open_rows_of(seat),
+    };
+    match rows_res {
         Ok(rows) => reading.late_tasks.extend(rows_past_due(&rows, now)),
         Err(why) => reading.faults.push(format!("your rows past their due did not read: {why}")),
     }

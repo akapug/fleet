@@ -378,8 +378,9 @@ out_due(){ local T  # may entry $1, last changed $2, go: past its days, or recei
   [ "$2" -lt "$OUT_CUTOFF" ] && return 0
   [ "$OUT_EARLY" -gt 0 ] && T=$(out_fetched "$1") && [ -n "$T" ] && [ "$T" -lt "$OUT_EARLY" ]
 }
-out_held(){ local B=${1##*/}
-  [ -L "$1" ] || [ ! -d "$1" ] || ! out_key_ok "$B" || [ -e "$1/.fab-gate-authority" ] || [ -e "$1/.fab-keep" ] || socket_retained "$B" || att_live "$B" ||
+out_held(){ [ -e "$1/.fab-keep" ] || out_held_without_keep "$1"; }
+out_held_without_keep(){ local B=${1##*/}
+  [ -L "$1" ] || [ ! -d "$1" ] || ! out_key_ok "$B" || [ -e "$1/.fab-gate-authority" ] || socket_retained "$B" || att_live "$B" ||
     { [ -e "$L/$B.spec" ] && [ ! -e "$L/$B.exit" ]; }
 }
 out_reap_locked(){ local D=$1 ST MT
@@ -539,6 +540,8 @@ CUT=$((NOW - IDLE_S))
 SLOT_IDLE_S="${26:-$IDLE_S}"; case "$SLOT_IDLE_S" in ''|*[!0-9]*) SLOT_IDLE_S=$IDLE_S;; esac
 mark rooms
 [ "$SLOT_IDLE_S" -ge "$IDLE_S" ] || SLOT_IDLE_S=$IDLE_S
+SLOT_DISK_PCT=45
+RULES_WAIT=0; [ ! -e "$R/state/gc-rules-wait" ] || { RULES_WAIT=1; SLOT_DISK_PCT=0; }
 REAP_CUT=$((NOW - SLOT_IDLE_S))
 # _ct_lease appends only canonical positive integers. In particular, repo.0 and repo.01 are keys, not numbered slots.
 slot_repo(){ local N=${1##*/}; case "${N##*.}" in "$N"|''|0*|*[!0-9]*) echo "$N";; *) echo "${N%.*}";; esac; }
@@ -758,6 +761,9 @@ cap_rows(){
     CAP_GB=$(while IFS="$TAB" read -r MT SZ D; do [ ! -d "$D" ] || taken "$D" || printf '%s\t%s\n' "$(held_repo "$D")" "$SZ"; done < "$ROWS.order" |
       awk -F '\t' -v n="$SLOTS" '$2 > m[$1] {m[$1] = $2} END {for (k in m) s += m[k]; s = s * n / 1073741824; printf "%d\n", (s == int(s) ? s : int(s) + 1)}')
   fi
+  local ROOM
+  ROOM=$(df -Pk -- "$T" 2>/dev/null | awk -v pct="$SLOT_DISK_PCT" 'NR==2 && $2 ~ /^[0-9]+$/ { printf "%d\n", $2 * pct / 100 / 1048576 }')
+  [ "${ROOM:-0}" -le 0 ] || [ "$CAP_GB" -le "$ROOM" ] || CAP_GB=$ROOM
   CAP=$((CAP_GB * 1073741824)); LIVE_B=0; WARM_B=0
   # Track which slots contributed: a lease may end before the unit sweep.
   declare -A LIVE_SLOTS=()
@@ -830,6 +836,48 @@ if [ -n "$OV_T" ] && [ -d "$OV_T" ] && [ ! -L "$OV_T" ] && [ "$CAP_GB" -gt 0 ]; 
   echo "class overflow_target: freed $TGT_B bytes in $TGT_N tree(s)"
   [ -z "$ROWS" ] || rm -f -- "$ROWS" "$ROWS.order"
   T=${HOT_KEPT[0]} ROWS=${HOT_KEPT[1]} TOTAL=${HOT_KEPT[2]} FREED_ALL=${HOT_KEPT[3]} TGT_B=${HOT_KEPT[4]} TGT_N=${HOT_KEPT[5]}
+fi
+# RAM-backed warm target slots (<hot>/target-ram, ci.target_ram): on a tmpfs of their own, so -xdev and df "$H"
+# never see them. Inspect and reap idle unleased slots here under their own leases, both against a cap derived from
+# target-ram's own tmpfs size minus one slot (6 GiB) and when the target-ram filesystem fill is at or above FILL_CAP
+# (default 85%), never touching a live leased slot.
+TRAM_T="$H/target-ram"
+if [ -d "$TRAM_T" ] && [ ! -L "$TRAM_T" ]; then
+  HOT_KEPT=("$T" "$ROWS" "$TOTAL" "$FREED_ALL" "$TGT_B" "$TGT_N" "$REAP_CUT" "$CAP_GB" "$SLOT_DISK_PCT" "$SLOTS")
+  T=$TRAM_T; ROWS=; TOTAL=0; TGT_B=0; TGT_N=0
+  if trim_rows; then
+    TRAM_SZ_GB=$(df -Pk -- "$TRAM_T" 2>/dev/null | awk 'NR==2 && $2 ~ /^[0-9]+$/ { printf "%d\n", int($2 / 1048576) }')
+    if [ "${TRAM_SZ_GB:-0}" -gt 6 ]; then
+      CAP_GB=$((TRAM_SZ_GB - 6)); SLOT_DISK_PCT=0; SLOTS=0
+      cap_rows target-ram-cap
+    fi
+    TRAM_FILL=$FILL_CAP; [ "$TRAM_FILL" -gt 0 ] || TRAM_FILL=85
+    tram_pct(){ df -Pk -- "$TRAM_T" 2>/dev/null | awk 'NR==2 && $3 ~ /^[0-9]+$/ && $4 ~ /^-?[0-9]+$/ && ($3 + $4) > 0 { p = $3 * 100 / ($3 + $4); printf "%d\n", (p == int(p) ? p : int(p) + 1); f = 1 } END { if (!f) print -1 }'; }
+    TRAM_P=$(tram_pct)
+    if [ "$TRAM_P" -ge "$TRAM_FILL" ]; then
+      echo "target-ram-fill: $TRAM_T $TRAM_P% >= $TRAM_FILL%: reaping idle unleased slots"
+      STEP=fill; BECAUSE="target-ram $TRAM_P% >= $TRAM_FILL%"
+      while IFS="$TAB" read -r MT SZ D; do
+        [ "$TRAM_P" -ge "$TRAM_FILL" ] || break
+        [ -d "$D" ] || continue
+        SZ=$(du -sbx -- "$D" 2>/dev/null | awk '{print $1}'); SZ=$((${SZ:-0} - ${DRY_UNITS[$D]:-0}))
+        reap_target "$MT" "$SZ" "$D" && TRAM_P=$(tram_pct)
+      done < "$ROWS.order"
+      if [ "$TRAM_P" -ge "$TRAM_FILL" ] && [ "$SLOT_IDLE_S" -gt "$IDLE_S" ]; then
+        REAP_CUT=$CUT
+        while IFS="$TAB" read -r MT SZ D; do
+          [ "$TRAM_P" -ge "$TRAM_FILL" ] || break
+          [ -d "$D" ] || continue
+          SZ=$(du -sbx -- "$D" 2>/dev/null | awk '{print $1}'); SZ=$((${SZ:-0} - ${DRY_UNITS[$D]:-0}))
+          reap_target "$MT" "$SZ" "$D" && TRAM_P=$(tram_pct)
+        done < "$ROWS.order"
+      fi
+      echo "target-ram-fill: $TRAM_T now $TRAM_P%"
+    fi
+  else FAIL=$((FAIL + 1)); [ -n "$FAIL_WHY" ] || FAIL_WHY="target-ram: no temp file"; fi
+  echo "class target_ram: freed $TGT_B bytes in $TGT_N tree(s)"
+  [ -z "$ROWS" ] || rm -f -- "$ROWS" "$ROWS.order"
+  T=${HOT_KEPT[0]} ROWS=${HOT_KEPT[1]} TOTAL=${HOT_KEPT[2]} FREED_ALL=${HOT_KEPT[3]} TGT_B=${HOT_KEPT[4]} TGT_N=${HOT_KEPT[5]} REAP_CUT=${HOT_KEPT[6]} CAP_GB=${HOT_KEPT[7]} SLOT_DISK_PCT=${HOT_KEPT[8]} SLOTS=${HOT_KEPT[9]}
 fi
 BIND_ROOTS="${35:-}"; GC_NEVER="${36:-}"; BIND_ON="${37:-0}"
 DKEEP="${14:-172800}"; DKEEP_MAX="${15:-604800}"
@@ -1481,6 +1529,30 @@ if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ]; then
     fi
   fi
 fi
+# Prepared JavaScript packages (crate::pkg_base): <hot>/base/<repo>/npm-<key>, its .lock beside, touched by each job that
+# reads it and held shared while it does. One read within GC_IDLE_DAY_S stays; over a tenth of the store's disk the
+# longest unread go first. A fill cut short leaves a .new- folder, which goes after a day.
+base_cap(){ local B="$H/base" now cap tot=0 at b d f
+  [ -d "$B" ] && [ ! -L "$B" ] || return 0
+  printf -v now '%(%s)T' -1
+  cap=$(df -Pk -- "$B" 2>/dev/null | awk 'NR == 2 && $2 ~ /^[0-9]+$/ { printf "%.0f", $2 * 102 }'); [ -n "$cap" ] || return 0
+  for d in "$B"/*/npm-*.new-*; do
+    [ -d "$d" ] && [ ! -L "$d" ] && [ $((now - $(stat -c %Y -- "$d" 2>/dev/null || echo "$now"))) -ge 86400 ] && rm_tree "$d" && took bases 0 "$d" "left by a fill that was cut short"
+  done
+  declare -A SZ=()
+  for d in "$B"/*/npm-*; do
+    case "$d" in *.lock|*.new-*) continue;; esac
+    [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d.lock" ] && [ ! -L "$d.lock" ] || continue
+    b=$(du -sxB1 -- "$d" 2>/dev/null); b=${b%%[!0-9]*}; SZ[$d]=${b:-0}; tot=$((tot + ${b:-0}))
+  done
+  while IFS=' ' read -r at d; do
+    [ "$tot" -gt "$cap" ] && [ $((now - at)) -ge 86400 ] || break
+    ( exec {f}<"$d.lock" && flock -xn "$f" && rm_tree "$d" ) || continue
+    took bases "${SZ[$d]}" "$d" "bases over their cap, not read for a day"; tot=$((tot - ${SZ[$d]}))
+  done < <(for d in "${!SZ[@]}"; do printf '%s %s\n' "$(stat -c %Y -- "$d.lock")" "$d"; done | sort -n)
+  echo "bases: $((tot >> 30))G of $((cap >> 30))G"
+}
+base_cap
 BL="$R/hot/blobs"; BB=0; BN=0; BLOB_LEFT=()
 BLOB_IS=(-type f -regextype posix-extended -regex '.*/[0-9a-f]{2}/[0-9a-f]{64}(\.x)?')
 # Count what a find that removed blobs printed ($2, "<links> <bytes>" a file) and say it when it failed ($1, its exit).
@@ -2081,6 +2153,46 @@ if [ "$STORE_B" -lt 0 ] && { [ "$WAITER_MB" -gt 0 ] || [ "$RAM_MB" -gt 0 ]; }; t
 [ "$HMV_N" = 0 ] || echo "class cache_moved: freed $HMV_B bytes in $HMV_N tree(s)"
 [ -z "$CROWS" ] || { echo "class cache: freed $CACHE_B bytes in $CACHE_N tree(s)"; rm -f -- "$ENT" "$CROWS"; }
 [ -z "$ROWS" ] || rm -f -- "$ROWS" "$ROWS.order"
+keep_end(){
+  local K=$1 WHEN AT NOW MT DAY
+  [ -f "$K" ] && [ ! -L "$K" ] && [ -r "$K" ] || return 0
+  printf -v NOW '%(%s)T' -1
+  WHEN=$(sed -n 's/^until[[:space:]]\{1,\}\(.*[^[:space:]]\)[[:space:]]*$/\1/p' "$K" 2>/dev/null | tail -n 1)
+  if [ -z "$WHEN" ]; then
+    MT=$(stat -c %Y -- "$K" 2>/dev/null) || return 0
+    AT=$((MT + 7 * 86400)); [ "$AT" -ge $((NOW + 86400)) ] || AT=$((NOW + 86400))
+    WHEN=$(date -u -d "@$AT" +%FT%TZ) || return 0
+    echo "keep: $K names no end; it holds until $WHEN (write a line 'until <date>' to change that)"
+    # Nodes hold keeps made read-only (mode 400): the owner's own write bit is set first.
+    [ "$DRY" = 1 ] || { { [ -w "$K" ] || chmod u+w -- "$K"; } && printf '\nuntil %s\n' "$WHEN" >> "$K"; } 2>/dev/null ||
+      echo "keep: $K holds: its end could not be written"
+    return 0
+  fi
+  DAY=$WHEN; [[ $WHEN != ????-??-?? ]] || DAY="$WHEN 23:59:59"
+  if [[ $WHEN == [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]* ]] && AT=$(date -u -d "$DAY" +%s 2>/dev/null); then
+    [ "$AT" -lt "$NOW" ] || return 0
+    echo "keep: $K ended $WHEN"
+    # Taking the keep is no use of the folder it lay in: that folder's own age stays.
+    MT=$(stat -c %Y -- "${K%/*}" 2>/dev/null) || return 0
+    took keep 0 "$K" "its end $WHEN is past"; rm_one "$K"
+    [ "$DRY" = 1 ] || touch -c -d "@$MT" -- "${K%/*}" 2>/dev/null
+  else echo "keep: $K holds, its end does not read ($WHEN)"; fi
+}
+keep_ends(){
+  local ROOT K N
+  for ROOT in "$H/target" "$H/target-ram" ${OV_T:+"$OV_T"}; do
+    [ -d "$ROOT" ] && [ ! -L "$ROOT" ] || continue
+    while IFS= read -r -d '' K; do
+      N=${K#"$ROOT/"}; slot_reap "$ROOT/${N%%/*}" keep_end "$K"
+    done < <(find "$ROOT" -mindepth 2 -maxdepth 3 -name .fab-keep -print0 2>/dev/null)
+  done
+  while IFS= read -r -d '' K; do keep_end "$K"; done < <(find "$H/cache" -mindepth 2 -maxdepth 4 -name .fab-keep -print0 2>/dev/null)
+  out_root_ok || return 0
+  while IFS= read -r -d '' K; do
+    out_held_without_keep "${K%/*}" || keep_end "$K"
+  done < <(find "$OUTD" -mindepth 2 -maxdepth 2 -name .fab-keep -print0 2>/dev/null)
+}
+[ "$RULES_WAIT" = 1 ] || keep_ends
 if [ "$DRY" = 0 ] && [ -f "$TOOK" ] && [ ! -L "$TOOK" ]; then tail -n 5000 -- "$TOOK" | sed 's/^/gc-took: /' && rm -f -- "$TOOK"; fi
 DISK_INFO=$(df -PB1 -- "$H" 2>/dev/null | awk 'NR==2{print "disk_used_bytes=" $3, "disk_size_bytes=" $2}')
 echo "gc-sum: freed_bytes=$FREED_ALL store_bytes=${STORE_B:--1} $DISK_INFO"

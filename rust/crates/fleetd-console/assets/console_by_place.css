@@ -1,0 +1,20 @@
+
+.pl{margin-top:6px;font-size:var(--t-xs)}
+.pl-list{display:flex;flex-direction:column;gap:10px;margin-top:8px}
+.pl-house{border:1px solid var(--line);border-radius:8px;background:var(--card);padding:8px 10px;min-width:0}
+.pl-house.bad{border-left:3px solid var(--bad)}.pl-house.warn{border-left:3px solid var(--warn)}
+.pl-hd{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 10px;min-width:0}
+.pl-hd h3{margin:0;font-size:var(--t-base);display:flex;flex-wrap:wrap;align-items:center;gap:6px;min-width:0;overflow-wrap:anywhere}
+.pl-hd h3 a{color:inherit;text-decoration:none}.pl-hd h3 a:hover{color:var(--accent);text-decoration:underline}
+.pl-cnt{color:var(--mut);font-variant-numeric:tabular-nums;white-space:nowrap}
+.pl-busy{margin:3px 0 0;color:var(--mut);overflow-wrap:anywhere;line-height:1.4}.pl-busy .bad{color:var(--bad);font-weight:600}
+.pl-seats{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:6px;margin-top:8px}
+.pl-a{position:relative;border:1px solid var(--line);border-radius:6px;background:var(--bg);padding:6px 8px;min-width:0;line-height:1.35}
+.pl-a:hover{border-color:var(--accent)}.pl-a.bad{border-color:var(--bad)}.pl-a.warn{border-color:var(--warn)}
+.pl-a .n{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:2px 8px;margin:0;font-size:var(--t-sm);min-width:0}
+.pl-a .n b{min-width:0;overflow-wrap:anywhere}.pl-a .n i{font-style:normal;color:var(--mut);font-weight:400}.pl-a .n a{color:inherit;text-decoration:none}
+.pl-a .n a::after{content:"";position:absolute;inset:0}
+.pl-a .s{white-space:nowrap;font-size:var(--t-xs);color:var(--mut)}.pl-a .s.on{color:var(--ok)}.pl-a .s.warn{color:var(--warn)}.pl-a .s.bad{color:var(--bad);font-weight:600}
+.pl-a .meta,.pl-a .wr{margin:2px 0 0;color:var(--mut);overflow-wrap:anywhere}.pl-a .wr .bad{color:var(--bad);font-weight:600}.pl-a .wr .warn{color:var(--warn)}
+.pl-empty{margin:6px 0 0;color:var(--mut)}
+@media (max-width:760px){.pl-seats{grid-template-columns:minmax(0,1fr)}.pl-cnt{white-space:normal}.pl-house{padding:8px}}

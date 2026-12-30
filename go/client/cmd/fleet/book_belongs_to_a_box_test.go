@@ -13,7 +13,7 @@ func TestBookBelongsToABoxNotAProject(t *testing.T) {
 	if err := os.MkdirAll(filepath.Join(release, "bin"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	stub := "#!/bin/sh\n{ echo BOXBOOK; echo \"FABD_CLIENT_ROOT=$FABD_CLIENT_ROOT\"; echo \"FABD_PROJECT=$FABD_PROJECT\"; "+
+	stub := "#!/bin/sh\n{ echo BOXBOOK; echo \"FABD_CLIENT_ROOT=$FABD_CLIENT_ROOT\"; echo \"FABD_PROJECT=$FABD_PROJECT\"; " +
 		"for a in \"$@\"; do echo \"$a\"; done; } >" + record + "\n"
 	if err := os.WriteFile(filepath.Join(release, "bin", "fabclient"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)

@@ -8,6 +8,7 @@ use crate::activity_view::{Ask, Key};
 use crate::backing::{PageData, SourceReport};
 use crate::look;
 use crate::render::esc;
+use crate::settings::ConsoleSettings;
 use serde_json::{json, Map, Value};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -130,36 +131,46 @@ pub const TABS: [(&str, &str); 2] = [
 ];
 
 /// The page under `route`, showing the tab its address names.
-pub fn draw(data: &PageData, route: &str, query: &serde_json::Map<String, Value>) -> String {
+pub fn draw(data: &PageData, route: &str, query: &serde_json::Map<String, Value>, settings: &ConsoleSettings) -> String {
     let on = look::tab_on(&TABS, query);
     format!(
         "{}{}<p class=\"sub\"><a class=\"pill\" href=\"/nodes\">Machine history</a></p>",
         crate::navplan::strip(PAGE.key, route, query, true),
-        look::sheet(on, &if on == "chart" { chart_body(data, &Ask::read(route, query)) } else { tab_html(data, on) }),
+        look::sheet(on, &if on == "chart" { chart_body(data, &Ask::read(route, query, settings), settings) } else { tab_html(data, on, settings) }),
     )
 }
 
+/// The owner's own clock: the zone this page's times read in, the one the chart's axis and heading already name
+/// (`clock.zone`, [`crate::decisions::owner_zone`]). The footnote of the same page reads it too, so the page never
+/// says one zone and stamps another.
+fn zone_of(settings: &ConsoleSettings) -> fleetd_infra::time::Zone {
+    crate::decisions::owner_zone(settings)
+}
+
 /// One tab's body.
-fn tab_html(data: &PageData, tab: &str) -> String {
+fn tab_html(data: &PageData, tab: &str, settings: &ConsoleSettings) -> String {
     let act = data.facts.get("activity").unwrap_or(&Value::Null);
+    let zone = zone_of(settings);
     match tab {
-        "seats" => activity_html(act, seats_table),
-        _ => chart_body(data, &Ask::read(PATH, &Map::new())),
+        "seats" => activity_html(act, seats_table, &zone),
+        _ => chart_body(data, &Ask::read(PATH, &Map::new(), settings), settings),
     }
 }
 
 /// The first screen: the chart by agents or by lanes, under one switch whose choice is in the address.
-fn chart_body(data: &PageData, ask: &Ask) -> String {
+fn chart_body(data: &PageData, ask: &Ask, settings: &ConsoleSettings) -> String {
     if ask.lanes {
-        return crate::activity_view::lanes_sheet(data.facts.get("lanes").unwrap_or(&Value::Null), ask);
+        return crate::activity_view::lanes_sheet(data.facts.get("lanes").unwrap_or(&Value::Null), ask, settings);
     }
-    activity_html(data.facts.get("activity").unwrap_or(&Value::Null), |doc| chart_sheet(doc, ask))
+    let zone = zone_of(settings);
+    activity_html(data.facts.get("activity").unwrap_or(&Value::Null), |doc, zone| chart_sheet(doc, ask, zone), &zone)
 }
 
-/// A section drawn from the activity document, or the document's why when it did not read.
-fn activity_html(act: &Value, draw: impl Fn(&Value) -> String) -> String {
+/// A section drawn from the activity document, or the document's why when it did not read. `zone` is the owner's
+/// clock every time this section stamps, the zone the chart's axis and heading already name.
+fn activity_html(act: &Value, draw: impl Fn(&Value, &fleetd_infra::time::Zone) -> String, zone: &fleetd_infra::time::Zone) -> String {
     if act.get("ok").and_then(Value::as_bool) == Some(true) {
-        return draw(act.get("doc").unwrap_or(&Value::Null));
+        return draw(act.get("doc").unwrap_or(&Value::Null), zone);
     }
     let why = act.get("why").and_then(Value::as_str).filter(|w| !w.is_empty());
     let words = match why {
@@ -174,7 +185,7 @@ const MINOR_SHARE: f64 = 0.06;
 
 /// The agents view: the chart, then the key with each category's share of all the agent time (or, with a bar on, its
 /// agents in that half hour), then the footnote.
-fn chart_sheet(doc: &Value, ask: &Ask) -> String {
+fn chart_sheet(doc: &Value, ask: &Ask, zone: &fleetd_infra::time::Zone) -> String {
     let head = ask.head("what each agent worked on, agents per half hour");
     let step_s = doc.get("bucket_s").and_then(Value::as_i64).unwrap_or(1800);
     let all: Vec<i64> = doc.get("buckets").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64).collect();
@@ -212,7 +223,7 @@ fn chart_sheet(doc: &Value, ask: &Ask) -> String {
         })
         .collect();
     let bar = ask.bar();
-    let mut chart = look::stacked_bars(&look::Bars { step_s, href: Some(&bar), on, lead: &lead, ..look::Bars::of(buckets, &series, "Stacked bars: agents by kind of work, over time") });
+    let mut chart = look::stacked_bars(&look::Bars { step_s, href: Some(&bar), on, lead: &lead, ..look::Bars::of(buckets, &series, "Stacked bars: agents by kind of work, over time", &ask.zone) });
     let keys: Vec<Key> = columns
         .iter()
         .filter(|(_, _, values)| values.as_ref().is_none_or(|v| v.iter().any(|v| *v > 0.0)))
@@ -226,7 +237,7 @@ fn chart_sheet(doc: &Value, ask: &Ask) -> String {
         let up: f64 = series.iter().filter_map(|s| s.values.get(on?)).sum();
         format!("<p class=\"moment\">{when} <b>{}</b> agents</p>", look::nice(up))
     });
-    let (how, warns) = notes_of(doc);
+    let (how, warns) = notes_of(doc, zone);
     let mut key_html = ask.key(&keys, None);
     for c in columns.iter().filter(|c| minor(c.0, &c.2)) {
         let paint = color(c.0);
@@ -327,21 +338,21 @@ fn color(key: &str) -> &'static str {
 
 /// The section's footnote: what a bucket's category means, when the document was
 /// generated — a stalled writer reads stale, never fresh — and the presence warnings it carries. These are the
-/// notes activity.py writes beside its numbers, which the old board prints under its chart.
-fn footnote(doc: &Value) -> String {
-    let (inner, warns) = notes_of(doc);
+/// notes activity.py writes beside its numbers, which the old board prints under its chart. `zone` is the owner's
+/// clock, the zone the chart's axis and heading already name, so the footnote never stamps another one.
+fn footnote(doc: &Value, zone: &fleetd_infra::time::Zone) -> String {
+    let (inner, warns) = notes_of(doc, zone);
     format!("<p class=\"sub\">{inner}</p>{warns}")
 }
 
 /// The footnote's sentence, and apart from it what must be seen without a press: a document gone stale, and its warnings.
-fn notes_of(doc: &Value) -> (String, String) {
+fn notes_of(doc: &Value, zone: &fleetd_infra::time::Zone) -> (String, String) {
     let mut inner = String::from(
         "Blue shades are fleet's own work by kind; every other colour is another project. An agent's half hour takes the kind its chat posts speak of most; an agent that is up and posted nothing reads quiet",
     );
     let mut stale = false;
     if let Some(at) = doc.get("at_epoch").and_then(Value::as_f64) {
-        let zone = fleetd_infra::time::Zone::local();
-        let when = local_time(&zone, at.floor() as i64);
+        let when = local_time(zone, at.floor() as i64);
         let age = fleetd_infra::time::UtcTimestamp::now().map(|n| n.as_unix_f64() - at);
         stale = age.is_some_and(|s| s > STALE_S);
         let label = age.filter(|s| *s >= 0.0).map(fleetd_infra::time::age_hm).unwrap_or_else(|| "age unknown".into());
@@ -364,7 +375,7 @@ fn notes_of(doc: &Value) -> (String, String) {
 
 /// Per seat: how it spent the buckets it was present in, as one bar and as numbers. The producer leaves out a category
 /// the seat never worked in, so a missing share is 0; a row with no share map at all is unread and says so.
-fn seats_table(doc: &Value) -> String {
+fn seats_table(doc: &Value, zone: &fleetd_infra::time::Zone) -> String {
     let mut cats = categories(doc);
     let named = cats.iter().any(|(key, _)| key.contains(':'));
     if named {
@@ -375,7 +386,7 @@ fn seats_table(doc: &Value) -> String {
     let seats = doc.get("seats").and_then(Value::as_array).cloned().unwrap_or_default();
     let head = "<h2>Share per agent <small>how each agent spent the hours it was present, last 48 h</small></h2>";
     if seats.is_empty() {
-        return format!("{head}<p class=\"sub\">No agent wrote anything in the last 48 hours.</p>{}", footnote(doc));
+        return format!("{head}<p class=\"sub\">No agent wrote anything in the last 48 hours.</p>{}", footnote(doc, zone));
     }
     // An unread or expired census gives the producer an empty live set, not evidence of inactivity.
     let census_warned = doc.get("live_warning").and_then(Value::as_str).is_some_and(|w| !w.trim().is_empty());
@@ -417,7 +428,7 @@ fn seats_table(doc: &Value) -> String {
     let table = |seats: &[Value]| format!("<div class=\"scroll\"><table class=\"act\"><tr><th>Agent</th><th>Share</th><th class=\"num\">Posts</th><th class=\"num\">Hours</th></tr>{}</table></div>", seats.iter().map(row).collect::<String>());
     let (first, more) = seats.split_at(seats.len().min(ROWS_MAX));
     let tail = if more.is_empty() { String::new() } else { format!("<details><summary>{} more agents</summary>{}</details>", more.len(), table(more)) };
-    format!("{head}{}{}{tail}{}", legend(doc), table(first), footnote(doc))
+    format!("{head}{}{}{tail}{}", legend(doc), table(first), footnote(doc, zone))
 }
 
 #[cfg(test)]
@@ -425,12 +436,12 @@ mod tests {
     use super::*;
 
     fn tab(data: &PageData, word: &str) -> String {
-        draw(data, PATH, json!({"tab": word}).as_object().unwrap())
+        draw(data, PATH, json!({"tab": word}).as_object().unwrap(), &ConsoleSettings::default())
     }
 
     /// Every tab's body as the console draws it, in tab order.
     fn one_page(data: &PageData) -> String {
-        TABS.iter().map(|(key, _)| tab_html(data, key)).collect()
+        TABS.iter().map(|(key, _)| tab_html(data, key, &ConsoleSettings::default())).collect()
     }
 
     /// A 48 h document at the live scale: nine categories, 97 half-hour buckets, ending at `end`.
@@ -453,7 +464,7 @@ mod tests {
     #[test]
     fn the_chart_is_the_first_section_of_the_page() {
         let data = ready_activity();
-        let html = draw(&data, PATH, &serde_json::Map::new());
+        let html = draw(&data, PATH, &serde_json::Map::new(), &ConsoleSettings::default());
         let section = html.split("<section").nth(1).expect("a section");
         assert!(section.contains("class=\"stack-chart\"") && section.contains("<svg"), "the first section is the chart: {html}");
         let chart_at = html.find("stack-chart").unwrap();
@@ -462,13 +473,15 @@ mod tests {
         }
     }
 
-    /// The axis speaks the host's wall clock, so the chart names the zone its times are in.
+    /// The axis speaks the owner's clock (`clock.zone`), so the chart names the zone its times are in.
     #[test]
     fn the_chart_names_the_zone_its_times_are_in() {
         let _clock = fleetd_infra::time::hold_test_clock();
         let data = ready_activity();
         let html = tab(&data, "chart");
-        let zone = fleetd_infra::time::Zone::local();
+        // The heading reads the owner's zone (clock.zone), not the host's.
+        let settings = ConsoleSettings::default();
+        let zone = crate::decisions::owner_zone(&settings);
         let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64() as i64;
         let abbr = zone.abbr_at(now);
         if abbr.is_empty() {
@@ -490,10 +503,10 @@ mod tests {
             assert_eq!(html.matches("aria-current=\"page\"").count(), 1, "one tab is on: {html}");
             assert_eq!(html.matches("<section").count(), 1, "{key} draws one section: {html}");
             assert!(!html.contains("<script") && !html.contains("onclick"), "{key} needs no script: {html}");
-            bodies.insert(tab_html(&data, key));
+            bodies.insert(tab_html(&data, key, &ConsoleSettings::default()));
         }
         assert_eq!(bodies.len(), TABS.len(), "no two tabs draw the same body");
-        assert_eq!(tab(&data, "no-such-tab"), draw(&data, PATH, &serde_json::Map::new()), "an unknown tab shows the chart");
+        assert_eq!(tab(&data, "no-such-tab"), draw(&data, PATH, &serde_json::Map::new(), &ConsoleSettings::default()), "an unknown tab shows the chart");
     }
 
     /// A category the seat never worked in is 0; a row the document has no share for reads "not read". Never "?".
@@ -505,7 +518,7 @@ mod tests {
             {"seat": "seat-b", "posts": 1, "live": true}
         ]);
         doc["categories"].as_array_mut().unwrap().push(json!({"key": "coord", "label": "coordination"}));
-        let html = seats_table(&doc);
+        let html = seats_table(&doc, &crate::decisions::owner_zone(&ConsoleSettings::default()));
         assert!(html.contains("<code>seat-a</code>"), "seat names read in code font: {html}");
         assert!(html.contains("title=\"coordination &lt;1%\""), "a small share is not 0: {html}");
         assert!(html.contains("not read"), "{html}");
@@ -585,16 +598,23 @@ mod tests {
 
     #[test]
     fn the_footnote_says_when_the_graph_was_generated_and_names_its_warnings() {
+        if !std::path::Path::new("/usr/share/zoneinfo/Asia/Tokyo").exists() {
+            fleetd_infra::not_run_here!("zoneinfo missing: /usr/share/zoneinfo/Asia/Tokyo");
+            return;
+        }
         let mut doc = activity_doc();
-        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
-        doc["at_epoch"] = json!(now - 30.0);
+        doc["at_epoch"] = json!(1_705_320_000.0);
         doc["services"] = json!({"senders": 4, "posts": 40});
         doc["live_warning"] = json!("roster census not used: last written 45 min ago");
-        let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table);
+        let settings = ConsoleSettings { clock_zone: "Asia/Tokyo".into(), ..Default::default() };
+        let zone = zone_of(&settings);
+        let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table, &zone);
         assert!(html.contains("generated"), "{html}");
+        assert!(html.contains("01-15 9:00PM JST"), "the stamp must read in clock.zone (Tokyo), not the host's: {html}");
+        assert!(!html.contains("12:00PM"), "the host's own hour must not stand in: {html}");
         assert!(!html.contains("service senders"), "{html}");
         assert!(html.contains("roster census not used"), "{html}");
-        assert!(!html.contains("pill warn\">stale"), "a 30 s old document is not stale: {html}");
+        assert!(html.contains("pill warn\">stale"), "a 2024 document is far past the reader's cadence: {html}");
     }
 
     #[test]
@@ -604,7 +624,7 @@ mod tests {
         doc["roster_warning"] = Value::Null;
         doc["live_warning"] = json!("roster census unread");
         doc["seats"][0]["live"] = json!(false);
-        let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table);
+        let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table, &crate::decisions::owner_zone(&ConsoleSettings::default()));
         assert!(html.contains("roster census unread"), "{html}");
         assert!(!html.contains("not live"), "{html}");
         assert!(html.contains("not known whether it runs"), "{html}");
@@ -617,14 +637,14 @@ mod tests {
         doc["seats"].as_array_mut().unwrap().push(
             json!({"seat": "seat-b", "buckets_present": 3, "posts": 2, "live": false, "share": {"land": 1.0}}),
         );
-        let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table);
+        let html = activity_html(&json!({"ok": true, "doc": doc}), seats_table, &crate::decisions::owner_zone(&ConsoleSettings::default()));
         assert!(html.contains("pill warn\">stale"), "a document this old must read stale: {html}");
         assert!(html.contains("seat-b") && html.contains("not live"), "{html}");
     }
 
     #[test]
     fn chart_uses_compact_stroked_bars_and_grouped_axes_at_live_scale() {
-        let html = chart_sheet(&live_scale_doc(1_797_919_200), &Ask::read(PATH, &Map::new()));
+        let html = chart_sheet(&live_scale_doc(1_797_919_200), &Ask::read(PATH, &Map::new(), &ConsoleSettings::default()), &crate::decisions::owner_zone(&ConsoleSettings::default()));
         let svg = &html[html.find("<svg").unwrap()..html.find("</svg>").unwrap()];
         assert!(!svg.contains("<text"), "text in a stretched SVG is squeezed at 390 px: {svg}");
         assert_eq!(svg.matches("<path style=").count(), 9, "one path per category: {svg}");
@@ -675,7 +695,7 @@ mod tests {
     fn seats_table_caps_hours_at_window_duration() {
         let mut doc = activity_doc();
         doc["seats"] = json!([{"seat": "seat-a", "buckets_present": 97, "posts": 10, "live": true, "share": {"land": 1.0}}]);
-        let html = seats_table(&doc);
+        let html = seats_table(&doc, &crate::decisions::owner_zone(&ConsoleSettings::default()));
         assert!(html.contains(">48.0<") && !html.contains(">48.5<"), "{html}");
     }
 }

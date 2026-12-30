@@ -6,10 +6,6 @@ package envhome
 // process environment.
 
 import (
-	"os"
-	"os/user"
-	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -164,13 +160,8 @@ func TestPathHelpers(t *testing.T) {
 		want string
 	}{
 		{"GlobalDir", r.GlobalDir, "/fleet/_global"},
-		{"StateDir", r.StateDir, "/fleet/_global/.state"},
 		{"FabGlobalDir", r.FabGlobalDir, "/fleet/_global"}, // sandbox leg: fab_home == fleet_home
 		{"FabStateDir", r.FabStateDir, "/fleet/_global/.state"},
-		{"ProjectDir", func() (string, error) { return r.ProjectDir("proj") }, "/fleet/proj"},
-		{"FabProjectDir", func() (string, error) { return r.FabProjectDir("proj") }, "/fleet/proj"},
-		{"RuntimePath", func() (string, error) { return r.RuntimePath("dom", nil) }, "/fleet/_global/dom"},
-		{"RuntimeEntry", func() (string, error) { return r.RuntimeEntry("dom", "a", "b") }, "/fleet/_global/dom/a/b"},
 		{"RegistryPath", r.RegistryPath, "/fleet/_global/registry.json"},
 		{"AuthoredPath", r.AuthoredPath, "/fleet/_global/registry-authored.json"},
 	}
@@ -185,104 +176,11 @@ func TestPathHelpers(t *testing.T) {
 			}
 		})
 	}
-	if got, err := r.ProjectEntry("p", "fleet", "s"); err != nil || got != "/fleet/p/s" {
-		t.Fatalf("ProjectEntry fleet = %q,%v", got, err)
-	}
-	if got, err := r.ProjectEntry("p", "fab", "s"); err != nil || got != "/fleet/p/s" {
-		t.Fatalf("ProjectEntry fab = %q,%v (sandbox leg)", got, err)
-	}
-	if _, err := r.ProjectEntry("p", "bogus"); err == nil {
-		t.Fatal("ProjectEntry bogus owner: want error (Python KeyError)")
-	}
-	for _, bad := range []string{"", ".", "..", "a/b", `a\b`, "../escape", "../../etc/passwd", "/etc/passwd"} {
-		bad := bad
-		t.Run("refuse "+strconv.Quote(bad), func(t *testing.T) {
-			if _, err := r.ProjectDir(bad); err == nil {
-				t.Fatalf("ProjectDir(%q): want traversal error", bad)
-			}
-			if _, err := r.FabProjectDir(bad); err == nil {
-				t.Fatalf("FabProjectDir(%q): want traversal error", bad)
-			}
-			if _, err := r.ProjectEntry(bad, "fleet", "s"); err == nil {
-				t.Fatalf("ProjectEntry(%q, fleet, s): want traversal error", bad)
-			}
-			if _, err := r.ProjectEntry("p", "fleet", bad); err == nil {
-				t.Fatalf("ProjectEntry(p, fleet, %q): want traversal error", bad)
-			}
-		})
-	}
-	// Control: a legitimate nested path still resolves, one segment per part.
-	if got, err := r.ProjectEntry("p", "fleet", "a", "b"); err != nil || got != "/fleet/p/a/b" {
-		t.Fatalf("ProjectEntry(p, fleet, a, b) = %q,%v; a nested path must still work", got, err)
-	}
-	// cache_dir: env wins, else ~/.cache/fleet — NO rename leg.
-	if got, err := EnvMap(map[string]string{"HOME": "/h", "FLEET_CACHE_DIR": "/c"}).CacheDir(); err != nil || got != "/c" {
-		t.Fatalf("CacheDir env = %q,%v", got, err)
-	}
-	if got, err := EnvMap(map[string]string{"HOME": "/h"}).CacheDir(); err != nil || got != "/h/.cache/fleet" {
-		t.Fatalf("CacheDir default = %q,%v", got, err)
-	}
-	if got, err := EnvMap(map[string]string{"HOME": "/h", "FLEET_CACHE_DIR": ""}).CacheDir(); err != nil || got != "/h/.cache/fleet" {
-		t.Fatalf("CacheDir empty env = %q,%v", got, err)
-	}
-}
-
-func TestSurfaceOriginArms(t *testing.T) {
-	t.Run("explicit wins", func(t *testing.T) {
-		r := EnvMap(map[string]string{
-			"FLEET_CHAT_DIR": "/explicit", "FLEET_HOME": "/sandbox", "HOME": "/h"})
-		p, arm, err := r.SurfaceOrigin("CHAT_DIR", ChatSurfaceName, ChatDefaultDir, false)
-		if err != nil || p != "/explicit" || arm != ArmExplicit {
-			t.Fatalf("SurfaceOrigin = %q,%q,%v", p, arm, err)
-		}
-	})
-	t.Run("redirected home pulls chat under root", func(t *testing.T) {
-		r := EnvMap(map[string]string{"FLEET_HOME": "/sandbox", "HOME": "/h"})
-		p, err := r.ChatDir()
-		if err != nil || p != "/sandbox/chat" {
-			t.Fatalf("ChatDir = %q,%v want /sandbox/chat", p, err)
-		}
-		p2, arm2, err := r.SurfaceOrigin("CHAT_DIR", ChatSurfaceName, ChatDefaultDir, false)
-		if err != nil || p2 != "/sandbox/chat" || arm2 != ArmRedirected {
-			t.Fatalf("SurfaceOrigin = %q,%q,%v", p2, arm2, err)
-		}
-	})
-	t.Run("HOME redirected off passwd home is REDIRECTED even at default root", func(t *testing.T) {
-		sandbox := t.TempDir()
-		r := EnvMap(map[string]string{"HOME": sandbox})
-		p, arm, err := r.SurfaceOrigin("CHAT_DIR", ChatSurfaceName, ChatDefaultDir, false)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if arm != ArmRedirected {
-			t.Fatalf("arm = %q want REDIRECTED", arm)
-		}
-		if p != join(sandbox, ".fleet", "chat") {
-			t.Fatalf("path = %q want %q", p, join(sandbox, ".fleet", "chat"))
-		}
-	})
-	t.Run("default arm on live root", func(t *testing.T) {
-		// DEFAULT requires all three realpaths equal: fleet_home ==
-		// default_home == account_home, i.e. HOME must BE the passwd
-		// home. Inject it from the account database itself.
-		if _, err := os.Stat("/dev/shm"); err != nil {
-			t.Skip("no /dev/shm on this host")
-		}
-		u, err := user.Current()
-		if err != nil || u.HomeDir == "" {
-			t.Skip("no account database entry")
-		}
-		r := EnvMap(map[string]string{"HOME": u.HomeDir})
-		p, arm, err := r.SurfaceOrigin("CHAT_DIR", ChatSurfaceName, ChatDefaultDir, false)
-		if err != nil || p != ChatDefaultDir || arm != ArmDefault {
-			t.Fatalf("SurfaceOrigin = %q,%q,%v want %q,DEFAULT", p, arm, err, ChatDefaultDir)
-		}
-	})
 }
 
 func TestNormpathParity(t *testing.T) {
 	// posixpath.normpath ground truth, measured against CPython — the
-	// shapes abspath/realpath depend on. Note: NO trailing-slash
+	// shapes abspath depends on. Note: NO trailing-slash
 	// preservation ("/a/b/" -> "/a/b", "a/." -> "a", "a/.." -> ".").
 	cases := map[string]string{
 		"":         ".",
@@ -336,49 +234,5 @@ func TestJoinParity(t *testing.T) {
 		if got := join(tc.elem...); got != tc.want {
 			t.Errorf("join%q = %q want %q", tc.elem, got, tc.want)
 		}
-	}
-}
-
-func TestRealpathResolvesSymlinks(t *testing.T) {
-	tmp := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(tmp, "real", "sub"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	link := filepath.Join(tmp, "link")
-	if err := os.Symlink(filepath.Join(tmp, "real"), link); err != nil {
-		t.Fatal(err)
-	}
-	// /tmp/x/link/sub -> /tmp/x/real/sub; the ".." arm pops the RESOLVED
-	// parent (realpath's whole point vs lexical normpath).
-	got, err := realpath(filepath.Join(link, "sub", ".."))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want, _ := filepath.EvalSymlinks(filepath.Join(tmp, "real"))
-	if got != want {
-		t.Fatalf("realpath = %q want %q", got, want)
-	}
-	// A missing tail never fails (strict=False).
-	got, err = realpath(filepath.Join(link, "no-such-tail"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasSuffix(got, "real/no-such-tail") {
-		t.Fatalf("realpath missing tail = %q", got)
-	}
-	// A symlink LOOP terminates: posixpath.realpath(strict=False) leaves
-	// the revisit literal rather than raising or hanging.
-	if err := os.Symlink("b", filepath.Join(tmp, "a")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink("a", filepath.Join(tmp, "b")); err != nil {
-		t.Fatal(err)
-	}
-	got, err = realpath(filepath.Join(tmp, "a"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.HasSuffix(got, "/a") {
-		t.Fatalf("realpath loop = %q, want literal /a tail", got)
 	}
 }

@@ -736,6 +736,53 @@ pub enum GroupSignalOutcome {
     NotGroupLeader,
 }
 
+/// Open a `pidfd` bound to `raw_pid` (Linux `pidfd_open(2)`), or `None` when `raw_pid` does not exist
+/// (`ESRCH`): callers read `None` as "nothing of ours alive", the same answer every errno gives today.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn open_pidfd(raw_pid: libc::pid_t) -> io::Result<Option<OwnedFd>> {
+    // SAFETY: pidfd_open(2) takes a positive pid and flags (0) and returns a new descriptor or -1.
+    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0u32) };
+    if raw_fd == -1 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ESRCH) {
+            return Ok(None);
+        }
+        return Err(err);
+    }
+    // SAFETY: the kernel just returned this owned pidfd descriptor to us.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(raw_fd as RawFd) }))
+}
+
+/// Send `sig` with `flags` through a held pidfd (`pidfd_send_signal`), with the one `EINTR` retry.
+/// `Ok(())` is delivered; an `Err` carries the errno as today (e.g. `ESRCH` when the process is gone,
+/// `EINVAL`/`ENOSYS` when the kernel lacks `flags` such as `PIDFD_SIGNAL_PROCESS_GROUP`), so each caller
+/// answers it exactly as its own outcome list says.
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+fn pidfd_send(fd: &OwnedFd, sig: libc::c_int, flags: libc::c_uint) -> io::Result<()> {
+    loop {
+        // SAFETY: pidfd is held open; null siginfo selects the kernel's default siginfo. No numeric PID/PGID is signaled.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                fd.as_raw_fd(),
+                sig,
+                ptr::null::<libc::siginfo_t>(),
+                flags,
+            )
+        };
+        if rc == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
 /// Deliver `SIGTERM` to `pid`'s process group ONLY while a held `pidfd` proves `pid` is still the live
 /// group-leader incarnation that started at `starttime` (`process_starttime`).
 ///
@@ -752,17 +799,9 @@ pub fn terminate_group_if_same(pid: u32, starttime: i64) -> io::Result<GroupSign
     if raw_pid <= 1 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "pid must be greater than 1"));
     }
-    // SAFETY: pidfd_open(2) takes a positive pid and flags (0) and returns a new descriptor or -1.
-    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0u32) };
-    if raw_fd == -1 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(GroupSignalOutcome::Skipped);
-        }
-        return Err(err);
-    }
-    // SAFETY: the kernel just returned this owned pidfd descriptor to us.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as RawFd) };
+    let Some(pidfd) = open_pidfd(raw_pid)? else {
+        return Ok(GroupSignalOutcome::Skipped);
+    };
 
     // An unreadable stat is an error, never Skipped: Skipped reads as "nothing of ours to stop" to every caller.
     let Some((pgrp, live_start)) = process_stat_identity(pid)? else {
@@ -776,60 +815,21 @@ pub fn terminate_group_if_same(pid: u32, starttime: i64) -> io::Result<GroupSign
     }
 
     // Prove pidfd's bound process was still alive after reading /proc/<pid>/stat (rules out reap+reuse).
-    loop {
-        // SAFETY: pidfd is held open; signal 0 with null siginfo probes liveness without sending a signal.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                0 as libc::c_int,
-                ptr::null::<libc::siginfo_t>(),
-                0u32,
-            )
-        };
-        if rc == 0 {
-            break;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(GroupSignalOutcome::Skipped);
-        }
-        return Err(err);
+    match pidfd_send(&pidfd, 0, 0) {
+        Ok(()) => {}
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(GroupSignalOutcome::Skipped),
+        Err(err) => return Err(err),
     }
 
     // Signal the process group bound to pidfd (Linux 6.9+ PIDFD_SIGNAL_PROCESS_GROUP).
-    loop {
-        // SAFETY: pidfd is held open and verified to match (pid, starttime, pgrp == pid); null siginfo
-        // selects default kernel siginfo. No numeric PID/PGID is signaled.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                libc::SIGTERM,
-                ptr::null::<libc::siginfo_t>(),
-                libc::PIDFD_SIGNAL_PROCESS_GROUP,
-            )
-        };
-        if rc == 0 {
-            return Ok(GroupSignalOutcome::Signaled);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(GroupSignalOutcome::Skipped);
-        }
-        if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "kernel lacks pidfd process-group signaling (requires Linux 6.9+ or a backport)",
-            ));
-        }
-        return Err(err);
+    match pidfd_send(&pidfd, libc::SIGTERM, libc::PIDFD_SIGNAL_PROCESS_GROUP) {
+        Ok(()) => Ok(GroupSignalOutcome::Signaled),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(GroupSignalOutcome::Skipped),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "kernel lacks pidfd process-group signaling (requires Linux 6.9+ or a backport)",
+        )),
+        Err(err) => Err(err),
     }
 }
 
@@ -929,17 +929,9 @@ fn signal_verified_linux(pid: u32, starttime: u64, sig: i32, allow_group: bool) 
     let Ok(expected_start) = i64::try_from(starttime) else {
         return Ok(VerifiedSignalOutcome::Skipped);
     };
-    // SAFETY: pidfd_open(2) takes a positive pid and flags (0) and returns a new descriptor or -1.
-    let raw_fd = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0u32) };
-    if raw_fd == -1 {
-        let err = io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(VerifiedSignalOutcome::Skipped);
-        }
-        return Err(err);
-    }
-    // SAFETY: the kernel just returned this owned pidfd descriptor to us.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(raw_fd as RawFd) };
+    let Some(pidfd) = open_pidfd(raw_pid)? else {
+        return Ok(VerifiedSignalOutcome::Skipped);
+    };
 
     let Some((pgrp, live_start)) = process_stat_identity(pid)? else {
         return Ok(VerifiedSignalOutcome::Skipped);
@@ -948,54 +940,18 @@ fn signal_verified_linux(pid: u32, starttime: u64, sig: i32, allow_group: bool) 
         return Ok(VerifiedSignalOutcome::Skipped);
     }
     // Confirm the held pidfd still refers to the same live process after reading /proc/<pid>/stat.
-    loop {
-        // SAFETY: pidfd is held open; signal 0 probes liveness without delivering a signal.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                0 as libc::c_int,
-                ptr::null::<libc::siginfo_t>(),
-                0u32,
-            )
-        };
-        if rc == 0 {
-            break;
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(VerifiedSignalOutcome::Skipped);
-        }
-        return Err(err);
+    match pidfd_send(&pidfd, 0, 0) {
+        Ok(()) => {}
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(VerifiedSignalOutcome::Skipped),
+        Err(err) => return Err(err),
     }
 
     let target_group = allow_group && pgrp == raw_pid && pgrp > 1 && pgrp != own_pgid;
     if target_group {
-        loop {
-            // SAFETY: pidfd is held open and verified to match (pid, starttime, pgrp == pid != own_pgid).
-            let rc = unsafe {
-                libc::syscall(
-                    libc::SYS_pidfd_send_signal,
-                    pidfd.as_raw_fd(),
-                    sig as libc::c_int,
-                    ptr::null::<libc::siginfo_t>(),
-                    libc::PIDFD_SIGNAL_PROCESS_GROUP,
-                )
-            };
-            if rc == 0 {
-                return Ok(VerifiedSignalOutcome::SignaledGroup);
-            }
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            if err.raw_os_error() == Some(libc::ESRCH) {
-                return Ok(VerifiedSignalOutcome::Skipped);
-            }
-            if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) {
+        match pidfd_send(&pidfd, sig, libc::PIDFD_SIGNAL_PROCESS_GROUP) {
+            Ok(()) => return Ok(VerifiedSignalOutcome::SignaledGroup),
+            Err(err) if err.raw_os_error() == Some(libc::ESRCH) => return Ok(VerifiedSignalOutcome::Skipped),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS)) => {
                 // Linux < 6.9 lacks PIDFD_SIGNAL_PROCESS_GROUP; fall back to kill(-pgrp, sig) while pidfd is held.
                 // SAFETY: pidfd is still open and pgrp > 1 && pgrp != own_pgid was verified above.
                 let pg_now = unsafe { libc::getpgid(raw_pid) };
@@ -1012,32 +968,14 @@ fn signal_verified_linux(pid: u32, starttime: u64, sig: i32, allow_group: bool) 
                 }
                 return Err(kerr);
             }
-            return Err(err);
+            Err(err) => return Err(err),
         }
     }
 
-    loop {
-        // SAFETY: pidfd is held open and verified to match (pid, starttime); flags=0 signals only this pid.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_pidfd_send_signal,
-                pidfd.as_raw_fd(),
-                sig as libc::c_int,
-                ptr::null::<libc::siginfo_t>(),
-                0u32,
-            )
-        };
-        if rc == 0 {
-            return Ok(VerifiedSignalOutcome::SignaledPid);
-        }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        if err.raw_os_error() == Some(libc::ESRCH) {
-            return Ok(VerifiedSignalOutcome::Skipped);
-        }
-        return Err(err);
+    match pidfd_send(&pidfd, sig, 0) {
+        Ok(()) => Ok(VerifiedSignalOutcome::SignaledPid),
+        Err(err) if err.raw_os_error() == Some(libc::ESRCH) => Ok(VerifiedSignalOutcome::Skipped),
+        Err(err) => Err(err),
     }
 }
 
@@ -1170,6 +1108,30 @@ fn schedstat(path: &Path) -> Option<Duration> {
     Some(Duration::from_nanos(
         text.split_whitespace().next()?.parse().ok()?,
     ))
+}
+
+/// `cmd`'s child, and all it starts, stands above its parent in the kernel's order for who dies when memory runs out
+/// (`/proc/PID/oom_score_adj`; raising it needs no right). A job does this, so it ends before the server that runs it
+/// and before the agents beside it. Linux only; a mark that cannot be written is left as it was.
+#[allow(unsafe_code)]
+pub fn die_first_when_memory_runs_out(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: open, write and close are async-signal-safe; the path and the bytes are static.
+        unsafe {
+            cmd.pre_exec(|| {
+                let fd = libc::open(c"/proc/self/oom_score_adj".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                if fd >= 0 {
+                    let _ = libc::write(fd, b"800".as_ptr().cast(), 3);
+                    libc::close(fd);
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
 }
 
 /// `cmd`'s child starts with the control signals this process blocks for itself open again, for a program that hands its

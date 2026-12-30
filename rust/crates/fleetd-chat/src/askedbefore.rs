@@ -3,7 +3,7 @@
 //! ([`his_own`]). What he pasted or quoted helps to FIND a prompt, since he often answers under a quote of the question, and is never
 //! shown as his.
 //!
-//! His yes covers a KIND of question more often than its words, so `asked_before.kinds` points from a kind to the record he spoke on
+//! His yes covers a KIND of question more often than its words, so [`ASKED_BEFORE_KINDS`] points from a kind to the record he spoke on
 //! it in ([`pointers`]). A pointer grants nothing: what he granted is `compaction.standing_grant_records`, read by the same reader.
 //!
 //! His words are shown; a yes to one of a kind covers the next of that kind, except money, logins, public posts or
@@ -82,11 +82,14 @@ static INDEX: Mutex<Option<Index>> = Mutex::new(None);
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
 /// Who asks: the settings' root, the root of the seat register, and the seat (its family decides whether it is shown his words).
+/// `limit` overrides the default [`LIMIT_MS`] wait bound when set (product callers pass `None`, keeping 400 ms; tests that do
+/// not prove the timeout pass a higher bound so a loaded machine does not turn an answer into `NotChecked`).
 #[derive(Clone)]
 pub struct Asker {
     pub global: PathBuf,
     pub seats: PathBuf,
     pub seat: Option<String>,
+    pub limit: Option<Duration>,
 }
 
 pub enum Found {
@@ -108,6 +111,24 @@ const ASKED_BEFORE_ENABLED: bool = true;
 /// Whether the two doors look at all.
 pub fn enabled(_global: &Path) -> bool {
     ASKED_BEFORE_ENABLED
+}
+
+/// A row addressed to an agent never counts, however it is worded: an @mention that is not one of the owner's names
+/// is a teammate's, and a row that names no one at all goes to no one in particular. What counts is a row that
+/// @mentions one of the owner's names (it names him), or a row that does not @mention any seat (a room row, or a
+/// direct message, whose addressee is the reader, not a named agent). The owner's own names come from
+/// `chat.owner_names`; a row whose only @mention is a teammate is never his, even when its words also hold his
+/// name.
+fn addressed_to_owner(text: &str, owners: &[String]) -> bool {
+    let mentions = crate::post::extract_mentions(text);
+    if mentions.is_empty() {
+        return true; // no seat named: a room row or a DM, whose addressee is the reader
+    }
+    // A broadcast row (@all, @fleet, @everyone) goes to everyone, including the owner.
+    if mentions.iter().any(|m| crate::address::is_broadcast(&format!("@{m}"))) {
+        return true;
+    }
+    mentions.iter().any(|m| owners.iter().any(|o| m.eq_ignore_ascii_case(o)))
 }
 
 /// Standing rule named after the owner's earlier words in asked-before notes.
@@ -185,6 +206,9 @@ pub fn note(asker: &Asker, act: &str, text: &str, most: Option<Duration>) -> Opt
         return None;
     }
     let owners = crate::postop::owner_names(&settings);
+    if !addressed_to_owner(text, &owners) {
+        return None;
+    }
     let named: Vec<String> = QUESTION_PATTERNS.iter().map(|s| (*s).to_owned()).collect();
     let sentence = fleetd_infra::owner_wait::hands_a_question(text, &owners, &named)?;
     let said = match look_for(asker, text, most, true) {
@@ -256,16 +280,27 @@ pub fn warm(global: PathBuf) {
     let run = move || {
         let settings = Settings::new(&global);
         let Some(now) = fleetd_infra::time::UtcTimestamp::now().map(|t| t.unix_parts().0) else { return };
-        let _ = fleetd_infra::dutyio::fold("asked-before-warm", || search(&Asker { seats: global.clone(), global, seat: None }, &settings, "", now, true));
+        let _ = fleetd_infra::dutyio::fold("asked-before-warm", || search(&Asker { seats: global.clone(), global, seat: None, limit: None }, &settings, "", now, true));
     };
     let _ = std::thread::Builder::new().name("asked-before-warm".into()).spawn(run);
+}
+
+/// Test-only scoped env override (`FLEETD_TEST_ASKED_BEFORE_LIMIT_MS`) for integration tests that go through a duty
+/// instead of constructing [`Asker`] directly. Compiles to a no-op outside `test` / `test-support`.
+fn test_limit(global: &Path) -> Option<Duration> {
+    let mut env = std::collections::BTreeMap::new();
+    fleetd_infra::scoped_env::apply(global, &mut env);
+    env.get("FLEETD_TEST_ASKED_BEFORE_LIMIT_MS")
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms > 0)
+        .map(Duration::from_millis)
 }
 
 /// [`look`], and with `general` the kinds that are for every question no other kind is for.
 fn look_for(asker: &Asker, text: &str, most: Option<Duration>, general: bool) -> Found {
     let settings = Settings::new(&asker.global);
     const LIMIT_MS: u64 = 400;
-    let limit = Duration::from_millis(LIMIT_MS);
+    let limit = asker.limit.or_else(|| test_limit(&asker.global)).unwrap_or_else(|| Duration::from_millis(LIMIT_MS));
     let limit = most.map_or(limit, |m| m.min(limit));
     struct Slot;
     impl Drop for Slot {
@@ -299,13 +334,21 @@ fn look_for(asker: &Asker, text: &str, most: Option<Duration>, general: bool) ->
     }
 }
 
-/// What `asked_before.kinds` says of `text`: for each kind it is of, that he spoke on it, when, and
+/// Standing kind-to-record pointers ("record id | which part | kind | what it does not cover | pattern").
+const ASKED_BEFORE_KINDS: &[&str] = &[
+    r"ed00f10b-dc65-4e21-ae9b-89f643f833a2 | his answer 2 | a limit that only holds back our own work | a limit on spending, or one that guards logins or outside users' data | \b(?:take|lift|raise|remove|drop)\b[^.?!]{0,30}\b(?:limit|cap|ceiling)\b|\b(?:limit|cap|ceiling)\b[^.?!]{0,60}\b(?:come off|go away|be (?:raised|lifted|removed|higher))\b",
+    r"ed00f10b-dc65-4e21-ae9b-89f643f833a2 | his answer 3 | which faults need a test | tests that guard money, logins, secrets, lost data, refusals, reverts, releases or a fault that reached people | \bnew tests? for (?:every|each)\b|\bfailing tooth\b|\btests? (?:grow|grew)\b|\bneeds? a (?:failing )?test\b",
+    r"ed00f10b-dc65-4e21-ae9b-89f643f833a2 | his answer 6 | whether agents may change settings that hold up work | settings that spend money, open a login, publish, or remove a guard whose failure would not show | \bsettings?\b[^.?!]{0,80}\bagents?\b[^.?!]{0,30}\bchang|\bagents?\b[^.?!]{0,60}\bchang\w*\b[^.?!]{0,40}\bsettings?\b",
+    r"ed00f10b-dc65-4e21-ae9b-89f643f833a2 | the whole message | work held back for his answer while he is away | what cannot be undone | ",
+];
+
+/// What [`ASKED_BEFORE_KINDS`] says of `text`: for each kind it is of, that he spoke on it, when, and
 /// where to read it. None of his words is repeated: one message answers several kinds, and is read whole or not at all. An
 /// entry is "record id | which part | kind | what it does not cover | pattern"; one with no pattern is for a question of no other
 /// kind, asked with `general`. An id that does not prove to be a message he typed himself (withdrawn, changed, another's) gives nothing.
 fn pointers(asker: &Asker, settings: &Settings, text: &str, general: bool, show: usize) -> (Vec<String>, Vec<String>) {
     let flat = fold(text);
-    let entries: Vec<[String; 5]> = words(settings, "asked_before.kinds").iter()
+    let entries: Vec<[String; 5]> = ASKED_BEFORE_KINDS.iter()
         .filter_map(|e| e.splitn(5, '|').map(|p| p.trim().to_string()).collect::<Vec<_>>().try_into().ok()).collect();
     let of = |e: &&[String; 5]| !e[4].is_empty() && python(&format!("(?i){}", e[4])).is_ok_and(|rx| rx.is_match(&flat));
     let mut mine: Vec<&[String; 5]> = entries.iter().filter(of).take(show).collect();
@@ -896,15 +939,17 @@ mod tests {
         std::fs::create_dir_all(dir.join(".state")).unwrap();
         std::fs::write(dir.join("settings.json"), r#"{"chat.owner_names": ["Robin"]}"#).unwrap();
         std::fs::write(dir.join(".state/owner-words.jsonl"), "{\"id\": \"a\", \"at\": \"2026-12-09T11:29:01Z\", \"speaker\": \"robin\", \"text\": \"never move the heater\"}\n").unwrap();
-        let asker = Asker { global: dir.clone(), seats: dir.clone(), seat: None };
+        let asker = Asker { global: dir.clone(), seats: dir.clone(), seat: None, limit: None };
+        let short = Asker { limit: Some(Duration::from_millis(50)), ..asker.clone() };
         // Every lookup needs the index, which stays taken until the callers have their answers.
         let held = INDEX.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, rx) = mpsc::channel();
         let asks = std::thread::spawn(move || {
             let _ = tx.send(note(&asker, "fleet chat post main", "question for Robin: move the heater?", None).map_or("the row goes with no note".into(), |(_, text)| text));
             // Lookups that hang do not pile up: past a few, the next is not started.
-            for _ in 0..RUNNING_MOST {
-                if let Found::NotChecked(why) = look(&asker, "move the heater?", None) {
+            for i in 0..RUNNING_MOST {
+                let target = if i == 1 { &short } else { &asker };
+                if let Found::NotChecked(why) = look(target, "move the heater?", None) {
                     let _ = tx.send(why);
                 }
             }
@@ -914,6 +959,7 @@ mod tests {
         asks.join().unwrap();
         assert_eq!(answers[0], "the row goes with no note", "{answers:?}");
         assert!(answers[1].contains("no answer within 400 ms"), "{answers:?}");
+        assert!(answers[2].contains("no answer within 50 ms"), "{answers:?}");
         assert_eq!(answers.last().unwrap(), "4 lookups already run");
         let _ = std::fs::remove_dir_all(&dir);
     }

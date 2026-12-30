@@ -400,8 +400,8 @@ pub fn effort_check(
     let model = launch_word(&live_argv, "--model")
         .or_else(|| record.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()))
         .or_else(|| launch_word(&rec_words, "--model"));
-    let suffix = settings.text("seat.model_window_suffix");
-    let model_name = model.map(|m| if !suffix.is_empty() { m.strip_suffix(suffix.as_str()).unwrap_or(m) } else { m });
+    let suffix = fleetd_seats::recipe::MODEL_WINDOW_SUFFIX;
+    let model_name = model.map(|m| if !suffix.is_empty() { m.strip_suffix(suffix).unwrap_or(m) } else { m });
     let model_label = model_name.unwrap_or("its model");
 
     let (got, place) = if let Some(level) = launch_word(&live_argv, "--effort") {
@@ -972,6 +972,37 @@ pub fn names_answer_one_remedy(checks: &[Check]) -> Result<(), String> {
     ))
 }
 
+pub const UNREAD_SETTINGS_NAME: &str = "unread settings";
+const UNREAD_SETTINGS_REMEDY: &str =
+    "`fleet settings diff` lists them; `fleet settings revert <KEY> --because TEXT` removes each";
+
+/// Report every key present in `settings.json` (and per-project overrides) that this release's catalog no longer
+/// knows, naming the user's stored value and what now stands in its place. Never mutates `settings.json`.
+pub fn unread_settings_check(fleet_global: &Path) -> Check {
+    use fleetd_store::settings::{
+        catalog::Catalog,
+        products::{format_unread_notice, Product},
+    };
+    let product = Product::fleet(fleet_global, None, Catalog::shipped_fleet_arc());
+    match product.unread_entries_checked() {
+        Err(why) => Check::unknown(UNREAD_SETTINGS_NAME, format!("settings.json {why}")),
+        Ok(entries) => match format_unread_notice(&entries) {
+            None => Check::say(
+                UNREAD_SETTINGS_NAME,
+                OK,
+                "no unknown or retired settings in settings.json",
+            ),
+            Some(notice) => Check::new(
+                UNREAD_SETTINGS_NAME,
+                FAULT,
+                notice,
+                UNREAD_SETTINGS_REMEDY,
+                None,
+            ),
+        },
+    }
+}
+
 /// The estate's `orca projects` check over one read-only host-project sweep (fleetd_seats::hostprojects): FAULT naming
 /// each project whose folder is gone, UNKNOWN when the list did not read, n/a when no host keeps projects or none runs.
 pub fn orca_projects_check(got: &fleetd_seats::hostprojects::Swept) -> Check {
@@ -1008,9 +1039,10 @@ fn check_lines(subject: &str, checks: &[Check]) -> Vec<String> {
     let mut lines = Vec::new();
     for c in checks
         .iter()
-        .filter(|c| matches!(c.verdict.as_str(), FAULT | UNKNOWN))
+        .filter(|c| matches!(c.verdict.as_str(), FAULT | UNKNOWN) || (c.verdict == OK && c.name == "this computer"))
     {
-        let mut line = format!("{subject}: {} {}: {}", c.verdict, c.name, c.detail);
+        let verdict_word = if c.verdict == OK && c.name == "this computer" { "OK" } else { c.verdict.as_str() };
+        let mut line = format!("{subject}: {verdict_word} {}: {}", c.name, c.detail);
         if c.verdict == FAULT && !c.remedy.is_empty() {
             line.push_str(&format!(" -> {}", c.remedy));
         }
@@ -1019,7 +1051,7 @@ fn check_lines(subject: &str, checks: &[Check]) -> Vec<String> {
         }
         lines.push(line);
     }
-    if lines.is_empty() {
+    if !checks.iter().any(|c| matches!(c.verdict.as_str(), FAULT | UNKNOWN)) {
         let na = checks.iter().filter(|c| c.verdict == NA).count();
         lines.push(format!("{subject}: no fault in the {} checks that ran ({na} n/a)", checks.len()));
     }

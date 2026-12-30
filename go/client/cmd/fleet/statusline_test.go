@@ -35,6 +35,20 @@ func statusKept(t *testing.T, dir string) statusReading {
 	return r
 }
 
+// Only what an answer added counts against a week, from the percent the first such answer showed; another session's
+// cost is never taken for this one's rise.
+func TestStatuslineCountsAWeeksDollars(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "statusline")
+	for _, step := range []struct{ session, used, usd string }{
+		{"s-1", "39", "1.25"}, {"s-1", "40", "3.25"}, {"s-1", "40", "3.25"}, {"s-1", "46", "13.25"}, {"s-2", "47", "500"}, {"s-2", "48", "501"},
+	} {
+		statusLine(dir, "", []byte(strings.NewReplacer(`"s-1"`, `"`+step.session+`"`, `:39,`, ":"+step.used+",", `:1.25,`, ":"+step.usd+",").Replace(statusRecorded)), statusEnv, 10000)
+	}
+	if w := statusKept(t, dir).Weeks; len(w) != 1 || w[0] != (statusCounted{ResetAt: 500000, USD: 11, From: 40, To: 48}) {
+		t.Fatalf("weeks: %+v", w)
+	}
+}
+
 func TestStatuslineKeepsTheRecordedReading(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "statusline")
 	// The whole pool's helpers, not the agent's own.
@@ -100,6 +114,17 @@ func TestStatuslineWithoutRateLimits(t *testing.T) {
 	if r := statusKept(t, dir); r.FiveHour != nil || r.SevenDay != nil {
 		t.Fatalf("a window nobody gave: %+v", r)
 	}
+	// GLM's pool is its seller's on the board; a pool with no place says nothing of helpers.
+	memos := t.TempDir()
+	for of, want := range map[int]string{0: "\x1b[90mGLM 5.4\x1b[0m", 1: "\x1b[90mGLM 5.4 · glm 0 of 1 helpers\x1b[0m"} {
+		kept := fmt.Sprintf(`{"at":9990,"seats":{"seat-a":"zai"},"pools":{"zai":{"working":0,"of":%d}},"work":{"seat-a":{"open":0,"landed":0,"out":0}}}`, of)
+		if err := os.WriteFile(filepath.Join(memos, "pool-helpers.json"), []byte(kept), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if line := statusLine("", memos, []byte(`{"model":{"id":"glm-5.4"}}`), statusEnv, 10000); line != want {
+			t.Fatalf("glm: %q", line)
+		}
+	}
 	if got := statusLine(dir, "", []byte("not json"), statusEnv, 1); got != "" {
 		t.Fatalf("garbage printed %q", got)
 	}
@@ -122,11 +147,11 @@ func TestStatuslineOfALocalModel(t *testing.T) {
 	}
 	memos := t.TempDir()
 	memo := filepath.Join(memos, "pool-helpers.json")
-	if err := os.WriteFile(memo, []byte(`{"at":9990,"seats":{"seat-a":"qwen4"},"pools":{"qwen4":{"working":20,"of":null}}}`), 0o600); err != nil {
+	if err := os.WriteFile(memo, []byte(`{"at":9990,"seats":{"seat-a":"qwen4"},"pools":{"qwen4":{"working":20,"of":24}},"work":{"seat-a":{"open":34,"landed":180,"out":3}}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	in := []byte(`{"session_id":"s-3","model":{"id":"qwen4-35b-a3b"},"context_window":{"used_percentage":48}}`)
-	want := "Qwen · 62 tok/s here · 831 tok/s both cards · qwen 20 helpers · context 48%"
+	want := "Qwen · 62 tok/s here · 831 tok/s both cards · qwen 20 of 24 helpers · context 48%\n\x1b[90m34 open tasks · 180 landed today, 3 taken out\x1b[0m"
 	if line := statusLine("", memos, in, env, 10000); line != want {
 		t.Fatalf("line: %q", line)
 	}
@@ -139,7 +164,7 @@ func TestStatuslineOfALocalModel(t *testing.T) {
 		t.Fatal(err)
 	}
 	codex := []byte(`{"session_id":"s-4","model":{"id":"gpt-6.3-astra"},"context_window":{"used_percentage":58}}`)
-	if line := statusLine("", memos, codex, env, 10000); !strings.HasPrefix(line, "\x1b[90mCodex · qwen 20 helpers · \x1b[31mweek 5%, on pace to be full ") || !strings.HasSuffix(line, "context 58%\x1b[0m") {
+	if line := statusLine("", memos, codex, env, 10000); !strings.HasPrefix(line, "\x1b[90mCodex · qwen 20 of 24 helpers · \x1b[31mweek 5%, on pace to be full ") || !strings.HasSuffix(line, "context 58% · 34 open tasks · 180 landed today, 3 taken out\x1b[0m") {
 		t.Fatalf("codex: %q", line)
 	}
 	if line := statusLine("", memos, in, env, 10351); line != "Qwen · context 48%" {
@@ -147,5 +172,39 @@ func TestStatuslineOfALocalModel(t *testing.T) {
 	}
 	if statusLoopback("https://api.example.com") != "" || statusLoopback("http://10.0.0.1:8") != "" {
 		t.Fatal("a door off this host would be asked")
+	}
+}
+
+// danger: lost-data: a renamed seat running with old FLEET_CHAT_NAME would lose its statusline memos and write readings under its old name
+func TestStatuslineResolvesRenamedSeat(t *testing.T) {
+	home := t.TempDir()
+	global := filepath.Join(home, "_global")
+	memos := filepath.Join(global, ".state")
+	dir := filepath.Join(memos, "statusline")
+	if err := os.MkdirAll(memos, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(memos, "actors.json"),
+		[]byte(`{"by_name":{"old-status":"a1"},"actors":{"a1":{"canonical_name":"new-status"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(memos, "pool-helpers.json"),
+		[]byte(`{"at":9990,"seats":{"new-status":"claude@g"},"pools":{"claude@g":{"working":3,"of":8}},"work":{"new-status":{"open":5,"landed":7,"out":1}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := func(k string) string {
+		return map[string]string{"FLEET_HOME": home, "FLEET_CHAT_NAME": "old-status"}[k]
+	}
+	in := []byte(`{"session_id":"s-ren","model":{"id":"claude-opus-4-6"},"context_window":{"used_percentage":20}}`)
+	line := statusLine(dir, memos, in, env, 10000)
+	if !strings.Contains(line, "5 open tasks") || !strings.Contains(line, "3 of 8 helpers") {
+		t.Fatalf("statusline missed renamed seat memos: %q", line)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "new-status.json"))
+	if err != nil {
+		t.Fatalf("statusline did not write reading under new-status.json: %v", err)
+	}
+	if !strings.Contains(string(raw), `"seat":"new-status"`) {
+		t.Fatalf("statusline reading kept old seat: %s", raw)
 	}
 }

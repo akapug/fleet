@@ -98,8 +98,11 @@ pub(crate) fn read_cursor(path: &Path) -> std::io::Result<Value> {
 }
 
 pub fn checked(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool) -> (Option<Value>, Option<Fault>) {
-    let path = cursor_path(store, room, seat, session, beacon);
-    let reason = match read_cursor(&path) {
+    checked_path(&cursor_path(store, room, seat, session, beacon))
+}
+
+fn checked_path(path: &Path) -> (Option<Value>, Option<Fault>) {
+    let reason = match read_cursor(path) {
         Ok(row) if row.as_object().is_some_and(|m| m.get("off").is_some_and(Value::is_i64)) => return (Some(row), None),
         Ok(_) => "malformed",
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (None, None),
@@ -663,6 +666,53 @@ pub fn commit_with_finish(
 /// Write one cursor image directly, for a caller already holding the closure (a redaction's remap).
 pub fn write_image(path: &Path, row: &Value) -> Result<()> {
     durable_json(path, row)
+}
+
+/// A rename changes the reader, not the room (even for an old DM or a pair room). Hold the
+/// roster writer above this pass. Keep the old images for a running reader and for reversal;
+/// the same merge in the opposite direction then takes any further progress back with it.
+/// Never use a wake position as delivery: a row announced there can still be owed.
+pub(crate) fn carry_reader(store: &ChatStore, old: &str, new: &str) -> Result<()> {
+    let dir = cursor_dir(store);
+    let files = match fs::read_dir(&dir) {
+        Ok(files) => files,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let key = seat_key(old);
+    let mut rooms = BTreeMap::<String, Vec<CursorName>>::new();
+    for entry in files {
+        let Some(name) = parse_cursor_path(&entry?.path()) else { continue };
+        if name.seat_key == key {
+            rooms.entry(name.room.clone()).or_default().push(name);
+        }
+    }
+    let read = |path: &Path| match checked_path(path) {
+        (_, Some(f)) => Err(storage_err(&format!("cannot carry {}: {}", f.where_, f.reason))),
+        (row, None) => Ok(row),
+    };
+    for (room, names) in rooms {
+        // Serialise with mint, rotation and delivery; recover the room's journal before comparing.
+        let _held = closure(store, &[cursor_path(store, &room, old, None, false), cursor_path(store, &room, new, None, false)], true)?;
+        let mut updates = BTreeMap::new();
+        for name in names {
+            let Some(src) = read(&name.path)? else { continue };
+            let mut target = cursor_path(store, &room, new, None, name.beacon);
+            // The session token is already slugged and truncated; slugging it twice can lose a final '-'.
+            if let Some(sid) = name.session_key { target.add_extension(sid); }
+            if let Some(dst) = read(&target)? {
+                if parked(&src) || (!parked(&dst) && position(&src) == position(&dst))
+                    || !crate::rotate::can_advance(store, &room, &dst, &src) {
+                    continue;
+                }
+            }
+            updates.insert(target, src);
+        }
+        if !updates.is_empty() && !commit_updates(store, &updates, None) {
+            return Err(storage_err(&format!("could not carry {old}'s cursors in {room}")));
+        }
+    }
+    Ok(())
 }
 
 pub fn entries(store: &ChatStore, room: &str) -> Result<Vec<CursorName>> {

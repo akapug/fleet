@@ -60,6 +60,27 @@ pub fn rename<D: Driver>(
         }) {
             return Err(StoreError::bare(code::NAME_TAKEN));
         }
+        // Refuse mid-renewal (or multi-key) renames: another live key for this principal in scope, or a
+        // target row still carrying the in-flight renewal suffix, would leave one key stranded under the old name.
+        let live_rows = tx.query_all(
+            "SELECT public_key_hex, label FROM identity_keys \
+             WHERE project_id=? AND repo_id IS ? AND principal_id=? AND revoked=0",
+            &[
+                Sql::Text(context.project_id.clone()),
+                context.repo_id.clone().map(Sql::Text).unwrap_or(Sql::Null),
+                Sql::Text(context.principal_id.clone()),
+            ],
+        )?;
+        if live_rows.iter().any(|row| {
+            let key_hex = row.first().and_then(Sql::as_text).unwrap_or("");
+            let label = row.get(1).and_then(Sql::as_text).unwrap_or("");
+            !key_hex.eq_ignore_ascii_case(public) || label.ends_with(super::renew::SUFFIX)
+        }) {
+            return Err(StoreError::new(
+                code::KEY_TAKEN,
+                "a key renewal or another live key is active for this identity; finish or end it before renaming",
+            ));
+        }
         let updated = tx.execute(
             "UPDATE identity_keys SET label=? WHERE public_key_hex=? AND principal_id=? AND project_id=? AND repo_id IS ? AND seat_id IS ?",
             &[

@@ -10,15 +10,10 @@ const SETTLED: [&str; 4] = ["woken", "kept-resting", "dormant", "stays-down"];
 
 const HELD: &str = "held";
 
-const HELD_LAPSE_KEY: &str = "seats.arrival_held_lapse_s";
-const HELD_LAPSE_DEFAULT: f64 = 21_600.0;
-
-fn held_lapse_s(global: &Path) -> f64 {
-    crate::duty::read_settings_map(global)
-        .ok()
-        .and_then(|map| map.get(HELD_LAPSE_KEY).and_then(Value::as_f64))
-        .unwrap_or(HELD_LAPSE_DEFAULT)
-}
+/// Seconds after its wake a finished drain whose only open rows are held seats keeps owning arrival admission
+/// (6 hours); past it those held seats are the drain's report, not a fleet-wide fence (`admission.py` `lapsed`).
+/// 0 keeps the hold until the wake resolves it.
+pub const HELD_LAPSE_DEFAULT_S: f64 = 21_600.0;
 
 fn wakeable_phase(rec: &Map<String, Value>) -> bool {
     matches!(rec.get("phase").and_then(Value::as_str), Some("done" | "rests" | "exits"))
@@ -62,11 +57,16 @@ fn lapsed(rec: &Map<String, Value>, limit: f64) -> bool {
 }
 
 pub fn fleet_held(global: &Path) -> Option<bool> {
+    fleet_held_with_lapse(global, HELD_LAPSE_DEFAULT_S)
+}
+
+/// [`fleet_held`] with an explicit held-row lapse window in seconds (used by tests; 0 never lapses).
+pub fn fleet_held_with_lapse(global: &Path, limit_s: f64) -> Option<bool> {
     match snapshot(&global.join("fleet_drain")) {
         Ok(None) => Some(false),
         // A soft phase, standing or called off, has rested nobody: the fleet goes on working.
         Ok(Some(rec)) if matches!(rec.get("phase").and_then(Value::as_str), Some(crate::fleetdrain::SOFT | crate::fleetdrain::CALLED_OFF)) => Some(false),
-        Ok(Some(rec)) => Some(!resolved(&rec) && !lapsed(&rec, held_lapse_s(global))),
+        Ok(Some(rec)) => Some(!resolved(&rec) && !lapsed(&rec, limit_s)),
         Err(_) => None,
     }
 }

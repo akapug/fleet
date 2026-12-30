@@ -24,7 +24,8 @@ const STALL_LOOK_MAX_S: f64 = 60.0;
 const SLOTS_PREFIX: &str = "stopguard-slots-";
 const SLOTS_VERSION: i64 = 1;
 const SLOTS_FRESH: &str = "stopguard.slots_memo_s";
-const WAKES: &str = "meeting.stall_wakes";
+/// How many wakes one stall gets from fleetd's timer before the meeting is left to read abandoned.
+const STALL_WAKES: i64 = 2;
 /// Minutes between stalled-meeting re-wakes.
 const STALL_REWAKE_M: i64 = 30;
 /// Seat roles skipped by stall wakes (representatives take only their own person's work).
@@ -476,7 +477,7 @@ fn stall_look_room(
     }
     let last = last.max(passed);
     let wakes = meeting::wakes_of(&room.rows, epoch, last);
-    let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, settings.int(WAKES), STALL_REWAKE_M);
+    let (stage, again) = meeting::next_wake(&life, last, &wakes, now_i, &n, STALL_WAKES, STALL_REWAKE_M);
     let Some(stage) = stage else { return Ok((None, again)) };
     // Asked only when a wake is due: an ended meeting would refuse the answer the wake asks for.
     if ended(store, room, epoch) {
@@ -610,7 +611,10 @@ fn converge_look_room(
     let got = door.diagnoses(room_name, epoch, &sealed, None);
     let text = door.reveal_with_pack(room_name, epoch, &got, &parties, meeting::WAKE_SENDER, &why, &room.rows, &[]);
     let seed_key = agreement::load_machine_seed(store).ok().flatten();
-    crate::post::machine_row(store, room_name, meeting::WAKE_SENDER, &text, seed_key.as_ref(), None).map_err(|e| e.to_string())?;
+    let row = crate::post::machine_row(store, room_name, meeting::WAKE_SENDER, &text, seed_key.as_ref(), None).map_err(|e| e.to_string())?;
+    if let Ok(Value::Object(map)) = serde_json::to_value(&row) {
+        mirror_row(store, &store.settings(), room_name, &map);
+    }
     plane.notify_room(room_name);
     Ok((None, true))
 }
@@ -658,7 +662,7 @@ impl Watch {
             Some(w) => w.into_iter().filter(|r| is_meeting_room(r)).collect(),
         };
         rooms.extend(self.due.iter().filter(|(_, at)| **at <= now).map(|(r, _)| r.clone()));
-        let wakes = settings.int(WAKES) > 0;
+        let wakes = STALL_WAKES > 0;
         let caller = Caller { name: meeting::WAKE_SENDER.to_string(), public_key_hex: String::new(), principal_id: None, project_id: None };
         let poster = Poster::new(store, settings, plane, caller).with_seats(seats);
         let mut seat_memo: BTreeMap<String, String> = BTreeMap::new();
@@ -729,7 +733,6 @@ mod tests {
         std::fs::write(
             global.join("settings.json"),
             serde_json::json!({
-                "meeting.stall_wakes": 2,
                 "meeting.stall_look_max_s": 60,
             })
             .to_string(),
@@ -1221,7 +1224,7 @@ mod tests {
         fn record(&self, seat: &str) -> serde_json::Map<String, Value> {
             self.0.get(seat).map(|r| serde_json::Map::from_iter([("role".to_string(), Value::from(*r))])).unwrap_or_default()
         }
-        fn facts(&self, _: &str) -> crate::beaconcensus::SeatFacts { crate::beaconcensus::SeatFacts { agent: Some(true), busy: false, turn_failure: None } }
+        fn facts(&self, _: &str) -> crate::beaconcensus::SeatFacts { crate::beaconcensus::SeatFacts { agent: Some(true), ..Default::default() } }
         fn prove(&self, _: u64) -> Option<crate::beaconcensus::Proof> { None }
         fn alive(&self, _: &Value) -> bool { true }
         fn rest(&self, _: &str, _: f64) -> (&'static str, String) { ("", String::new()) }
@@ -1486,7 +1489,7 @@ mod tests {
         assert!(!wakes[0].contains('@') && !wakes[0].contains("<ask") && !wakes[0].contains("orca"), "{}", wakes[0]);
         assert!(finished(room_rows(&store, room)));
         assert_eq!(meeting_ended(&store, &settings, "dave", room, Some(e), n), Some(true));
-        assert!(owed_melds(&store, &settings, "dave", 600, n).is_empty());
+        assert!(owed_melds(&store, &settings, "dave", 600, n).0.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1613,7 +1616,7 @@ mod tests {
             assert_eq!(finished(room_rows(&store, room)), closes, "{case}");
             if closes {
                 assert!(!said[0].contains('@') && said[0].contains("closed by its convener alice, nobody objected"), "{}", said[0]);
-                assert!(owed_melds(&store, &settings, "carol", 600, n).is_empty(), "{case}: carol still owes");
+                assert!(owed_melds(&store, &settings, "carol", 600, n).0.is_empty(), "{case}: carol still owes");
                 // A late objection opens it again, and the next stall calls for it.
                 let row = serde_json::json!({"ts": fleetd_infra::time::epoch_ts(n + 1), "from": "bob", "text": chunk(e, "one thing is wrong", "HOLD"), "meld_marker": "HOLD", "id": "late"});
                 let mut log = std::fs::OpenOptions::new().append(true).open(store.room_path(room)).unwrap();

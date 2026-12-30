@@ -273,7 +273,7 @@ fn proves_delivery(store: &ChatStore, room: &str, cur: &Value, wake: &Value, fir
         || off == 0 || off > st.size() || wake_off > st.size()
         || crate::cursor::replaced_in_place(&st, cur) || crate::cursor::replaced_in_place(&st, wake)
     { return false; }
-    let start = off.saturating_sub((store.settings().usize("chat.scan_cap_bytes") as u64).saturating_add(1));
+    let start = off.saturating_sub((store.scan_cap_bytes as u64).saturating_add(1));
     let want = (off - start) as usize;
     let mut data = Vec::with_capacity(want);
     if fh.seek(std::io::SeekFrom::Start(start)).is_err() || fh.by_ref().take(want as u64).read_to_end(&mut data).is_err() { return false; }
@@ -298,7 +298,7 @@ fn key_or_start(rid: Option<&str>) -> crate::cursor::Anchor<'_> {
 /// `wake._baseline`: a cursor at the room's end, or at its start. A room that cannot be read stands at zero on no file.
 /// `at_start` puts it at the room's start ([`start`]). `since` (a native session's join, epoch
 /// seconds) puts it where the room stood at that join; a room written `chat.join_mark_margin_s` before the join stands at
-/// its end. Past `chat.scan_cap_bytes` of rows written since, the position is where that cap starts.
+/// its end. Past `scan_cap_bytes` of rows written since, the position is where that cap starts.
 pub fn baseline(
     store: &ChatStore,
     room: &str,
@@ -322,7 +322,7 @@ pub fn baseline(
         return Ok(state(min_off, min_rid.as_deref(), key_or_start(min_rid.as_deref())));
     }
     const JOIN_MARK_MARGIN_S: f64 = 2.0;
-    let cap = store.settings().usize("chat.scan_cap_bytes");
+    let cap = store.scan_cap_bytes;
     let margin = JOIN_MARK_MARGIN_S;
     let rows = if let Some(floor) = since.filter(|s| (mtime_ns(&meta) as f64) >= (*s as f64 - margin) * 1e9) {
         let before = |r: &Option<Map<String, Value>>| -> bool {
@@ -471,22 +471,6 @@ fn speaker_header_to(row: &crate::render::Row, settings: &Settings, reader: &[St
     crate::ownerproof::quoted_record(settings, row).map_or(PEER_HEADER.into(), |id| format!("{QUOTING_HEADER}{id}{CHECKED}").into())
 }
 
-pub const ROW_BYTES_FLOOR: usize = 120;
-
-pub fn seat_word(settings: &Settings, key: &str, seat: &str) -> Option<usize> {
-    if seat.is_empty() { return None; }
-    settings.words(key).into_iter().find_map(|word| {
-        let (name, n) = word.split_once('=')?;
-        if name.trim() != seat { return None; }
-        Some(n.split(':').next().unwrap_or("").trim().parse::<i64>().ok()?.max(0) as usize)
-    })
-}
-
-/// `wake.row_bytes`: the clip of every row delivered to `seat`, asks included, when `chat.row_bytes_by_seat` names it.
-pub fn row_bytes(settings: &Settings, seat: &str) -> Option<usize> {
-    seat_word(settings, "chat.row_bytes_by_seat", seat).map(|n| n.max(ROW_BYTES_FLOOR))
-}
-
 pub const ACT_ROW_CHARS: usize = 1500;
 
 pub fn act_row_bytes(_settings: &Settings) -> usize {
@@ -535,19 +519,18 @@ pub(crate) fn render_delivery_to(
     let cap = if proven_owner {
         owner_row_bytes(settings)
     } else {
-        match (row_bytes(settings, seat), room) {
-            (Some(own), _) => own,
-            (None, Some(room)) => room,
-            (None, None) if crate::pending::is_ask(row, names) => act_row_bytes(settings),
-            (None, None) => crate::names::MAX_BYTES,
+        match room {
+            Some(room) => room,
+            None if crate::pending::is_ask(row, names) => act_row_bytes(settings),
+            None => crate::names::MAX_BYTES,
         }
     };
     // The header spends the clip, never adds to it; his own stands beside the clip, so it cuts none of his words. One that
     // names his record, or his name alone, spends no more than a seat's plain one: the row shows as many of its words.
     let spent = if header == crate::names::UNPROVEN_HEADER || !crate::names::backed_header(&header).is_empty() { crate::names::PEER_HEADER.len() } else { header.len() };
     let cap = if proven_owner { cap } else { cap.saturating_sub(spent).max(1) };
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
-    let body = crate::needs_act::lead_mention(text, names, cap);
+    let text = crate::render::shown(row);
+    let body = crate::needs_act::lead_mention(&text, names, cap);
     let rid = row.get("id").and_then(Value::as_str);
     let ts = match row.get("ts") {
         Some(v) if crate::render::truthy(Some(v)) => crate::render::py_str(v),
@@ -567,7 +550,8 @@ pub(crate) fn render_delivery_to(
     // from behind it, to the bracket.
     let his = crate::ownerclock::OwnerClock::of(settings).beside(&ts);
     let id = rid.filter(|r| !r.is_empty()).map_or(String::new(), |r| format!(" {}", crate::ackop::short_id(r)));
-    (format!("[fleet chat{where_}{id} \u{2192} {seat} {his}@{ts}] {from}: {header}{shown}"), !cut)
+    let asked = fleetd_infra::outside::label(row).map(|who| format!("(asked from outside by {who}) ")).unwrap_or_default();
+    (format!("[fleet chat{where_}{id} \u{2192} {seat} {his}@{ts}] {from}: {header}{asked}{shown}{}", crate::render::shared_note(row)), !cut)
 }
 
 // ---------------------------------------------------------------------------
@@ -647,6 +631,32 @@ pub fn ring_rows(text: &str) -> Vec<String> {
     }
     out.iter_mut().for_each(|l| l.truncate(l.trim_end().len()));
     out
+}
+
+/// Does `line`, one of [`ring_rows`] out of what a wait printed, show `row` WHOLE: its id stands in the head and all of its
+/// words end the line, but for the doorbell's own count. A clip, a cut or a row only named never does.
+pub fn ring_shows(line: &str, row: &crate::render::Row) -> bool {
+    let word = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+    let (id, body) = (word("id"), crate::names::one_line(word("text")));
+    let Some((head, said)) = line.strip_prefix("[fleet chat").and_then(|l| l.split_once("] ")) else { return false };
+    let said = match said.rsplit_once(" (+") {
+        Some((said, tail)) if tail.trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(" waiting ") => said,
+        _ => said,
+    };
+    let note = crate::render::shared_note(row);
+    let said = said.strip_suffix(&note).unwrap_or(said);
+    !id.is_empty() && !body.is_empty() && !crate::render::truthy(row.get("react"))
+        && head.contains(&format!(" {} \u{2192} ", crate::ackop::short_id(id))) && said.ends_with(&body)
+}
+
+/// The room a ring line's head names, as `chat.wait` writes it: ` dm`, ` #room`, or nothing for `main`. None: no row line.
+pub fn ring_room(line: &str) -> Option<&str> {
+    let (head, _) = line.strip_prefix("[fleet chat")?.split_once("] ")?;
+    let (before, _) = head.split_once(" \u{2192} ")?;
+    Some(match before.trim_start().split_once(' ') {
+        Some((room, _)) => room.strip_prefix('#').unwrap_or(room),
+        None => "main",
+    })
 }
 
 /// How much of a row a ring shows. `Split`: its first lines, the others come with the next event.
@@ -874,9 +884,9 @@ pub fn born_after_join(store: &ChatStore, room: &str, seat: &str) -> bool {
         .filter_map(|(_, row)| row.as_object()?.get("joined").and_then(Value::as_str))
         .filter_map(crate::readop::parse_ts_epoch).max()
     else { return false };
-    // Read only the first complete line starting at offset 0 (bounded by `chat.scan_cap_bytes`),
+    // Read only the first complete line starting at offset 0 (bounded by `scan_cap_bytes`),
     // avoiding a full 512 KB `delivery::window` read & parse when only line 1's `ts` is inspected.
-    let cap = store.settings().usize("chat.scan_cap_bytes");
+    let cap = store.scan_cap_bytes;
     if cap == 0 { return false; }
     let Ok((mut fh, _)) = open_regular_read(&store.room_path(room)) else { return false };
     let (mut line, mut chunk, mut found_nl) = (Vec::new(), [0u8; 4096], false);
@@ -1304,6 +1314,26 @@ mod tests {
     include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../testsupport/thread_io.rs"));
     use crate::render::Row;
     use crate::store::ChatStore;
+
+    // danger: reached-people: every message is delivered twice
+    #[test]
+    fn a_ring_shows_the_row_a_wait_printed_whole_and_no_cut_one() {
+        let (_dir, store) = temp_store("ringshows");
+        let settings = store.settings();
+        let text = format!("@seat-b [ACT] first line\n\n{} last-word", "word ".repeat(200));
+        let row = serde_json::json!({"from": "bob", "id": "ab12cd34ef56", "ts": "2026-12-30T05:58:36Z", "text": text});
+        let row = row.as_object().unwrap();
+        let names = vec!["seat-b".to_string()];
+        let (line, all) = render_delivery_to(row, " #ops", "seat-b", &names, &settings, Some(4000));
+        assert!(all);
+        for printed in [line.clone(), wrap_row(&line, 480, false).unwrap().join("\n"), format!("{line} (+2 waiting \u{2014} x)")] {
+            let got = ring_rows(&printed);
+            assert!(got.iter().any(|l| ring_shows(l, row)), "{printed}");
+            assert_eq!(ring_room(&got[0]), Some("ops"));
+        }
+        let (short, all) = render_delivery_to(row, " dm", "seat-b", &names, &settings, Some(200));
+        assert!(!all && !ring_shows(&short, row) && ring_room(&short) == Some("dm"), "{short}");
+    }
 
     fn temp_store(tag: &str) -> (std::path::PathBuf, ChatStore) {
         let dir = std::env::temp_dir().join(format!(

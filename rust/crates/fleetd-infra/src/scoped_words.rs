@@ -55,10 +55,10 @@ pub fn fraction(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|f| *f > 0.0 && *f < 1.0)
 }
 
-/// The default `subagent_cap.waiting_ceiling_x` factor when no word names a seat or family.
+/// The fixed waiting-helper ceiling factor (working + waiting <= 2x cap).
 pub const DEFAULT_WAITING_CEILING_X: f64 = 2.0;
 
-/// A waiting-helper ceiling factor (`subagent_cap.waiting_ceiling_x`): a finite number from 1 to 16.
+/// A waiting-helper ceiling factor: a finite number from 1 to 16.
 pub fn waiting_ceiling_x(text: &str) -> Option<f64> {
     text.parse::<f64>().ok().filter(|f| f.is_finite() && (1.0..=16.0).contains(f))
 }
@@ -90,15 +90,12 @@ pub enum Takes {
 /// compaction. The `gate.` names are those of the gate a local model's seat stands behind (its program reads them
 /// from `fleet settings explain compaction.profiles --seat S`): no fleet code reads one, and only a seat behind
 /// that gate has them.
-pub const PROFILE_KEYS: [(&str, Takes); 19] = [
+pub const PROFILE_KEYS: [(&str, Takes); 16] = [
     (WINDOWS, Takes::Whole(100_000, 2_000_000)),
     (ARMS, Takes::Fraction),
     ("compaction.carry_max_pct", Takes::Whole(1, 80)),
-    ("compaction.carry_days", Takes::Whole(1, 31)),
-    ("compaction.powercompact_inline_max_bytes", Takes::Whole(4_000, 262_144)),
     ("compaction.powercompact_tail_tokens", Takes::Whole(0, 2_048)),
     ("compaction.rules_chars", Takes::Whole(0, 8_000)),
-    ("compaction.practices_chars", Takes::Whole(0, 4_000)),
     ("compaction.helper_lead_chars", Takes::Whole(500, 60_000)),
     ("compaction.helper_brief_chars", Takes::Whole(500, 60_000)),
     (SUMMARY, Takes::Text(TEXT_CHARS)),

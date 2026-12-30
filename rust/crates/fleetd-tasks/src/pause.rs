@@ -10,7 +10,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// `fleet pause` usage line.
-const USAGE: &str = "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default 24h; never past 336h)";
+const USAGE: &str = "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default 24h; never past 336h)\n\
+Keeps on record what is paused, why, by whom and when it goes on. It stops nothing by itself; list shows what is past its time.\n\
+example: fleet pause add nightly-build --reason 'disk is full' --resume-when '20 GB free' --owner my-agent --due +8h";
 const GREEN: &str = "GREEN";
 const RED: &str = "RED";
 const UNKNOWN: &str = "UNKNOWN";
@@ -491,5 +493,22 @@ mod tests {
             got.detail
         );
         assert!(got.detail.contains("2048"), "detail must name actual byte size: {}", got.detail);
+    }
+}
+
+#[cfg(test)]
+mod help {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_pause_says_what_a_pause_does() {
+        for (page, first, example) in [
+            (USAGE, "usage: fleet pause list [--json] | add ITEM --reason TEXT --resume-when TEXT --owner SEAT [--due WHEN] | resume ITEM [--note TEXT]   (WHEN: +8h, 90m, 2d or an ISO time; default 24h; never past 336h)", "example: fleet pause add "),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

@@ -1056,10 +1056,8 @@ impl AlarmHarness {
             ("bones.key429.min_429", json!(10)),
             ("bones.key429.sustain_windows", json!(3)),
             ("bones.key429.clear_after_s", json!(600)),
-            ("bones.key429.phone_after_s", json!(1800)),
             ("bones.key429.page_seat", json!("steward-seat")),
             ("bones.key429.journal", json!(false)),
-            ("bones.key429.sample_s", json!(60)),
         ];
         cfg.extend_from_slice(extra);
         let (s_c, p_c, r_c) = (Arc::clone(&sent), Arc::clone(&pushed), Arc::clone(&rows));

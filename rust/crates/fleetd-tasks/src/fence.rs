@@ -57,7 +57,7 @@ impl Point {
 }
 
 fn hex64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    fleetd_infra::crypto::is_lower_hex(s, 64)
 }
 
 /// The fence as read: committed (\`after\`) or pending (\`before\`, \`after\`, \`line\`), and the doc itself, which the token
@@ -72,6 +72,14 @@ pub struct Doc {
 impl Doc {
     pub fn token(&self) -> String {
         sha256_hex(dumps_spaced_utf8(&sorted(&self.raw)).as_bytes())
+    }
+
+    /// The file of this cursor over other bytes of the same length: what it names and where it ends stay.
+    pub fn over(&self, sha256: &str, head: &str) -> String {
+        let mut next = self.raw.clone();
+        next["after"]["sha256"] = sha256.into();
+        if next.get("chain_head").is_some() { next["chain_head"] = head.into(); }
+        format!("{}\n", dumps_spaced_utf8(&PyJson::from(&next)))
     }
 }
 
@@ -115,6 +123,18 @@ impl Fence {
     pub fn of(ledger: &Path) -> Result<Fence, String> {
         let name = ledger.to_str().ok_or_else(|| format!("the task record's path is not UTF-8: {}", ledger.display()))?;
         Ok(Fence { path: PathBuf::from(format!("{name}.custody.json")), ledger: name.to_owned(), seen: false, key: None, doc: None })
+    }
+
+    /// The fence beside a ledger that was carried here with it: its cursor still names the path it was written at.
+    pub fn carried(ledger: &Path) -> Result<Fence, String> {
+        let mut fence = Self::of(ledger)?;
+        if let Some((file, _)) = fleetd_infra::fs::open_regular(&fence.path).map_err(|e| format!("native custody cursor: {e}"))? {
+            let mut raw = Vec::new();
+            file.take(3 * MAX_EVENT_BYTES).read_to_end(&mut raw).map_err(|e| format!("native custody cursor: {e}"))?;
+            let doc: Value = serde_json::from_slice(&raw).map_err(|e| format!("native custody cursor UNKNOWN: {e}"))?;
+            fence.ledger = doc["after"]["path"].as_str().ok_or("native custody cursor UNKNOWN: it names no ledger")?.to_owned();
+        }
+        Ok(fence)
     }
 
     /// The ledger path the cursor names.
@@ -188,6 +208,53 @@ impl Fence {
             None
         };
         Ok(Doc { pending, after, raw: doc })
+    }
+
+    /// Only a cold open can observe a remount. Hold the ordinary writer lock through both atomic
+    /// replacements. A crash between them leaves the old fence; another cold open repeats the proof.
+    pub fn remount(path: &Path, wait: std::time::Duration, poll: std::time::Duration) -> Result<(), String> {
+        use fleetd_infra::fs::chain;
+        let mut fence = Self::of(path)?;
+        let Some(doc) = fence.read()? else { return Ok(()) };
+        let prior = &doc.after;
+        let old = prior.identity[0] as u64;
+        let Some(volume) = doc.raw.get("volume").and_then(Value::as_u64).filter(|v| *v != 0) else { return Ok(()) };
+        let Some(head) = doc.raw.get("chain_head").and_then(Value::as_str).filter(|s| hex64(s)) else { return Ok(()) };
+        if doc.pending.is_some() || !std::fs::symlink_metadata(path).is_ok_and(|m| m.dev() != old) { return Ok(()); }
+        let lock = chain::lock(path, std::time::Instant::now() + wait, poll)
+            .map_err(|e| format!("task ledger busy at remount: {e}"))?;
+        // After a reboot several open it at once: whoever held the lock has moved the fence, and the ordinary open judges it.
+        if fence.read()?.as_ref() != Some(&doc) { return Ok(()); }
+        let file = open_no_follow(path, OpenOptions::new().read(true), true).map_err(|e| e.to_string())?;
+        let now = identity(&file.metadata().map_err(|e| e.to_string())?);
+        if now[1..] != prior.identity[1..] || now[2] as u64 != prior.offset {
+            return Err("native task source lost retained events: the ledger was replaced (not a device-only change)".into());
+        }
+        let proof = chain::Remount { device: old, inode: now[1] as u64, volume, cursor: Some((prior.offset, &prior.sha256, head)) };
+        chain::renumber(path, &file, &lock, proof, || fence.unchanged(&doc, path, now))?;
+        let mut next = doc.raw.clone();
+        next["after"]["identity"][0] = Value::from(now[0]);
+        fence.publish(&doc, path, now, &next)?;
+        eprintln!("fleetd: task ledger {}: verified the same volume, device {old} -> {}", path.display(), now[0]);
+        Ok(())
+    }
+
+    fn unchanged(&mut self, doc: &Doc, path: &Path, now: [i64; 5]) -> std::io::Result<()> {
+        if identity(&std::fs::symlink_metadata(path)?) != now || self.read().map_err(std::io::Error::other)?.as_ref() != Some(doc) {
+            return Err(std::io::Error::other("task ledger or fence changed during volume verification"));
+        }
+        Ok(())
+    }
+
+    /// Preserve unknown fields of an existing committed fence, including on upgrade.
+    pub fn publish(&mut self, doc: &Doc, path: &Path, now: [i64; 5], next: &Value) -> Result<(), String> {
+        let text = format!("{}\n", dumps_spaced_utf8(&PyJson::from(next)));
+        fleetd_infra::fs::replace_atomic_checked(&self.path.clone(), text.as_bytes(), ReplaceOptions { mode: 0o600 }, || self.unchanged(doc, path, now))
+            .map_err(|e| format!("task volume witness: {e}"))?;
+        self.key = None;
+        if let Some(named) = next["after"]["path"].as_str() { self.ledger = named.to_owned(); }
+        if self.read()?.as_ref().map(|d| &d.raw) != Some(next) { return Err("task volume fence changed after publication".into()); }
+        Ok(())
     }
 
     pub fn save(&mut self, doc: &PyJson) -> Result<Doc, String> {

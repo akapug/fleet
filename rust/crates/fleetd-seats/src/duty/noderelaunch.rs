@@ -24,7 +24,6 @@ pub(super) const WIRE: [&str; 2] = ["--node-session", "--node-cwd"];
 
 /// Timeout (seconds) for one node resident census request (matches `host::tmux::TMUX_NODE_CENSUS_TIMEOUT_DEFAULT_S`).
 const NODE_CENSUS_TIMEOUT_S: f64 = 2.0;
-const DRAIN_TIMEOUT_KEY: &str = "seats.relaunch_drain_s";
 
 pub(super) fn session_id(word: &str) -> bool {
     let parts: Vec<&str> = word.split('-').collect();
@@ -151,7 +150,7 @@ impl Forward {
             .iter().map(|w| (*w).to_owned()).collect();
         words.extend(self.extra.iter().cloned());
         let mut timeout: f64 = NODE_CENSUS_TIMEOUT_S
-            + hs.number(DRAIN_TIMEOUT_KEY).unwrap_or_else(|_| super::settings::shipped_num(DRAIN_TIMEOUT_KEY))
+            + duty.timings.relaunch_drain_s.unwrap_or(crate::relaunchstop::RELAUNCH_DRAIN_DEFAULT_S)
             + crate::relaunchstop::NOW_EXIT_DEFAULT_S
             + super::start::START_CONFIRM_DEFAULT_S;
         if !self.extra.iter().any(|f| matches!(f.as_str(), "--now" | "--no-drain" | "--force")) {
@@ -243,9 +242,9 @@ fn local(duty: &SeatsDuty, seat: &str, bound: &(String, String)) -> Result<Optio
 }
 
 fn drained(duty: &SeatsDuty, seat: &str) -> bool {
-    use crate::host::Settings;
-    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    let cap = fleetd_infra::time::safe_duration_secs(hs.number("seats.relaunch_drain_s").unwrap_or_else(|_| super::settings::shipped_num("seats.relaunch_drain_s")).clamp(0.0, 86_400.0));
+    let cap = fleetd_infra::time::safe_duration_secs(
+        duty.timings.relaunch_drain_s.unwrap_or(crate::relaunchstop::RELAUNCH_DRAIN_DEFAULT_S).clamp(0.0, 86_400.0),
+    );
     const NODE_DRAIN_POLL_S: f64 = 0.5;
     let poll = fleetd_infra::time::safe_duration_secs(NODE_DRAIN_POLL_S);
     let until = std::time::Instant::now() + cap;
@@ -275,6 +274,8 @@ fn wait_helpers(duty: &SeatsDuty, seat: &str, session: &str, by: &str) -> Result
     let was = crate::helperdoor::read(&at.records_dir, seat);
     let ask = crate::helperdoor::Ask { by, work: None, at_once: false, drain: true };
     at.open(seat, ask).map_err(|why| format!("{seat}: its restart door did not open ({why})"))?;
+    // The seat's processes stand until this wait ends: read once, not at each look.
+    let pids = duty.live_seat_pids(&record, seat);
     const NODE_DRAIN_POLL_S: f64 = 0.5;
     let poll = fleetd_infra::time::safe_duration_secs(NODE_DRAIN_POLL_S);
     loop {
@@ -282,7 +283,7 @@ fn wait_helpers(duty: &SeatsDuty, seat: &str, session: &str, by: &str) -> Result
             super::relaunch::door_kept(duty, seat, was);
             return Ok(None);
         };
-        match super::relaunch::step_door(duty, seat, &at, false, at.knobs) {
+        match super::relaunch::step_door(duty, seat, &pids, &at, false, at.knobs) {
             Ok(crate::helperdoor::Step::Due) => return Ok(Some(was)),
             Ok(crate::helperdoor::Step::Waits(_)) => {}
             Ok(crate::helperdoor::Step::Unread(why)) => {

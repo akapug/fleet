@@ -4,8 +4,8 @@
 use super::next::{proof, ByFab, Goes, HeldLog, Hosts, Tracked, NEVER};
 use super::shared::{publish_dir, publish_state};
 use fleetd_land::kinds::{Answer, Check, Fault, Oid, Place, Proof, TestId};
-use fleetd_land::project::{self, listed_rows, splice_lister, whole_listed_split, Row};
-use fleetd_land::seams::{Ask, Carried, Listed, Run, Shop, Time, Wall};
+use fleetd_land::project::{self, listed_rows, reads_carried, splice_lister, whole_listed_split, Row};
+use fleetd_land::seams::{Ask, Carried, Listed, Run, Shop, Time, Wall, CARRIED_FILE};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -65,67 +65,7 @@ const ROUND_WAIT_MS: u64 = 300_000;
 /// How long verified job metadata (`job get`) is reused across consecutive green log polls before refreshing.
 const META_REFRESH_MS: u64 = 30_000;
 const NAMES: &str = "names.json";
-const CARRIED: &str = "carried.tsv";
-const CARRIED_HEADER: &str = "land-carried-v1";
 const ROUND: &str = "round.json";
-
-/// Whether a part's command reads `$FAB_INPUT_DIR/carried.tsv`: our own `scripts/land-tests` and `scripts/land-tests-cargo`, and
-/// a project's program whose words say `--carried`. Any other sees no carried file and no changed input path.
-fn supports_carried(part_cmd: &[String]) -> bool {
-    part_cmd.iter().any(|w| w == "--carried")
-        || part_cmd
-            .iter()
-            .flat_map(|w| w.split(|c: char| c.is_whitespace() || "\"';&|()".contains(c)))
-            .any(|w| {
-                ["scripts/land-tests", "scripts/land-tests-cargo"]
-                    .iter()
-                    .any(|s| w.strip_suffix(s).is_some_and(|before| before.is_empty() || before.ends_with('/')))
-            })
-}
-
-/// Encodes carried green passes in compact `land-carried-v1` TSV form (header + `C`/`P`/`T` rows).
-/// Returns None when empty or no valid entries survive control-char filtering.
-fn encode_carried(carried: &Carried) -> Option<Vec<u8>> {
-    if carried.is_empty() {
-        return None;
-    }
-    let clean = |s: &str| !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r'));
-    let mut dropped_progs: HashSet<(&str, &str)> = HashSet::new();
-    let mut dropped_crates: HashSet<&str> = HashSet::new();
-    let mut kept: Vec<(&str, &str, &str, &str)> = Vec::with_capacity(carried.tests.len());
-    for (test, digest) in &carried.tests {
-        let (part, program, name) = (test.part(), test.program()[1].as_str(), test.name());
-        if clean(part) && clean(program) && clean(name) && clean(digest) {
-            kept.push((part, program, name, digest.as_str()));
-        } else {
-            dropped_progs.insert((part, program));
-            dropped_crates.insert(part);
-        }
-    }
-    if kept.is_empty() {
-        return None;
-    }
-    let mut out = String::with_capacity(kept.len() * 96 + 64);
-    out.push_str(CARRIED_HEADER);
-    out.push('\n');
-    for (part, count) in &carried.complete_crates {
-        if *count > 0 && clean(part) && !dropped_crates.contains(part.as_str()) {
-            use std::fmt::Write;
-            let _ = writeln!(out, "C\t{part}\t{count}");
-        }
-    }
-    for ((part, program), count) in &carried.complete_programs {
-        if *count > 0 && clean(part) && clean(program) && !dropped_progs.contains(&(part.as_str(), program.as_str())) {
-            use std::fmt::Write;
-            let _ = writeln!(out, "P\t{part}\t{program}\t{count}");
-        }
-    }
-    for (part, program, name, digest) in kept {
-        use std::fmt::Write;
-        let _ = writeln!(out, "T\t{part}\t{program}\t{name}\t{digest}");
-    }
-    Some(out.into_bytes())
-}
 
 /// A job that is on its way: its name as soon as it has one, and whether it is called off.
 #[derive(Default)]
@@ -197,7 +137,7 @@ impl Sent {
         // the rename used to leave an empty round.json, which the process that takes this job over reads as a fault.
         publish_state(&rounds.join(&new).join(NAMES), &serde_json::to_vec(&self.names)?)?;
         if let Some(bytes) = carried {
-            publish_state(&rounds.join(&new).join(CARRIED), bytes)?;
+            publish_state(&rounds.join(&new).join(CARRIED_FILE), bytes)?;
         }
         publish_state(&rounds.join(&new).join(ROUND), &serde_json::to_vec(self)?)?;
         publish_dir(rounds, &new, &dir)?;
@@ -279,7 +219,8 @@ impl Boxes {
             return Err(Fault("the project has no command that lists its tests".into()));
         }
         let tests = splice_lister(tests);
-        let named = sent.map(|_| ["sh", "-c", &format!("exec \"$@\" \"$FAB_INPUT_DIR/{NAMES}\""), "tests"].map(String::from));
+        let name = memory_asked(words);
+        let named = sent.map(|_| ["sh", "-c", &format!("exec \"$@\" \"$FAB_INPUT_DIR/{NAMES}\""), &name].map(String::from));
         let argv: Vec<String> = named.iter().flatten().chain(&tests).chain(more).cloned().collect();
         let names = sent.map(|s| s.0.join(NAMES));
         let offs = [sent.map_or(&NEVER, |s| &s.1.off), caller_off];
@@ -293,7 +234,7 @@ impl Boxes {
             return Err(Fault("the part has no command".into()));
         }
         let argv = splice_lister(sent.part_cmd.clone());
-        let carried = dir.join(CARRIED);
+        let carried = dir.join(CARRIED_FILE);
         let input = if carried.is_file() { carried } else { dir.join(NAMES) };
         let offs = [&going.off, watch.abort, watch.round_off];
         let hosts = Hosts { not_on: &sent.not_on, avoid: &sent.avoid };
@@ -1066,6 +1007,18 @@ fn env_excludes_host(host: &str) -> bool {
     std::env::var("FAB_EXCLUDE_HOSTS").ok().is_some_and(|list| list.split(',').any(|h| h.trim() == host))
 }
 
+/// The name of a round's job: the word after its `-c` script, which nobody runs and which is the only word of the command that fab's kind reads (kind_identity's template is over the argv, and `--memory-gb` is a word of the submit, not of it).
+fn memory_asked(words: &[String]) -> String {
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        let asked = if word == "--memory-gb" { words.next().map(String::as_str) } else { word.strip_prefix("--memory-gb=") };
+        if let Some(gb) = asked.filter(|gb| gb.chars().all(|c| c.is_ascii_digit()) && !gb.is_empty()) {
+            return format!("tests-{gb}gb");
+        }
+    }
+    "tests".to_owned()
+}
+
 impl Run for Boxes {
     fn run(&self, asks: &[Ask]) -> Vec<Proof> {
         self.run_but(asks, &BTreeSet::new())
@@ -1110,7 +1063,9 @@ impl Shop for Boxes {
     }
     fn list(&self, place: &Place) -> Result<Vec<Listed>, Fault> {
         let (project, warm) = ((self.jobs.project)(), (self.warm)());
-        let words = warm.first().or(project.jobs.tests.as_ref()).unwrap_or(&project.job);
+        // The listing builds and lists every test and runs none of them, so it needs none of the round's cores: the project's own
+        // `jobs.list` is its ask, before the warm boxes' words and before the round's `jobs.tests`. None: the words of today.
+        let words = project.jobs.list.as_ref().or(warm.first()).or(project.jobs.tests.as_ref()).unwrap_or(&project.job);
         let ask = Ask { check: Check::Secrets, place: place.clone(), why: fleetd_land::seams::For::Behind, change: None, wall_ms: self.list_wall_ms };
         let empty = BTreeSet::new();
         let said = self.send(&ask, words, &[], None, Hosts { not_on: &empty, avoid: &empty }, &NEVER)?;
@@ -1132,7 +1087,7 @@ impl Shop for Boxes {
         if let Err(why) = project::check_tests_parts(&parts) {
             return Some(Err(why));
         }
-        let carried_bytes = encode_carried(carried);
+        let carried_bytes = carried.tsv();
         // The parts of this head that the process before this one sent are this round's own: each goes on from its folder, so
         // it is the same job, and it lists and answers like one sent now. Check `left_of` under the same `taken` lock as
         // [Self::parts_left_over] so the two cannot race to run the same head twice, and claim at most one folder per part
@@ -1298,7 +1253,7 @@ impl Shop for Boxes {
                             let part_listed = |is_listed: bool| mark_listed(i, is_listed);
                             let watch = PartWatch { abort, round_off: round_ended, poll_ms, on_taken, on_listed: Some(&part_listed) };
                             // Held over the write: the folder is this round's before anybody can see it.
-                            let part_carried = carried_bytes.filter(|_| supports_carried(&sent.part_cmd));
+                            let part_carried = carried_bytes.filter(|_| reads_carried(&sent.part_cmd));
                             let dir = kept.map_or_else(|| {
                                 let mut taken = lock(&self.taken);
                                 sent.write_with_carried(&self.rounds(), part_carried).inspect(|dir| _ = taken.insert(dir.clone()))
@@ -1375,12 +1330,10 @@ fn write_dead_parts(estate: &Path, repo: Option<&Path>, doc: &serde_json::Value)
         if let (Some(old_head), Some(new_head)) = (head(&old).filter(|h| !h.is_empty()), head(doc).filter(|h| !h.is_empty())) {
             if old_head != new_head {
                 if let Some(repo) = repo {
-                    let forward = super::git::run(repo, &["merge-base", "--is-ancestor", &old_head, &new_head], ANCESTOR_BOUND, &[]);
-                    if forward.code == 1 {
-                        let rewind = super::git::run(repo, &["merge-base", "--is-ancestor", &new_head, &old_head], ANCESTOR_BOUND, &[]);
-                        if rewind.code == 0 {
-                            return Ok(());
-                        }
+                    // As before, only a proven rewind suppresses a reading (old objects may be gone).
+                    let under = |a: &str, b: &str| super::git::ancestor(repo, a, b, ANCESTOR_BOUND, &[]);
+                    if matches!(under(&old_head, &new_head), Ok(false)) && matches!(under(&new_head, &old_head), Ok(true)) {
+                        return Ok(());
                     }
                 }
                 let prev_path = estate.join("dead-parts.prev.json");
@@ -2097,6 +2050,130 @@ printf '{"job_id":"j","idempotency_key":"%s","terminal":true,"tree":"%s","exit_c
         let after = std::fs::read_to_string(home.join("calls")).unwrap();
         assert!(after.starts_with(&format!("host=box-a strict= excl=box-b avoid= tree={}", there().tree)), "{after}");
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    /// One line of recorded words as the words the project asked: the runner's own `--serves pass=land`, and the `--host` of the
+    /// box that answered (a job's key drops both for the same reason: they say where, not what).
+    fn asked(line: &str) -> Vec<String> {
+        let mut words = line.split(' ').peekable();
+        let mut asked = Vec::new();
+        while let Some(word) = words.next() {
+            let pair = matches!(word, "--serves" | "--host") || word.starts_with("--serves=") || word.starts_with("--host=");
+            if !pair {
+                asked.push(word.to_owned());
+            }
+            if pair {
+                words.next();
+            }
+        }
+        asked
+    }
+
+    /// The words each job is sent with, one a line, beside the rows it prints.
+    const WORDS: &str = r#"#!/bin/sh
+at=$(dirname "$0")
+[ "$1" = capacity ] && exit 1
+[ "$1" = job ] && { cat "$at/said"; exit 0; }
+words=""; tree=""; key=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --tree) tree=$2; shift ;;
+    --wall-min) words_on=1; shift ;;
+    --key) key=$2; break ;;
+    *) [ "$words_on" = 1 ] && words="${words}${words:+ }$1" ;;
+  esac
+  shift
+done
+echo "$words" >>"$at/words"
+printf '{"job_id":"j","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":0,"node":"one"}\n' "$key" "$tree"
+"#;
+
+    /// A job that only lists the tests of a head asks for the round's cores and memory beside them, and the box that lists 81
+    /// heads a day spends what the round's jobs ask for. The project's `jobs.list` is the listing's own ask; the round's jobs
+    /// keep theirs, and a project that has no `jobs.list` sends the words it has always sent.
+    #[test]
+    fn the_listing_job_goes_with_its_own_words_and_the_rounds_jobs_keep_theirs() {
+        let home = std::env::temp_dir().join(format!("land-list-words-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        program(&home.join("client"), WORDS);
+        std::fs::write(home.join("said"), "{\"test\":[\"p\",\"s\",\"a\"],\"passed\":true}\n").unwrap();
+        let make = |jobs: serde_json::Value| {
+            let project: Project = serde_json::from_value(serde_json::json!({
+                "name": "toy", "url": "/x", "trunk": "main", "secrets": ["x"], "types": ["x"],
+                "test": ["x"], "tests": ["list"], "parts": [], "job": ["--cores", "8:24"],
+                "jobs": jobs, "door_core_ms": 1, "chosen_core_ms": 1
+            })).unwrap();
+            Boxes::new(ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(project), over: Arc::default(), lost: Arc::default(), fleet_home: PathBuf::new(), fab_home: PathBuf::new(), places: Arc::default() }, Box::new(Vec::new), 60_000, 9, None)
+        };
+        // One listing, then one job of the round. Each job's words are read whole, and read as only the words that ask:
+        // `--serves pass=land` is the runner's own, and `--host one` the box the client answered on, not an ask of the project.
+        let said = |boxes: &Boxes| {
+            assert_eq!(boxes.list(&there()).unwrap().len(), 1);
+            boxes.run(std::slice::from_ref(&ask("a")));
+            let _ = std::fs::remove_file(home.join("words"));
+            boxes.list(&there()).unwrap();
+            boxes.run(std::slice::from_ref(&ask("a")));
+            std::fs::read_to_string(home.join("words")).unwrap().lines().map(|line| asked(line).join(" ")).collect::<Vec<_>>()
+        };
+
+        // With `jobs.list`: the listing goes with those words, and the round's job with `jobs.test` and none of them.
+        let with = said(&make(serde_json::json!({"tests": ["--cores", "8:24"], "list": ["--cores", "2:4"], "test": ["--cores", "4:8"]})));
+        assert_eq!(with, ["--cores 2:4", "--cores 4:8"], "the listing carries jobs.list and the round's job does not: {with:?}");
+
+        // Without it: the listing carries `jobs.tests`, as it always has, and the round's job carries `jobs.test`.
+        let without = said(&make(serde_json::json!({"tests": ["--cores", "8:24"], "test": ["--cores", "4:8"]})));
+        assert_eq!(without, ["--cores 8:24", "--cores 4:8"], "no jobs.list: the words of today: {without:?}");
+
+        // Without either: the listing carries the project's own `job`, as it always has.
+        let bare = said(&make(serde_json::json!({})));
+        assert_eq!(bare, ["--cores 8:24", "--cores 8:24"], "no jobs at all: the words of today: {bare:?}");
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// The whole command of each job, one a line.
+    const CMDS: &str = r#"#!/bin/sh
+at=$(dirname "$0")
+[ "$1" = capacity ] && exit 1
+[ "$1" = job ] && { cat "$at/said"; exit 0; }
+key=""; tree=""
+while [ $# -gt 0 ]; do
+  case $1 in
+    --key) key=$2; shift 2 ;;
+    --tree) tree=$2; shift 2 ;;
+    --) shift; break ;;
+    *) shift ;;
+  esac
+done
+echo "$*" >>"$at/cmds"
+printf '{"job_id":"j","idempotency_key":"%s","terminal":true,"tree":"%s","exit_code":0,"node":"one"}\n' "$key" "$tree"
+"#;
+
+    #[test]
+    fn the_rounds_job_is_named_with_the_memory_the_words_ask_and_keeps_the_old_word_when_none_is_asked() {
+        let home = std::env::temp_dir().join(format!("land-named-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        program(&home.join("client"), CMDS);
+        std::fs::write(home.join("said"), "{\"test\":[\"p\",\"s\",\"a\"],\"passed\":true}\n").unwrap();
+        // The name of the one job a round sends, read off the word that follows the `-c` script.
+        let said = |jobs: serde_json::Value| {
+            let project: Project = serde_json::from_value(serde_json::json!({
+                "name": "toy", "url": "/x", "trunk": "main", "secrets": ["x"], "types": ["x"],
+                "test": ["x"], "tests": ["land-tests"], "parts": [], "job": ["--cores", "8:12"],
+                "jobs": jobs, "door_core_ms": 1, "chosen_core_ms": 1
+            })).unwrap();
+            let boxes = Boxes::new(ByFab { fab: home.join("client"), repo: home.clone(), project: project::fixed(project), over: Arc::default(), lost: Arc::default(), fleet_home: PathBuf::new(), fab_home: PathBuf::new(), places: Arc::default() }, Box::new(Vec::new), 60_000, 9, None);
+            boxes.run(std::slice::from_ref(&ask("a")));
+            let last = std::fs::read_to_string(home.join("cmds")).unwrap().lines().last().unwrap_or_default().to_owned();
+            last.strip_prefix(&format!("sh -c exec \"$@\" \"$FAB_INPUT_DIR/{NAMES}\" ")).expect("the round's job").split(' ').next().expect("its name").to_owned()
+        };
+        // The two asks of one project, and then a project that asks no memory at all.
+        assert_eq!(said(serde_json::json!({"test": ["--cores", "2:4", "--memory-gb", "8"]})), "tests-8gb");
+        assert_eq!(said(serde_json::json!({"test": ["--cores", "8:12", "--memory-gb", "24"]})), "tests-24gb");
+        assert_eq!(said(serde_json::json!({"test": ["--cores", "2:4"], "tests": ["--memory-gb", "24"]})), "tests");
+        assert_eq!(said(serde_json::json!({})), "tests");
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// danger: stuck: excluding prior-red boxes hard when < 2 other boxes remain stalls hunts while those boxes stand idle;

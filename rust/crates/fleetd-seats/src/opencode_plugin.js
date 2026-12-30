@@ -77,6 +77,26 @@ export default {
   id: "fleet",
   async setup(ctx) {
     const advice = new Map();
+    // Fleet marks a line as said when it answers, so one that no result could take (the call failed, or another part of it
+    // was refused) waits for the session's next result and is never dropped.
+    const owed = new Map();
+    const owe = (session, lines) => owed.set(session, [...(owed.get(session) || []), ...lines]);
+    // A subagent works in a session of its own and asks through this plugin too. Fleet is told which call is a subagent's
+    // (agent_id, as Claude names it), so the seat's chat rows are not handed to it and marked said.
+    const children = new Map();
+    const childOf = async (session) => {
+      if (!session || !ctx.session || typeof ctx.session.get !== "function") return false;
+      if (!children.has(session)) {
+        try {
+          const info = await ctx.session.get({ sessionID: session });
+          children.set(session, Boolean(info && info.parentID));
+        } catch (e) {
+          console.error("fleet: whether session " + session + " is a subagent's could not be read: " + (e && e.message ? e.message : e));
+          return false;
+        }
+      }
+      return children.get(session);
+    };
     const carried = new Set();
     // The seat's own user lines before a compaction: OpenCode's session context holds them at compaction.started and not
     // at compaction.ended, so they are read there (and from the context hook) and handed to fleet with the carry ask,
@@ -125,6 +145,23 @@ export default {
       }
       if (lines.length > 0) typed.set(session, lines.reverse());
     };
+    // When the turn that runs now began, and the one before it, in seconds: fleet hears no prompt and no end from OpenCode,
+    // and tells by these whether a row it handed over still belongs to the running turn. A helper's session that starts
+    // while another runs is part of that turn. An end that was lost shows when the same session starts again.
+    const executing = new Set();
+    let turnBegan = null, turnBefore = null;
+    const noteExecution = (type, session) => {
+      if (!session) return;
+      executing.delete(session);
+      if (type !== "session.execution.started") return;
+      if (executing.size === 0) { turnBefore = turnBegan; turnBegan = Date.now() / 1000; }
+      executing.add(session);
+    };
+    if (ctx.event && typeof ctx.event.subscribe === "function") {
+      const turns = ctx.event.subscribe({ types: ["session.execution.started", "session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] });
+      (async () => { for await (const ev of turns) if (ev) noteExecution(ev.type, ev.data && ev.data.sessionID); })()
+        .catch((e) => console.error("fleet: turn subscription ended: " + (e && e.message ? e.message : e)));
+    }
     if (ctx.session && typeof ctx.session.hook === "function") {
       try {
         await ctx.session.hook("context", async (input) => {
@@ -197,19 +234,22 @@ export default {
         : [{ file: null, input: call.input }];
       const lines = [];
       let changed = false;
+      const child = (await childOf(call.sessionID)) ? { agent_id: call.sessionID } : {};
       for (const part of parts) {
         const { code, out, err } = await ask({
-          hook_event_name: "PreToolUse", session_id: call.sessionID, cwd: ctx.location.directory,
+          hook_event_name: "PreToolUse", session_id: call.sessionID, ...child, cwd: ctx.location.directory,
           tool_name: call.tool, tool_use_id: call.id, tool_input: part.input,
+          ...(turnBegan === null ? {} : { turn_began: turnBegan }), ...(turnBefore === null ? {} : { turn_before: turnBefore }),
         });
         const named = (msg) => part.file && !msg.includes(part.file) ? part.file + ": " + msg : msg;
-        if (code === 2) throw new Error(named(err.trim() || "refused by a fleet hook"));
+        const refuse = (why) => { if (lines.length > 0) owe(call.sessionID, lines); throw new Error(named(why)); };
+        if (code === 2) refuse(err.trim() || "refused by a fleet hook");
         if (code !== 0) continue; // No answer for this part: the call runs, as it does under a Claude settings row.
         let said = {};
         try { said = JSON.parse(out).hookSpecificOutput ?? {}; } catch { continue; }
-        if (said.permissionDecision === "deny") throw new Error(named(said.permissionDecisionReason || "refused by a fleet hook"));
+        if (said.permissionDecision === "deny") refuse(said.permissionDecisionReason || "refused by a fleet hook");
         if (said.permissionDecision === "ask") {
-          throw new Error(named("A fleet hook asks for the owner's approval, which this seat cannot give: " + (said.permissionDecisionReason ?? "")));
+          refuse("A fleet hook asks for the owner's approval, which this seat cannot give: " + (said.permissionDecisionReason ?? ""));
         }
         if (said.updatedInput && sections) {
           part.input = { ...part.input, ...said.updatedInput };
@@ -223,10 +263,16 @@ export default {
       noteToolSkill(call.sessionID, call.tool, call.input);
     });
     await ctx.tool.hook("execute.after", async (call) => {
-      const line = advice.get(call.id);
+      const own = advice.get(call.id);
       advice.delete(call.id);
-      if (line === undefined) return;
-      if (call.status !== "completed" || !call.result) return;
+      const held = [...(owed.get(call.sessionID) || []), ...(own === undefined ? [] : [own])];
+      if (held.length === 0) return;
+      if (call.status !== "completed" || !call.result) {
+        if (own !== undefined) owe(call.sessionID, [own]);
+        return;
+      }
+      owed.delete(call.sessionID);
+      const line = held.join("\n");
       const result = call.result;
       if (Array.isArray(result.content)) {
         result.content = [...result.content, { type: "text", text: line }];

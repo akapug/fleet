@@ -145,7 +145,19 @@ impl Snapshot {
                 if id.seat_id.as_deref().is_some_and(|s| !s.is_empty()) {
                     by_name_seat
                         .entry(name.clone())
-                        .and_modify(|slot| *slot = None)
+                        // Two keys of one identity, while a renewal runs, are still one seat.
+                        .and_modify(|slot| {
+                            let same = slot.as_ref().is_some_and(|held| {
+                                held.principal_id == id.principal_id
+                                    && held.project_id == id.project_id
+                                    && held.repo_id == id.repo_id
+                                    && held.session_id == id.session_id
+                                    && held.seat_id == id.seat_id
+                            });
+                            if !same {
+                                *slot = None;
+                            }
+                        })
                         .or_insert_with(|| Some(Arc::clone(id)));
                     if !name.is_empty() {
                         seat_label_lower
@@ -338,6 +350,34 @@ impl Identities {
         } else {
             ParkedAuth::Revoked
         }
+    }
+
+    /// Whether another key now stands for `id`'s own project, principal, session and incarnation: its key was renewed, not its seat revoked.
+    pub fn renewed(&self, id: &Identity) -> bool {
+        let Some(session_id) = id.session_id.as_deref() else {
+            return false;
+        };
+        if let Some(store) = self.store.as_deref().filter(|s| s.is_replaced()) {
+            let Some(project_id) = id.project_id.as_deref() else {
+                return false;
+            };
+            return store
+                .has_renewed_key_ro(
+                    &id.public_key_hex,
+                    project_id,
+                    &id.principal_id,
+                    session_id,
+                    id.incarnation_id.as_deref(),
+                )
+                .unwrap_or(false);
+        }
+        self.current().by_key.values().any(|now| {
+            now.public_key_hex != id.public_key_hex
+                && now.project_id == id.project_id
+                && now.principal_id == id.principal_id
+                && now.session_id == id.session_id
+                && now.incarnation_id == id.incarnation_id
+        })
     }
 
     /// Whether `id` is still live (unrevoked, matching principal, session and incarnation) in the current identity store snapshot.
@@ -877,5 +917,204 @@ mod tests {
         drop(ids);
         store.close();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // danger: login: revoked seats draining during handover were misclassified as renewed (authority_lost) instead of unauthenticated
+    #[test]
+    fn renewed_distinguishes_revocation_from_renewal_when_replaced_and_in_memory() {
+        use fleetd_seats::identity::store::{open, renew, revoke, Context, Driver, Limits, Sql, Sqlite};
+        let dir = std::env::temp_dir().join(format!("g5authrenewed{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        let (k_alice, k_bob, k_carol) = (
+            hex_encode(&ed25519_public_key(&[81u8; 32])),
+            hex_encode(&ed25519_public_key(&[82u8; 32])),
+            hex_encode(&ed25519_public_key(&[83u8; 32])),
+        );
+        let (k_alice_new, k_carol_new) = (
+            hex_encode(&ed25519_public_key(&[84u8; 32])),
+            hex_encode(&ed25519_public_key(&[85u8; 32])),
+        );
+        let ids_path = dir.join("ids.json");
+        let doc = json!({"generation": 1, "keys": [
+            {"public_key_hex": k_alice, "principal_id": "p-alice", "project_id": "proj",
+             "session_id": "s-alice", "seat_id": "seat-alice", "incarnation_id": "inc-alice",
+             "team_id": "team", "name": "alice", "capabilities": ["events.append"]},
+            {"public_key_hex": k_bob, "principal_id": "p-bob", "project_id": "proj",
+             "session_id": "s-bob", "seat_id": "seat-bob", "incarnation_id": "inc-bob",
+             "team_id": "team", "name": "bob", "capabilities": ["events.append"]},
+            {"public_key_hex": k_carol, "principal_id": "p-carol", "project_id": "proj",
+             "session_id": "s-carol", "seat_id": "seat-carol", "incarnation_id": "inc-carol",
+             "team_id": "team", "name": "carol", "capabilities": ["events.append"]}
+        ]});
+        std::fs::write(&ids_path, fleetd_infra::json::encode(&doc).unwrap()).unwrap();
+        let store = shared::at(&dir).unwrap();
+        let ids = Identities::open(Arc::clone(&store), ids_path, &dir);
+
+        let alice_id = ids.by_key(&k_alice).expect("alice live");
+        let bob_id = ids.by_key(&k_bob).expect("bob live");
+        let carol_id = ids.by_key(&k_carol).expect("carol live");
+
+        // In-memory: a live key must NOT count as renewed by matching itself.
+        assert!(!ids.renewed(&alice_id), "an unrenewed live key must not report renewed=true by matching itself");
+        let mut no_session = (*alice_id).clone();
+        no_session.session_id = None;
+        assert!(!ids.renewed(&no_session), "sessionless identity must never report renewed=true");
+        let mut other_proj = (*alice_id).clone();
+        other_proj.public_key_hex = "f".repeat(64);
+        other_proj.project_id = Some("other-proj".into());
+        assert!(!ids.renewed(&other_proj), "another project must not count as renewed");
+        let mut other_inc = (*alice_id).clone();
+        other_inc.public_key_hex = "e".repeat(64);
+        other_inc.incarnation_id = Some("inc-other".into());
+        assert!(!ids.renewed(&other_inc), "another incarnation must not count as renewed");
+
+        // Seed an admin principal to perform real renewals and revocations.
+        let text = |s: &str| Sql::Text(s.to_owned());
+        store
+            .write(|s| {
+                s.driver.execute_in_tx(&mut |tx| {
+                    tx.execute("INSERT INTO principals VALUES (?)", &[text("p-admin")])?;
+                    tx.execute(
+                        "INSERT INTO sessions VALUES (?,?,?,?,'ACTIVE')",
+                        &[text("proj"), text("s-admin"), text("p-admin"), Sql::Null],
+                    )?;
+                    tx.execute("INSERT INTO grants VALUES ('g-rev','p-admin','proj',NULL,'identity.revoke',0)", &[])?;
+                    tx.execute("INSERT INTO grants VALUES ('g-add','p-admin','proj',NULL,'identity.add',0)", &[])?;
+                    Ok(())
+                })
+            })
+            .unwrap();
+        let admin_ctx = Context {
+            principal_id: "p-admin".into(),
+            project_id: "proj".into(),
+            repo_id: None,
+            session_id: "s-admin".into(),
+            capabilities: vec!["identity.revoke".into(), "identity.add".into()],
+            seat_id: None,
+            incarnation_id: None,
+            team_id: None,
+            name: Some("the-admin".into()),
+            public_key_hex: None,
+        };
+        let limits = Limits::default();
+
+        // In-memory renewal: Begin + Finish replaces alice's key; old alice_id reports renewed=true.
+        store.write(|s| renew::take(s, &admin_ctx, "alice", &k_alice, &k_alice_new, renew::Step::Begin, &limits)).unwrap();
+        store.write(|s| renew::take(s, &admin_ctx, "alice", &k_alice, &k_alice_new, renew::Step::Finish, &limits)).unwrap();
+        assert!(!ids.is_live(&alice_id));
+        assert!(ids.renewed(&alice_id), "renewed key in-memory must report renewed=true");
+
+        // Refresh snapshot so bob and carol are cached, then retire (replaced state during handover drain).
+        assert!(ids.is_live(&bob_id) && ids.is_live(&carol_id));
+        assert!(store.retire_within(Duration::from_secs(1)));
+        assert!(store.is_replaced());
+
+        let mut successor = open(&dir, Sqlite::new(limits), &limits).expect("successor opens store");
+        // Successor revokes bob (NOT renewed).
+        let mut rev_req = serde_json::Map::new();
+        rev_req.insert("name".into(), json!("bob"));
+        revoke::revoke(&mut successor, &admin_ctx, &rev_req, &limits).expect("successor revokes bob");
+        assert!(!ids.is_live(&bob_id), "bob is revoked on replaced front");
+        assert!(
+            !ids.renewed(&bob_id),
+            "revoked bob during handover drain must NOT be misclassified as renewed"
+        );
+
+        // Successor renews carol.
+        renew::take(&mut successor, &admin_ctx, "carol", &k_carol, &k_carol_new, renew::Step::Begin, &limits).unwrap();
+        renew::take(&mut successor, &admin_ctx, "carol", &k_carol, &k_carol_new, renew::Step::Finish, &limits).unwrap();
+        assert!(!ids.is_live(&carol_id), "carol old key is revoked");
+        assert!(ids.renewed(&carol_id), "renewed carol during handover drain must report renewed=true");
+
+        // If carol's incarnation is revoked, renewed must become false.
+        successor
+            .driver
+            .execute_in_tx(&mut |tx| {
+                tx.execute(
+                    "UPDATE seat_incarnations SET state='REVOKED' WHERE incarnation_id=?",
+                    &[text("inc-carol")],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(!ids.renewed(&carol_id), "revoked incarnation must not report renewed=true");
+
+        // Restore carol incarnation and verify fail-closed when DB is unreadable.
+        successor
+            .driver
+            .execute_in_tx(&mut |tx| {
+                tx.execute(
+                    "UPDATE seat_incarnations SET state='ACTIVE' WHERE incarnation_id=?",
+                    &[text("inc-carol")],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(ids.renewed(&carol_id));
+        successor.close();
+        std::fs::remove_file(dir.join("state.sqlite3")).unwrap();
+        assert!(!ids.renewed(&carol_id), "ro SQLite error must fail closed to false");
+
+        drop(ids);
+        store.close();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // danger: login: same principal enrolled in two projects with one seat name bypassed ambiguous-name fail-closed check
+    #[test]
+    fn by_name_is_ambiguous_for_same_principal_across_projects_but_unique_mid_renewal() {
+        let mk = |key: &str, project: &str, repo: Option<&str>, session: &str, seat: &str| {
+            Arc::new(Identity {
+                public_key_hex: key.to_owned(),
+                principal_id: "p-shared".to_owned(),
+                project_id: Some(project.to_owned()),
+                repo_id: repo.map(str::to_owned),
+                session_id: Some(session.to_owned()),
+                seat_id: Some(seat.to_owned()),
+                incarnation_id: Some("inc-1".to_owned()),
+                team_id: Some("team".to_owned()),
+                name: Some("sage".to_owned()),
+                harness: None,
+                capabilities: vec![],
+                native_joined: false,
+            })
+        };
+
+        // Same principal_id enrolled with the same name in two different projects must fail closed (None).
+        let mut cross_proj = HashMap::new();
+        cross_proj.insert("k1".into(), mk("k1", "proj-a", None, "s-a", "seat-a"));
+        cross_proj.insert("k2".into(), mk("k2", "proj-b", None, "s-b", "seat-b"));
+        let snap = Snapshot::from_by_key(None, cross_proj);
+        assert!(
+            snap.by_name_seat.get("sage").and_then(|s| s.as_ref()).is_none(),
+            "same principal across two projects must be ambiguous (None)"
+        );
+
+        // Same principal_id and project_id but different repo_id/session_id/seat_id must also fail closed.
+        for (tag, other) in [
+            ("repo", mk("k2", "proj-a", Some("repo-1"), "s-a", "seat-a")),
+            ("session", mk("k2", "proj-a", None, "s-other", "seat-a")),
+            ("seat", mk("k2", "proj-a", None, "s-a", "seat-other")),
+        ] {
+            let mut map = HashMap::new();
+            map.insert("k1".into(), mk("k1", "proj-a", None, "s-a", "seat-a"));
+            map.insert("k2".into(), other);
+            let snap = Snapshot::from_by_key(None, map);
+            assert!(
+                snap.by_name_seat.get("sage").and_then(|s| s.as_ref()).is_none(),
+                "differing {tag} for same principal must be ambiguous (None)"
+            );
+        }
+
+        // Positive control: two keys for the exact same (project, repo, principal, session, seat) mid-renewal stay unique.
+        let mut mid_renew = HashMap::new();
+        mid_renew.insert("k1".into(), mk("k1", "proj-a", None, "s-a", "seat-a"));
+        mid_renew.insert("k2".into(), mk("k2", "proj-a", None, "s-a", "seat-a"));
+        let snap = Snapshot::from_by_key(None, mid_renew);
+        assert!(
+            snap.by_name_seat.get("sage").and_then(|s| s.as_ref()).is_some(),
+            "two keys of one identity mid-renewal must still resolve uniquely"
+        );
     }
 }

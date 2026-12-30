@@ -77,7 +77,8 @@ def order(n, tip, base):
     while not os.path.exists(path + ".said"):
         if time.time() - since > 7200:
             return {"done": False, "lines": ["no answer in two hours"]}, 7200.0
-        time.sleep(0.2)
+        # The wait is on the engine's answer; the step only decides how late it is noticed.
+        time.sleep(0.05)
     return json.load(open(path + ".said")), time.time() - since
 
 

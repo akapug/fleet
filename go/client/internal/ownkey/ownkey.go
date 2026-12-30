@@ -70,7 +70,8 @@ func Take(cgroup string, args []string) {
 // the agent has no key file that can be taken, and the administrator's stands. cgroup is /proc/self/cgroup's text.
 func instead(cgroup, global string, lookup func(string) (string, bool)) (own, why string) {
 	getenv := func(name string) string { value, _ := lookup(name); return value }
-	name, key := getenv("FLEET_CHAT_NAME"), getenv("FLEETD_KEY_FILE")
+	rawName, key := getenv("FLEET_CHAT_NAME"), getenv("FLEETD_KEY_FILE")
+	name := CurrentName(global, rawName)
 	if key == "" || !SeatName.MatchString(name) || !isAdmins(key, global, getenv("FLEETD_SOCK")) {
 		return "", ""
 	}
@@ -82,6 +83,8 @@ func instead(cgroup, global string, lookup func(string) (string, bool)) (own, wh
 	own, given := lookup(Chosen)
 	if !given {
 		own = filepath.Join(global, KeyDir, name+".json")
+	} else if name != rawName && filepath.Base(own) == rawName+".json" {
+		own = filepath.Join(filepath.Dir(own), name+".json")
 	}
 	fault := notOwn(own, name)
 	if fault == "" && Same(own, key) {

@@ -5,15 +5,19 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -21,18 +25,27 @@ import (
 
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/proto"
+	"github.com/akapug/fleet/client/internal/terminal"
 )
 
-const nodeAddUsage = `usage: fab node add NAME --ssh USER@ADDRESS[:PORT] --project P [--project P2] [--hours N] [--idle MINUTES]
+const nodeAddUsage = `usage: fab node add NAME --ssh USER@ADDRESS[:PORT] --project P [--ssh ...] [--project P2] [--hours N] [--idle MINUTES]
+                    [--person yes|no] [--yes] [--json]
 fab node add: make a Linux machine you can reach by plain ssh a build machine, for a time.
-  It looks at the machine first (system, cores, memory, disk, programs) and changes nothing if something is missing;
-  what needs root there it names, with the command, and leaves to you. Then it makes one folder in that login's home and
-  adds one line to its authorized_keys, for a key fab makes for this machine alone.
-  --ssh       the login, as you would give it to ssh; a name from your ssh config works too
+  It looks at the machine first and says what it is good for, which settings follow, and the one cheap part that would
+  help. Your yes sets it up like that. If something is missing it changes nothing; what needs root there it names, with
+  the command. It makes one folder in that login's home and adds one line to its authorized_keys, for a key fab makes
+  for this machine alone.
+  --ssh       the login, as you would give it to ssh; a name from your ssh config works too. More than once: several
+              machines, called NAME-1, NAME-2 and so on. --ssh - reads a list from standard input, one login a line, or
+              NAME USER@ADDRESS; it needs --yes. Each machine has its own result, and one that fails stops no other
   --project   whose jobs may run there. The machine gets the source of these projects and of no other
   --hours     it leaves by itself after N hours
   --idle      it leaves by itself once no job has run there for this many minutes
-  With neither it stays until you take it out: fab node remove NAME. Both take everything of fab's off it again.
+  --person    whether somebody works at it: it then lends little and takes it back. Left out, the look judges
+  --yes       the yes, given before. Without it and with nobody at the terminal it only looks, and exits 3
+  --json      one JSON document: each machine's plan and how it ended. Without --yes it only looks
+  With neither --hours nor --idle it stays until you take it out: fab node remove NAME. Both take everything of fab's off
+  it again.
 `
 
 func nodeHelp(args []string) (string, bool) {
@@ -48,6 +61,7 @@ type sshLogin struct {
 	dest string
 	opts []string
 	dir  string
+	said string // what ssh and the machine wrote to stderr in the last run
 }
 
 var portTail = regexp.MustCompile(`^(.*[^:]):(\d{1,5})$`)
@@ -75,7 +89,7 @@ func openSSH(target string) (*sshLogin, error) {
 	if port != "" {
 		opts = append(opts, "-p", port)
 	}
-	return &sshLogin{dest, opts, dir}, nil
+	return &sshLogin{dest: dest, opts: opts, dir: dir}, nil
 }
 
 func (l *sshLogin) argv(more ...string) []string {
@@ -101,19 +115,47 @@ func (l *sshLogin) resolve() (user, address string, port int64, err error) {
 	}
 	for _, way := range []string{"proxyjump", "proxycommand"} {
 		if v := said[way]; v != "" && v != "none" {
-			return "", "", 0, fmt.Errorf("fab node add: your ssh reaches %s through another machine (%s %s); fab goes straight to a machine and cannot use this one", l.dest, way, v)
+			return "", "", 0, fmt.Errorf("fab node add: your ssh reaches %s through another machine (%s %s); fab goes straight to a machine and cannot use this one. The way on: %s", l.dest, way, v, tailnetWay)
 		}
 	}
 	port, _ = strconv.ParseInt(said["port"], 10, 64)
 	return said["user"], said["hostname"], port, nil
 }
 
-// run has the machine's shell read script; its words come back whole, its errors go to the person.
+// tailnetWay is the way on to a machine no straight ssh reaches. docs/other-computers.md says how the network is made.
+const tailnetWay = "put both computers on one Tailscale network (docs/other-computers.md, its first section). On both: sudo tailscale up. " +
+	"On the other one: tailscale ip -4 prints its address for --ssh"
+
+// whyNoAnswer says in plain words why ssh did not get there, from ssh's own last words, and the way on; "" when those name
+// nothing known here.
+func whyNoAnswer(said, address string) string {
+	ip := net.ParseIP(address)
+	switch has := func(words ...string) bool {
+		return slices.ContainsFunc(words, func(w string) bool { return strings.Contains(said, w) })
+	}; {
+	case has("Permission denied", "Too many authentication failures"):
+		return "it answers, and does not take this login. Try the same login with ssh first"
+	case has("Host key verification failed"):
+		return "ssh does not trust it yet, or it is another machine than last time. Sign in once with ssh and answer its question"
+	case has("Could not resolve hostname"):
+		return "no computer called " + address + " is known here. Give its address, or, if it is on another network: " + tailnetWay
+	case has("Connection refused"):
+		return "it answers, but no ssh server listens there. On that machine, on Debian or Ubuntu: sudo apt-get install -y openssh-server"
+	case has("timed out", "No route to host", "Network is unreachable") && ip != nil && ip.IsPrivate():
+		return address + " is an address inside a home or office network, and nothing answers there from here. It is switched off, or you are on another network than it is. For the second: " + tailnetWay
+	case has("timed out", "No route to host", "Network is unreachable"):
+		return "nothing answers at " + address + ". It is switched off, or a router or firewall keeps calls from outside away, as every home router does. For the second: " + tailnetWay
+	}
+	return ""
+}
+
+// run has the machine's shell read script; its words come back whole, its errors go to the person and are kept.
 func (l *sshLogin) run(shell, script string) (string, error) {
 	cmd := exec.Command("ssh", l.argv("--", l.dest, shell+" -s")...)
-	var out bytes.Buffer
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(script), &out, os.Stderr
+	var out, errs bytes.Buffer
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = strings.NewReader(script), &out, io.MultiWriter(os.Stderr, &errs)
 	err := cmd.Run()
+	l.said = errs.String()
 	return out.String(), err
 }
 
@@ -160,8 +202,193 @@ func wholeOf(argv []string, name, what string) (any, []string, error) {
 	return n, rest, nil
 }
 
+// addMachine is one machine on its way in: what was said of it, and how far it came.
+type addMachine struct {
+	name, target string
+	login        *sshLogin
+	facts        string
+	user         string
+	address      string
+	port         int64
+	key          map[string]any // fabd's answer to the look: the plan, the setup and the way back
+	lent         map[string]any
+	notes        []string
+	failed       string
+	code         int
+}
+
+func (m *addMachine) plan() map[string]any {
+	plan, _ := m.key["fit"].(map[string]any)
+	return plan
+}
+
+// fail keeps why this machine is not in, and the exit it asks for. The others go on.
+func (m *addMachine) fail(code int, format string, args ...any) {
+	m.failed, m.code = fmt.Sprintf(format, args...), code
+}
+
+// failErr says fabd's answer the way every fab command does.
+func (m *addMachine) failErr(err error) {
+	m.fail(answerErr(err), "%s", err.Error())
+}
+
+func (m *addMachine) doc() map[string]any {
+	doc := map[string]any{"name": m.name, "ssh": m.target, "joined": m.lent != nil}
+	if plan := m.plan(); plan != nil {
+		doc["plan"] = plan
+	}
+	if m.lent != nil {
+		doc["machine"] = m.lent
+	}
+	if len(m.notes) > 0 {
+		doc["notes"] = m.notes
+	}
+	if m.failed != "" {
+		doc["error"] = m.failed
+	}
+	return doc
+}
+
+// joinCall asks fabd's node.join for one step of one machine.
+type joinCall func(m *addMachine, action string, more map[string]any) (map[string]any, error)
+
+// look reads the machine over the person's own ssh and has fabd judge it and make its plan. Nothing is changed there.
+func (m *addMachine) look(join joinCall) {
+	asked, err := join(m, "ask", nil)
+	if err != nil {
+		m.failErr(err)
+		return
+	}
+	if m.login, err = openSSH(m.target); err == nil {
+		m.user, m.address, m.port, err = m.login.resolve()
+	}
+	if err != nil {
+		errf("%s", strings.TrimPrefix(err.Error(), "fab "))
+		m.fail(1, "%s", err.Error())
+		return
+	}
+	facts, err := m.login.run("sh", fabd.Str(asked["check_sh"]))
+	if len(saidWords(facts, "checked")) == 0 {
+		why := whyNoAnswer(m.login.said, m.address)
+		if why == "" {
+			why = errWord(err)
+		}
+		m.fail(1, "%s could not be looked at over ssh: %s. Nothing was changed there", m.target, why)
+		errf("node add: %s", m.failed)
+		return
+	}
+	m.facts = facts
+	if m.key, err = join(m, "key", map[string]any{"facts": facts, "preview": true}); err != nil {
+		m.key = nil
+		m.failErr(err)
+	}
+}
+
+// say prints the plan: what the machine is, what it gets, and what an administrator does or is asked to do there.
+func (m *addMachine) say() {
+	plan := m.plan()
+	fmt.Printf("%s:\n", m.name)
+	for _, line := range strWords(plan["lines"]) {
+		fmt.Printf("  %s\n", line)
+	}
+	for _, command := range strWords(plan["runs_as_root"]) {
+		fmt.Printf("  With your yes Fab runs this there as its administrator: %s\n", command)
+	}
+	for _, command := range strWords(plan["for_its_administrator"]) {
+		fmt.Printf("  For its administrator, now or later: %s\n", command)
+	}
+}
+
+// undo takes everything of fab's off a machine whose join did not end.
+func (m *addMachine) undo(join joinCall) {
+	left, err := m.login.run("bash", fabd.Str(m.key["leave_sh"]))
+	if len(saidWords(left, "clean")) > 0 {
+		errf("node add: %s is as it was before", m.name)
+	} else {
+		note := fmt.Sprintf("something of fab's may still be there (%v): %s", err, strings.Join(saidWords(left, "kept"), "; "))
+		m.notes = append(m.notes, note)
+		errf("node add: %s", note)
+	}
+	if _, err := join(m, "drop", nil); err != nil {
+		answerErr(err)
+	}
+}
+
+// apply sets the machine up as its plan says and has fabd take it in.
+func (m *addMachine) apply(join joinCall, stopped <-chan os.Signal) {
+	if fabd.Str(m.key["setup_sh"]) == "" {
+		key, err := join(m, "key", map[string]any{"facts": m.facts})
+		if err != nil {
+			m.failErr(err)
+			return
+		}
+		m.key = key
+	}
+	made, err := m.login.run("bash", fabd.Str(m.key["setup_sh"]))
+	m.notes = append(m.notes, saidWords(made, "said")...)
+	root := saidWords(made, "root")
+	if err != nil || len(root) != 1 || len(stopped) > 0 {
+		m.fail(1, "%s could not be set up: %s", m.name, strings.Join(append(saidWords(made, "refused"), errWord(err)), " "))
+		errf("node add: %s", m.failed)
+		m.undo(join)
+		return
+	}
+	reply, err := join(m, "join", map[string]any{"facts": m.facts, "tag": m.key["tag"], "root": root[0], "user": m.user, "address": m.address, "port": m.port})
+	if err != nil {
+		m.failErr(err)
+		var refused *fabd.Refused
+		if !errors.As(err, &refused) {
+			// No answer is no refusal: it may have joined, and a clean-up now would take its folder from under it.
+			errf("node add: whether %s joined is not known: fab node status %s says it; fab node remove %s takes it out", m.name, m.name, m.name)
+			return
+		}
+		m.undo(join)
+		return
+	}
+	m.lent, _ = reply["lent"].(map[string]any)
+}
+
+// addNames gives each login its machine's name: NAME for one, NAME-1, NAME-2 and so on for more. A line of a list may name its own.
+func addNames(name string, targets []string, list io.Reader) (machines []*addMachine, err error) {
+	if len(targets) == 1 && targets[0] == "-" {
+		targets = nil
+		lines := bufio.NewScanner(list)
+		for lines.Scan() {
+			if line := strings.TrimSpace(lines.Text()); line != "" && !strings.HasPrefix(line, "#") {
+				targets = append(targets, line)
+			}
+		}
+		if err := lines.Err(); err != nil {
+			return nil, fmt.Errorf("fab node add: the list on standard input does not read: %w", err)
+		}
+	}
+	seen := map[string]bool{}
+	for i, target := range targets {
+		own := name
+		if words := strings.Fields(target); len(words) == 2 {
+			own, target = words[0], words[1]
+		} else if len(words) != 1 {
+			return nil, fmt.Errorf("fab node add: %q is no login: USER@ADDRESS, or NAME USER@ADDRESS in a list", target)
+		} else if len(targets) > 1 && name != "" {
+			own = fmt.Sprintf("%s-%d", name, i+1)
+		}
+		if own == "" {
+			return nil, fmt.Errorf("fab node add: %s has no name: give NAME, or write NAME USER@ADDRESS in the list", target)
+		}
+		if seen[own] {
+			return nil, fmt.Errorf("fab node add: two machines are called %s", own)
+		}
+		seen[own] = true
+		machines = append(machines, &addMachine{name: own, target: target})
+	}
+	if len(machines) == 0 {
+		return nil, errors.New("fab node add: no login was given")
+	}
+	return machines, nil
+}
+
 func cmdNodeAdd(argv []string) int {
-	target, _, argv, err := take(argv, "--ssh")
+	targets, argv, err := takeAll(argv, "--ssh")
 	if err != nil {
 		return die(err.Error())
 	}
@@ -169,6 +396,15 @@ func cmdNodeAdd(argv []string) int {
 	if err != nil {
 		return die(err.Error())
 	}
+	person, personSaid, argv, err := take(argv, "--person")
+	if err != nil {
+		return die(err.Error())
+	}
+	if personSaid && person != "yes" && person != "no" {
+		return die("fab node add: --person takes yes or no")
+	}
+	yes, argv := flag(argv, "--yes")
+	asJSON, argv := flag(argv, "--json")
 	hours, argv, err := wholeOf(argv, "--hours", "hours")
 	if err != nil {
 		return die(err.Error())
@@ -181,82 +417,111 @@ func cmdNodeAdd(argv []string) int {
 	if err != nil {
 		return die(err.Error())
 	}
-	if len(argv) != 1 || strings.HasPrefix(argv[0], "-") || target == "" || len(projects) == 0 {
+	if len(argv) > 1 || len(argv) == 1 && strings.HasPrefix(argv[0], "-") || len(targets) == 0 || len(projects) == 0 {
 		return die(nodeAddUsage)
 	}
-	name, binding := argv[0], ownFabd(binding)
-	join := func(action string, more map[string]any) (map[string]any, error) {
-		fields := map[string]any{"action": action, "node": name, "projects": projects, "hours": hours, "idle_min": idle}
+	name := ""
+	if len(argv) == 1 {
+		name = argv[0]
+	}
+	machines, err := addNames(name, targets, os.Stdin)
+	if err != nil {
+		return die(err.Error())
+	}
+	binding = ownFabd(binding)
+	join := func(m *addMachine, action string, more map[string]any) (map[string]any, error) {
+		fields := map[string]any{"action": action, "node": m.name, "projects": projects, "hours": hours, "idle_min": idle, "plan": true}
+		if personSaid {
+			fields["person"] = person == "yes"
+		}
 		for k, v := range more {
 			fields[k] = v
 		}
 		return fabd.Call(binding, proto.Request{Op: "node.join", Fields: fields}, "", 0)
 	}
-	asked, err := join("ask", nil)
-	if err != nil {
-		return answerErr(err)
-	}
-	login, err := openSSH(target)
-	if err != nil {
-		return die(err.Error())
-	}
-	defer login.close()
-	user, address, port, err := login.resolve()
-	if err != nil {
-		return die(err.Error())
-	}
-	// From here a Ctrl-C must not leave half a join there: it ends the step under way, and the ending below cleans up.
+	// A Ctrl-C must not leave half a join on a machine: it ends the step under way, and the ending below cleans up.
 	stopped := make(chan os.Signal, 1)
 	signal.Notify(stopped, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(stopped)
+	defer func() {
+		for _, m := range machines {
+			if m.login != nil {
+				m.login.close()
+			}
+		}
+	}()
 
-	facts, err := login.run("sh", fabd.Str(asked["check_sh"]))
-	if len(saidWords(facts, "checked")) == 0 {
-		errf("node add: %s could not be looked at over ssh (%v); nothing was changed there", target, err)
-		return 1
-	}
-	key, err := join("key", map[string]any{"facts": facts})
-	if err != nil {
-		return answerErr(err)
-	}
-	undo := func() int {
-		left, err := login.run("bash", fabd.Str(key["leave_sh"]))
-		if len(saidWords(left, "clean")) > 0 {
-			errf("node add: %s is as it was before", name)
-		} else {
-			errf("node add: something of fab's may still be there (%v): %s", err, strings.Join(saidWords(left, "kept"), "; "))
+	var ready []*addMachine
+	for _, m := range machines {
+		if len(stopped) > 0 {
+			m.fail(1, "stopped before it was looked at")
+			continue
 		}
-		if _, err := join("drop", nil); err != nil {
-			answerErr(err)
+		if m.look(join); m.failed != "" {
+			continue
 		}
-		return 1
-	}
-	made, err := login.run("bash", fabd.Str(key["setup_sh"]))
-	for _, line := range saidWords(made, "said") {
-		fmt.Printf("installed there: %s\n", line)
-	}
-	root := saidWords(made, "root")
-	if err != nil || len(root) != 1 || len(stopped) > 0 {
-		errf("node add: %s could not be set up: %s", name, strings.Join(append(saidWords(made, "refused"), errWord(err)), " "))
-		return undo()
-	}
-	reply, err := join("join", map[string]any{"facts": facts, "tag": key["tag"], "root": root[0], "user": user, "address": address, "port": port})
-	if err != nil {
-		var refused *fabd.Refused
-		if !errors.As(err, &refused) {
-			// No answer is no refusal: it may have joined, and a clean-up now would take its folder from under it.
-			code := answerErr(err)
-			errf("node add: whether %s joined is not known: fab node status %s says it; fab node remove %s takes it out", name, name, name)
-			return code
+		ready = append(ready, m)
+		if !asJSON {
+			m.say()
 		}
-		code := answerErr(err)
-		undo()
-		return code
 	}
-	lent, _ := reply["lent"].(map[string]any)
-	fmt.Printf("JOINED %s: %s cores, %s GB memory, %s GB free disk, measured there; it takes jobs of %s only\n", name, fabd.PyStr(lent["cores"]), fabd.PyStr(lent["ram_gb"]), fabd.PyStr(lent["disk_free_gb"]), strings.Join(projects, ", "))
-	fmt.Printf("  %s\n  its folder there: %s\n  a job on it: fab test --host %s --strict 'try it' -- COMMAND   take it out: fab node remove %s\n", fabd.Str(lent["end"]), fabd.Str(lent["root"]), name, name)
-	return 0
+	asks := !asJSON && targets[0] != "-" && terminal.Person()
+	if !yes && len(ready) > 0 && len(stopped) == 0 && asks {
+		question := "Set it up like this?"
+		if len(ready) > 1 {
+			question = fmt.Sprintf("Set up these %d like this?", len(ready))
+		}
+		yes = terminal.Yes(question)
+	}
+	for _, m := range ready {
+		if !yes || len(stopped) > 0 {
+			if fabd.Str(m.key["tag"]) != "" {
+				if _, err := join(m, "drop", nil); err != nil {
+					answerErr(err)
+				}
+			}
+			continue
+		}
+		m.apply(join, stopped)
+	}
+	return addSaid(machines, projects, yes, asJSON)
+}
+
+// exitNotSetUp: every machine was looked at and none was set up, for want of a yes.
+const exitNotSetUp = 3
+
+// addSaid says how each machine ended. 0: all are in, or --json asked for no more than the look and it read them all.
+func addSaid(machines []*addMachine, projects []string, yes, asJSON bool) int {
+	code, docs := 0, []any{}
+	for _, m := range machines {
+		if m.failed != "" && code == 0 {
+			code = max(m.code, 1)
+		}
+		docs = append(docs, m.doc())
+		if asJSON || m.lent == nil {
+			if !asJSON && m.failed != "" && len(machines) > 1 {
+				why, _, more := strings.Cut(m.failed, "\n")
+				if more {
+					why = strings.TrimSuffix(why, ":") + ", see above"
+				}
+				fmt.Printf("NOT JOINED %s (%s): %s\n", m.name, m.target, why)
+			}
+			continue
+		}
+		fmt.Printf("JOINED %s: %s cores, %s GB memory, %s GB free disk; it takes jobs of %s only\n", m.name, fabd.PyStr(m.lent["cores"]), fabd.PyStr(m.lent["ram_gb"]), fabd.PyStr(m.lent["disk_free_gb"]), strings.Join(projects, ", "))
+		for _, note := range m.notes {
+			fmt.Printf("  there now: %s\n", note)
+		}
+		fmt.Printf("  %s\n  its folder there: %s\n  a job on it: fab test --host %s --strict 'try it' -- COMMAND   take it out: fab node remove %s\n", fabd.Str(m.lent["end"]), fabd.Str(m.lent["root"]), m.name, m.name)
+	}
+	if asJSON {
+		raw, _ := json.MarshalIndent(map[string]any{"machines": docs, "applied": yes}, "", " ")
+		fmt.Println(string(raw))
+	} else if !yes && code == 0 {
+		fmt.Println("NOT SET UP, nothing was changed there. The same command with --yes sets it up like this.")
+		return exitNotSetUp
+	}
+	return code
 }
 
 func errWord(err error) string {

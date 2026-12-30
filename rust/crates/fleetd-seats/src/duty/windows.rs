@@ -1,6 +1,15 @@
 use super::*;
 
-const WINDOW_USAGE: &str = "usage: fleet seat window <seat> [<tokens>|default] [--json]";
+/// The page `fleet seat window --help` prints, and the tail of every refusal that ends in code 2 (unknown flag, too
+/// many words, a number outside the range): the first line is the usage alone, as other tests and scenarios read it.
+/// Each sentence below is what [`seat_window`] does: one seat and nothing else only reads ([`window_now`]);
+/// `default`/`reset`/`inherit` writes no number, so the seat takes back the one it inherits (`inherited_window`);
+/// a number is written to the settings at once and reaches the program at its next start, never the one running
+/// (the answer's own `status=saved_not_applied`, and `profile_said`'s "at its next start" for the same key); a seat
+/// whose program takes no window number keeps the word and no number reaches it ([`windowless_program`]).
+const WINDOW_USAGE: &str = "usage: fleet seat window <seat> [<tokens>|default] [--json]
+The number of tokens after which the agent's program compacts its talk. With one seat and nothing else the call only reads: it prints the seat's window and the word that says it. `default` writes no number, so the seat takes back the one its settings, seat.env or family already give. A number is saved to the settings at once and counts from the agent's next start, never the one running now (status=saved_not_applied). A seat whose program takes no window number keeps the word, but no number reaches it.
+example: fleet seat window my-agent 200000";
 
 fn windowless_program(record: &Map<String, Value>) -> Option<String> {
     if claude_harness(record) { return None; }
@@ -131,8 +140,82 @@ impl SeatsDuty {
     }
 }
 
+/// The least window a start of this seat can hand Claude Code.
+fn least_window(record: &Map<String, Value>) -> i64 {
+    let model = record.get("model").and_then(Value::as_str);
+    if crate::recipe::not_claudes_model(model) { crate::recipe::MIN_WINDOW_TOKENS } else { crate::recipe::CLAUDE_MIN_WINDOW_TOKENS }
+}
+
+/// How long `fleet seat add` waits for a model server to list its models.
+const SERVER_LIMIT: std::time::Duration = std::time::Duration::from_secs(2);
+/// A model list past this is not read.
+const SERVER_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// The `max_model_len` the model server at `url` lists for `model` in `/v1/models`, asked once with the seat's own key
+/// where it names one. The key goes to curl on stdin, never argv; no redirect is followed.
+fn served_window(url: &str, token_file: Option<&str>, model: &str) -> Result<i64, String> {
+    let mut config = Vec::new();
+    let mut line = |name: &str, value: &str| {
+        config.extend_from_slice(format!("{name} = ").as_bytes());
+        fleetd_infra::curlcfg::curl_quote(&mut config, value.as_bytes());
+        config.push(b'\n');
+    };
+    line("url", &format!("{}/v1/models", url.trim_end_matches('/')));
+    line("noproxy", "127.0.0.1,localhost,::1");
+    if let Some(path) = token_file {
+        let key = fleetd_infra::fs::read_regular(Path::new(path)).map_err(|e| format!("the key file did not read: {e}"))?;
+        let key = String::from_utf8(key).map_err(|_| "the key file is not text".to_owned())?;
+        line("header", &format!("Authorization: Bearer {}", key.trim()));
+    }
+    let limit = SERVER_LIMIT.as_secs().to_string();
+    let mut cmd = std::process::Command::new("curl");
+    cmd.args(["-q", "--silent", "--fail", "--globoff", "--proto", "=https,http", "--max-redirs", "0", "--max-time", &limit, "--config", "-"]);
+    let got = fleetd_infra::child::capped(&mut cmd, Some(&config), SERVER_LIMIT + std::time::Duration::from_secs(1), SERVER_REPLY_BYTES)
+        .map_err(|e| format!("curl did not start: {e}"))?;
+    if !got.finished() || got.code() != Some(0) { return Err("the server gave no model list in 2 s".into()); }
+    let doc: Value = serde_json::from_slice(&got.out).map_err(|_| "the server's model list is not JSON".to_owned())?;
+    let listed = doc.get("data").and_then(Value::as_array).into_iter().flatten().find(|m| m.get("id").and_then(Value::as_str) == Some(model))
+        .ok_or_else(|| format!("the server does not list {model}"))?;
+    listed.get("max_model_len").and_then(Value::as_i64).filter(|n| *n > 0).ok_or_else(|| "the server's list names no max_model_len for it".into())
+}
+
+/// What `fleet seat add` says and does about the window of a seat on a model server of its own (`--endpoint`):
+/// Claude Code takes such a model for a larger one and the server refuses the prompt. The server's `max_model_len`
+/// becomes the seat's window through `seat window`'s one write; a window already set for the seat by hand stays,
+/// and nothing is asked. None for any other seat.
+pub(super) fn window_from_server(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>) -> Option<String> {
+    use crate::recipe::{SEAT_WINDOWS_KEY, WINDOW_CAP_TOKENS, WINDOW_NAMES};
+    let url = record.get("endpoint").and_then(Value::as_str).filter(|_| claude_harness(record))?;
+    let by_hand = format!("`fleet seat window {seat} TOKENS` sets it");
+    let unknown = |why: String| Some(format!("  the window of this model is not known ({why}); {by_hand}"));
+    let smap = match start_settings_map(&duty.global_dir) { Ok(m) => m, Err(err) => return unknown(format!("the settings did not read: {err}")) };
+    let own = |words: &[String]| words.iter().any(|w| w.split_once('=').is_some_and(|(name, _)| name == seat));
+    let env = crate::recipe::family_env(&seat_env_words(&smap), record.get("family").and_then(Value::as_str), Some(seat));
+    if own(&setting_words(&smap, SEAT_WINDOWS_KEY)) || WINDOW_NAMES.iter().any(|n| env.contains_key(*n)) {
+        return Some(format!("  its window: kept as set by hand (`fleet seat window {seat}` shows it)"));
+    }
+    let Some(model) = record.get("model").and_then(Value::as_str).filter(|m| !m.is_empty()) else { return unknown("no --model names one".into()) };
+    let token_file = record.get("token_file").and_then(Value::as_str);
+    let tokens = match served_window(url, token_file, model) { Ok(n) => n, Err(why) => return unknown(why) };
+    let least = least_window(record);
+    if !(least..=WINDOW_CAP_TOKENS).contains(&tokens) {
+        return Some(format!("  the server takes {tokens} tokens for {model}, outside the [{least}, {WINDOW_CAP_TOKENS}] a window can be: none was set"));
+    }
+    if require_manage(duty, call, "fleet seat add", Some(seat)).is_err() {
+        return unknown(format!("the server takes {tokens}, and you may not set this seat's window"));
+    }
+    let Some(write) = &duty.seat_word else { return unknown("no settings writer is bound".into()) };
+    let who = call.caller_text("name").filter(|s| !s.is_empty()).unwrap_or("caller");
+    // A word written since the read above is a hand's: it stays.
+    let edit = |held: &[String]| if own(held) { held.to_vec() } else { crate::recipe::set_window_word(held, seat, Some(tokens)) };
+    match write(who, SEAT_WINDOWS_KEY, &format!("fleet seat add {seat}: the model server lists max_model_len {tokens}"), &edit) {
+        Ok(()) => Some(format!("  its window: {tokens} tokens, what the server lists for {model} ({SEAT_WINDOWS_KEY})")),
+        Err(err) => unknown(format!("the server takes {tokens}; the settings write failed: {err}")),
+    }
+}
+
 pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
-    use crate::recipe::{MIN_WINDOW_TOKENS, SEAT_WINDOWS_KEY, WINDOW_CAP_TOKENS};
+    use crate::recipe::{SEAT_WINDOWS_KEY, WINDOW_CAP_TOKENS};
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Help => return CliAnswer::refuse(2, WINDOW_USAGE.into()),
         Scan::Unknown(flag) => return CliAnswer::refuse(2, format!("fleet seat window: unknown flag {flag}\n{WINDOW_USAGE}")),
@@ -156,12 +239,15 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     }
     if let Err(ans) = require_manage(duty, call, "fleet seat window", Some(seat)) { return ans; }
     let raw = &words[1];
+    // A window reaches a program that takes no number at all from nowhere, so its word is held to fleet's least only.
+    let least = if windowless_program(&record).is_some() { crate::recipe::MIN_WINDOW_TOKENS } else { least_window(&record) };
     let tokens = if matches!(raw.to_lowercase().as_str(), "default" | "reset" | "inherit") { None } else {
         let Some(n) = crate::recipe::parse_py_int(raw) else {
-            return CliAnswer::refuse(2, format!("fleet seat window: '{raw}' is not an integer in [{MIN_WINDOW_TOKENS}, {cap}] or default\n{WINDOW_USAGE}"));
+            return CliAnswer::refuse(2, format!("fleet seat window: '{raw}' is not an integer in [{least}, {cap}] or default\n{WINDOW_USAGE}"));
         };
-        if !(MIN_WINDOW_TOKENS..=cap).contains(&n) {
-            return CliAnswer::refuse(2, format!("fleet seat window: {n} is outside [{MIN_WINDOW_TOKENS}, {cap}]\n{WINDOW_USAGE}"));
+        if !(least..=cap).contains(&n) {
+            let why = if n >= crate::recipe::MIN_WINDOW_TOKENS && n < least { format!(" (Claude Code takes no smaller window than {least} for a Claude model)") } else { String::new() };
+            return CliAnswer::refuse(2, format!("fleet seat window: {n} is outside [{least}, {cap}]{why}\n{WINDOW_USAGE}"));
         }
         Some(n)
     };
@@ -180,4 +266,21 @@ pub(super) fn seat_window(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) ->
     };
     if as_json { return CliAnswer::out(0, vec![json!({"seat": seat, "window": window, "requested": tokens, "source": source, "status": "saved_not_applied"}).to_string()]); }
     CliAnswer::out(0, vec![format!("fleet seat window: {seat} -> {} ({source}); status=saved_not_applied", window.map(|v| v.to_string()).unwrap_or_else(|| "none".into()))])
+}
+
+#[cfg(test)]
+mod window_help {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_window_says_what_the_number_is() {
+        for (page, first, example) in [
+            (WINDOW_USAGE, "usage: fleet seat window <seat> [<tokens>|default] [--json]", "example: fleet seat window "),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
+    }
 }

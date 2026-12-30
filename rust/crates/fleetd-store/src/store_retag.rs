@@ -80,6 +80,18 @@ pub fn kw_list(raw: &str) -> Vec<String> {
     out
 }
 
+#[cfg(test)]
+mod kw_list_tests {
+    use super::kw_list;
+
+    #[test]
+    fn kw_list_collapses_inner_space_and_drops_case_duplicates() {
+        assert_eq!(kw_list("a  b, A b"), vec!["a b".to_string()]);
+        assert_eq!(kw_list("Ü,ü").len(), 1);
+        assert_eq!(kw_list("x,,y"), vec!["x".to_string(), "y".to_string()]);
+    }
+}
+
 pub fn artifact_state(text: &str) -> String {
     let mut fences = 0;
     let mut kept = String::new();

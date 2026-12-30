@@ -49,7 +49,7 @@ pub(super) fn refresh(global: &Path, fab: &Path) -> Result<(), String> {
     }
     let seconds = |key| settings.lookup(key, None).and_then(|(v, _)| val::as_i64(&v))
         .and_then(|n| u64::try_from(n).ok())
-        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64(key));
+        .unwrap_or_else(|| u64::try_from(fleetd_infra::settings_read::fleet_default_i64(key)).unwrap_or(DAY));
     let ttl = seconds("judge.visibility_private_ttl_s").min(DAY);
     let cadence = VISIBILITY_REFRESH_S.min(ttl / 2);
     let deadline = Deadline::after(Duration::from_secs(VISIBILITY_DEADLINE_S)).ok_or("invalid deadline")?;
@@ -67,11 +67,67 @@ fn valid_slug(slug: &str) -> bool {
         && repo.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
-fn api(endpoint: &str, timeout: Duration) -> Option<Value> {
+const GH_MISSING: &str = "gh is not installed (not found on PATH)";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApiError {
+    NotFound,
+    Failed,
+}
+
+/// Beside the cache: GitHub refused the hub's gh sign-in and has not answered well since. The resident says so.
+const REFUSED_FILE: &str = "github-signin-refused.json";
+
+/// What one gh call tells of the hub's sign-in. A 401, or gh saying it has none, writes the record and only an answer
+/// takes it away; every other failure says nothing. Nothing here fails the call it listens to.
+pub fn heard(env: &[(String, String)], answered: bool, err: &[u8]) {
+    heard_at(env, fleetd_infra::account::own_home().as_deref(), answered, err);
+}
+
+/// `heard` for the account whose home is `home`. gh takes a token from the environment, else reads `GH_CONFIG_DIR`,
+/// `XDG_CONFIG_HOME/gh` or `HOME/.config/gh`: a caller led anywhere but the account's own folder speaks of another sign-in.
+// writes: fleet's own
+fn heard_at(env: &[(String, String)], home: Option<&Path>, answered: bool, err: &[u8]) {
+    let var = |key: &str| env.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone())
+        .or_else(|| std::env::var_os(key).map(|v| v.to_string_lossy().into_owned()));
+    let set = |key: &str| var(key).filter(|v| !v.is_empty());
+    let Some(home) = home else { return };
+    if ["GH_TOKEN", "GITHUB_TOKEN", "GH_CONFIG_DIR"].iter().any(|key| set(key).is_some())
+        || set("XDG_CONFIG_HOME").is_some_and(|dir| Path::new(&dir) != home.join(".config"))
+        || set("HOME").is_none_or(|dir| Path::new(&dir) != home)
+    {
+        return;
+    }
+    let said = String::from_utf8_lossy(err);
+    let refused = !answered && (said.contains("HTTP 401") || said.contains("gh auth login"));
+    let Some(fab) = (answered || refused).then(|| fleetd_infra::fabhome::fab_home_in(&var)).flatten() else { return };
+    let state = fab.join("_global/.state");
+    let path = state.join(REFUSED_FILE);
+    if answered {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    let Some(now) = UtcTimestamp::now() else { return };
+    let doc = json!({"since": now.as_unix_f64() as u64, "host": "github.com", "why": "GitHub refused the gh sign-in (HTTP 401), or gh has none"});
+    // The first refusal dates the episode: a record that stands is left as it is.
+    if create_private_dirs(&state).is_ok() {
+        let _ = replace_atomic_checked(&path, doc.to_string().as_bytes(), ReplaceOptions { mode: 0o600 }, || {
+            if path.exists() { Err(io::Error::other("already recorded")) } else { Ok(()) }
+        });
+    }
+}
+
+/// Since when the sign-in reads refused: Ok(None) with no record; Err for one that does not read, which proves neither.
+pub fn refused_since(fab_home: &Path) -> Result<Option<u64>, String> {
+    let Some((_, doc)) = read(&fab_home.join("_global/.state").join(REFUSED_FILE))? else { return Ok(None) };
+    doc["since"].as_u64().map(Some).ok_or_else(|| "the sign-in record names no time".into())
+}
+
+fn api(endpoint: &str, timeout: Duration) -> Result<Value, ApiError> {
     api_with_env(endpoint, &[], timeout)
 }
 
-fn api_with_env(endpoint: &str, env: &[(String, String)], timeout: Duration) -> Option<Value> {
+fn api_with_env(endpoint: &str, env: &[(String, String)], timeout: Duration) -> Result<Value, ApiError> {
     let mut cmd = Command::new("gh");
     cmd.env("GH_NO_UPDATE_NOTIFIER", "1").env("GH_PROMPT_DISABLED", "1")
         .args(["api", "--hostname", "github.com", endpoint]);
@@ -79,21 +135,29 @@ fn api_with_env(endpoint: &str, env: &[(String, String)], timeout: Duration) -> 
         cmd.env(k, v);
     }
     let cap = if endpoint.starts_with("user/repos?") { 4 << 20 } else { 64 << 10 };
-    let result = fleetd_infra::child::capped(&mut cmd, None, timeout, cap).ok()?;
-    if !result.ok() || result.out.len() >= cap { return None; }
-    decode_strict(&result.out).ok()
+    let result = match fleetd_infra::child::capped(&mut cmd, None, timeout, cap) {
+        Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ApiError::NotFound),
+        Err(_) => return Err(ApiError::Failed),
+    };
+    heard(env, result.ok(), &result.err);
+    if !result.ok() || result.out.len() >= cap { return Err(ApiError::Failed); }
+    decode_strict(&result.out).map_err(|_| ApiError::Failed)
 }
 
 /// Bounded live exact-slug REST check (`gh api --hostname github.com repos/<owner>/<repo>`).
-/// Rejects redirects / renamed slugs (`full_name` must match `slug` case-insensitively) and
+/// Rejects redirects / renamed slugs (`full_name` must match `slug` or one of its `others` case-insensitively) and
 /// requires `visibility` and `private` to agree. Returns `Ok(true)` for private, `Ok(false)` for public.
-pub fn live_exact_slug(slug: &str, env: &[(String, String)], timeout: Duration) -> Result<bool, String> {
+pub fn live_exact_slug(slug: &str, others: &[String], env: &[(String, String)], timeout: Duration) -> Result<bool, String> {
     if !valid_slug(slug) {
         return Err("invalid GitHub slug".into());
     }
-    let reply = api_with_env(&format!("repos/{slug}"), env, timeout)
-        .ok_or_else(|| "gh api repos check failed".to_owned())?;
-    let Some((_, vis)) = answer(&reply).filter(|(s, _)| s.eq_ignore_ascii_case(slug)) else {
+    let reply = match api_with_env(&format!("repos/{slug}"), env, timeout) {
+        Ok(v) => v,
+        Err(ApiError::NotFound) => return Err(GH_MISSING.to_owned()),
+        Err(ApiError::Failed) => return Err("gh api repos check failed".to_owned()),
+    };
+    let Some((_, vis)) = answer(&reply).filter(|(s, _)| s.eq_ignore_ascii_case(slug) || others.iter().any(|o| o.eq_ignore_ascii_case(s))) else {
         return Err("gh api repos gave mismatched or invalid visibility".to_owned());
     };
     Ok(vis == "private")
@@ -110,22 +174,22 @@ fn answer(repo: &Value) -> Option<(&str, &'static str)> {
 
 /// A full page is never proof of the end. Require the short final page, including an empty page
 /// for exact multiples of 100. Duplicate slugs can mean the page boundary moved during the read.
-fn owned(deadline: Deadline, get: &mut impl FnMut(&str, Duration) -> Option<Value>) -> Option<BTreeMap<String, &'static str>> {
+fn owned(deadline: Deadline, get: &mut impl FnMut(&str, Duration) -> Result<Value, ApiError>) -> Result<BTreeMap<String, &'static str>, ApiError> {
     let mut all = BTreeMap::new();
     for page in 1..=MAX_PAGES {
         let endpoint = format!("user/repos?affiliation=owner&per_page=100&page={page}");
-        if deadline.is_expired() { return None; }
+        if deadline.is_expired() { return Err(ApiError::Failed); }
         let response = get(&endpoint, deadline.remaining())?;
-        let rows = response.as_array()?;
-        if rows.len() > 100 { return None; }
+        let rows = response.as_array().ok_or(ApiError::Failed)?;
+        if rows.len() > 100 { return Err(ApiError::Failed); }
         for row in rows {
-            let (slug, visibility) = answer(row)?;
-            if all.insert(slug.to_ascii_lowercase(), visibility).is_some() { return None; }
+            let (slug, visibility) = answer(row).ok_or(ApiError::Failed)?;
+            if all.insert(slug.to_ascii_lowercase(), visibility).is_some() { return Err(ApiError::Failed); }
         }
-        if deadline.is_expired() { return None; }
-        if rows.len() < 100 { return Some(all); }
+        if deadline.is_expired() { return Err(ApiError::Failed); }
+        if rows.len() < 100 { return Ok(all); }
     }
-    None
+    Err(ApiError::Failed)
 }
 
 fn record(row: &mut Value, visibility: &str, now: f64) {
@@ -136,7 +200,7 @@ fn record(row: &mut Value, visibility: &str, now: f64) {
     row["checked_at"] = now.into();
 }
 
-fn refresh_at(path: &Path, now: f64, cadence: f64, deadline: Deadline, mut get: impl FnMut(&str, Duration) -> Option<Value>) -> Result<(), String> {
+fn refresh_at(path: &Path, now: f64, cadence: f64, deadline: Deadline, mut get: impl FnMut(&str, Duration) -> Result<Value, ApiError>) -> Result<(), String> {
     let (before, mut doc) = match read(path).map_err(|_| "unreadable visibility file")? {
         Some((bytes, doc)) => (Some(bytes), doc),
         None => (None, json!({"version":1,"repos":{}})),
@@ -144,7 +208,11 @@ fn refresh_at(path: &Path, now: f64, cadence: f64, deadline: Deadline, mut get: 
     if doc["version"] != 1 { return Err("unsupported visibility version".into()); }
     if timestamp(&doc["owner_checked_at"], now).is_some_and(|at| now - at < cadence) { return Ok(()); }
     let repos = doc.get_mut("repos").and_then(Value::as_object_mut).ok_or("missing repos table")?;
-    let listing = owned(deadline, &mut get).ok_or("owner listing incomplete; cache unchanged")?;
+    let listing = match owned(deadline, &mut get) {
+        Ok(listing) => listing,
+        Err(ApiError::NotFound) => return Err(GH_MISSING.to_owned()),
+        Err(ApiError::Failed) => return Err("owner listing incomplete; cache unchanged".into()),
+    };
     let mut seen = BTreeSet::new();
     let mut due = Vec::new();
     for (slug, row) in repos.iter_mut() {
@@ -164,7 +232,7 @@ fn refresh_at(path: &Path, now: f64, cadence: f64, deadline: Deadline, mut get: 
     for (_, slug, row) in due {
         let timeout = deadline.remaining().min(Duration::from_secs(5));
         if timeout.is_zero() { break; }
-        let reply = get(&format!("repos/{slug}"), timeout).filter(|_| !deadline.is_expired());
+        let reply = get(&format!("repos/{slug}"), timeout).ok().filter(|_| !deadline.is_expired());
         if let Some((_, visibility)) = reply.as_ref().and_then(answer).filter(|(s, _)| s.eq_ignore_ascii_case(slug)) {
             record(row, visibility, now);
             failed -= 1;
@@ -197,13 +265,13 @@ mod tests {
     fn visibility_listing_rejects_malformed_repeated_and_unterminated_pages() {
         let deadline = Deadline::after(Duration::from_secs(10)).unwrap();
         let repo = |n| json!({"full_name":format!("owner/r{n}"),"visibility":"private","private":true});
-        assert!(owned(deadline, &mut |_, _| Some(json!([repo(1), {}]))).is_none());
-        assert!(owned(deadline, &mut |_, _| Some(json!([repo(1), repo(1)]))).is_none());
+        assert!(owned(deadline, &mut |_, _| Ok(json!([repo(1), {}]))).is_err());
+        assert!(owned(deadline, &mut |_, _| Ok(json!([repo(1), repo(1)]))).is_err());
         let mut pages = 0;
         assert!(owned(deadline, &mut |_, _| {
             pages += 1;
-            Some(Value::Array((0..100).map(|i| repo(pages * 100 + i)).collect()))
-        }).is_none());
+            Ok(Value::Array((0..100).map(|i| repo(pages * 100 + i)).collect()))
+        }).is_err());
         assert_eq!(pages, MAX_PAGES);
     }
 
@@ -224,10 +292,10 @@ mod tests {
         let deadline = Deadline::after(Duration::from_secs(10)).unwrap();
         for hour in 0..24 {
             let result = refresh_at(&path, now + 3600.0 * f64::from(hour), 43_200.0, deadline, |endpoint, timeout| {
-                if endpoint.starts_with("user/repos?") { return Some(json!([])); }
+                if endpoint.starts_with("user/repos?") { return Ok(json!([])); }
                 assert!(timeout <= Duration::from_secs(5));
                 assert!(seen.insert(endpoint.to_owned()));
-                None
+                Err(ApiError::Failed)
             });
             assert_eq!(result.is_err(), hour == 12);
         }
@@ -239,11 +307,62 @@ mod tests {
         // A competing public observation must survive a late private result.
         let public = r#"{"version":1,"repos":{"a/0":{"visibility":"public"}}}"#;
         assert!(refresh_at(&path, now + 86_400.0, 43_200.0, deadline, |endpoint, _| {
-            if endpoint.starts_with("user/repos?") { return Some(json!([])); }
+            if endpoint.starts_with("user/repos?") { return Ok(json!([])); }
             fs::write(&path, public).unwrap();
-            Some(json!({"full_name":&endpoint[6..],"visibility":"private","private":true}))
+            Ok(json!({"full_name":&endpoint[6..],"visibility":"private","private":true}))
         }).unwrap_err().contains("changed during refresh"));
         assert_eq!(fs::read_to_string(&path).unwrap(), public);
+        // Missing gh surfaces a clear binary-missing reason from refresh_at as well.
+        assert!(refresh_at(&path, now + 86_400.0, 43_200.0, deadline, |_, _| Err(ApiError::NotFound))
+            .unwrap_err()
+            .contains("gh is not installed"));
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    // danger: refusal: only the account's own sign-in, refused or absent, writes the record; nothing else writes or takes it.
+    #[test]
+    fn only_a_401_records_and_only_an_answer_clears() {
+        let dir = std::env::temp_dir().join(format!("signin-heard-{}", std::process::id()));
+        let home = dir.join("home");
+        // An empty value is an unset one, so the runner's own variables do not decide the test.
+        let env = |extra: &[(&str, &str)]| -> Vec<(String, String)> {
+            let base = [("FAB_HOME", dir.display().to_string()), ("HOME", home.display().to_string()), ("GH_TOKEN", String::new()),
+                ("GITHUB_TOKEN", String::new()), ("GH_CONFIG_DIR", String::new()), ("XDG_CONFIG_HOME", String::new())];
+            base.into_iter().map(|(k, v)| (k.to_owned(), v))
+                .chain(extra.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()))).collect()
+        };
+        let hear = |extra: &[(&str, &str)], answered: bool, err: &[u8]| heard_at(&env(extra), Some(&home), answered, err);
+        let elsewhere = dir.join("seat").display().to_string();
+        let others: [&[u8]; 6] = [b"", b"gh: Not Found (HTTP 404)", b"gh: Forbidden (HTTP 403)",
+            b"HTTP 429: rate limit", b"HTTP 502: Bad Gateway", b"error connecting to api.github.com"];
+        let not_ours: [(&str, &str); 3] = [("GH_TOKEN", "a-seat's-own"), ("HOME", &elsewhere), ("XDG_CONFIG_HOME", &elsewhere)];
+        let hear_nothing = || {
+            others.iter().for_each(|err| hear(&[], false, err));
+            not_ours.iter().for_each(|&own| hear(&[own], false, b"gh: Bad credentials (HTTP 401)"));
+        };
+        hear_nothing();
+        assert_eq!(refused_since(&dir), Ok(None));
+        for refusal in [&b"gh: Bad credentials (HTTP 401)"[..], b"To get started with GitHub CLI, please run:  gh auth login"] {
+            hear(&[("XDG_CONFIG_HOME", &home.join(".config").display().to_string())], false, refusal);
+            let since = refused_since(&dir).unwrap();
+            assert!(since.is_some());
+            hear_nothing();
+            not_ours.iter().for_each(|&own| hear(&[own], true, b""));
+            assert_eq!(refused_since(&dir), Ok(since));
+            hear(&[], true, b"");
+            assert_eq!(refused_since(&dir), Ok(None));
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn missing_gh_binary_names_missing_gh_instead_of_generic_failure() {
+        let env = [("PATH".to_owned(), "/nonexistent-empty-path-16565".to_owned())];
+        let err = live_exact_slug("owner/repo", &[], &env, Duration::from_secs(2))
+            .expect_err("missing gh must fail closed");
+        assert!(
+            err.contains("gh is not installed"),
+            "missing gh must name missing binary, got: {err}"
+        );
     }
 }

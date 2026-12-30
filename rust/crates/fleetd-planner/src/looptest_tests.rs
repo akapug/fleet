@@ -212,7 +212,7 @@ fn a_projects_name_inside_another_path_is_not_the_project() {
     let scope = |homed: bool| Scope { projects: vec!["acme".into()], seats: vec!["acme-claude".into()], paths: Arc::new(paths.clone()), homed };
     let theirs = ["-srv-dev-acme-community", "-srv-dev-acme-community-app", "-srv-dev-acme-community-wt-lane-1", "-srv-dev-other-wt-seats-acme-claude",
                   "acme-claude", "-tmp-claude-1000--srv-dev-acme-community-0a1b"];
-    let not = ["-srv-dev-acme-tools", "-srv-dev-fleet-wt-acme-door", "-srv-dev-acme-communityhall", "-srv-dev-fleet", "fleet-demotb-claude", "acme-claude-2", ""];
+    let not = ["-srv-dev-acme-tools", "-srv-dev-fleet-wt-acme-door", "-srv-dev-acme-communityhall", "-srv-dev-fleet", "fleet-demowb-claude", "acme-claude-2", ""];
     for (places, own) in [(&theirs[..], true), (&not[..], false)] {
         for place in places {
             assert!(scope(true).holds(place) == own && scope(false).holds(place) != own, "{place}");
@@ -221,11 +221,11 @@ fn a_projects_name_inside_another_path_is_not_the_project() {
 }
 
 #[test]
-fn a_word_that_is_no_number_leaves_the_general_settings() {
-    for word in ["any=inf:3", "any=1.5:inf", "any=NaN:3"] {
-        let cfg = Cfg::of("any", TOKENS, &Settings::from_doc(json!({"capacity.loop_test.by_meter": [word]}).as_object().unwrap().clone()));
-        assert!((cfg.factor, cfg.least) == (1.5, 3.0), "{word}: {cfg:?}");
-    }
+fn general_loop_test_thresholds_match_shipped_defaults() {
+    let tok = Cfg::of("any", TOKENS, &Settings::empty());
+    let hlp = Cfg::of("any", HELPERS, &Settings::empty());
+    assert_eq!((tok.factor, tok.least), (1.5, 3.0));
+    assert_eq!((hlp.factor, hlp.least), (2.0, 3.0));
 }
 
 /// Equal readings are no proof of one login: two accounts drawn evenly read alike. One identity under two names is.

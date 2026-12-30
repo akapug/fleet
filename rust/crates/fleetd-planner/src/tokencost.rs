@@ -25,11 +25,13 @@ pub const SUBSET: &str = "subset";
 pub const INDEPENDENT: &str = "independent";
 pub const SEPARATE_REASONING: &str = "separate-reasoning";
 
-/// The model price words setting.
+/// The settings the price reads: each ratio's key by its name, and the model price words.
+pub const RATIO_KEYS: [(&str, &str); 3] = [
+    ("cache_read", "tokencost.cache_read_ratio"),
+    ("cache_write_5m", "tokencost.cache_write_5m_ratio"),
+    ("cache_write_1h", "tokencost.cache_write_1h_ratio"),
+];
 pub const PRICES_KEY: &str = "tokencost.model_prices";
-const CACHE_READ_RATIO: f64 = 0.1;
-const CACHE_WRITE_5M_RATIO: f64 = 1.25;
-const CACHE_WRITE_1H_RATIO: f64 = 2.0;
 
 pub type Setting<'a> = &'a dyn Fn(&str) -> Option<Value>;
 
@@ -254,14 +256,25 @@ impl Ratios {
     pub fn to_value(self) -> Value { json!({"cache_read": self.cache_read, "cache_write_5m": self.cache_write_5m, "cache_write_1h": self.cache_write_1h}) }
 }
 
-/// The shipped weights (Anthropic's published multipliers).
+/// The shipped weights (Anthropic's published multipliers), the named defaults of the three `tokencost.*_ratio` settings.
 pub fn shipped_ratios() -> Ratios {
-    Ratios { cache_read: CACHE_READ_RATIO, cache_write_5m: CACHE_WRITE_5M_RATIO, cache_write_1h: CACHE_WRITE_1H_RATIO }
+    let mut out = Ratios { cache_read: 0.0, cache_write_5m: 0.0, cache_write_1h: 0.0 };
+    let shipped = Settings::empty();
+    for (name, key) in RATIO_KEYS {
+        out.set(name, shipped.number(key).unwrap_or_default());
+    }
+    out
 }
 
-/// The weights applied when a model carries no vendor-specific cache columns.
-pub fn ratios(_setting: Option<Setting<'_>>) -> Ratios {
-    shipped_ratios()
+/// The weights from the settings, each its shipped default where unset, unreadable or negative.
+pub fn ratios(setting: Option<Setting<'_>>) -> Ratios {
+    let mut out = shipped_ratios();
+    for (name, key) in RATIO_KEYS {
+        if let Some(value) = setting.and_then(|s| s(key)).as_ref().and_then(Value::as_f64).filter(|v| *v >= 0.0) {
+            out.set(name, value);
+        }
+    }
+    out
 }
 
 /// Each cache column of a price row over its input price, for the columns the row carries; empty for a row with none.

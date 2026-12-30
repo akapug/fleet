@@ -17,6 +17,7 @@ pub mod open;
 pub mod promote;
 pub mod reconcile;
 pub mod rename;
+pub mod renew;
 pub mod retire;
 pub mod revoke;
 pub(crate) mod scope;

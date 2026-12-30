@@ -147,46 +147,20 @@ pub const WAKE_ATTACHMENTS: [&str; 20] = [
     "auto_mode", "command_permissions", "nested_memory", "output_style",
     "output_style_instructions", "task_status",
 ];
-pub const LOOKBACK_TURNS_SETTING: &str = "fold.lookback_turns";
-pub const LOOKBACK_MIN_TURNS: i64 = 1;
-pub const LOOKBACK_MAX_TURNS: i64 = 2000;
 pub const DEFAULT_LOOKBACK_TURNS: i64 = 50;
-
-pub fn valid_lookback(value: &Value) -> Option<i64> {
-    let turns = match value {
-        Value::Bool(_) => return None,
-        Value::Number(n) => {
-            if n.is_f64() {
-                return None;
-            }
-            n.as_i64()?
-        }
-        Value::String(s) => {
-            let text = s.trim();
-            let digits = text.trim_start_matches(['+', '-']);
-            if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
-                return None;
-            }
-            text.parse::<i64>().ok()?
-        }
-        _ => return None,
-    };
-    (LOOKBACK_MIN_TURNS..=LOOKBACK_MAX_TURNS).contains(&turns).then_some(turns)
-}
 
 pub fn resolve_lookback_turns(setting: &dyn Fn(&str) -> Option<Value>) -> i64 {
     resolve_lookback_turns_for(setting, None, None)
 }
 
 const LOOKBACK_BY_ROLE_DEFAULT: &[(&str, i64)] = &[("lead", 12)];
-const REPLY_WHOLE_HOURS_SETTING: &str = "fold.reply_whole_hours";
 const LEAN_RECALL_BUDGET_TOKENS: i64 = 16_000;
 const LEAN_LOOKBACK_HOURS_SETTING: &str = "fold.lean_lookback_hours";
 const RECENT_VERBATIM_SHARE: f64 = 0.5;
 const DEFAULT_EXPERT_PACK_MAX_BYTES: usize = 120_000;
 
 pub(crate) fn resolve_lookback_turns_for(
-    setting: &dyn Fn(&str) -> Option<Value>,
+    _setting: &dyn Fn(&str) -> Option<Value>,
     role: Option<&str>,
     _project: Option<&str>,
 ) -> i64 {
@@ -196,14 +170,7 @@ pub(crate) fn resolve_lookback_turns_for(
             return turns;
         }
     }
-    valid_lookback(&setting(LOOKBACK_TURNS_SETTING).unwrap_or(Value::Null)).unwrap_or(DEFAULT_LOOKBACK_TURNS)
-}
-
-fn setting_i64(setting: &dyn Fn(&str) -> Option<Value>, key: &str, default: i64, min: i64, max: i64) -> i64 {
-    setting(key)
-        .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
-        .filter(|&n| (min..=max).contains(&n))
-        .unwrap_or(default)
+    DEFAULT_LOOKBACK_TURNS
 }
 
 fn setting_f64(setting: &dyn Fn(&str) -> Option<Value>, key: &str, default: f64, min: f64, max: f64) -> f64 {
@@ -218,7 +185,7 @@ pub(crate) fn lean_selection_options(
     role: Option<&str>,
     project: Option<&str>,
 ) -> Value {
-    let reply_whole_hours = setting_i64(setting, REPLY_WHOLE_HOURS_SETTING, LEAN_REPLY_WHOLE_HOURS, 0, 8760);
+    let reply_whole_hours = LEAN_REPLY_WHOLE_HOURS;
     let typed_notes = true;
     let owner_recall = true;
     let recall_budget_tokens = LEAN_RECALL_BUDGET_TOKENS;
@@ -1031,9 +998,12 @@ pub fn fill_kinds(records: &[Value], per_char: f64, top: usize) -> Vec<(String, 
 
 
 pub const BOUND_DEFAULT: i64 = 650_000;
-pub const KEEP_RECENT_SETTING: &str = "compaction.fold_keep_recent_s";
-pub const KEEP_RECENT_TOKENS_SETTING: &str = "compaction.fold_keep_recent_tokens";
-pub const COLLAPSE_AFTER_SETTING: &str = "compaction.fold_collapse_after_s";
+/// Default seconds of the session a fold keeps whole (overridable per fold via `--keep-recent-s`, bounds `0..=86_400`).
+pub const KEEP_RECENT_S_DEFAULT: i64 = 1_800;
+/// Default newest tokens of the session a fold keeps whole (overridable per fold via `--keep-recent-tokens`, bounds `0..=400_000`).
+pub const KEEP_RECENT_TOKENS_DEFAULT: i64 = 60_000;
+/// Default age in seconds past which tool calls collapse into one marker per run (overridable per fold via `--collapse-after-s`, bounds `0..=604_800`).
+pub const COLLAPSE_AFTER_S_DEFAULT: i64 = 14_400;
 pub const BEACON_PATTERNS_DEFAULT: &[&str] = &["fleet chat wait --seat"];
 pub const JOURNAL_DIRS_SETTING: &str = "compaction.fold_journal_dirs";
 
@@ -1045,7 +1015,7 @@ pub struct FoldKnobs {
     pub collapse_after_s: Option<i64>,
     pub beacon_patterns: Option<Vec<String>>,
     pub journal_dir: Option<String>,
-    /// `compaction.fold_source_tail_bytes`: when set and positive, a source longer than this folds from its last this
+    /// Source tail window in bytes: when set and positive, a source longer than this folds from its last this
     /// many bytes, cut at a line boundary, instead of the whole file (an over-bound fold's window; `None` folds whole).
     pub source_tail_bytes: Option<u64>,
     pub recipe: Option<String>,
@@ -3326,6 +3296,11 @@ pub fn armed_timers(hist: &[(i64, Value)], now_ms: i64) -> Vec<ArmedTimer> {
             Some(t)
         })
         .collect()
+}
+
+/// The next Unix second at or after `from` at which a session timer's `cron` fires on this machine's wall clock.
+pub(crate) fn next_fire(cron: &str, from: i64) -> Option<i64> {
+    cron_first(cron, from, &fleetd_infra::time::Zone::local())
 }
 
 

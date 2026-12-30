@@ -134,15 +134,6 @@ func TestRetiredFallback93(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, entry := plantPair(t, client, doc)
-	// Dispatch by the actual shipped projection, as the release carries it.
-	projection, err := os.ReadFile(filepath.Join(root, routesProjection))
-	if err != nil {
-		t.Fatal(err)
-	}
-	release := filepath.Dir(filepath.Dir(entry))
-	if err := os.WriteFile(filepath.Join(release, routesProjection), projection, 0o644); err != nil {
-		t.Fatal(err)
-	}
 	home := t.TempDir()
 	for _, spelling := range retiredFallbackNotYet {
 		words := strings.Fields(spelling)

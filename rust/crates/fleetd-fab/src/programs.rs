@@ -4,7 +4,7 @@
 //! (ScratchBook::programs_prior). What cannot be read (a variable as the program, an unbalanced quote, code on stdin)
 //! sets `unread`, which keeps the unseen default under the prior.
 
-use crate::compiler_use::{split_shell_commands, tokenize_shell};
+use crate::compiler_use::split_shell_commands;
 use crate::kind_identity::{command_flag, family_of, is_assign, is_program, is_subword, masked_word, py_space};
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::shell::basename;
@@ -203,17 +203,6 @@ pub fn family(argv: &[String]) -> Option<String> {
 
 pub fn derived_family(family: &str, argv: &[String]) -> bool {
     family_of(argv).as_deref() == Some(family) || self::family(argv).as_deref() == Some(family)
-}
-
-/// The first file a shell line sends its output to, as it names it; None when all of it reaches the job's log.
-pub fn output_file(argv: &[String]) -> Option<String> {
-    let script = argv.iter().zip(argv.iter().skip(1)).find(|(flag, _)| command_flag(flag)).map(|(_, script)| without_heredocs(script))?;
-    let tokens = tokenize_shell(&script)?;
-    tokens.windows(2).find_map(|pair| {
-        let ((op, operator), (file, sign)) = (&pair[0], &pair[1]);
-        (*operator && op.contains('>') && !op.contains('<') && !op.ends_with(">&") && !sign && !file.starts_with("/dev/") && !file.starts_with(['&', '=']))
-            .then(|| file.clone())
-    })
 }
 
 /// `words` past every shell keyword, assignment and wrapper before the program it runs; None when it runs none.

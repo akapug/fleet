@@ -77,14 +77,6 @@ impl MirrorConfig {
         let Some(obj) = doc.as_object() else {
             return Err(format!("{}: settings file is not a JSON object", path.display()));
         };
-        let home = std::env::var("HOME").ok();
-        let cwd = std::env::current_dir().ok();
-        let state_str = state_dir.to_string_lossy();
-        let expand = |v: &str| {
-            let replaced = v.replace("{state}", &state_str);
-            fleetd_infra::fabhome::absolute(&replaced, home.as_deref(), cwd.as_deref())
-        };
-        if let Some(v) = obj.get("fab.store.root").and_then(Value::as_str) { cfg.root = expand(v); }
         if let Some(v) = obj.get("fab.store.refresh_timeout_s").and_then(Value::as_u64) { cfg.refresh_timeout_s = v; }
         if let Some(v) = obj.get("fab.store.low_speed_limit_bytes").and_then(Value::as_u64) { cfg.low_speed_limit_bytes = v; }
         if let Some(v) = obj.get("fab.store.low_speed_time_s").and_then(Value::as_u64) { cfg.low_speed_time_s = v; }
@@ -112,6 +104,16 @@ pub fn mirror_name(url: &str) -> String {
     let base = if cleaned.is_empty() { "repo" } else { &cleaned };
     let digest = sha256_hex(url.as_bytes());
     format!("{base}-{}", &digest[..10])
+}
+
+/// The newest commits of `branch` along its first parents, newest first, as the mirror of `url` last read them from its origin.
+/// Only the origin writes that ref here (LANE_PREFIX), so no caller of fab can say what main is.
+pub(crate) fn newest_of(cfg: &MirrorConfig, url: &str, branch: &str, most: usize) -> Result<Vec<String>, String> {
+    let path = cfg.root.join(format!("{}{SUFFIX}", mirror_name(url)));
+    let args = ["rev-list".to_owned(), "--first-parent".to_owned(), format!("--max-count={most}"), format!("refs/heads/{branch}"), "--".to_owned()];
+    let (rc, out, err) = git_cmd(&args, Some(&path), None, MIRROR_LOCAL_GIT_TIMEOUT)?;
+    if rc != 0 { return Err(format!("{branch} does not read in the mirror {} (fab mirror ensure --repo makes it): {}", path.display(), err.trim())); }
+    Ok(out.lines().map(str::to_owned).collect())
 }
 
 pub fn mirrors(cfg: &MirrorConfig) -> BTreeMap<String, PathBuf> {
@@ -530,7 +532,7 @@ pub fn status(cfg: &MirrorConfig, target: Option<&str>, probe: bool, as_json: bo
         };
     }
     let plural = if rows.len() == 1 { "" } else { "s" };
-    let mut lines = vec![format!("fab mirror: root {} (fab.store.root), {} mirror{plural}", cfg.root.display(), rows.len())];
+    let mut lines = vec![format!("fab mirror: root {}, {} mirror{plural}", cfg.root.display(), rows.len())];
     for r in &rows {
         let age = r.get("age_s").and_then(Value::as_i64).map(|a| format!("{a}s ago")).unwrap_or_else(|| "never".into());
         let origin = r.get("origin").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("?");

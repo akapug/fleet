@@ -7,6 +7,14 @@ pub fn is_fabd_atom(s: &str) -> bool {
         && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
+/// The bare seat name a holder names, or `None` for free text: a plain atom (`seat`), or a helper under one
+/// (`seat/adc4`, `seat/helper/id`) where every slash-separated piece is an atom.
+pub fn holder_seat(holder: &str) -> Option<&str> {
+    if is_fabd_atom(holder) { return Some(holder); }
+    let (seat, rest) = holder.split_once('/')?;
+    (is_fabd_atom(seat) && !rest.is_empty() && rest.split('/').all(is_fabd_atom)).then_some(seat)
+}
+
 /// The identity arm of computeroute.go `fabdName`. The prefix must leave room for all 52 base32 digest characters.
 /// A member can request only a literal name, never supply or choose the mapped id.
 pub fn literal_project(name: &str, prefix: &str) -> bool {

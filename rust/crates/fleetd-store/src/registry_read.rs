@@ -278,9 +278,7 @@ fn get_mut<'a>(v: &'a mut PyJson, key: &str) -> Option<&'a mut PyJson> {
     pairs_mut(v)?.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
-fn is_lower_hex(s: &str, len: usize) -> bool {
-    s.len() == len && s.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
-}
+use fleetd_infra::crypto::is_lower_hex;
 
 /// A document value as a route answer carries it.
 pub fn to_json(v: &PyJson) -> serde_json::Value {
@@ -1004,6 +1002,11 @@ impl SourceWitness {
     }
 }
 
+struct Snapshot {
+    projects: Arc<PyJson>,
+    authored: Option<Arc<Vec<AuthoredRow>>>,
+}
+
 struct CachedAuthored {
     deps: Resolutions,
     rows: Arc<Vec<AuthoredRow>>,
@@ -1028,6 +1031,24 @@ struct FoldCache {
 }
 
 impl FoldCache {
+    fn candidate(
+        &mut self,
+        key: &(PathBuf, PathBuf),
+        sources: [SourceWitness; 2],
+        keep_authored: bool,
+    ) -> Option<(Snapshot, Resolutions)> {
+        let entry = self.entries.get_mut(key).filter(|e| e.sources == sources)?;
+        let (authored, deps) = if keep_authored {
+            let a = entry.authored.as_ref()?;
+            (Some(Arc::clone(&a.rows)), &a.deps)
+        } else {
+            (None, &entry.fold_deps)
+        };
+        self.tick = self.tick.wrapping_add(1);
+        entry.tick = self.tick;
+        Some((Snapshot { projects: Arc::clone(&entry.projects), authored }, deps.clone()))
+    }
+
     fn remove_key(&mut self, key: &(PathBuf, PathBuf)) {
         if let Some(old) = self.entries.remove(key) {
             self.bytes = self.bytes.saturating_sub(old.approx_bytes);
@@ -1251,8 +1272,8 @@ impl Registry {
         }
     }
 
-    fn cache_key(&self) -> (PathBuf, PathBuf) {
-        (self.registry_path.clone(), self.authored_path.clone())
+    fn sources(&self) -> Result<[SourceWitness; 2], RegistryUnknown> {
+        Ok([self.source_witness(&self.registry_path)?, self.source_witness(&self.authored_path)?])
     }
 
     fn checked_registry(&self, path: &Path) -> Result<PyJson, RegistryUnknown> {
@@ -1294,110 +1315,79 @@ impl Registry {
         Ok((projects, auth_pre_merge))
     }
 
-    fn fold_arc(&self) -> Result<Arc<PyJson>, RegistryUnknown> {
-        let sources = [
-            self.source_witness(&self.registry_path)?,
-            self.source_witness(&self.authored_path)?,
-        ];
-        let settled = now_ns()
-            .is_some_and(|now| sources[0].settled(now) && sources[1].settled(now));
-        let key = self.cache_key();
+    fn snapshot(&self, keep_authored: bool) -> Result<Snapshot, RegistryUnknown> {
+        let sources = self.sources()?;
+        let settled = now_ns().is_some_and(|now| sources.iter().all(|s| s.settled(now)));
+        let key = (self.registry_path.clone(), self.authored_path.clone());
         if settled {
-            let candidate = {
-                let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
-                let tick = cache.tick.wrapping_add(1);
-                if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.sources == sources) {
-                    entry.tick = tick;
-                    let hit = (Arc::clone(&entry.projects), entry.fold_deps.clone());
-                    cache.tick = tick;
-                    Some(hit)
-                } else {
-                    None
-                }
-            };
-            if let Some((projects, deps)) = candidate {
+            // Drop the cache lock before re-statting any resolved paths.
+            let candidate = fold_cache().lock().unwrap_or_else(|e| e.into_inner())
+                .candidate(&key, sources, keep_authored);
+            if let Some((snapshot, deps)) = candidate {
                 if deps.unchanged() {
-                    return Ok(projects);
+                    return Ok(snapshot);
                 }
-                fold_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove_key(&key);
+                let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if cache.entries.get(&key).is_some_and(|e| Arc::ptr_eq(&e.projects, &snapshot.projects)) {
+                    cache.remove_key(&key);
+                }
             }
         }
         #[cfg(test)]
         TEST_FOLD_CACHE_MISSES.with(|c| c.set(c.get() + 1));
-        let mut deps = Resolutions::default();
-        let (projects, _) = self.load(&mut deps, false)?;
-        let after = [
-            self.source_witness(&self.registry_path)?,
-            self.source_witness(&self.authored_path)?,
-        ];
-        if sources[0].target != after[0].target
-            || sources[1].target != after[1].target
-            || !deps.unchanged()
-        {
+        let mut fold_deps = Resolutions::default();
+        let (projects, auth) = self.load(&mut fold_deps, keep_authored)?;
+        // Authored rows also depend on paths consulted only by the provenance lookup.
+        let authored = if let Some(auth) = auth {
+            let mut deps = fold_deps.clone();
+            let rows = Self::authored_rows(&projects, &auth, &mut deps)?;
+            Some((Arc::new(rows), deps))
+        } else {
+            None
+        };
+        let after = self.sources()?;
+        let deps = authored.as_ref().map_or(&fold_deps, |(_, deps)| deps);
+        if sources[0].target != after[0].target || sources[1].target != after[1].target || !deps.unchanged() {
             return Err(RegistryUnknown("registry source changed during read".to_string()));
         }
-        let projects = Arc::new(projects);
+        let snapshot = Snapshot {
+            projects: Arc::new(projects),
+            authored: authored.as_ref().map(|(rows, _)| Arc::clone(rows)),
+        };
         if settled && sources == after {
-            fold_cache()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, after, deps, Arc::clone(&projects), None);
+            let authored = authored.map(|(rows, deps)| CachedAuthored {
+                approx_bytes: estimate_authored_bytes(&rows, &deps),
+                rows,
+                deps,
+            });
+            let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
+            match authored {
+                Some(rows) if cache.entries.get(&key).is_some_and(|e| e.sources == after) => {
+                    cache.attach_authored(&key, after, rows);
+                }
+                other => cache.insert(key, after, fold_deps, Arc::clone(&snapshot.projects), other),
+            }
         }
-        Ok(projects)
+        Ok(snapshot)
     }
 
     pub fn fold(&self) -> Result<Fold, RegistryUnknown> {
-        let projects = self.fold_arc()?;
         Ok(Fold {
-            projects: (*projects).clone(),
+            projects: Arc::unwrap_or_clone(self.snapshot(false)?.projects),
         })
     }
 
     pub fn authored_snapshot(&self) -> Result<Vec<AuthoredRow>, RegistryUnknown> {
-        let sources = [
-            self.source_witness(&self.registry_path)?,
-            self.source_witness(&self.authored_path)?,
-        ];
-        let settled = now_ns()
-            .is_some_and(|now| sources[0].settled(now) && sources[1].settled(now));
-        let key = self.cache_key();
-        if settled {
-            let candidate = {
-                let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
-                let tick = cache.tick.wrapping_add(1);
-                if let Some(entry) = cache.entries.get_mut(&key).filter(|e| e.sources == sources) {
-                    if let Some(authored) = entry.authored.as_ref() {
-                        entry.tick = tick;
-                        let hit = (Arc::clone(&authored.rows), authored.deps.clone());
-                        cache.tick = tick;
-                        Some(hit)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            };
-            if let Some((rows, deps)) = candidate {
-                if deps.unchanged() {
-                    return Ok((*rows).clone());
-                }
-                fold_cache()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove_key(&key);
-            }
-        }
-        #[cfg(test)]
-        TEST_FOLD_CACHE_MISSES.with(|c| c.set(c.get() + 1));
-        let mut deps = Resolutions::default();
-        let (projects, auth_pre_merge) = self.load(&mut deps, true)?;
-        let fold_deps = deps.clone();
-        let auth_pre_merge = auth_pre_merge.unwrap_or(PyJson::Null);
-        let Some(entries) = pairs(&projects) else {
+        let rows = self.snapshot(true)?.authored.expect("authored rows requested");
+        Ok(Arc::unwrap_or_clone(rows))
+    }
+
+    fn authored_rows(
+        projects: &PyJson,
+        auth_pre_merge: &PyJson,
+        deps: &mut Resolutions,
+    ) -> Result<Vec<AuthoredRow>, RegistryUnknown> {
+        let Some(entries) = pairs(projects) else {
             return Err(unknown("ValueError"));
         };
         let mut keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
@@ -1408,34 +1398,9 @@ impl Registry {
                 .get(&project_key)
                 .ok_or_else(|| RegistryUnknown("bound project absent from registry".to_string()))?;
             let rec_path = field_str(rec, "path");
-            let (_, authored) = authority_record(&auth_pre_merge, &project_key, rec_path, &mut deps)
+            let (_, authored) = authority_record(auth_pre_merge, &project_key, rec_path, deps)
                 .map_err(|_| unknown("ValueError"))?;
             out.push((project_key, rec.clone(), authored.cloned()));
-        }
-        let after = [
-            self.source_witness(&self.registry_path)?,
-            self.source_witness(&self.authored_path)?,
-        ];
-        if sources[0].target != after[0].target
-            || sources[1].target != after[1].target
-            || !deps.unchanged()
-        {
-            return Err(RegistryUnknown("registry source changed during read".to_string()));
-        }
-        if settled && sources == after {
-            let approx_bytes = estimate_authored_bytes(&out, &deps);
-            let rows_arc = Arc::new(out.clone());
-            let cached_authored = CachedAuthored {
-                deps,
-                rows: rows_arc,
-                approx_bytes,
-            };
-            let mut cache = fold_cache().lock().unwrap_or_else(|e| e.into_inner());
-            if cache.entries.get(&key).is_some_and(|e| e.sources == after) {
-                cache.attach_authored(&key, after, cached_authored);
-            } else {
-                cache.insert(key, after, fold_deps, Arc::new(projects), Some(cached_authored));
-            }
         }
         Ok(out)
     }
@@ -1444,7 +1409,7 @@ impl Registry {
         &self,
         keys: &[String],
     ) -> Result<Vec<(String, PyJson)>, RegistryUnknown> {
-        let projects = self.fold_arc()?;
+        let projects = self.snapshot(false)?.projects;
         keys.iter()
             .map(|key| {
                 projects

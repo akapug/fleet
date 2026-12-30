@@ -31,12 +31,23 @@ fn absent_line(feature: &str) -> String {
     format!("{feature}: {}", crate::sessions::CV_CLAUSE)
 }
 
+/// The page of one served verb, asked for by `fleet session <verb> --help` or by typing the call with too few words.
+/// Each page keeps its first line byte for byte (tests and scenarios read it), then says what the call does and shows
+/// one that can be typed. The sentences are checked against [`session_ls`], [`session_ask`] and fleetd-housekeeping's
+/// `serve_session_doctor`.
 fn session_usage_for(verb: Option<&str>) -> Option<&'static str> {
     match verb {
-        Some("ls") => Some("usage: fleet session ls"),
-        Some("doctor") => Some("usage: fleet session doctor <sid-prefix>"),
+        Some("ls") => Some("usage: fleet session ls\n\
+  Lists the sessions this computer knows, each by id, program, project, last turn and title.\n\
+  example: fleet session ls"),
+        Some("doctor") => Some("usage: fleet session doctor <sid-prefix>\n\
+  Reads one session and says what cv finds wrong with it; it changes nothing.\n\
+  example: fleet session doctor 082bca18"),
         Some("experts") => Some("usage: fleet session experts"),
-        Some("ask") => Some("usage: fleet session ask <domain> <question...>"),
+        Some("ask") => Some("usage: fleet session ask <domain> <question...>\n\
+  Prints the session registered as expert for that domain, and the `fleet expert ask` call that puts your question to\n\
+  it; the question itself is not asked here.\n\
+  example: fleet session ask landing 'who takes a change out?'"),
         _ => None,
     }
 }
@@ -450,4 +461,23 @@ fn session_ask(global: &Path, rest: &[String]) -> CliAnswer {
             format!("fleet expert ask {sid} {q_json}"),
         ],
     )
+}
+
+#[cfg(test)]
+mod help_pages {
+    use super::*;
+
+    /// The help of each served verb keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_each_session_verb_says_what_it_does() {
+        for (page, first, example) in [
+            (session_usage_for(Some("ls")).unwrap(), "usage: fleet session ls", "example: fleet session ls"),
+            (session_usage_for(Some("doctor")).unwrap(), "usage: fleet session doctor <sid-prefix>", "example: fleet session doctor"),
+            (session_usage_for(Some("ask")).unwrap(), "usage: fleet session ask <domain> <question...>", "example: fleet session ask"),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
+    }
 }

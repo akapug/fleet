@@ -6,7 +6,7 @@
     "unscanned_dirs": "Folders whose files are not read: Git's own, build output, and other people's code kept as it came.",
     "push_passes": "Classes that are said at a commit and stop no push.",
     "quiet": "Classes whose finding is never printed with the text it found.",
-    "synthetic": "Texts that match a pattern and are nobody's: example addresses. A star stands for any beginning, or for any end.",
+    "synthetic": "Texts that match a pattern and are nobody's: example addresses. A star stands for any run of characters.",
     "names_file_env": "The environment variable that names another file of private names than _global/local-names.json in the Fleet home.",
     "names_keys": "The lists in that file. A private name is yours to list; none is written here.",
     "allow_file": "The project's own file of findings that may go, each row with code, path, token or id, and why.",
@@ -112,6 +112,10 @@
         "*@example.org",
         "*@example.net",
         "*@example.invalid",
+        "*@*.test",
+        "*@*.example",
+        "*@*.invalid",
+        "*@*.localhost",
         "noreply@*",
         "no-reply@*"
       ]

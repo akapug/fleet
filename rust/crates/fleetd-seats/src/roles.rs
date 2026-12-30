@@ -27,9 +27,9 @@ pub const DESCRIPTION_CHARS: u64 = 180;
 pub const PROMPT_CHARS: u64 = 7600;
 pub const SNIPPETS: &str = "snippets";
 pub const SLOT_KEYS: [(&str, &str); 8] = [
-    ("commit_author", "culture.commit_author"),
+    ("commit_author", ""),
     ("tool_feedback", "culture.tool_feedback_seat"),
-    ("lane_brief", "culture.lane_brief"),
+    ("lane_brief", ""),
     ("tool_guide", "culture.tool_guide"),
     ("land_by_lander", LAND_BY_LANDER_KEY),
     ("land_by_self", ""),
@@ -241,23 +241,17 @@ pub fn slot_values(settings: &Map<String, Value>) -> BTreeMap<String, String> {
             ("tool_guide", _) => format!("{v}\n"),
             ("land_by_lander", _) => v.replace("{room}", "<the project's room>"),
             ("land_by_self", _) => LAND_BY_SELF_DEFAULT.replace("{room}", "<the project's room>"),
-            ("commit_author", true) => format!("author {v}"),
-            ("commit_author", false) => "authored as the repo's own git config names".to_owned(),
+            ("commit_author", _) => "authored as the repo's own git config names".to_owned(),
             ("tool_feedback", true) => format!("the tool feedback contact: \u{60}fleet dm {v} -- <the call and its output>\u{60}"),
             ("tool_feedback", false) => "your parent, with the call and its output".to_owned(),
-            (_, true) => {
-                let (doc, section) = v.split_once('#').unwrap_or((v, ""));
-                let section = if section.is_empty() { String::new() } else { format!(" \u{a7}{section}") };
-                format!(" Test scope, clone and runner rules, and the measured numbers behind them: \u{60}{doc}\u{60}{section}.")
-            }
-            (_, false) => String::new(),
+            (_, _) => String::new(),
         };
         ((*slot).to_owned(), text)
     }).collect()
 }
 
 /// Whether the project whose origin is `url` lands through our door (`land.next.projects`).
-pub fn on_land_door(settings: &Map<String, Value>, url: Option<&str>) -> bool {
+fn on_land_door(settings: &Map<String, Value>, url: Option<&str>) -> bool {
     let url = url.map(fleetd_infra::routeread::normalize_remote).filter(|u| !u.is_empty());
     settings.get("land.next.projects").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
         .filter_map(|row| serde_json::from_str::<Value>(row.split_once('=')?.1).ok()?.get("url")?.as_str().map(fleetd_infra::routeread::normalize_remote))
@@ -588,7 +582,7 @@ fn read_text(path: &Path) -> Result<Option<String>, String> {
     Ok(got.exists.then_some(got.content))
 }
 
-pub(crate) fn marked(previous: &str) -> bool {
+fn marked(previous: &str) -> bool {
     let Some((header, _)) = previous.split_once("\n---\n") else { return false };
     let lines: Vec<&str> = header.lines().collect();
     lines.first() == Some(&"---") && lines.contains(&MARKER)

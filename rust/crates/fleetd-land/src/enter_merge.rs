@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 #[cfg(test)]
 use std::sync::atomic::AtomicUsize;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 mod join;
@@ -266,8 +266,6 @@ pub enum Went {
 
 pub type Said<T> = Result<T, String>;
 
-pub const USAGE: &str = "usage: fleet land merge REPO.json TIP\nA rehearsal: TIP is merged and swapped in on a trial branch of the store that starts at main and is deleted after. Main does not move, and no type check or test runs.\nREPO.json: {\"store\": a bare repository that holds TIP, \"remote\": where main lives or null, \"trunk\", \"joins\": {pattern: \"append\", \"generated\", {\"rows\": key field}, {\"lines\": [pattern]} or {\"json\": {\"open\": [place], \"rows\": {place: key field}, \"larger\": [place]}}}, \"name\", \"email\", \"swaps\"}";
-
 struct NoCheck;
 
 impl Before for NoCheck {
@@ -304,6 +302,20 @@ fn rehearse(repo: &Path, tip: &str) -> Said<Vec<String>> {
 /// pre-push reads it: it turns away a push by hand to the landing system's own folder, and this is none.
 pub const ONLY_ASKS: &str = "FLEET_LAND_ONLY_ASKS";
 
+/// Stands in each line with which Fleet's pre-push refuses for one cause alone: it could not read who can see the remote. The hook
+/// prints it and [only_blind] reads it, both from here.
+pub const BLIND: &str = "[who can see the remote: not read]";
+
+/// Whether that is all these words of a hook refuse for: each line that refuses has the mark. A hook installed by a release that did
+/// not know the mark prints none, and its no stays the no it always was.
+pub fn only_blind(said: &str) -> bool {
+    let mut refuses = said.lines().filter(|l| l.contains("REFUSED")).peekable();
+    refuses.peek().is_some() && refuses.all(|l| l.contains(BLIND))
+}
+
+/// The words by which main is refused where people keep it, None where it may move, or why that is not known: then it stays too.
+pub type Keeps = dyn Fn() -> Result<Option<String>, String> + Send + Sync;
+
 pub struct Merger {
     repo: Repo,
     /// A git that says nothing for so long is ended and the answer is `Unknown`: every other change waits behind it. The
@@ -337,6 +349,8 @@ pub struct Merger {
     pub road_after: u32,
     /// A landing has no second parent: the change's tip is not on main ([crate::kinds::Commits::Squash]).
     pub squash: bool,
+    /// Whether people keep this main, asked anew before each push of it. None: nobody asks.
+    pub keeps: Option<Arc<Keeps>>,
     noting: Mutex<()>,
     #[cfg(test)]
     pub(crate) squashed_calls: AtomicUsize,
@@ -594,6 +608,7 @@ impl Merger {
             looks_wait: false,
             road_after: 0,
             squash: false,
+            keeps: None,
             noting: Mutex::default(),
             #[cfg(test)]
             squashed_calls: AtomicUsize::new(0),
@@ -715,6 +730,7 @@ impl Merger {
                 let (me, mut line) = self.comes_by(turn.as_ref().map(|t| t.1));
                 // A push of ours that was split moved nothing: it is no lost swap.
                 let mut split = false;
+                let mut waited = false;
                 loop {
                     let (guard, head, on_its_way) = self.end_of(line, &me)?;
                     line = guard;
@@ -723,6 +739,13 @@ impl Merger {
                         continue;
                     }
                     if before.superseded(&head)? {
+                        // What stops it may be on its way still, and main can not be asked about that yet: once, what becomes of it
+                        // is waited for.
+                        if let Some(load) = on_its_way.as_ref().filter(|_| !waited) {
+                            waited = true;
+                            line = self.settled(line, &me, load).0;
+                            continue;
+                        }
                         return Ok(Went::Red(String::new()));
                     }
                     // The line can end where this was merged, and nobody has looked at it: then it does not go.
@@ -2096,13 +2119,33 @@ impl Merger {
     fn ready_for_hooks(&self, old: &str) -> Said<&Path> {
         let known = format!("option no-deref\nupdate HEAD {old}\nupdate refs/remotes/origin/{} {old}\n", self.repo.trunk);
         self.run(self.command(&["update-ref", "--stdin"]), Some(known.as_bytes()))?;
+        Ok(self.hooks_folder())
+    }
+
+    fn hooks_folder(&self) -> &Path {
         let store = self.store();
-        Ok(if store.ends_with(".git") { store.parent().unwrap_or(store) } else { store })
+        if store.ends_with(".git") { store.parent().unwrap_or(store) } else { store }
+    }
+
+    /// Whether the guard still judges nothing of what waits ([only_blind]), asked of it on main as it is now. It writes no ref, for
+    /// the push of another change can be under way in this store. No answer is no sight.
+    pub(crate) fn still_blind(&self, take: &Take) -> bool {
+        let ask = || -> Said<bool> {
+            let head = self.head()?;
+            let Merge::Clean(m) = self.merge(&head, take) else { return Ok(false) };
+            Ok(self.hook_says(&head, &m.place.commit, self.hooks_folder())?.is_some_and(|said| only_blind(&said)))
+        };
+        ask().unwrap_or(true)
     }
 
     /// [Self::hook_says], of a commit that is about to be main and that no push of ours brings there.
     pub(crate) fn hooks_say(&self, old: &Oid, new: &Oid) -> Said<Option<String>> {
         self.guard()?.map_or(Ok(None), |_| self.hook_says(old, new, self.ready_for_hooks(old.as_str())?))
+    }
+
+    /// What [Self::keeps] says now.
+    pub(crate) fn kept(&self) -> Said<Option<String>> {
+        self.keeps.as_ref().map_or(Ok(None), |ask| ask()).map_err(|why| format!("whether people keep main is not known, so nothing was pushed: {why}"))
     }
 
     pub(crate) fn store(&self) -> &Path {
@@ -2821,6 +2864,15 @@ mod tests {
         let Went::In { merged: m5, .. } = merger.enter(&c5, &hook5) else { panic!("mid-pass rewind enter failed") };
         assert_eq!(m5.place.parent, start);
         assert_eq!(run(bare, &["rev-parse", "refs/heads/main"]), m5.place.commit.as_str());
+
+        // 5. Main as it is seen while somebody holds the line is what the next one stands on.
+        let foreign = change(&m5.place.commit, "foreign.txt").tip;
+        run(work, &["push", "-q", bare.to_str().unwrap(), &format!("{foreign}:refs/heads/main")]);
+        let line = held(&merger.lines.line);
+        assert_eq!(merger.head().unwrap(), foreign);
+        assert_eq!(line.main, Some(m5.place.commit));
+        drop(line);
+        assert_eq!(merger.line_end().unwrap(), foreign);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -6,15 +6,20 @@ license.workspace = true
 description = "Fleet Duty 9: Fleet chat, signed rows, melds, acks, roster, and disk-journal durability."
 autotests = false
 
+[lints]
+workspace = true
+
 [dependencies]
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-infra = { path = "../fleetd-infra" }
+fleetd-room = { path = "../fleetd-room" }
 fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.154"
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
+fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
 # The pane-reach teeth plant a Devin CLI session store (the shape fleetd-seats' devin store reader opens read-only).
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite.workspace = true

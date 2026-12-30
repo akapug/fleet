@@ -14,8 +14,13 @@ case "$1 $2 $3" in
   "task show task/4") echo '{"id":"task/4","project":"was-mine"}';;
   "task show task/5") echo '{"id":"task/5","project":"mine","owner":"sam"}';;
   "task show task/6") echo '{"id":"task/6","project":"mine","owner":"other"}';;
+  "task show task/600") echo '{"id":"task/600","project":"mine","owner":"other"}';;
+  "task show task/700") echo '{"id":"task/700","project":"other","about":"mine","owner":"sam"}';;
   "task show mine/500") echo '{"id":"mine/500","project":"mine"}';;
   "task show mine/600") echo '{"id":"mine/600","project":"mine","owner":"sam"}';;
+  "task show task/27382") owner=$(cat "$HOME/owner-17382" 2>/dev/null || echo "guest-qwen"); printf '{"id":"task/27382","project":"other-proj","owner":"%s"}\n' "$owner";;
+  "task show task/27383") echo '{"id":"task/27383","project":"other-proj","owner":"seat-other"}';;
+  "task show task/27384") echo '{"id":"task/27384","project":"other-proj","owner":"unowned"}';;
   "land danger "*) shift 3; for p; do case $p in door/*) echo "$p: {Guard}";; *) echo "$p: {}";; esac; done;;
   "land enter "*|"land read "*) said=$(head -n 1 "$HOME/door"); sed -i 1d "$HOME/door"; echo "${said#* }" >&2; exit "${said%% *}";;
   "work claim "*) [ -d "$HOME-wt/$3" ] || git -C "$HOME" worktree add -q -b "lane/$3" "$HOME-wt/$3" "$7" >&2; printf '%s\tlane/%s\ttoken\t14400\n' "$HOME-wt/$3" "$3";;
@@ -874,10 +879,10 @@ fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
     assert!(home.ran().contains("fleet store add heuristic \"ID | LESSON | WORDS,THAT,CALL,IT | DOMAIN\" --source"), "{}", home.ran());
     assert!(!home.ran().contains("<store> <add"), "the member writes nothing into the store: {}", home.ran());
     // A holder word layer:members in incidents.board_owners names the keeper before the integrator or the lead.
-    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demobd-expert"]}).to_string()).unwrap();
+    fs::write(home.global().join("settings.json"), json!({"incidents.board_owners": ["layer:members=fleet-demogd-expert"]}).to_string()).unwrap();
     let (code, _, err) = home.call("lesson", "a second lesson");
     assert_eq!(code, 0, "{err}");
-    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demobd-expert> <--stdin>"), "{}", home.ran());
+    assert!(home.ran().contains("fleet <chat> <post> <--dm> <fleet-demogd-expert> <--stdin>"), "{}", home.ran());
     assert_eq!(home.call("lesson", &"x".repeat(LESSON_MAX + 1)).0, REFUSED, "too long");
     assert_eq!(home.call("lesson", "   ").0, REFUSED, "empty");
     let mut gate = home.gate();
@@ -891,7 +896,9 @@ fn a_member_hands_in_a_lesson_to_the_keeper_and_closes_only_its_own_row() {
     // Its own row closes with the commit and the criterion; another seat's row, no sha, or a flag is refused.
     assert_eq!(home.call("task close task/5 abc1234 done, criterion met", "").0, 0, "{}", home.ran());
     assert!(home.ran().ends_with("fab <task> <close> <task/5> <abc1234 done, criterion met> in <>\n"), "{}", home.ran());
-    assert_eq!(home.call("task close task/6 abc1234 done", "").0, REFUSED, "another seat's row");
+    assert_eq!(home.call("task close task/600 abc1234 done", "").0, REFUSED, "another seat's row");
+    assert_eq!(home.call("task close task/700 abc1234 done, criterion met", "").0, 0, "{}", home.ran());
+    assert!(home.ran().ends_with("fab <task> <close> <task/700> <abc1234 done, criterion met> in <>\n"), "{}", home.ran());
     assert_eq!(home.call("task close task/5 nothex done", "").0, REFUSED, "a sha is hex");
     assert_eq!(home.call("task close task/5 abc1234 --repo /x", "").0, REFUSED, "no flag in a reason");
     // HELP names both calls.
@@ -1251,6 +1258,119 @@ fn guest_rights_reader_drops_forbidden_and_unknown_rights() {
     .unwrap();
     let got: Vec<String> = member::rights(&global, "sam").into_iter().collect();
     assert_eq!(got, vec!["news".to_owned(), "tests".to_owned()]);
+}
+
+#[test]
+fn a_guest_reads_and_comments_on_a_row_it_owns_in_another_project_and_nothing_else() {
+    let home = Home::new("cross-owned");
+    let gate = Gate { seat: "guest-qwen".into(), project: "guest-proj".into(), ..home.gate() };
+    let call = |words: &str, stdin: &str| {
+        let raw = base64_encode(format!("{}\0", words.replace(' ', "\0")).as_bytes());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = gate.serve(&raw, &mut stdin.as_bytes(), &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    };
+    fs::write(home.0.join("owner-17382"), "guest-qwen").unwrap();
+
+    // (a) Owned row in another project (other-proj): show, show --comments, and comment are ALLOWED.
+    let (code, _, err) = call("task show task/27382", "");
+    assert_eq!(code, 0, "owned cross-project show must succeed: {err}");
+    assert!(home.ran().ends_with("fab <task> <show> <task/27382> in <>\n"), "{}", home.ran());
+
+    let (code, _, err) = call("task show task/27382 --comments", "");
+    assert_eq!(code, 0, "owned cross-project show --comments must succeed: {err}");
+    assert!(home.ran().ends_with("fab <task> <show> <task/27382> <--comments> in <>\n"), "{}", home.ran());
+
+    let (code, _, err) = call("task comment task/27382", "picked up on remote box");
+    assert_eq!(code, 0, "owned cross-project comment must succeed: {err}");
+    assert!(home.ran().ends_with("fab <task> <comment> <task/27382> <picked up on remote box> in <>\n"), "{}", home.ran());
+
+    // (b) Rows of other-proj owned by someone else or unowned stay REFUSED for show, comment, close, criterion and ack.
+    home.rows("mine-room", &[json!({"id": "dddd11110001", "from": "lead", "to": ["guest-qwen"], "text": "check it"})]);
+    let before = home.ran().len();
+    for task in ["task/27383", "task/27384"] {
+        for verb in [
+            format!("task show {task}"),
+            format!("task comment {task}"),
+            format!("task close {task} abc1234 done"),
+            format!("task update {task} criterion"),
+            format!("chat ack dddd11110001 task {task}"),
+            format!("chat ack dddd11110001 done --task {task}"),
+        ] {
+            let (code, _, err) = call(&verb, "nope");
+            assert_eq!(code, REFUSED, "{verb} {task}: {err}");
+            assert!(err.contains(&format!("{task} is not a task of guest-proj")), "{verb} {task}: {err}");
+        }
+        let (code, _, err) = call(&format!("task show {task} --comments"), "");
+        assert_eq!(code, REFUSED, "show --comments {task}: {err}");
+    }
+    assert!(
+        home.ran()[before..].lines().all(|l| l.starts_with("fab <task> <show>") && l.ends_with("<--json> in <>")),
+        "refused calls must run only the json probe: {}",
+        &home.ran()[before..]
+    );
+
+    let (code, _, err) = call("task close task/27382 abc1234 done", "reason");
+    assert_eq!(code, 0, "owned cross-project close must succeed: {err}");
+    assert!(home.ran().contains("fab <task> <close> <task/27382> <abc1234 done> in <>"), "close ran: {}", home.ran());
+    let (code, _, err) = call("chat ack dddd11110001 task task/27382", "");
+    assert_eq!(code, 0, "owned cross-project ack must succeed: {err}");
+    assert!(home.ran().contains("fleet <chat> <ack> <dddd11110001> <done> <--task> <task/27382> in <>"), "ack ran: {}", home.ran());
+    let (code, _, err) = call("chat ack dddd11110001 done --task task/27382", "");
+    assert_eq!(code, 0, "the same form read the other way must succeed: {err}");
+    assert!(home.ran().contains("fleet <chat> <ack> <dddd11110001> <done> <--task> <task/27382> in <>"), "ack ran: {}", home.ran());
+    let (code, _, err) = call("task update task/27382 criterion", "what done is");
+    assert_eq!(code, 0, "owned cross-project criterion update must succeed: {err}");
+    assert!(home.ran().contains("fab <task> <update> <task/27382> <--criterion> <what done is> <--because> <the seat that does it says what done is> in <>"), "criterion ran: {}", home.ran());
+    for denied in [
+        "task update task/27382 priority P1",
+        "task update task/27382 due 3d",
+        "task claim task/27382",
+        "task show task/27382 --json",
+    ] {
+        let (code, _, err) = call(denied, "reason");
+        assert_eq!(code, REFUSED, "{denied} must stay refused: {err}");
+    }
+
+    // (d) Owner changes away from guest-qwen -> next show, comment, close, criterion and ack are IMMEDIATELY REFUSED.
+    for next_owner in ["seat-other", "unowned", ""] {
+        fs::write(home.0.join("owner-17382"), next_owner).unwrap();
+        for verb in [
+            "task show task/27382",
+            "task show task/27382 --comments",
+            "task comment task/27382",
+            "task close task/27382 abc1234 done",
+            "task update task/27382 criterion",
+            "chat ack dddd11110001 task task/27382",
+            "chat ack dddd11110001 done --task task/27382",
+        ] {
+            let (code, _, err) = call(verb, "too late");
+            assert_eq!(code, REFUSED, "after owner={next_owner:?}, {verb} must be refused: {err}");
+            assert!(err.contains("task/27382 is not a task of guest-proj"), "{verb}: {err}");
+        }
+    }
+
+    // (e) Shared predicate `row_belongs_to` matches case-insensitively and across rename lineage, never blank/unowned/-.
+    let row = |owner: Value| json!({"id": "task/1", "owner": owner}).as_object().cloned().unwrap();
+    assert!(crate::record::row_belongs_to(&home.global(), &row(json!("Guest-Qwen")), "guest-qwen"));
+    assert!(!crate::record::row_belongs_to(&home.global(), &row(json!("seat-other")), "guest-qwen"));
+    for blank in ["", "   ", "unowned", "UNOWNED", "-"] {
+        assert!(!crate::record::row_belongs_to(&home.global(), &row(json!(blank)), blank), "blank={blank:?}");
+        assert!(!crate::record::row_belongs_to(&home.global(), &row(json!(blank)), "guest-qwen"), "owner={blank:?}");
+        assert!(!crate::record::row_belongs_to(&home.global(), &row(json!("guest-qwen")), blank), "asker={blank:?}");
+    }
+    assert!(!crate::record::row_belongs_to(&home.global(), &row(Value::Null), "guest-qwen"));
+    fs::create_dir_all(home.global().join(".state")).unwrap();
+    fs::write(
+        home.global().join(".state/actors.json"),
+        json!({
+            "by_name": {"old-guest-qwen": "act_1", "guest-qwen": "act_1"},
+            "actors": {"act_1": {"canonical_name": "guest-qwen"}}
+        }).to_string(),
+    )
+    .unwrap();
+    assert!(crate::record::row_belongs_to(&home.global(), &row(json!("old-guest-qwen")), "guest-qwen"));
+    assert!(!crate::record::row_belongs_to(&home.global(), &row(json!("unrelated-seat")), "guest-qwen"));
 }
 
 

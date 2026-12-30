@@ -16,7 +16,7 @@
 use crate::error::{ChatError, Result};
 use crate::store::ChatStore;
 use crate::types::ChatRow;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -52,15 +52,6 @@ struct IdPos {
 struct RawIdSpans {
     first: RowSpan,
     last: RowSpan,
-}
-
-/// One legacy in-room ack row indexed by byte span (carrying `"ack"`).
-#[derive(Debug, Clone)]
-struct AckEntry {
-    span: RowSpan,
-    from: String,
-    ids: Vec<String>,
-    withdrawn: bool,
 }
 
 /// Sentinel stored in `ts_epochs` when a row's `ts` parses as neither a Fleet stamp nor ISO UTC.
@@ -119,7 +110,6 @@ struct HeldIndex {
     by_idem: HashMap<Box<str>, u32>,
     raw_obj_by_id: HashMap<Box<str>, RawIdSpans>,
     raw_obj_count: usize,
-    acks: Vec<AckEntry>,
     non_empty_lines: usize,
     undecodable: bool,
     has_duplicate_ids: bool,
@@ -148,7 +138,6 @@ impl HeldIndex {
             by_idem: HashMap::new(),
             raw_obj_by_id: HashMap::new(),
             raw_obj_count: 0,
-            acks: Vec::new(),
             non_empty_lines: 0,
             undecodable: false,
             has_duplicate_ids: false,
@@ -162,14 +151,6 @@ impl HeldIndex {
         }
     }
 
-    fn record_ack(&mut self, span: RowSpan, from: String, ids: Vec<String>, withdrawn: bool) {
-        let extra = from.capacity()
-            + ids.capacity() * std::mem::size_of::<String>()
-            + ids.iter().map(String::capacity).sum::<usize>();
-        self.key_heap_bytes = self.key_heap_bytes.saturating_add(extra as u64);
-        self.acks.push(AckEntry { span, from, ids, withdrawn });
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn record_chat_row(
         &mut self,
@@ -178,7 +159,6 @@ impl HeldIndex {
         ts: String,
         from: String,
         idem_key: Option<String>,
-        ack: Option<(String, Vec<String>, bool)>,
         is_react: bool,
         reply_to: Option<String>,
         has_legacy_rts: bool,
@@ -236,18 +216,10 @@ impl HeldIndex {
                 self.by_ts_noniso.insert(ts_key, ord_u32);
             }
         }
-        if let Some((ack_from, ack_ids, withdrawn)) = ack {
-            self.record_ack(span, ack_from, ack_ids, withdrawn);
-        }
         self.last_meta = Some((ts.into_boxed_str(), from.into_boxed_str()));
     }
 
-    fn record_raw_obj(
-        &mut self,
-        id: Option<String>,
-        span: RowSpan,
-        ack: Option<(String, Vec<String>, bool)>,
-    ) {
+    fn record_raw_obj(&mut self, id: Option<String>, span: RowSpan) {
         self.raw_obj_count = self.raw_obj_count.saturating_add(1);
         if let Some(id) = id {
             if self.by_id.contains_key(id.as_str()) {
@@ -262,16 +234,12 @@ impl HeldIndex {
                 self.raw_obj_by_id.insert(key, RawIdSpans { first: span, last: span });
             }
         }
-        if let Some((ack_from, ack_ids, withdrawn)) = ack {
-            self.record_ack(span, ack_from, ack_ids, withdrawn);
-        }
     }
 
     fn shrink_initial(&mut self) {
         self.spans.shrink_to_fit();
         self.ts_epochs.shrink_to_fit();
         self.react_ords.shrink_to_fit();
-        self.acks.shrink_to_fit();
         self.by_id.shrink_to_fit();
         self.by_ts_noniso.shrink_to_fit();
         self.by_idem.shrink_to_fit();
@@ -281,7 +249,6 @@ impl HeldIndex {
 
     fn refresh_heap_bytes(&mut self) {
         let spans = self.spans.capacity() * std::mem::size_of::<RowSpan>();
-        let acks = self.acks.capacity() * std::mem::size_of::<AckEntry>();
         let react_ords = self.react_ords.capacity() * std::mem::size_of::<u32>();
         let ts_epochs = self.ts_epochs.capacity() * std::mem::size_of::<i64>();
         let tables = hash_table_bytes(&self.by_id)
@@ -294,7 +261,7 @@ impl HeldIndex {
             .as_ref()
             .map_or(0, |(ts, from)| ts.len() + from.len());
         self.heap_bytes =
-            (spans + acks + react_ords + ts_epochs + tables + self.probe.capacity() + last) as u64
+            (spans + react_ords + ts_epochs + tables + self.probe.capacity() + last) as u64
                 + self.key_heap_bytes;
     }
 }
@@ -305,7 +272,6 @@ struct TailOverlay {
     chat_row: Option<TailChatRow>,
     raw_obj: Option<(String, RowSpan)>,
     has_raw_obj: bool,
-    ack: Option<AckEntry>,
     non_empty_line: bool,
     undecodable: bool,
 }
@@ -384,7 +350,6 @@ enum ClassifiedLine {
         ts: String,
         from: String,
         idem_key: Option<String>,
-        ack: Option<(String, Vec<String>, bool)>,
         is_react: bool,
         reply_to: Option<String>,
         has_legacy_rts: bool,
@@ -392,31 +357,8 @@ enum ClassifiedLine {
     },
     RawObj {
         id: Option<String>,
-        ack: Option<(String, Vec<String>, bool)>,
     },
     Other,
-}
-
-fn extract_ack_ids(
-    ack: Option<&serde_json::Value>,
-    acks: Option<&serde_json::Value>,
-    ackstate: Option<&serde_json::Value>,
-) -> Option<(Vec<String>, bool)> {
-    let Some(serde_json::Value::String(one)) = ack else { return None };
-    if one.is_empty() {
-        return None;
-    }
-    let withdrawn = ackstate.and_then(serde_json::Value::as_str) == Some("withdrawn");
-    if let Some(serde_json::Value::Array(many)) = acks {
-        let ids: Option<Vec<String>> = many
-            .iter()
-            .map(|a| a.as_str().filter(|s| !s.is_empty()).map(str::to_string))
-            .collect();
-        if let Some(ids) = ids.filter(|ids| ids.first() == Some(one)) {
-            return Some((ids, withdrawn));
-        }
-    }
-    Some((vec![one.clone()], withdrawn))
 }
 
 fn classify_line(raw: &[u8]) -> ClassifiedLine {
@@ -425,12 +367,6 @@ fn classify_line(raw: &[u8]) -> ClassifiedLine {
     }
     if let Ok(text) = std::str::from_utf8(raw) {
         if let Ok(row) = serde_json::from_str::<ChatRow>(text) {
-            let ack = extract_ack_ids(
-                row.extra.get("ack"),
-                row.extra.get("acks"),
-                row.extra.get("ackstate"),
-            )
-            .map(|(ids, withdrawn)| (row.from.clone(), ids, withdrawn));
             let is_react = row.react.as_deref().is_some_and(|s| !s.is_empty());
             let reply_to = row.reply_to.filter(|s| !s.is_empty());
             let has_legacy_rts =
@@ -441,7 +377,6 @@ fn classify_line(raw: &[u8]) -> ClassifiedLine {
                 ts: row.ts,
                 from: row.from,
                 idem_key: row.idem_key,
-                ack,
                 is_react,
                 reply_to,
                 has_legacy_rts,
@@ -452,14 +387,7 @@ fn classify_line(raw: &[u8]) -> ClassifiedLine {
     let lossy = String::from_utf8_lossy(raw);
     if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&lossy) {
         let id = map.get("id").and_then(serde_json::Value::as_str).map(str::to_owned);
-        let ack = extract_ack_ids(map.get("ack"), map.get("acks"), map.get("ackstate")).map(
-            |(ids, withdrawn)| {
-                let from =
-                    crate::render::py_str(map.get("from").unwrap_or(&serde_json::Value::Null));
-                (from, ids, withdrawn)
-            },
-        );
-        return ClassifiedLine::RawObj { id, ack };
+        return ClassifiedLine::RawObj { id };
     }
     ClassifiedLine::Other
 }
@@ -509,7 +437,6 @@ fn sync_from_offset(file: &File, h: &mut HeldIndex, size: u64) -> Result<TailOve
                     ts,
                     from,
                     idem_key,
-                    ack,
                     is_react,
                     reply_to,
                     has_legacy_rts,
@@ -522,21 +449,12 @@ fn sync_from_offset(file: &File, h: &mut HeldIndex, size: u64) -> Result<TailOve
                             ts,
                             from,
                             idem_key,
-                            ack,
                             is_react,
                             reply_to,
                             has_legacy_rts,
                             ts_epoch,
                         );
                     } else {
-                        if let Some((ack_from, ack_ids, withdrawn)) = ack {
-                            tail.ack = Some(AckEntry {
-                                span,
-                                from: ack_from,
-                                ids: ack_ids,
-                                withdrawn,
-                            });
-                        }
                         tail.chat_row = Some(TailChatRow {
                             span,
                             id,
@@ -550,19 +468,11 @@ fn sync_from_offset(file: &File, h: &mut HeldIndex, size: u64) -> Result<TailOve
                         });
                     }
                 }
-                ClassifiedLine::RawObj { id, ack } => {
+                ClassifiedLine::RawObj { id } => {
                     if line.terminated {
-                        h.record_raw_obj(id, span, ack);
+                        h.record_raw_obj(id, span);
                     } else {
                         tail.has_raw_obj = true;
-                        if let Some((ack_from, ack_ids, withdrawn)) = ack {
-                            tail.ack = Some(AckEntry {
-                                span,
-                                from: ack_from,
-                                ids: ack_ids,
-                                withdrawn,
-                            });
-                        }
                         if let Some(id) = id {
                             tail.raw_obj = Some((id, span));
                         }
@@ -829,6 +739,82 @@ pub(crate) fn is_warm_path(path: &Path) -> bool {
         .lock()
         .ok()
         .is_some_and(|all| all.rooms.contains_key(path))
+}
+
+/// Per-call row-id lookup across rooms (held for one refresh/pending loop and dropped on return;
+/// no new global cache). Reads each cold room's clean `.idx` (or syncs `span_index`) at most ONCE,
+/// lazily on first query, with exact `has_row_id_fast` verification semantics.
+pub(crate) struct RoomIdBatch<'a> {
+    store: &'a ChatStore,
+    rooms: HashMap<String, BatchRoom>,
+}
+
+enum BatchRoom {
+    Missing,
+    CleanIdx { file: File, by_id: HashMap<String, Vec<(u64, u64)>> },
+    SyncedIds(HashSet<Box<str>>),
+}
+
+impl<'a> RoomIdBatch<'a> {
+    pub(crate) fn new(store: &'a ChatStore) -> Self {
+        Self { store, rooms: HashMap::new() }
+    }
+
+    pub(crate) fn has_row_id(&mut self, room: &str, id: &str) -> Result<bool> {
+        if id.is_empty() {
+            return Ok(false);
+        }
+        if !self.rooms.contains_key(room) {
+            let path = self.store.room_path(room);
+            let loaded = if !is_warm_path(&path) {
+                match open_room_regular(&path)? {
+                    None => Some(BatchRoom::Missing),
+                    Some((file, meta)) => crate::rowindex::load_clean_index(
+                        self.store,
+                        room,
+                        &file,
+                        meta.dev(),
+                        meta.ino(),
+                        meta.len(),
+                    )
+                    .map(|by_id| BatchRoom::CleanIdx { file, by_id }),
+                }
+            } else {
+                None
+            };
+            let state = match loaded {
+                Some(state) => state,
+                None => match with_synced(&path, |_file, h, tail| {
+                    let mut ids: HashSet<Box<str>> = h.by_id.keys().cloned().collect();
+                    if let Some(tid) = tail.chat_row.as_ref().and_then(|t| t.id.as_deref()) {
+                        ids.insert(tid.into());
+                    }
+                    Ok(ids)
+                })? {
+                    Some(ids) => BatchRoom::SyncedIds(ids),
+                    None => BatchRoom::Missing,
+                },
+            };
+            self.rooms.insert(room.to_owned(), state);
+        }
+        match self.rooms.get(room) {
+            Some(BatchRoom::Missing) | None => Ok(false),
+            Some(BatchRoom::SyncedIds(ids)) => Ok(ids.contains(id)),
+            Some(BatchRoom::CleanIdx { file, by_id }) => {
+                let Some(spans) = by_id.get(id) else {
+                    return Ok(false);
+                };
+                for &(off, end) in spans {
+                    if let Ok(row) = read_chat_row_at(file, RowSpan { at: off, len: end - off }) {
+                        if row.id.as_deref() == Some(id) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
 }
 
 /// Return true if any valid `ChatRow` in `room` carries `id`, consulting `rowindex` before
@@ -1265,38 +1251,6 @@ pub(crate) fn find_last_obj_by_id_path(
     Ok(obj)
 }
 
-/// Collect legacy in-room acked row IDs for `seat` at byte offset `>= from_byte`
-/// (matching `delivery::acks_of(..., SessionKey::Every)` without cloning or reading the whole room).
-pub(crate) fn ack_ids_for_seat_from_path(
-    path: &Path,
-    seat: &str,
-    from_byte: u64,
-) -> Result<BTreeSet<String>> {
-    let seat_owned = seat.to_string();
-    let Some(ids) = with_synced(path, |_file, h, tail| {
-        let mut out = BTreeSet::new();
-        let start_idx = h.acks.partition_point(|a| a.span.at < from_byte);
-        for ack in &h.acks[start_idx..] {
-            if !ack.withdrawn && crate::names::names_match(&ack.from, std::iter::once(&seat_owned)) {
-                out.extend(ack.ids.iter().cloned());
-            }
-        }
-        if let Some(ack) = &tail.ack {
-            if !ack.withdrawn
-                && ack.span.at >= from_byte
-                && crate::names::names_match(&ack.from, std::iter::once(&seat_owned))
-            {
-                out.extend(ack.ids.iter().cloned());
-            }
-        }
-        Ok(out)
-    })?
-    else {
-        return Ok(BTreeSet::new());
-    };
-    Ok(ids)
-}
-
 /// Find the first newline-terminated JSON object carrying `"id" == row_id` at byte offset `>= off`
 /// (where `off = if past <= file_size { past } else { 0 }`), returning `(dev, ino, start, end)`.
 /// Uses the bounded incremental span index instead of uncached whole-file `read_regular`.
@@ -1452,89 +1406,6 @@ pub(crate) fn pull_start_for_ids_path(
         return Ok(Some(None));
     };
     Ok(ans)
-}
-
-/// Read legacy in-room ack JSON objects whose `ack_ids` intersect `ids` (`ackop.rs`).
-/// On a cold room whose `rowindex` places every target row within `COLD_TAIL_CAP` of EOF, scans
-/// only from the earliest target row's end offset to EOF (an in-room ack can
-/// only arrive after its target row exists) instead of cold-indexing the entire room.
-pub(crate) fn legacy_ack_rows_for_ids_fast(
-    store: &ChatStore,
-    room: &str,
-    ids: &[String],
-) -> Result<Vec<crate::render::Row>> {
-    const COLD_TAIL_CAP: u64 = 256 * 1024;
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let path = store.room_path(room);
-    if !is_warm_path(&path) {
-        if let Some((file, meta)) = open_room_regular(&path)? {
-            let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
-            let mut min_end: Option<u64> = None;
-            let mut all_found = true;
-            for id in ids {
-                match crate::rowindex::lookup_id_spans_if_clean(store, room, &file, dev, ino, size, id) {
-                    Some(spans) if !spans.is_empty() => {
-                        let first_end = spans[0].1;
-                        min_end = Some(min_end.map_or(first_end, |cur| cur.min(first_end)));
-                    }
-                    _ => {
-                        all_found = false;
-                        break;
-                    }
-                }
-            }
-            if all_found {
-                if let Some(from) = min_end.filter(|&e| size.saturating_sub(e) <= COLD_TAIL_CAP) {
-                    if let Some(tail) = crate::delivery::read_range_from(&path, dev, ino, from, COLD_TAIL_CAP) {
-                        let mut out = Vec::new();
-                        for row in crate::rows::parse(&tail).rows {
-                            if crate::render::ack_ids(&row).iter().any(|a| ids.contains(a)) {
-                                out.push(row);
-                            }
-                        }
-                        return Ok(out);
-                    }
-                }
-            }
-        } else {
-            return Ok(Vec::new());
-        }
-    }
-    legacy_ack_rows_for_ids_path(&path, ids)
-}
-
-/// Read only legacy in-room ack JSON objects whose `ack_ids` intersect `ids` (`ackop.rs`).
-pub(crate) fn legacy_ack_rows_for_ids_path(
-    path: &Path,
-    ids: &[String],
-) -> Result<Vec<crate::render::Row>> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let Some(rows) = with_synced(path, |file, h, tail| {
-        let mut out = Vec::new();
-        for ack in &h.acks {
-            if ack.ids.iter().any(|a| ids.contains(a)) {
-                if let Some(row) = read_json_obj_at(file, ack.span)? {
-                    out.push(row);
-                }
-            }
-        }
-        if let Some(ack) = &tail.ack {
-            if ack.ids.iter().any(|a| ids.contains(a)) {
-                if let Some(row) = read_json_obj_at(file, ack.span)? {
-                    out.push(row);
-                }
-            }
-        }
-        Ok(out)
-    })?
-    else {
-        return Ok(Vec::new());
-    };
-    Ok(rows)
 }
 
 fn tail_dup_id(h: &HeldIndex, tail: &TailOverlay) -> bool {
@@ -1926,8 +1797,7 @@ pub(crate) fn read_window_for_display_path(
             match cursor_since {
                 Some(at) if at < total => since = at,
                 _ if q.check_no_cursor => {
-                    let ack_count = h.acks.len() + usize::from(tail.ack.is_some());
-                    if total.saturating_sub(ack_count) > crate::render::FULL_LINES {
+                    if total > crate::render::FULL_LINES {
                         return Ok(Some(RoomWindowView {
                             total,
                             fault,
@@ -1943,9 +1813,6 @@ pub(crate) fn read_window_for_display_path(
                             parents: HashMap::new(),
                             reply_counts: HashMap::new(),
                         }));
-                    }
-                    if total > crate::render::FULL_LINES {
-                        return Ok(None);
                     }
                     limit = Some(q.room_default_last);
                     tail_fit = true;
@@ -1969,11 +1836,7 @@ pub(crate) fn read_window_for_display_path(
         }
         let selected_total = selected_ords.len();
         if !tail_fit && !q.is_dm_lane && selected_ords.len() > q.max_forward_rows {
-            if h.acks.is_empty() && tail.ack.is_none() {
-                selected_ords.truncate(q.max_forward_rows);
-            } else {
-                return Ok(None);
-            }
+            selected_ords.truncate(q.max_forward_rows);
         }
         let width = prefix_width(total_non_react_count(h, tail));
         let mut selected = Vec::with_capacity(selected_ords.len());

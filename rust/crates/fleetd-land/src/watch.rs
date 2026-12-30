@@ -31,6 +31,10 @@ const NONE_CHOSEN: usize = 8;
 pub const BEGINS: &str = "begins";
 /// A change that passed and that main did not take, and why.
 pub const NOT_IN: &str = "passed and not on main";
+/// The change of such a row that only waits for the push check to read who can see the remote.
+pub(crate) fn blind_of(did: &str) -> Option<ChangeId> {
+    did.strip_prefix(NOT_IN)?.strip_prefix(": ")?.split_once(&format!(": {}", crate::words::BLIND)).map(|(id, _)| ChangeId(id.to_owned()))
+}
 /// Main as it is now could not be asked for, and why.
 pub const NOT_READ: &str = "main is not read";
 /// The hunts, by their beats.
@@ -40,7 +44,7 @@ pub const LINTS: &str = "lints";
 pub const SCANS: &str = "scans";
 /// The word of a part that this engine does not run: it owes no beat.
 pub const OFF: &str = "off";
-const STILL: &str = "still ";
+pub(crate) const STILL: &str = "still ";
 /// The word of a hunt's beat while a job answers it: a build can take longer than a part may be silent.
 pub const AWAITED: &str = "answers are awaited";
 /// How long the one who speaks for a long step sleeps between two looks at the clock.
@@ -329,7 +333,7 @@ fn same_patch<'a>(store: &Path, main: &str, own: &HashSet<&'a str>, since_s: Opt
 }
 
 /// What git answers in the store. None: it did not.
-fn git(store: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn git(store: &Path, args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     let mut cmd = std::process::Command::new("git");
     for name in ["GIT_DIR", "GIT_WORK_TREE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE"] {
         cmd.env_remove(name);
@@ -425,6 +429,8 @@ impl SilentState {
                 }
             }
             Event::Beat { part, did, .. } if part == TAKE_OUT && did.contains(AWAITED) => self.awaited_ms = e.at_ms,
+            // It has its answer for now, and the part that gave it is not silent.
+            Event::Beat { did, .. } if did.starts_with(NOT_IN) => drop(blind_of(did).map(|id| self.open_asks.remove(&id))),
             Event::Line(row) => {
                 let (Row::Made { place, .. } | Row::Begun { place, .. } | Row::Proven { place, .. }) = row else { return };
                 self.line_commits.insert(place.commit.clone());

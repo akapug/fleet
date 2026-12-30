@@ -5,6 +5,7 @@ pub mod choices;
 pub mod cli;
 pub mod guest_rights;
 pub mod hostbinding;
+pub mod look;
 pub mod models;
 pub mod off_census;
 pub mod ops;
@@ -155,41 +156,26 @@ impl SettingsDuty {
         Ok((hours, rows))
     }
 
-    pub fn console_read(&self, product: &str, q: &str, cap: usize) -> Result<SerdeValue, String> {
+    /// The console's Settings page: how many keys `product` has and how many are not at their default, the areas with their
+    /// counts, and of the rows `look` asks for at most `cap`, each with its value, source and catalog doc. Err names a
+    /// product this front does not hold (fab's, without FAB_HOME).
+    pub fn console_read(&self, product: &str, look: &look::Look<'_>, cap: usize) -> Result<SerdeValue, String> {
         let p = self
             .fold
             .get(product)
             .ok_or_else(|| format!("the {product} settings product is not held by this front"))?;
         let entries = p.entries(None);
-        let changed: Vec<&(String, Value, String)> = entries.iter().filter(|(_, _, s)| s != "default").collect();
-        let mut areas: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for (k, _, _) in &entries {
-            *areas.entry(k.split('.').next().unwrap_or(k)).or_default() += 1;
-        }
-        let mut prefixes: Vec<(&str, usize)> = areas.into_iter().collect();
-        prefixes.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
-        // A phone's keyboard ends a word with a space, and a person parts words with one.
-        let needles: Vec<String> = q.split_whitespace().map(str::to_lowercase).collect();
-        let matched: Vec<&(String, Value, String)> = if needles.is_empty() {
-            changed.clone()
-        } else {
-            entries.iter().filter(|(k, _, _)| { let k = k.to_lowercase(); needles.iter().all(|n| k.contains(n)) }).collect()
+        let rows: Vec<look::Row<'_>> = entries.iter().map(|(key, _, source)| look::Row { key, changed: source != "default", entry: p.cat.keys.get(key) }).collect();
+        let shown = |i: usize| {
+            let (key, value, source) = &entries[i];
+            let doc = rows[i].entry.and_then(|e| e.get("doc")).and_then(Value::as_str).unwrap_or_default();
+            serde_json::json!({"key": key, "value": val::to_serde(value), "source": source, "doc": doc})
         };
-        let rows: Vec<SerdeValue> = matched
-            .iter()
-            .take(cap)
-            .map(|(k, v, s)| {
-                let doc = p.cat.keys.get(k).map(val::to_serde);
-                serde_json::json!({
-                    "key": k, "value": val::to_serde(v), "source": s,
-                    "doc": doc.as_ref().and_then(|d| d.get("doc")).and_then(SerdeValue::as_str).unwrap_or_default(),
-                })
-            })
-            .collect();
+        let picked = look::pick(&rows, look);
         let mut out = serde_json::json!({
-            "product": product, "version": p.version()?, "keys": entries.len(), "not_default": changed.len(),
-            "q": q, "matched": matched.len(), "rows": rows,
-            "prefixes": prefixes.iter().map(|(k, n)| serde_json::json!([k, n])).collect::<Vec<_>>(),
+            "product": product, "version": p.version()?, "keys": rows.len(), "not_default": rows.iter().filter(|r| r.changed).count(),
+            "areas": look::areas(&rows), "matched": picked.len(), "rows": picked.iter().take(cap).map(|&i| shown(i)).collect::<Vec<_>>(),
+            "asked": rows.iter().position(|r| r.key == look.key).map(shown),
         });
         if !p.cat.entry_warnings().is_empty() {
             out["entry_warnings"] = serde_json::json!(p.cat.entry_warnings());
@@ -277,7 +263,7 @@ impl WriteGate for CallerGate<'_> {
             }
             if let Some(req_cap) = auth.get("write").and_then(Value::as_str) {
                 if !req_cap.is_empty() && !self.caps.contains(req_cap) {
-                    // Project-scoped land command keys (`land.gate_cmd`, `land.quick_cmd`) stay on
+                    // Project-scoped land keys (`PROJECT_LEAD_FAB_KEYS`) stay on
                     // `identity.add` so workers with `settings.set` cannot weaken a project's proof,
                     // while admitting:
                     // - `settings.write` holders,
@@ -320,7 +306,7 @@ impl WriteGate for CallerGate<'_> {
             return guest_rights::admit_caller_write(product, &self.seat, &self.caps, old, new);
         }
         // Locked check for `seats.manage` initial-set of `land.gate_cmd` / `land.quick_cmd`:
-        // only an unset (`""`/null) gate may be initialized to a non-empty command; overwriting,
+        // only an unset (`""`/null) gate may be initialized to a non-empty command (a list, as `land.request_askers` is, is none); overwriting,
         // weakening, or reverting an already-standing gate still requires `identity.add` / lead /
         // land-area-keeper / `settings.write`.
         if product.name == "fab"
@@ -346,7 +332,7 @@ impl WriteGate for CallerGate<'_> {
     }
 }
 
-const PROJECT_LEAD_FAB_KEYS: &[&str] = &["land.gate_cmd", "land.quick_cmd"];
+const PROJECT_LEAD_FAB_KEYS: &[&str] = &["land.gate_cmd", "land.quick_cmd", "land.request_askers", "land.teams"];
 
 impl CallerGate<'_> {
     fn can_write_project_land_cmd(&self, product: &Product, canon: &str, project: Option<&str>) -> bool {
@@ -367,7 +353,7 @@ impl Duty for SettingsDuty {
     }
 
     fn ops(&self) -> &[&'static str] {
-        &ALL_OPS
+        ALL_OPS
     }
 
     fn call(&self, call: &Call<'_>) -> Result<SerdeValue, Refusal> {
@@ -564,8 +550,8 @@ Fleet-Seat: fleet-worker-devin-1
             ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["search", "budget"], "env": {}})),
             ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["diff"], "env": {}})),
             ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["stale"], "env": {}})),
-            ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["set", "console.chat_rooms_shown", "10", "--because", "x"], "env": {}})),
-            ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["revert", "console.chat_rooms_shown", "--because", "x"], "env": {}})),
+            ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["set", "stack.look_s", "10", "--because", "x"], "env": {}})),
+            ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["revert", "stack.look_s", "--because", "x"], "env": {}})),
             ("settings.cli_read", serde_json::json!({"product": "fleet", "argv": ["--project", "alpha"], "env": {}})),
             ("settings.cli_write", serde_json::json!({"product": "fleet", "argv": [], "env": {}})),
         ] {

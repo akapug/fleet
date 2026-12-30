@@ -23,7 +23,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard};
+use Subject::Raw;
 use std::time::Duration;
 
 const KEPT_REL: &str = "land/veto/kept.jsonl";
@@ -32,7 +33,7 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(5);
 const GIT_CAP: usize = 64 * 1024;
 const SUBJECT_BATCH_CAP: usize = 2 << 20;
 const SUBJECT_BATCH_CHUNK: usize = 64;
-const SUBJECT_CACHE_MAX: usize = 2048;
+const SUBJECT_CACHE_MAX: usize = 4096;
 /// A flagged landing that another model family has read clean leaves the veto list after 24 hours;
 /// one unread (or with a finding), or live (or live-status-unknown) and a deletion, stays until KEEP or TAKE OUT.
 const AUTO_CLEAR_MS: u64 = 24 * 3_600 * 1_000;
@@ -61,9 +62,7 @@ fn auto_cleared(land: &Land, status: LiveStatus, is_deletion: bool, now_ms: u64)
     now_ms.saturating_sub(since) >= AUTO_CLEAR_MS
 }
 
-fn is_hex40(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+pub(crate) fn is_hex40(s: &str) -> bool { fleetd_infra::crypto::is_lower_hex(s, 40) }
 
 fn kept_path(global: &Path) -> PathBuf {
     global.join(KEPT_REL)
@@ -168,25 +167,25 @@ pub(crate) fn project_repo(global: &Path, project: &str) -> Option<PathBuf> {
     if store.is_dir() { Some(store) } else { project_checkout(global, project) }
 }
 
-#[derive(Default)]
-struct SubjectCache {
+// The same repo and tip can name the raw veto title or a change reached through a merge.
+#[derive(Clone, Copy, Eq, PartialEq, Ord, PartialOrd)]
+pub(crate) enum Subject { Raw, Resolved }
+
+pub(crate) struct SubjectCache {
     tick: u64,
-    entries: BTreeMap<(PathBuf, String), (u64, Option<String>)>,
+    entries: BTreeMap<(Subject, PathBuf, String), (u64, Option<String>)>,
 }
 
 impl SubjectCache {
-    fn get(&mut self, repo: &Path, tip: &str) -> Option<Option<String>> {
-        let key = (repo.to_path_buf(), tip.to_owned());
-        if let Some((t, val)) = self.entries.get_mut(&key) {
-            self.tick = self.tick.wrapping_add(1);
-            *t = self.tick;
-            return Some(val.clone());
-        }
-        None
+    pub(crate) fn get(&mut self, kind: Subject, repo: &Path, tip: &str) -> Option<Option<String>> {
+        let (t, val) = self.entries.get_mut(&(kind, repo.to_path_buf(), tip.to_owned()))?;
+        self.tick = self.tick.wrapping_add(1);
+        *t = self.tick;
+        Some(val.clone())
     }
 
-    fn insert(&mut self, repo: &Path, tip: &str, val: Option<String>) {
-        let key = (repo.to_path_buf(), tip.to_owned());
+    pub(crate) fn insert(&mut self, kind: Subject, repo: &Path, tip: &str, val: Option<String>) {
+        let key = (kind, repo.to_path_buf(), tip.to_owned());
         // An older batch can finish after a fetch and a successful lookup.
         if val.is_none() && matches!(self.entries.get(&key), Some((_, Some(_)))) {
             return;
@@ -202,12 +201,9 @@ impl SubjectCache {
     }
 }
 
-static SUBJECT_CACHE: OnceLock<Mutex<SubjectCache>> = OnceLock::new();
-
-fn subject_cache() -> &'static Mutex<SubjectCache> {
-    SUBJECT_CACHE.get_or_init(|| {
-        Mutex::new(SubjectCache::default())
-    })
+pub(crate) fn subject_cache() -> MutexGuard<'static, SubjectCache> {
+    static SUBJECT_CACHE: Mutex<SubjectCache> = Mutex::new(SubjectCache { tick: 0, entries: BTreeMap::new() });
+    SUBJECT_CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn parse_commit_subject(body: &[u8]) -> Option<String> {
@@ -255,13 +251,13 @@ fn prefetch_subjects(repo: &Path, tips: &[&str]) {
     let mut missing = Vec::new();
     let mut seen = HashSet::new();
     {
-        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = subject_cache();
         for &tip in tips {
             if tip.is_empty() || tip.contains('\n') || !seen.insert(tip) {
                 continue;
             }
             // A miss saves per-row retries in this draw, not the next batch after a fetch.
-            if cache.get(repo, tip).flatten().is_none() {
+            if cache.get(Raw, repo, tip).flatten().is_none() {
                 missing.push(tip);
             }
         }
@@ -284,10 +280,10 @@ fn prefetch_subjects(repo: &Path, tips: &[&str]) {
             continue;
         }
         let parsed = parse_cat_file_batch(&out.out, chunk);
-        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cache = subject_cache();
         for (tip, subj) in parsed {
             let subj = subj.map(|s| plain_subject(&s)).filter(|s| !s.is_empty());
-            cache.insert(repo, &tip, subj);
+            cache.insert(Raw, repo, &tip, subj);
         }
     }
 }
@@ -342,15 +338,11 @@ pub(crate) fn tip_of(land: &Land) -> &str {
 fn own_subject(global: &Path, project: &str, land: &Land) -> Option<String> {
     let repo = project_repo(global, project)?;
     let tip = tip_of(land);
-    if let Some(known) = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&repo, tip) {
+    if let Some(known) = subject_cache().get(Raw, &repo, tip) {
         return known;
     }
     prefetch_subjects(&repo, &[tip]);
-    subject_cache()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&repo, tip)
-        .flatten()
+    subject_cache().get(Raw, &repo, tip).flatten()
 }
 
 pub(crate) fn plain_subject(subject: &str) -> String {
@@ -708,7 +700,7 @@ pub(crate) fn post_keep(store: &DecisionStore, payload: &Map<String, Value>) -> 
     if project.is_empty() || !valid_word_token(project) {
         return Err(e400("project is required"));
     }
-    if !is_hex40(commit) {
+    if !fleetd_infra::notary_receipt::is_sha(commit) {
         return Err(e400("commit must be a full 40-hex or 64-hex SHA"));
     }
     let path = kept_path(store.global_dir());
@@ -732,7 +724,7 @@ pub(crate) fn post_take_out(store: &DecisionStore, payload: &Map<String, Value>)
     if project.is_empty() || !valid_word_token(project) {
         return Err(e400("project is required"));
     }
-    if !is_hex40(commit) {
+    if !fleetd_infra::notary_receipt::is_sha(commit) {
         return Err(e400("commit must be a full 40-hex or 64-hex SHA"));
     }
     let why = payload
@@ -942,19 +934,19 @@ mod tests {
         let missing = "0000000000000000000000000000000000000000";
 
         prefetch_subjects(&repo, &[&sha1, missing, &sha2]);
-        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(cache.get(&repo, &sha1), Some(Some("keep veto subjects fast".to_owned())));
-        assert_eq!(cache.get(&repo, &sha2), Some(Some("guard deletion list".to_owned())));
-        assert_eq!(cache.get(&repo, missing), Some(None));
+        let mut cache = subject_cache();
+        assert_eq!(cache.get(Raw, &repo, &sha1), Some(Some("keep veto subjects fast".to_owned())));
+        assert_eq!(cache.get(Raw, &repo, &sha2), Some(Some("guard deletion list".to_owned())));
+        assert_eq!(cache.get(Raw, &repo, missing), Some(None));
         // A previous render saw this tip before its object was available.
-        cache.entries.remove(&(repo.clone(), sha2.clone()));
-        cache.insert(&repo, &sha2, None);
+        cache.entries.remove(&(Raw, repo.clone(), sha2.clone()));
+        cache.insert(Raw, &repo, &sha2, None);
         drop(cache);
         prefetch_subjects(&repo, &[&sha2]);
-        let mut cache = subject_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(cache.get(&repo, &sha2), Some(Some("guard deletion list".to_owned())));
-        cache.insert(&repo, &sha2, None); // an older batch finishing late
-        assert_eq!(cache.get(&repo, &sha2), Some(Some("guard deletion list".to_owned())));
+        let mut cache = subject_cache();
+        assert_eq!(cache.get(Raw, &repo, &sha2), Some(Some("guard deletion list".to_owned())));
+        cache.insert(Raw, &repo, &sha2, None); // an older batch finishing late
+        assert_eq!(cache.get(Raw, &repo, &sha2), Some(Some("guard deletion list".to_owned())));
         drop(cache);
         let _ = std::fs::remove_dir_all(&repo);
     }

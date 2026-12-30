@@ -1,8 +1,6 @@
 //! Reads:
-//! - `inject.cut_marker`, `inject.cut_exception_words` (unglossed JIT entries have a fixed 200-character cap)
-//! - `inject.entry_render`, `inject.pointer_gloss_chars`
+//! - `inject.cut_marker`, `inject.cut_exception_words` (unglossed JIT entries have a fixed 200-character cap; pointer gloss cap is 120 chars)
 //! - `inject.cooldown_escape_pct`, `inject.window_cap_ladder`, `inject.prose_budget_by`
-//! - `inject.prompt_budget`, `inject.prompt_pinned_pct`
 //! - `inject.lean_keeps`, `inject.seat_keeps`
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,21 +23,8 @@ fn setting<'a>(settings: &'a Settings, key: &str) -> Option<&'a Value> {
     settings.get(key).or_else(|| crate::facts::catalog_default(key))
 }
 
-fn setting_usize_opt(settings: &Settings, key: &str) -> Option<usize> {
-    setting(settings, key)
-        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
-        .and_then(|n| usize::try_from(n).ok())
-}
-
-/// `inject.prompt_budget` (0 leaves each lane on its own cap).
-/// Note: reads the call's effective settings directly so unit tests with an empty `BTreeMap` keep `0`.
-pub(crate) fn prompt_budget(settings: &Settings) -> usize {
-    settings
-        .get("inject.prompt_budget")
-        .and_then(|v| v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)))
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0)
-}
+/// Fixed per-prompt total byte budget (0 leaves each lane on its own cap when `pinned_budget` is raised).
+pub(crate) const PROMPT_BUDGET: usize = 2400;
 
 /// Pinned share of `prompt_budget` (60%), capped by `pinned_budget`.
 pub(crate) fn prompt_pinned_budget(_settings: &Settings, budget: usize, pinned_budget: usize) -> usize {
@@ -54,15 +39,14 @@ pub(crate) fn jit_entry_chars(_settings: &Settings) -> usize {
     JIT_ENTRY_CHARS
 }
 
-pub(crate) fn entry_render(settings: &Settings) -> &'static str {
-    match setting(settings, "inject.entry_render").and_then(Value::as_str).map(str::trim) {
-        Some("gloss") => "gloss",
-        _ => "pointer",
-    }
+pub(crate) fn entry_render(_settings: &Settings) -> &'static str {
+    "pointer"
 }
 
-pub(crate) fn pointer_gloss_chars(settings: &Settings) -> usize {
-    fleetd_infra::settings_read::off_if_unread(setting_usize_opt(settings, "inject.pointer_gloss_chars")).min(300)
+pub(crate) const POINTER_GLOSS_CHARS: usize = 120;
+
+pub(crate) fn pointer_gloss_chars(_settings: &Settings) -> usize {
+    POINTER_GLOSS_CHARS
 }
 
 pub(crate) fn cooldown_escape(_settings: &Settings) -> f64 {
@@ -225,7 +209,7 @@ pub(crate) fn pointer_line(entry: &StoreEntry, settings: &Settings) -> String {
     format!("{}{tag}{sep}{}:{tail}", provisional_prefix(entry), entry.id)
 }
 
-/// Format one JIT store entry respecting `inject.entry_render`, `inject.pointer_gloss_chars`,
+/// Format one JIT store entry respecting pointer rendering, `POINTER_GLOSS_CHARS`,
 /// `JIT_ENTRY_CHARS`, `inject.cut_marker`, and `inject.cut_exception_words`.
 pub(crate) fn render_jit_entry(
     entry: &StoreEntry,

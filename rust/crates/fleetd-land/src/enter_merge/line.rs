@@ -2,11 +2,11 @@
 //! main. Whoever stands there while nobody pushes does it, for everybody. A push takes longer than a merge, so those that
 //! come meanwhile stand on what is on its way and go with the next one.
 
-use super::{held, Called, Merger, Said, AUTHORS};
+use super::{held, only_blind, Called, Merger, Said, AUTHORS};
 use crate::kinds::Oid;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 const SOON: Duration = Duration::from_millis(100);
@@ -104,6 +104,8 @@ pub(super) struct Lines {
     pub(super) line: Mutex<Line>,
     /// Monotonic sequence for ordering `head()` polls and push completions against `Line::main`.
     head_seq: AtomicU64,
+    /// The newest look at main that the line has not taken over yet. Nobody takes another lock with this one in hand.
+    seen: Mutex<Option<(u64, Oid)>>,
     /// Who has passed and does not stand there yet. A push waits for those that were on their way when it was due.
     coming: Mutex<BTreeSet<u64>>,
     moved: Condvar,
@@ -198,7 +200,11 @@ impl Merger {
     /// [Merger::swap], noted for the log.
     fn push(&self, main: &Oid, tip: &Oid, changes: usize) -> Said<(Sent, String, Option<Oid>)> {
         let began = Instant::now();
-        let end = self.swap(main, tip);
+        let end = match self.kept() {
+            Ok(None) => self.swap(main, tip),
+            Ok(Some(words)) => Ok((Sent::Refused(words), String::new(), None)),
+            Err(why) => Err(why),
+        };
         held(&self.pushes).push(Push::record(began, changes, &end));
         end
     }
@@ -271,11 +277,31 @@ impl Merger {
 
     /// Records a remote head read before `seq` when the push line is idle and no newer observation has landed.
     pub(super) fn observe_main(&self, seq: u64, head: &Oid) {
-        let mut line = held(&self.lines.line);
+        {
+            let mut seen = held(&self.lines.seen);
+            if seen.as_ref().is_none_or(|(newest, _)| *newest < seq) {
+                *seen = Some((seq, head.clone()));
+            }
+        }
+        // Whoever asks for main can hold the line itself, as a project's judge does that is asked while a change is merged onto
+        // its end: it would wait for itself for ever. Then the next one that stands there takes it over, in `end_of`.
+        match self.lines.line.try_lock() {
+            Ok(mut line) => self.take_seen(&mut line),
+            Err(TryLockError::Poisoned(line)) => self.take_seen(&mut line.into_inner()),
+            Err(TryLockError::WouldBlock) => {}
+        }
+    }
+
+    /// The newest look at main counts from here on, where nothing is on its way there and nothing newer is known.
+    fn take_seen(&self, line: &mut Line) {
         let idle = !line.pushing && line.last.as_ref().is_none_or(|(_, l)| l.sent.get() == Some(&Sent::In));
-        if idle && seq >= line.main_seq {
+        if !idle {
+            return;
+        }
+        let seen = held(&self.lines.seen).take();
+        if let Some((seq, head)) = seen.filter(|(seq, _)| *seq >= line.main_seq) {
             line.last = None;
-            line.set_main(Some(head.clone()), seq);
+            line.set_main(Some(head), seq);
         }
     }
 
@@ -323,6 +349,7 @@ impl Merger {
                 }
             }
             line.last = None;
+            self.take_seen(&mut line);
             if let Some(main) = line.main.clone() {
                 return Ok((line, main, None));
             }
@@ -340,6 +367,7 @@ impl Merger {
             if line.last.as_ref().is_some_and(|(_, l)| l.sent.get() != Some(&Sent::In)) {
                 continue;
             }
+            self.take_seen(&mut line);
             if let Some(main) = line.main.clone() {
                 return Ok((line, main, None));
             }
@@ -407,7 +435,9 @@ impl Merger {
                 // Main is as it was and answers. When the guard says no to it again, it is the change.
                 Ok((Sent::Split, why, _)) if many < 2 => (
                     match self.hook_says(&old, &new, &self.repo.store) {
-                        Ok(Some(words)) => Sent::Refused(words),
+                        Ok(Some(words)) if !only_blind(&words) => Sent::Refused(words),
+                        // It judged nothing, so this is no word on the change.
+                        Ok(Some(words)) => Sent::Unknown(words),
                         _ => Sent::Unknown(why),
                     },
                     None,

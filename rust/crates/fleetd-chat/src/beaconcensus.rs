@@ -99,6 +99,8 @@ pub struct SeatFacts {
     pub agent: Option<bool>,
     /// Its current turn is open (`facts.turn == TURN_MID`).
     pub busy: bool,
+    /// How long its pane has written nothing, None with no pane read.
+    pub pane_quiet_s: Option<f64>,
     /// Its last turn stopped on a provider failure, with the reason (`TURN_ERRORED` in `PROVIDER_FAILURE_REASONS`).
     pub turn_failure: Option<String>,
 }
@@ -108,6 +110,36 @@ pub struct Proof {
     pub seat: String,
     pub starttime: u64,
     pub sink: fleetd_seats::census::Sink,
+}
+
+/// Arm admission has a proc root but no census walk. Use the same proof as `SeatsReads::prove`:
+/// without seat pids a terminal alone cannot prove a reader.
+pub(crate) fn arm_proof(pid: u64, root: &Path) -> Option<crate::beacons::Proven> {
+    let proc = fleetd_seats::census::RealProc { root: root.to_path_buf() };
+    let proof = prove_waiter(&proc, pid, &[])?;
+    Some(crate::beacons::Proven {
+        seat: proof.seat,
+        start: proof.starttime,
+        wakes: proof.sink == fleetd_seats::census::Sink::Wakes,
+    })
+}
+
+fn prove_waiter(proc: &dyn fleetd_seats::census::ProcFs, pid: u64, seat_pids: &[i32]) -> Option<Proof> {
+    use fleetd_seats::census::waiter_sink;
+    use fleetd_seats::wake::waiters;
+    let pid = i32::try_from(pid).ok()?;
+    let owned = proc.owned(pid).map_err(|e| e.to_string());
+    let before = proc.stat(pid).ok().flatten();
+    let argv = proc.file(pid, "cmdline").map(|raw| waiters::argv_of(&raw)).map_err(|e| e.to_string());
+    let env = || proc.file(pid, "environ").map(|raw| waiters::env_of(&raw)).map_err(|e| e.to_string());
+    let after = proc.stat(pid).ok().flatten();
+    match waiters::prove(owned, before.as_ref().map(|s| s.starttime), after.as_ref().map(|s| s.starttime), argv, env) {
+        waiters::Proven::Waiter { seat, follower, starttime } => {
+            let session = before.map_or(0, |s| s.session);
+            Some(Proof { seat, starttime, sink: waiter_sink(proc, pid, follower, session, seat_pids) })
+        }
+        _ => None,
+    }
 }
 
 /// Each seat's wake-path word and why, `None` when it did not read: what [`reader`] answers the capacity board's
@@ -163,6 +195,8 @@ pub trait SeatSide: Send + Sync {
     fn rest(&self, seat: &str, now: f64) -> (&'static str, String);
     /// Only its pane wakes it (`harnesses.hookless`).
     fn hookless(&self, record: &Map<String, Value>) -> bool;
+    /// The registered seats with no window, whose waiting rows start their turns.
+    fn windowless(&self) -> Vec<String> { Vec::new() }
     /// A seat on another person's machine, whose waiting row starts a session there (fleetd-seats guestdoor.rs).
     fn guest(&self, _seat: &str) -> bool { false }
     /// A guest whose sessions its own person starts: no row starts one.
@@ -170,11 +204,28 @@ pub trait SeatSide: Send + Sync {
     fn guest_on_our_key(&self, _seat: &str) -> bool { false }
     /// The seat's last proven turn (`state.last_turn`), `None` unread.
     fn last_turn(&self, session: Option<&str>, now: f64) -> Option<f64>;
+    /// Seat-aware [`Self::last_turn`], allowing family-native turn files (e.g. Grok `grok-last-active-at`).
+    fn last_turn_for(&self, _seat: &str, _record: &Map<String, Value>, session: Option<&str>, now: f64) -> Option<f64> {
+        self.last_turn(session, now)
+    }
     /// When the live run's newest turn opened (`state._hook_edges(...)[1]`), `Err` when its hook record is unread.
     fn turn_opened(&self, session: &str, now: f64) -> Result<Option<f64>, String>;
+    /// Seat- and process-start-aware [`Self::turn_opened`]: ignores hook records older than `since` and reads
+    /// family-native turn files (e.g. Grok `grok-last-active-at`), returning `Err` when neither reads for this run.
+    fn turn_opened_for(
+        &self,
+        _seat: &str,
+        _record: &Map<String, Value>,
+        session: &str,
+        _since: Option<f64>,
+        now: f64,
+    ) -> Result<Option<f64>, String> {
+        self.turn_opened(session, now)
+    }
     /// When the seat's live process started (`hookless._process_start`), `Err` with why when unread.
     fn process_start(&self, seat: &str, record: &Map<String, Value>) -> Result<f64, String>;
     fn store_session(&self, _record: &Map<String, Value>, _since: f64) -> Option<Result<String, String>> { None }
+    fn live_process_session(&self, _seat: &str, _record: &Map<String, Value>) -> Option<String> { None }
     /// Recorded seat whose program is gone (`Crashed`/`Gone`) -> `(state, saved, record)` for `chat.post`.
     fn down_verdict(&self, _seat: &str) -> Option<(String, Option<bool>, Map<String, Value>)> { None }
     fn seat_verdict(&self, _seat: &str) -> Result<(String, String), String> {
@@ -227,8 +278,7 @@ fn remedy_with(seat: &str, names: &[&str], recipes: &[String]) -> String {
 }
 
 /// The seat's own beacon arm, the one every text that teaches it uses (fleetd-seats `beacon_arm` over `arm_names`: its
-/// family's `beacons.arm_recipes` recipe, then its harness's, `--follow` added under `seats_advice.beacon_mode` burst for a
-/// seat whose shipped recipe follows: fleetd-seats `burst_follows`).
+/// family's shipped arm recipe, then its harness's).
 /// None when the record names neither a family nor a harness: the `*` fallback is no reading of this seat's own beacon.
 pub fn seat_arm(settings: &Settings, record: &Map<String, Value>, seat: &str) -> Option<fleetd_seats::wake::waiters::Arm> {
     (!fleetd_seats::recipe::arm_names(record).is_empty()).then(|| own_arm(settings, record, seat))
@@ -506,7 +556,7 @@ pub fn current_names_only(names: Vec<String>, current: &mut dyn FnMut(&str) -> O
 #[allow(clippy::too_many_arguments)]
 pub fn pane_reach(typed: Result<Map<String, Value>, String>, agent: Option<bool>, now: f64, bound: f64, session: Option<&str>,
                   since: Option<f64>, session_why: Option<&str>, opened: impl FnOnce(&str) -> Result<Option<f64>, String>,
-                  answered: impl FnOnce(&str) -> bool)
+                  moved: impl FnOnce(&str) -> Option<f64>, answered: impl FnOnce(&str) -> bool)
                   -> (String, String, Option<Value>) {
     if agent == Some(false) {
         return ("DEAF".into(), "no live agent of this seat, so a line typed into its pane reaches nobody".into(), None);
@@ -539,12 +589,27 @@ pub fn pane_reach(typed: Result<Map<String, Value>, String>, agent: Option<bool>
                 return ("covered".into(),
                         format!("only its pane wakes it, and its live run opened a turn {} after the wake (row {wake})", age((at - last).max(0.0))), None);
             }
-            Ok(_) => (
-                "DEAF".to_owned(),
-                format!("a wake typed into its pane {} ago (row {wake}) opened no turn of its live run within beacons.pane_answer_s ({}s)",
-                        age(now - last), bound as i64),
-                None,
-            ),
+            Ok(Some(at)) if since.is_some_and(|s| at < s - PANE_SKEW_S) => {
+                let ewhy = "its turns do not read";
+                (
+                    "UNPROVEN".to_owned(),
+                    format!("the wake typed {} ago (row {wake}) is past the bound and its live run's hook record is unread: {ewhy}", age(now - last)),
+                    Some(json!({"wake": wake, "at": last, "why": ewhy})),
+                )
+            }
+            Ok(opened_at) => {
+                if let Some(at) = opened_at.filter(|_| moved(session).is_some_and(|m| now - m < bound)) {
+                    return ("covered".into(),
+                            format!("only its pane wakes it; it has been in one turn for {}, the wake typed {} ago (row {wake}) waits behind it",
+                                    age(now - at), age(now - last)), None);
+                }
+                (
+                    "DEAF".to_owned(),
+                    format!("a wake typed into its pane {} ago (row {wake}) opened no turn of its live run within beacons.pane_answer_s ({}s)",
+                            age(now - last), bound as i64),
+                    None,
+                )
+            }
         },
         None => {
             let why = session_why.unwrap_or("no session of its live run is named").to_owned();
@@ -570,6 +635,11 @@ pub const GUEST_TOLD: &str = "told/";
 /// How many answer spells a row waits for its second session before its lead is told all the same (that machine is off, or
 /// the day's sessions are spent). Three of beacons.pane_answer_s's shipped 30 min outlast a session's own hour.
 const GUEST_AGAIN_SPELLS: f64 = 3.0;
+
+/// Beside a windowless seat's rows in its ledger: a turn was started for the row, and one failed start each
+/// ([`crate::beaconpass::Beacons::turn`]). Its second turn and its end carry a guest's two keys.
+pub const TURN: &str = "turn/";
+pub const TURN_FAILED: &str = "failed/";
 
 /// What a guest seat's started sessions came to ([`guest_reach`]).
 #[derive(Debug, PartialEq)]
@@ -654,7 +724,6 @@ const BACKLOG_CACHE_MAX: usize = 256;
 /// Effective chat settings affecting backlog room selection and row deliverability.
 #[derive(PartialEq, Eq)]
 struct BacklogSettingsKey {
-    rooms_from_index: i64,
     pair_room_addressed: bool,
     broadcast_lead_only: bool,
     broadcast_any_room: bool,
@@ -722,9 +791,8 @@ impl Beacons {
     fn backlog_settings_key(&self) -> BacklogSettingsKey {
         let s = self.settings.snapshot();
         BacklogSettingsKey {
-            rooms_from_index: s.int("beacons.census_rooms_from_index"),
             pair_room_addressed: crate::deliverable::PAIR_ROOM_ADDRESSED,
-            broadcast_lead_only: true,
+            broadcast_lead_only: s.flag("wake.broadcast_lead_only"),
             broadcast_any_room: true,
             broadcast_act_crosses_projects: true,
             owner_names: crate::needs_act::owner_names(&s),
@@ -952,10 +1020,12 @@ impl Beacons {
             roll(&known, |name, row| crate::roster::last_seen(&self.store, name, row.as_object()), &registered_keys, &procs,
                  ROSTER_QUIET_S, ATTEND_GRACE_S, now)
         });
-        // A guest between two sessions beats, waits and runs nowhere, so the roll drops it once it is quiet; the pass is what
-        // starts its next session, so it is always read.
-        for name in known.keys().filter(|n| registry::valid_name(n) && self.seats.guest(n)) {
-            if !admitted.iter().any(|n| n.eq_ignore_ascii_case(name)) { admitted.push(name.clone()); }
+        // A guest between two sessions, and a seat with no window between two turns, beats, waits and runs nowhere, so the
+        // roll drops it once it is quiet; the pass is what starts it next, so it is always read. The windowless ones are
+        // named by the register: one that never opened chat by itself is on no roster.
+        let guests = known.keys().filter(|n| self.seats.guest(n)).cloned();
+        for name in guests.chain(self.seats.windowless()).filter(|n| registry::valid_name(n)) {
+            if !admitted.iter().any(|n| n.eq_ignore_ascii_case(&name)) { admitted.push(name); }
         }
         let names: Vec<String> = selected.map_or_else(|| current_names_only(admitted, &mut current_of), <[String]>::to_vec);
         let complete = procs.complete;
@@ -1185,7 +1255,7 @@ impl Beacons {
             }
         }
         let armed = arm_candidates.iter().copied().reduce(f64::min);
-        let turn_at = self.seats.last_turn(asked.as_deref(), now);
+        let turn_at = self.seats.last_turn_for(seat, &record, asked.as_deref(), now);
         let owed_at = &read.evidence.owed_at;
         let names: Vec<String> = crate::roster::aliases_for(&self.store, seat).into_iter().collect();
         let restarting = crate::look::restarting(&self.store, seat);
@@ -1194,6 +1264,8 @@ impl Beacons {
                 .map(|m| {
                     // The service's note that an ask was closed rings nobody, as in the stop and the reach pass.
                     m.get("from").and_then(Value::as_str) != Some(crate::pending::ASK_CLOSE)
+                        && !m.get("from").and_then(Value::as_str)
+                            .is_some_and(|f| names.iter().any(|n| n.eq_ignore_ascii_case(crate::names::canonical(f).as_deref().unwrap_or(f))))
                         && crate::needs_act::needs_act(&self.settings, m, &names)
                         && (!restarting || crate::look::passes_restart(&self.store, &self.settings, seat, m, now))
                 })
@@ -1239,7 +1311,11 @@ impl Beacons {
         let pane = guest || self.seats.hookless(&record);
         let mut pane_unread = Value::Null;
         let mut guest_again = None;
-        if guest {
+        if !guest && fleetd_seats::recipe::headless(&record) {
+            // It has no pane to be deaf in, and between two turns no process either: its waiting rows start its next turn, and
+            // the waker that starts it tells its lead of one that will not (`Beacons::turn`).
+            (word, why) = ("covered".to_owned(), "it has no window: a waiting message starts its next turn".to_owned());
+        } else if guest {
             // It has no process here to be deaf in, and between two sessions none there either: only its answers tell.
             // Its acks are in its room's own ack file, which the owed index does not fold as answers.
             let (acks, who) = (text(record.get("room")).map(|room| crate::pending::ack_map_shared(&self.store, room).0), seat.to_lowercase());
@@ -1253,19 +1329,44 @@ impl Beacons {
             (word, why) = ("UNPROVEN".to_owned(), "only its pane wakes it, and whether its program runs did not read".to_owned());
         } else if pane && procs.complete {
             let census_session = if mains.is_empty() { None } else { session.as_deref() };
+            let mut from_live_process = false;
             let (psession, since, pwhy) = match self.seats.process_start(seat, &record) {
                 Err(why) => (None, None, Some(why)),
                 Ok(since) => match (self.seats.store_session(&record, since), census_session) {
                     (Some(Ok(sid)), _) => (Some(sid), Some(since), None),
                     (Some(Err(why)), _) => (None, Some(since), Some(why)),
                     (None, Some(sid)) => (Some(sid.to_owned()), Some(since), None),
-                    (None, None) => (None, Some(since), Some("no session of its live process is named".to_owned())),
+                    (None, None) => match self.seats.live_process_session(seat, &record) {
+                        Some(sid) => {
+                            from_live_process = true;
+                            (Some(sid), Some(since), None)
+                        }
+                        None => (None, Some(since), Some("no session of its live process is named".to_owned())),
+                    },
                 },
             };
             let store = &self.store;
-            let (w, y, unread) = pane_reach(self.typed_rows(seat), agent, now, crate::reach::PANE_ANSWER_S,
-                                            psession.as_deref(), since, pwhy.as_deref(), |sid| self.seats.turn_opened(sid, now),
+            let (mut w, mut y, mut unread) = pane_reach(self.typed_rows(seat), agent, now, crate::reach::PANE_ANSWER_S,
+                                            psession.as_deref(), since, pwhy.as_deref(),
+                                            |sid| self.seats.turn_opened_for(seat, &record, sid, since, now),
+                                            |sid| facts.busy.then(|| {
+                                                let wrote = facts.pane_quiet_s.map(|quiet| now - quiet);
+                                                [self.seats.last_turn_for(seat, &record, Some(sid), now), wrote].into_iter().flatten().reduce(f64::max)
+                                            }).flatten(),
                                             |wake| crate::owedindex::answered(store, seat, wake));
+            if w == "UNPROVEN" {
+                let last_post = crate::owedindex::last_posted(store, seat);
+                let wake_at = unread.as_ref().and_then(|u| num(u.get("at")));
+                let answered_in_chat = !facts.busy && wake_at.is_some_and(|at| last_post.is_some_and(|p| p >= at - PANE_SKEW_S));
+                if from_live_process || answered_in_chat {
+                    w = "covered".to_owned();
+                    y = match last_post {
+                        Some(at) => format!("answers through its window (last row in chat {})", fleetd_infra::time::epoch_ts(at as i64)),
+                        None => "answers through its window (no row in chat yet)".to_owned(),
+                    };
+                    unread = None;
+                }
+            }
             (word, why) = (w, y);
             pane_unread = unread.unwrap_or(Value::Null);
         }
@@ -1491,18 +1592,20 @@ impl SeatsReads {
         &self,
         extra_comms: &[&str],
         check_seats: &[&str],
-    ) -> Option<(Arc<fleetd_seats::census::Census>, std::time::Duration)> {
+    ) -> Option<HeldCensus> {
         let mut opts = self.seats.walk_options();
         for c in extra_comms {
             opts.vendored.extend(fleetd_seats::census::names_of(c));
         }
         let (c, age) = self.seats.walk_census_cached_at_with_age(&self.proc.root, &opts);
-        let c = Arc::new(c);
-        (!check_seats.iter().any(|s| Self::held_pids_gone(&self.proc, &c, s))).then_some((c, age))
+        // Keep the time and vendor set of this walk. A second register pass can see a CLI this census never saw.
+        let at = std::time::Instant::now().checked_sub(age)?;
+        (!check_seats.iter().any(|s| Self::held_pids_gone(&self.proc, &c, s)))
+            .then(|| HeldCensus { at, vendored: opts.vendored, census: Arc::new(c) })
     }
 
     fn shared_cached_census(&self, extra_comms: &[&str], check_seats: &[&str]) -> Option<Arc<fleetd_seats::census::Census>> {
-        self.shared_cached_census_with_age(extra_comms, check_seats).map(|(c, _)| c)
+        self.shared_cached_census_with_age(extra_comms, check_seats).map(|held| held.census)
     }
 
     fn cached_census(&self, seat: &str, need_comm: Option<&str>) -> Arc<fleetd_seats::census::Census> {
@@ -1607,11 +1710,10 @@ impl SeatSide for SeatsReads {
         let comms: Vec<String> = seats.iter().filter_map(|s| fleetd_seats::recipe::vendor_comm(&self.record(s))).collect();
         let extra: Vec<&str> = comms.iter().map(String::as_str).collect();
         let check: Vec<&str> = seats.iter().map(String::as_str).collect();
-        let (census, age) = self.shared_cached_census_with_age(&extra, &check)?;
-        let mut vendored = self.seats.vendor_comms();
-        for c in &comms { vendored.extend(fleetd_seats::census::names_of(c)); }
-        *self.lock_held() = Some(HeldCensus { at: std::time::Instant::now(), vendored, census: Arc::clone(&census) });
-        Some((Self::as_procs(&census), age))
+        let held = self.shared_cached_census_with_age(&extra, &check)?;
+        let answer = (Self::as_procs(&held.census), held.at.elapsed());
+        *self.lock_held() = Some(held);
+        Some(answer)
     }
 
     fn record(&self, seat: &str) -> Map<String, Value> { self.seats.seat_record(seat).ok().flatten().unwrap_or_default() }
@@ -1619,9 +1721,11 @@ impl SeatSide for SeatsReads {
     fn current_name(&self, name: &str) -> Option<String> { self.seats.current_name_of()(name)?.ok() }
 
     fn down_verdict(&self, seat: &str) -> Option<(String, Option<bool>, Map<String, Value>)> {
-        // A guest between two sessions has no program anywhere, and a row still reaches it.
+        // A guest between two sessions has no program anywhere, nor a seat with no window between two turns, and a row still
+        // reaches them.
         if self.guest(seat) { return None; }
         let rec = self.seats.seat_record(seat).ok().flatten()?;
+        if fleetd_seats::recipe::headless(&rec) { return None; }
         let need_comm = fleetd_seats::recipe::vendor_comm(&rec);
         let census = self.cached_census(seat, need_comm.as_deref());
         let (v, facts) = self.seats.verdict_lazy_with(seat, &census, &self.proc.root).ok()?;
@@ -1705,6 +1809,7 @@ impl SeatSide for SeatsReads {
             SeatFacts {
                 agent,
                 busy: turn == Some(fleetd_seats::state::TURN_MID),
+                pane_quiet_s: facts.pane_quiet_s,
                 turn_failure: (turn == Some(fleetd_seats::state::TURN_ERRORED))
                     .then_some(facts.turn_detail)
                     .flatten()
@@ -1725,21 +1830,7 @@ impl SeatSide for SeatsReads {
     fn prove(&self, pid: u64) -> Option<Proof> { self.prove_for_seat(pid, &[]) }
 
     fn prove_for_seat(&self, pid: u64, seat_pids: &[i32]) -> Option<Proof> {
-        use fleetd_seats::census::{waiter_sink, ProcFs};
-        use fleetd_seats::wake::waiters;
-        let pid = i32::try_from(pid).ok()?;
-        let owned = self.proc.owned(pid).map_err(|e| e.to_string());
-        let before = self.proc.stat(pid).ok().flatten();
-        let argv = self.proc.file(pid, "cmdline").map(|raw| waiters::argv_of(&raw)).map_err(|e| e.to_string());
-        let env = || self.proc.file(pid, "environ").map(|raw| waiters::env_of(&raw)).map_err(|e| e.to_string());
-        let after = self.proc.stat(pid).ok().flatten();
-        match waiters::prove(owned, before.as_ref().map(|s| s.starttime), after.as_ref().map(|s| s.starttime), argv, env) {
-            waiters::Proven::Waiter { seat, follower, starttime } => {
-                let session = before.map_or(0, |s| s.session);
-                Some(Proof { seat, starttime, sink: waiter_sink(&self.proc, pid, follower, session, seat_pids) })
-            }
-            _ => None,
-        }
+        prove_waiter(&self.proc, pid, seat_pids)
     }
 
     fn alive(&self, row: &Value) -> bool { registry::alive(row, &self.proc.root) }
@@ -1749,9 +1840,12 @@ impl SeatSide for SeatsReads {
     }
 
     fn hookless(&self, record: &Map<String, Value>) -> bool {
-        record.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::hookless(h, Some(record)))
+        record.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::fleet_wakes(h, Some(record)))
     }
 
+    fn windowless(&self) -> Vec<String> {
+        self.seats.records().map(|all| all.into_iter().filter(|(_, record)| fleetd_seats::recipe::headless(record)).map(|(seat, _)| seat).collect()).unwrap_or_default()
+    }
     fn guest(&self, seat: &str) -> bool { self.seats.guest_sessions(seat).is_some() }
     fn guest_reads_itself(&self, seat: &str) -> bool { self.seats.guest_sessions(seat) == Some(0) }
     fn guest_on_our_key(&self, seat: &str) -> bool { self.seats.guest_on_our_key(seat) }
@@ -1760,13 +1854,66 @@ impl SeatSide for SeatsReads {
         let (call, opened, ended) = fleetd_seats::gather::hook_edges(&self.global_dir, session?, now)?;
         [call, opened, ended].into_iter().flatten().reduce(f64::max)
     }
+    fn last_turn_for(&self, seat: &str, record: &Map<String, Value>, session: Option<&str>, now: f64) -> Option<f64> {
+        let sid = session?;
+        let hook = self.last_turn(Some(sid), now);
+        let grok = self.grok_last_active(seat, record, sid, now);
+        [hook, grok].into_iter().flatten().reduce(f64::max)
+    }
     fn turn_opened(&self, session: &str, now: f64) -> Result<Option<f64>, String> {
         fleetd_seats::gather::hook_edges(&self.global_dir, session, now)
             .map(|(_, opened, _)| opened)
             .ok_or_else(|| format!("no hook record of its live session {session} reads"))
     }
+    /// When the live run's newest turn opened: fresh hook edge (`>= since - PANE_SKEW_S`) or Grok's
+    /// `<grok-home>/agent-host/sessions/<SID>/grok-last-active-at`; `Err` when neither reads for this live run
+    /// (never `Ok` of a stale pre-start hook edge).
+    fn turn_opened_for(
+        &self,
+        seat: &str,
+        record: &Map<String, Value>,
+        session: &str,
+        since: Option<f64>,
+        now: f64,
+    ) -> Result<Option<f64>, String> {
+        let fresh = |at: f64| since.is_none_or(|s| at >= s - PANE_SKEW_S);
+        let hook = fleetd_seats::gather::hook_edges(&self.global_dir, session, now)
+            .and_then(|(_, opened, _)| opened)
+            .filter(|&at| fresh(at));
+        let grok = self.grok_last_active(seat, record, session, now).filter(|&at| fresh(at));
+        match [hook, grok].into_iter().flatten().reduce(f64::max) {
+            Some(at) => Ok(Some(at)),
+            None => Err("its turns do not read".to_owned()),
+        }
+    }
 
     fn process_start(&self, seat: &str, record: &Map<String, Value>) -> Result<f64, String> {
+        let (_, start) = self.live_main(seat, record)?;
+        fleetd_seats::census::started_at(&self.proc.root, start)
+            .ok_or_else(|| "no live process of it is proved".to_owned())
+    }
+
+    fn live_process_session(&self, seat: &str, record: &Map<String, Value>) -> Option<String> {
+        let (pid, _) = self.live_main(seat, record).ok()?;
+        fleetd_seats::wake::boot::live_sessions(&self.proc.root, pid)
+            .and_then(|ids| ids.into_iter().next())
+            .or_else(|| fleetd_seats::wake::boot::argv_session(&self.proc.root, pid))
+    }
+
+    fn store_session(&self, record: &Map<String, Value>, since: f64) -> Option<Result<String, String>> {
+        let store = fleetd_seats::devinstore::store_of(record)?;
+        let at = ["worktree", "cwd"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|w| !w.is_empty()));
+        Some(match at.filter(|w| w.starts_with('/')) {
+            None => Err("its record names no worktree, so its devin store cannot be scoped to it".to_owned()),
+            Some(worktree) => fleetd_seats::devinstore::live_session(&store, worktree, since),
+        })
+    }
+    fn project_lead(&self, project: &str) -> Result<Option<String>, String> { fleetd_seats::duty::project_lead(&self.global_dir, project) }
+}
+
+impl SeatsReads {
+    /// The seat's ONE live main `(pid, starttime)`, from the census else its verified `session_pid`.
+    fn live_main(&self, seat: &str, record: &Map<String, Value>) -> Result<(i32, u64), String> {
         use fleetd_seats::census::ProcFs;
         let census = self.cached_census_for(seat).unwrap_or_else(|| self.seat_census(seat));
         let mut mains: BTreeMap<i32, u64> = census.by_seat.iter().filter(|(k, _)| k.eq_ignore_ascii_case(seat))
@@ -1783,19 +1930,47 @@ impl SeatSide for SeatsReads {
         if mains.len() > 1 {
             return Err(format!("its census names {} live main processes, so which one is the seat is ambiguous", mains.len()));
         }
-        mains.values().next().and_then(|start| fleetd_seats::census::started_at(&self.proc.root, *start))
-            .ok_or_else(|| "no live process of it is proved".to_owned())
+        mains.into_iter().next().ok_or_else(|| "no live process of it is proved".to_owned())
     }
 
-    fn store_session(&self, record: &Map<String, Value>, since: f64) -> Option<Result<String, String>> {
-        let store = fleetd_seats::devinstore::store_of(record)?;
-        let at = ["worktree", "cwd"].iter().find_map(|k| record.get(*k).and_then(Value::as_str).filter(|w| !w.is_empty()));
-        Some(match at.filter(|w| w.starts_with('/')) {
-            None => Err("its record names no worktree, so its devin store cannot be scoped to it".to_owned()),
-            Some(worktree) => fleetd_seats::devinstore::live_session(&store, worktree, since),
-        })
+    /// `<grok-home>` (`GROK_HOME`, else `HOME/.grok`) for a Grok seat, from its live process's environ else its
+    /// record's `agent_cmd`; never the coordinator's ambient `$HOME`.
+    fn grok_home(&self, seat: &str, record: &Map<String, Value>) -> Option<PathBuf> {
+        if !fleetd_seats::recipe::program_row(record).is_some_and(|f| f.name == "grok") {
+            return None;
+        }
+        use fleetd_seats::census::ProcFs;
+        let proc_env = self.live_main(seat, record).ok()
+            .and_then(|(pid, _)| self.proc.file(pid, "environ").ok())
+            .map(|raw| fleetd_seats::wake::waiters::env_of(&raw));
+        let cmd_env = record.get("agent_cmd").and_then(Value::as_str).map(fleetd_seats::recipe::launch_env);
+        let lookup = |key: &str| -> Option<String> {
+            proc_env.as_ref().and_then(|e| e.get(key).cloned())
+                .filter(|v| v.starts_with('/'))
+                .or_else(|| cmd_env.as_ref().and_then(|pairs| {
+                    pairs.iter().rev().find(|(k, v)| k == key && v.starts_with('/')).map(|(_, v)| v.clone())
+                }))
+        };
+        if let Some(dir) = lookup("GROK_HOME") {
+            return Some(PathBuf::from(dir));
+        }
+        lookup("HOME").map(|home| Path::new(&home).join(".grok"))
     }
-    fn project_lead(&self, project: &str) -> Result<Option<String>, String> { fleetd_seats::duty::project_lead(&self.global_dir, project) }
+
+    /// `<grok-home>/agent-host/sessions/<SID>/grok-last-active-at`, parsed as RFC 3339 UTC epoch seconds.
+    /// `None` for any non-Grok seat, invalid session name, missing/non-regular/oversized/corrupt file, or future stamp.
+    fn grok_last_active(&self, seat: &str, record: &Map<String, Value>, session: &str, now: f64) -> Option<f64> {
+        let mut comps = Path::new(session).components();
+        if !matches!((comps.next(), comps.next()), (Some(std::path::Component::Normal(_)), None)) {
+            return None;
+        }
+        let path = self.grok_home(seat, record)?.join("agent-host").join("sessions").join(session).join("grok-last-active-at");
+        std::fs::symlink_metadata(&path).ok().filter(|m| m.is_file() && m.len() <= 128)?;
+        let bytes = fleetd_infra::fs::read_regular(&path).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?.trim();
+        let at = fleetd_infra::time::UtcTimestamp::parse_rfc3339(text)?.as_unix_f64();
+        (at.is_finite() && at <= now + 60.0).then_some(at)
+    }
 }
 
 impl Beacons {
@@ -1816,12 +1991,12 @@ mod arm_recipes_tests {
     impl SeatSide for StubSeats {
         fn procs(&self) -> Procs { Procs { complete: true, ..Default::default() } }
         fn record(&self, seat: &str) -> Map<String, Value> { self.records.get(seat).cloned().unwrap_or_default() }
-        fn facts(&self, _seat: &str) -> SeatFacts { SeatFacts { agent: Some(true), busy: false, turn_failure: None } }
+        fn facts(&self, _seat: &str) -> SeatFacts { SeatFacts { agent: Some(true), ..SeatFacts::default() } }
         fn prove(&self, pid: u64) -> Option<Proof> { self.proofs.get(&pid).cloned() }
         fn alive(&self, row: &Value) -> bool { row.get("pid").and_then(Value::as_u64).is_some_and(|p| self.proofs.contains_key(&p)) }
         fn rest(&self, _seat: &str, _now: f64) -> (&'static str, String) { ("", String::new()) }
         fn hookless(&self, record: &Map<String, Value>) -> bool {
-            record.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::hookless(h, Some(record)))
+            record.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::fleet_wakes(h, Some(record)))
         }
         fn last_turn(&self, _session: Option<&str>, _now: f64) -> Option<f64> { None }
         fn turn_opened(&self, _session: &str, _now: f64) -> Result<Option<f64>, String> { Ok(None) }
@@ -2705,7 +2880,7 @@ mod down_verdict_reuse_tests {
         let settings_pad = "s".repeat(90_000);
         fs::write(
             global.join("settings.json"),
-            serde_json::to_vec(&json!({"seats.pane_list_max_age_s": 5.0, "_pad": settings_pad})).unwrap(),
+            serde_json::to_vec(&json!({"seats.turn_stall_s": 1200, "_pad": settings_pad})).unwrap(),
         )
         .unwrap();
 

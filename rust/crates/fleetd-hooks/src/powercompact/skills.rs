@@ -7,14 +7,14 @@
 //! and every standing skill from `skills.front` that is not already restored in `invoked_skills`, together with
 //! how to reload it.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256;
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use serde_json::Value;
 
 const SKILLS_FRONT_KEY: &str = "skills.front";
@@ -29,7 +29,7 @@ const MAX_SKILLS_PER_LIST: usize = 24;
 
 /// Maximum single-line carry preserved across chunk boundaries during backward scanning.
 const MAX_LINE_CARRY_BYTES: usize = 4 * 1024 * 1024;
-/// Maximum cached transcripts per family in [`SKILL_SCAN_CACHE`].
+/// Maximum cached transcripts per family in the skill-scan caches.
 const SKILL_SCAN_CACHE_CAP: usize = 64;
 /// Bytes hashed before `complete_end` (plus head 64 B) to prove append-only growth without rewriting.
 const SKILL_PROBE_BYTES: usize = 4096;
@@ -422,7 +422,6 @@ enum AgySkillEvent {
 
 #[derive(Clone)]
 struct CachedScan<E> {
-    tick: u64,
     stamp: FileStamp,
     window_start: u64,
     complete_end: u64,
@@ -431,44 +430,56 @@ struct CachedScan<E> {
     trailing_partial: Vec<u8>,
 }
 
-#[derive(Default)]
-struct SkillScanCache {
-    tick: u64,
-    claude: HashMap<(PathBuf, PathBuf), CachedScan<ClaudeSkillEvent>>,
-    agy: HashMap<PathBuf, CachedScan<AgySkillEvent>>,
+/// One harness family's incremental-scan cache: entries keyed per transcript (plus `global_dir`; agy leaves it
+/// empty), on the shared stat-and-stamp keeper [`StatCache`] — aged by its own idle clock and evicted by count.
+/// The shared walk itself is [`scan_transcript`].
+struct ScanCache<E> {
+    map: Mutex<StatCache<(PathBuf, PathBuf), CachedScan<E>>>,
 }
 
-impl SkillScanCache {
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
-    }
-
-    fn insert_claude(&mut self, key: (PathBuf, PathBuf), mut entry: CachedScan<ClaudeSkillEvent>) {
-        if !self.claude.contains_key(&key) && self.claude.len() >= SKILL_SCAN_CACHE_CAP {
-            if let Some(oldest) = self.claude.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
-                self.claude.remove(&oldest);
-            }
+impl<E> Default for ScanCache<E> {
+    fn default() -> Self {
+        Self {
+            map: Mutex::new(StatCache::new(SKILL_SCAN_CACHE_CAP)),
         }
-        entry.tick = self.next_tick();
-        self.claude.insert(key, entry);
-    }
-
-    fn insert_agy(&mut self, key: PathBuf, mut entry: CachedScan<AgySkillEvent>) {
-        if !self.agy.contains_key(&key) && self.agy.len() >= SKILL_SCAN_CACHE_CAP {
-            if let Some(oldest) = self.agy.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) {
-                self.agy.remove(&oldest);
-            }
-        }
-        entry.tick = self.next_tick();
-        self.agy.insert(key, entry);
     }
 }
 
-static SKILL_SCAN_CACHE: OnceLock<Mutex<SkillScanCache>> = OnceLock::new();
+impl<E: Clone> ScanCache<E> {
+    /// Touch an entry and return a clone, or `None` when absent: `get_if` drops an entry idle past
+    /// [`fleetd_infra::filecache::DEFAULT_IDLE_TTL`] and refreshes its clock on a hit, but does NOT compare
+    /// the stamp — the caller compares stamps itself so an append-only growth still reaches the delta path.
+    fn get(&self, key: &(PathBuf, PathBuf)) -> Option<CachedScan<E>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).get_if(key, |_, _| true).cloned()
+    }
 
-fn skill_scan_cache() -> &'static Mutex<SkillScanCache> {
-    SKILL_SCAN_CACHE.get_or_init(Default::default)
+    fn remove(&self, key: &(PathBuf, PathBuf)) {
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).remove(key);
+    }
+
+    /// Insert, evicting by count when at the cap and accounting the entry's heap cost.
+    fn insert(&self, key: (PathBuf, PathBuf), entry: CachedScan<E>) {
+        let stamp = entry.stamp;
+        let cost = cached_scan_bytes(&entry);
+        self.map.lock().unwrap_or_else(|e| e.into_inner()).put(key, stamp, entry, cost);
+    }
+}
+
+/// Approximate heap cost of one cached scan for [`StatCache`]'s accounting: the retained events (each an
+/// offset plus a short skill name), the trailing partial line and the append-only probe.
+fn cached_scan_bytes<E>(entry: &CachedScan<E>) -> usize {
+    entry.trailing_partial.len() + entry.events.len() * 64 + entry.probe.len() + 64
+}
+
+static CLAUDE_SKILL_SCAN_CACHE: OnceLock<ScanCache<ClaudeSkillEvent>> = OnceLock::new();
+static AGY_SKILL_SCAN_CACHE: OnceLock<ScanCache<AgySkillEvent>> = OnceLock::new();
+
+fn claude_skill_scan_cache() -> &'static ScanCache<ClaudeSkillEvent> {
+    CLAUDE_SKILL_SCAN_CACHE.get_or_init(Default::default)
+}
+
+fn agy_skill_scan_cache() -> &'static ScanCache<AgySkillEvent> {
+    AGY_SKILL_SCAN_CACHE.get_or_init(Default::default)
 }
 
 fn read_skill_probe(fh: &mut fs::File, complete_end: u64) -> Option<[u8; 32]> {
@@ -619,25 +630,36 @@ fn parse_agy_line(line: &[u8], out: &mut Vec<AgySkillEvent>) {
     }
 }
 
+/// The complete lines (each terminated by `\n`) of `buf`, as `(file_offset, line)` pairs. A trailing
+/// partial line is not yielded; callers carry it until the next append completes it.
+fn complete_lines_with_offsets(buf: &[u8], base_offset: u64) -> impl Iterator<Item = (u64, &[u8])> {
+    let mut pos = 0usize;
+    std::iter::from_fn(move || {
+        let rel = buf[pos..].iter().position(|&b| b == b'\n')?;
+        let line = &buf[pos..pos + rel];
+        let off = base_offset + pos as u64;
+        pos += rel + 1;
+        Some((off, line))
+    })
+}
+
 fn parse_complete_lines_at<E>(
     buf: &[u8],
     base_offset: u64,
     mut parse_line: impl FnMut(&[u8], &mut Vec<E>),
     out: &mut VecDeque<(u64, E)>,
 ) -> (u64, Vec<u8>) {
-    let mut pos = 0usize;
     let mut tmp = Vec::new();
-    while let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') {
-        let line_end = pos + rel_nl;
+    let mut complete_end = base_offset;
+    for (line_off, line) in complete_lines_with_offsets(buf, base_offset) {
+        complete_end = line_off + line.len() as u64 + 1;
         tmp.clear();
-        parse_line(&buf[pos..line_end], &mut tmp);
-        let line_off = base_offset + pos as u64;
+        parse_line(line, &mut tmp);
         for ev in tmp.drain(..) {
             out.push_back((line_off, ev));
         }
-        pos = line_end + 1;
     }
-    let complete_end = base_offset + pos as u64;
+    let pos = (complete_end - base_offset) as usize;
     let trailing = if buf.len() - pos <= MAX_LINE_CARRY_BYTES {
         buf[pos..].to_vec()
     } else {
@@ -709,72 +731,77 @@ fn materialize_claude(
     }
 }
 
-fn claude_covers(entry: &CachedScan<ClaudeSkillEvent>, win_start: u64) -> bool {
+/// Does `entry` already cover the window starting after `win_start`? True when the cached window reaches back
+/// far enough, or when at least two stop events (the family's predicate) lie inside the window.
+fn cached_covers<E>(entry: &CachedScan<E>, win_start: u64, counts_stop: impl Fn(&E) -> bool) -> bool {
     if entry.window_start <= win_start {
         return true;
     }
     entry
         .events
         .iter()
-        .filter(|(off, ev)| (win_start == 0 || *off > win_start) && matches!(ev, ClaudeSkillEvent::Boundary))
+        .filter(|(off, ev)| (win_start == 0 || *off > win_start) && counts_stop(ev))
         .count()
         >= 2
 }
 
-pub(crate) fn scan_claude_transcript(
-    global_dir: &Path,
+/// One incremental tail scan shared by the Claude and agy families: a settled probe hit serves straight from
+/// cache, append-only growth reads only the delta, and a cold or rewritten tail walks backwards in non-overlapping
+/// 1 MiB chunks, stopping once two stop events fit the window. What differs per family comes in as arguments:
+/// `parse_line` reads one line into events, `counts_stop` is the stop rule (two events number enough), and
+/// `materialize` turns the scanned tail into the family's output.
+fn scan_transcript<E: Clone, Out>(
+    cache: &ScanCache<E>,
+    key: (PathBuf, PathBuf),
     settings: &BTreeMap<String, Value>,
-    transcript: &str,
     scan_bytes: u64,
-) -> (Vec<String>, HashSet<String>) {
-    if transcript.is_empty() || scan_bytes == 0 {
-        return (Vec::new(), HashSet::new());
+    mut parse_line: impl FnMut(&[u8], &Path, &mut Vec<E>),
+    counts_stop: impl Fn(&E) -> bool,
+    materialize: impl Fn(&VecDeque<(u64, E)>, &[u8], u64, u64) -> Out,
+) -> Option<Out> {
+    if scan_bytes == 0 {
+        return None;
     }
-    let path = Path::new(transcript);
-    let key = (path.to_path_buf(), global_dir.to_path_buf());
+    let (path, global_dir) = (&key.0, &key.1);
 
     // Fast path 1: settled unchanged regular transcript -> 0 bytes read, 0 opens.
     let smeta = match fs::symlink_metadata(path) {
         Ok(m) if m.file_type().is_file() => m,
         _ => {
-            skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).claude.remove(&key);
-            return (Vec::new(), HashSet::new());
+            cache.remove(&key);
+            return None;
         }
     };
     let sstamp = FileStamp::from_meta(&smeta);
     let swin_start = sstamp.len.saturating_sub(scan_bytes);
-    let cached = {
-        let mut guard = skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let tick = guard.next_tick();
-        guard.claude.get_mut(&key).map(|e| {
-            e.tick = tick;
-            e.clone()
-        })
-    };
-    if let Some(entry) = cached.as_ref().filter(|e| sstamp.settled() && e.stamp == sstamp && claude_covers(e, swin_start)) {
-        return materialize_claude(&entry.events, &entry.trailing_partial, entry.complete_end, swin_start, global_dir);
+    let cached = cache.get(&key);
+    if let Some(entry) = cached
+        .as_ref()
+        .filter(|e| sstamp.settled() && e.stamp == sstamp && cached_covers(e, swin_start, &counts_stop))
+    {
+        return Some(materialize(&entry.events, &entry.trailing_partial, entry.complete_end, swin_start));
     }
 
     let mut opts = OpenOptions::new();
     opts.read(true);
     // fail-open-allow: unreadable or symlinked transcript yields empty skills pointer, matching prior read_tail fail-open.
     let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
-        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).claude.remove(&key);
-        return (Vec::new(), HashSet::new());
+        cache.remove(&key);
+        return None;
     };
-    let Ok(meta) = fh.metadata() else { return (Vec::new(), HashSet::new()) };
+    let Ok(meta) = fh.metadata() else { return None };
     if !meta.file_type().is_file() {
-        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).claude.remove(&key);
-        return (Vec::new(), HashSet::new());
+        cache.remove(&key);
+        return None;
     }
     let fstamp = FileStamp::from_meta(&meta);
     let fsize = fstamp.len;
     let win_start = fsize.saturating_sub(scan_bytes);
 
     if let Some(mut entry) = cached {
-        if entry.stamp == fstamp && claude_covers(&entry, win_start) {
+        if entry.stamp == fstamp && cached_covers(&entry, win_start, &counts_stop) {
             if read_skill_probe(&mut fh, entry.complete_end) == Some(entry.probe) {
-                return materialize_claude(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, global_dir);
+                return Some(materialize(&entry.events, &entry.trailing_partial, entry.complete_end, win_start));
             }
         } else if entry.stamp.dev == fstamp.dev
             && entry.stamp.ino == fstamp.ino
@@ -785,7 +812,7 @@ pub(crate) fn scan_claude_transcript(
         {
             if let Some(delta) = read_append_delta(path, settings, &mut fh, fstamp, entry.complete_end) {
                 let (new_complete, new_trailing) =
-                    parse_complete_lines_at(&delta, entry.complete_end, |l, evs| parse_claude_line(l, global_dir, evs), &mut entry.events);
+                    parse_complete_lines_at(&delta, entry.complete_end, |l, evs| parse_line(l, global_dir, evs), &mut entry.events);
                 let keep_start = entry.window_start.max(fsize.saturating_sub(MAX_SCAN_BYTES));
                 if keep_start > 0 {
                     while entry.events.front().is_some_and(|(off, _)| *off <= keep_start) {
@@ -796,12 +823,12 @@ pub(crate) fn scan_claude_transcript(
                 entry.complete_end = new_complete;
                 entry.trailing_partial = new_trailing;
                 entry.stamp = fstamp;
-                if claude_covers(&entry, win_start) {
+                if cached_covers(&entry, win_start, &counts_stop) {
                     if let Some(next_probe) = read_skill_probe(&mut fh, entry.complete_end) {
                         entry.probe = next_probe;
-                        let out = materialize_claude(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, global_dir);
-                        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_claude(key, entry);
-                        return out;
+                        let out = materialize(&entry.events, &entry.trailing_partial, entry.complete_end, win_start);
+                        cache.insert(key, entry);
+                        return Some(out);
                     }
                 }
             }
@@ -809,39 +836,30 @@ pub(crate) fn scan_claude_transcript(
     }
 
     // Cold miss / rewrite / widened window: progressive 1 MiB backward scan, then populate cache.
-    let mut chunks: Vec<Vec<(u64, ClaudeSkillEvent)>> = Vec::new();
-    let mut seen_boundaries = 0usize;
+    let mut chunks: Vec<Vec<(u64, E)>> = Vec::new();
+    let mut stop_events = 0usize;
     let scanned = scan_tail_chunks_backward(path, settings, scan_bytes, Some((fh, fsize)), |chunk_start, slice| {
         let mut events = Vec::new();
-        let mut pos = 0usize;
         let mut tmp = Vec::new();
-        while pos < slice.len() {
-            let line_end = slice[pos..].iter().position(|&b| b == b'\n').map_or(slice.len(), |r| pos + r);
-            if line_end < slice.len() {
-                let raw_line = &slice[pos..line_end];
-                let line_off = chunk_start + pos as u64;
-                tmp.clear();
-                parse_claude_line(raw_line, global_dir, &mut tmp);
-                for ev in tmp.drain(..) {
-                    if matches!(ev, ClaudeSkillEvent::Boundary) {
-                        seen_boundaries += 1;
-                    }
-                    events.push((line_off, ev));
+        for (line_off, line) in complete_lines_with_offsets(slice, chunk_start) {
+            tmp.clear();
+            parse_line(line, global_dir, &mut tmp);
+            for ev in tmp.drain(..) {
+                if counts_stop(&ev) {
+                    stop_events += 1;
                 }
+                events.push((line_off, ev));
             }
-            pos = if line_end < slice.len() { line_end + 1 } else { slice.len() };
         }
         chunks.push(events);
-        seen_boundaries >= 2
+        stop_events >= 2
     });
-    let Some((lowest_start, scanned_size, complete_end, trailing_partial)) = scanned else {
-        return (Vec::new(), HashSet::new());
-    };
+    let (lowest_start, scanned_size, complete_end, trailing_partial) = scanned?;
     let mut events = VecDeque::new();
     for ev in chunks.into_iter().rev().flatten() {
         events.push_back(ev);
     }
-    let out = materialize_claude(&events, &trailing_partial, complete_end, scanned_size.saturating_sub(scan_bytes), global_dir);
+    let out = materialize(&events, &trailing_partial, complete_end, scanned_size.saturating_sub(scan_bytes));
     let mut opts2 = OpenOptions::new();
     opts2.read(true);
     // fail-open-allow: cache population only; scan already computed accurate output without failing open
@@ -850,10 +868,9 @@ pub(crate) fn scan_claude_transcript(
             let pstamp = FileStamp::from_meta(&pmeta);
             if pmeta.file_type().is_file() && pstamp.len == scanned_size {
                 if let Some(probe) = read_skill_probe(&mut pfh, complete_end) {
-                    skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_claude(
+                    cache.insert(
                         key,
                         CachedScan {
-                            tick: 0,
                             stamp: pstamp,
                             window_start: lowest_start,
                             complete_end,
@@ -866,7 +883,30 @@ pub(crate) fn scan_claude_transcript(
             }
         }
     }
-    out
+    Some(out)
+}
+
+pub(crate) fn scan_claude_transcript(
+    global_dir: &Path,
+    settings: &BTreeMap<String, Value>,
+    transcript: &str,
+    scan_bytes: u64,
+) -> (Vec<String>, HashSet<String>) {
+    if transcript.is_empty() {
+        return (Vec::new(), HashSet::new());
+    }
+    scan_transcript(
+        claude_skill_scan_cache(),
+        (Path::new(transcript).to_path_buf(), global_dir.to_path_buf()),
+        settings,
+        scan_bytes,
+        parse_claude_line,
+        |ev| matches!(ev, ClaudeSkillEvent::Boundary),
+        |events, trailing_partial, complete_end, win_start| {
+            materialize_claude(events, trailing_partial, complete_end, win_start, global_dir)
+        },
+    )
+    .unwrap_or_default()
 }
 
 fn materialize_agy(
@@ -916,22 +956,7 @@ fn materialize_agy(
     }
 }
 
-fn agy_covers(entry: &CachedScan<AgySkillEvent>, win_start: u64, checkpoint_step: i64) -> bool {
-    if entry.window_start <= win_start {
-        return true;
-    }
-    entry
-        .events
-        .iter()
-        .filter(|(off, ev)| {
-            (win_start == 0 || *off > win_start)
-                && matches!(ev, AgySkillEvent::Checkpoint(s) if s.is_none_or(|v| v <= checkpoint_step))
-        })
-        .count()
-        >= 2
-}
-
-/// Scan the tail of an Antigravity (`agy`) `transcript.jsonl` incrementally (backed by `SKILL_SCAN_CACHE`,
+/// Scan the tail of an Antigravity (`agy`) `transcript.jsonl` incrementally (backed by the agy skill-scan cache,
 /// falling back to non-overlapping 1 MiB backward chunks reusing any warm `transcript_tail` suffix) for
 /// skills read via `PLANNER_RESPONSE` `read_file` tool calls (`.../SKILL.md`) before `checkpoint_step`.
 pub(crate) fn scan_agy_transcript(
@@ -940,145 +965,23 @@ pub(crate) fn scan_agy_transcript(
     checkpoint_step: i64,
     scan_bytes: u64,
 ) -> Vec<String> {
-    if transcript.is_empty() || scan_bytes == 0 {
+    if transcript.is_empty() {
         return Vec::new();
     }
-    let path = Path::new(transcript);
-    let key = path.to_path_buf();
-
-    let smeta = match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => m,
-        _ => {
-            skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).agy.remove(&key);
-            return Vec::new();
-        }
-    };
-    let sstamp = FileStamp::from_meta(&smeta);
-    let swin_start = sstamp.len.saturating_sub(scan_bytes);
-    let cached = {
-        let mut guard = skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner());
-        let tick = guard.next_tick();
-        guard.agy.get_mut(&key).map(|e| {
-            e.tick = tick;
-            e.clone()
-        })
-    };
-    if let Some(entry) = cached.as_ref().filter(|e| sstamp.settled() && e.stamp == sstamp && agy_covers(e, swin_start, checkpoint_step)) {
-        return materialize_agy(&entry.events, &entry.trailing_partial, entry.complete_end, swin_start, checkpoint_step);
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    // fail-open-allow: unreadable or symlinked transcript yields empty skills pointer, matching prior read_tail fail-open.
-    let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
-        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).agy.remove(&key);
-        return Vec::new();
-    };
-    let Ok(meta) = fh.metadata() else { return Vec::new() };
-    if !meta.file_type().is_file() {
-        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).agy.remove(&key);
-        return Vec::new();
-    }
-    let fstamp = FileStamp::from_meta(&meta);
-    let fsize = fstamp.len;
-    let win_start = fsize.saturating_sub(scan_bytes);
-
-    if let Some(mut entry) = cached {
-        if entry.stamp == fstamp && agy_covers(&entry, win_start, checkpoint_step) {
-            if read_skill_probe(&mut fh, entry.complete_end) == Some(entry.probe) {
-                return materialize_agy(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, checkpoint_step);
-            }
-        } else if entry.stamp.dev == fstamp.dev
-            && entry.stamp.ino == fstamp.ino
-            && fsize > entry.stamp.len
-            && entry.complete_end <= fsize
-            && fsize - entry.complete_end < scan_bytes
-            && read_skill_probe(&mut fh, entry.complete_end) == Some(entry.probe)
-        {
-            if let Some(delta) = read_append_delta(path, settings, &mut fh, fstamp, entry.complete_end) {
-                let (new_complete, new_trailing) =
-                    parse_complete_lines_at(&delta, entry.complete_end, parse_agy_line, &mut entry.events);
-                let keep_start = entry.window_start.max(fsize.saturating_sub(MAX_SCAN_BYTES));
-                if keep_start > 0 {
-                    while entry.events.front().is_some_and(|(off, _)| *off <= keep_start) {
-                        entry.events.pop_front();
-                    }
-                }
-                entry.window_start = keep_start;
-                entry.complete_end = new_complete;
-                entry.trailing_partial = new_trailing;
-                entry.stamp = fstamp;
-                if agy_covers(&entry, win_start, checkpoint_step) {
-                    if let Some(next_probe) = read_skill_probe(&mut fh, entry.complete_end) {
-                        entry.probe = next_probe;
-                        let out = materialize_agy(&entry.events, &entry.trailing_partial, entry.complete_end, win_start, checkpoint_step);
-                        skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_agy(key, entry);
-                        return out;
-                    }
-                }
-            }
-        }
-    }
-
-    let mut chunks: Vec<Vec<(u64, AgySkillEvent)>> = Vec::new();
-    let mut checkpoints_up_to_target = 0usize;
-    let scanned = scan_tail_chunks_backward(path, settings, scan_bytes, Some((fh, fsize)), |chunk_start, slice| {
-        let mut events = Vec::new();
-        let mut pos = 0usize;
-        let mut tmp = Vec::new();
-        while pos < slice.len() {
-            let line_end = slice[pos..].iter().position(|&b| b == b'\n').map_or(slice.len(), |r| pos + r);
-            if line_end < slice.len() {
-                tmp.clear();
-                parse_agy_line(&slice[pos..line_end], &mut tmp);
-                let line_off = chunk_start + pos as u64;
-                for ev in tmp.drain(..) {
-                    if let AgySkillEvent::Checkpoint(step) = ev {
-                        if step.is_none_or(|s| s <= checkpoint_step) {
-                            checkpoints_up_to_target += 1;
-                        }
-                    }
-                    events.push((line_off, ev));
-                }
-            }
-            pos = if line_end < slice.len() { line_end + 1 } else { slice.len() };
-        }
-        chunks.push(events);
-        checkpoints_up_to_target >= 2
-    });
-    let Some((lowest_start, scanned_size, complete_end, trailing_partial)) = scanned else {
-        return Vec::new();
-    };
-    let mut events = VecDeque::new();
-    for ev in chunks.into_iter().rev().flatten() {
-        events.push_back(ev);
-    }
-    let out = materialize_agy(&events, &trailing_partial, complete_end, scanned_size.saturating_sub(scan_bytes), checkpoint_step);
-    let mut opts2 = OpenOptions::new();
-    opts2.read(true);
-    // fail-open-allow: cache population only; scan already computed accurate output without failing open
-    if let Ok(mut pfh) = fleetd_infra::fs::open_no_follow(path, &mut opts2, true) {
-        if let Ok(pmeta) = pfh.metadata() {
-            let pstamp = FileStamp::from_meta(&pmeta);
-            if pmeta.file_type().is_file() && pstamp.len == scanned_size {
-                if let Some(probe) = read_skill_probe(&mut pfh, complete_end) {
-                    skill_scan_cache().lock().unwrap_or_else(|e| e.into_inner()).insert_agy(
-                        key,
-                        CachedScan {
-                            tick: 0,
-                            stamp: pstamp,
-                            window_start: lowest_start,
-                            complete_end,
-                            probe,
-                            events,
-                            trailing_partial,
-                        },
-                    );
-                }
-            }
-        }
-    }
-    out
+    let counts_stop = |ev: &AgySkillEvent| matches!(ev, AgySkillEvent::Checkpoint(step) if step.is_none_or(|s| s <= checkpoint_step));
+    // agy carries no global dir in its cache key; the empty path keeps the key shape uniform.
+    scan_transcript(
+        agy_skill_scan_cache(),
+        (Path::new(transcript).to_path_buf(), Path::new("").to_path_buf()),
+        settings,
+        scan_bytes,
+        |line, _global_dir, out| parse_agy_line(line, out),
+        counts_stop,
+        |events, trailing_partial, complete_end, win_start| {
+            materialize_agy(events, trailing_partial, complete_end, win_start, checkpoint_step)
+        },
+    )
+    .unwrap_or_default()
 }
 
 fn join_capped(names: &[String], max_bytes: usize) -> String {

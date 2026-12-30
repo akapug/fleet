@@ -1,6 +1,6 @@
 package main
 
-// THE MIRROR. <fab.store.root>/<name>-<origin hash>.git, keyed by the origin URL so every checkout of one repo on the
+// THE MIRROR. <state>/store/<name>-<origin hash>.git, keyed by the origin URL so every checkout of one repo on the
 // host shares it. Its config keeps every object for ever (gc.pruneExpire=never), its pre-receive hook accepts pushes
 // only under mirrorLanePrefix, and its refs are refreshed from origin. Prior art: minidregg
 // scripts/pipeline/shared-remote (one shared bare remote per box, a lane-only pre-receive, a timer syncing from GitHub).
@@ -203,18 +203,6 @@ func newMirrorPass() (*mirrorPass, error) {
 	return &mirrorPass{fabHome: fab, settings: fabsettings.New(tree, fab)}, nil
 }
 
-func (m *mirrorPass) text(key string) (string, error) {
-	value, err := m.settings.Setting(key, "")
-	if err != nil {
-		return "", err
-	}
-	text, ok := value.(string)
-	if !ok {
-		return "", fmt.Errorf("fab setting %s is not text: %v", key, value)
-	}
-	return text, nil
-}
-
 // whole is a whole-number setting; ok is false for a value that is no Python int (mirror.py's isinstance(v, int)).
 func (m *mirrorPass) whole(key string) (int64, bool, error) {
 	value, err := m.settings.Setting(key, "")
@@ -267,14 +255,9 @@ func (m *mirrorPass) wholeOrDefault(key string, fallback int64) (int64, bool, er
 	return parsed, perr == nil, nil
 }
 
-// root is mirror.py root(): fab.store.root with {state} (<fab home>/_global/.state) and ~ expanded, made absolute.
+// root is mirror.py root(): <fab home>/_global/.state/store, made absolute.
 func (m *mirrorPass) root() (string, error) {
-	value, err := m.text("fab.store.root")
-	if err != nil {
-		return "", err
-	}
-	state := filepath.Join(m.fabHome, envhome.Global, ".state")
-	return envhome.Abspath(envhome.ExpandUser(strings.ReplaceAll(value, "{state}", state)))
+	return envhome.Abspath(filepath.Join(m.fabHome, envhome.Global, ".state", "store"))
 }
 
 // mirrorName is mirror.py mirror_name: <repo name>-<10 hex of sha256(url)>; two spellings of one origin are two mirrors.

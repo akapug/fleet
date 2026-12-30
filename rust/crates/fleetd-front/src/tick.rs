@@ -487,16 +487,21 @@ fn install_release_follower(
 
 /// The follower's settings (`release.follow.*`), for its two timers, its verbs and the console's Break glass press.
 pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::release_follower::ReleaseFollowerSettings {
+    follower_settings_in(global, fab_home(), now)
+}
+
+/// [follower_settings] under the fab home a composed front was given.
+pub(crate) fn follower_settings_in(global: &Path, fab: Option<PathBuf>, now: u64) -> fleetd_release::release_follower::ReleaseFollowerSettings {
     use fleetd_release::release_follower;
     let num = |k: &str, d: u64| setting(global, k).as_u64().unwrap_or(d);
     let text = |k: &str, d: &str| setting(global, k).as_str().unwrap_or(d).to_string();
     let unit_dir = expand("~/.config/systemd/user", global);
     let repo = expand(&text("release.follow.repo", ""), global);
-    let mut lag = release_follower::lag_page(fab_home().as_deref(), global);
+    let mut lag = release_follower::lag_page(fab.clone().as_deref(), global);
     // The land service's own answer to who leads this land. Both settings that name a seat ship empty, so a page that read
     // them alone reached nobody on an install that set neither.
-    let lead = global.parent().zip(fab_home()).and_then(|(fleet, fab)| fleetd_gates::land::lead::land_lead(fleet, &fab, &repo, now as f64));
-    let project_room = global.parent().zip(fab_home())
+    let lead = global.parent().zip(fab.clone()).and_then(|(fleet, fab)| fleetd_gates::land::lead::land_lead(fleet, &fab, &repo, now as f64));
+    let project_room = global.parent().zip(fab.clone())
         .and_then(|(fleet, fab)| fleetd_gates::land::lead::room_of(fleet, &fab, &repo).ok())
         .unwrap_or_default();
     let page_seat = lead.map_or_else(|| lag.seat.clone(), |(seat, _)| seat);
@@ -508,30 +513,24 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
     let ask = |lead: String| duties.ask("layer:live", || Some(lead)).map_or_else(Default::default, |a| (a.seat, a.why.unwrap_or_default()));
     let (page_seat, _) = ask(page_seat);
     (lag.seat, lag.why) = ask(std::mem::take(&mut lag.seat));
-    let land_settings = match text("release.follow.land_settings", "").trim() {
-        "" => {
-            let folder = global.join(fleetd_land::lands::FOLDER);
-            fleetd_land::lands::settings_of(&folder, &fleetd_gates::land::shared::project_identity(&repo)).unwrap_or(folder)
-        }
-        named => expand(named, global),
-    };
+    let folder = global.join(fleetd_land::lands::FOLDER);
+    let land_settings = fleetd_land::lands::settings_of(&folder, &fleetd_gates::land::shared::project_identity(&repo)).unwrap_or(folder);
     release_follower::ReleaseFollowerSettings {
         enabled: setting(global, "release.follow.enabled").as_bool().unwrap_or(true)
             && fleetd_infra::parts::watch_releases(setting(global, fleetd_infra::parts::RELEASE).as_str()),
         estate_root: release_follower::estate_root(global),
         repo,
-        front_unit: text("release.follow.front_unit", "fleet-fleetd-current.service"),
+        front_unit: text("release.follow.front_unit", ""),
         channel: release_follower::channel(global),
         scratch: expand(&text("release.follow.scratch", "{global}/.state/release-follow-current"), global),
         unit_dir,
-        route_unit_global: setting(global, release_follower::ROUTE_UNITS_KEY).as_bool().filter(|on| *on)
-            .map(|_| global.to_path_buf()),
+        route_unit_global: Some(global.to_path_buf()),
         min_behind: 1,
         quiet_s: num("release.follow.quiet_s", 1100),
-        min_interval_s: num("release.follow.min_interval_s", 600),
+        min_interval_s: 600,
         flip_at_behind: 50,
-        quiet_start: text("release.follow.quiet_start", ""),
-        quiet_end: text("release.follow.quiet_end", ""),
+        quiet_start: String::new(),
+        quiet_end: String::new(),
         canary_s: 300,
         land_settings,
         breakglass_ttl_s: 7200,
@@ -541,16 +540,16 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
         hook_sock: expand(&text("release.follow.hook_sock", "{global}/fleetd-front/run/fleetd-seat.sock"), global),
         front_state_root: global.join("fleetd-front"),
         watch: fleetd_release::release_follow_watch::WatchSettings {
-            window_s: num("release.follow.watch_s", 1500),
+            window_s: 1500,
             whole_every_s: 21_600,
             revert: setting(global, "release.follow.watch_revert").as_bool().unwrap_or(true),
             cores_max: 0.8,
-            sustain_s: num("release.follow.watch_sustain_s", 600),
+            sustain_s: 600,
             warm_s: 420,
             cost: fleetd_release::release_follow_watch::CostBars {
                 x: 1.5,
-                min_calls: 100,
-                min_cores: 0.25,
+                min_calls: fleetd_release::release_follow_watch::CostBars::MIN_CALLS,
+                min_cores: setting(global, "release.follow.watch_cost_min_cores").as_f64().unwrap_or(0.05),
                 ceiling: 4.0,
             },
             baseline_s: 60,
@@ -574,7 +573,7 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
             own_unit: fleetd_release::release_follow_watch::self_unit(),
             unit_map: Some(global.join(fleetd_release::units::UnitsSettings::DEFAULT_IDENTITY_STORE_FILE)),
         },
-        prebuild_during_watch: true,
+        prebuild_during_watch: setting(global, "release.follow.prebuild_during_watch").as_bool().unwrap_or(true),
         listed_reach_s: 0,
         stop_reds: 5,
         stop_new_reds: 1,
@@ -582,20 +581,21 @@ pub(crate) fn follower_settings(global: &Path, now: u64) -> fleetd_release::rele
         build_min_cores: release_follower::BUILD_MIN_CORES_DEFAULT,
         build_strict: release_follower::BUILD_STRICT_DEFAULT.to_owned(),
         build_priority: text("release.follow.build_priority", release_follower::BUILD_PRIORITY_DEFAULT),
-        build_avoid_hosts: text("release.follow.build_avoid_hosts", ""),
-        build_min_core_speed: release_follower::build_min_core_speed(fab_home().as_deref(), global),
+        build_avoid_hosts: String::new(),
+        build_min_core_speed: release_follower::build_min_core_speed(fab.clone().as_deref(), global),
         lag,
         hook_homes: Some(global.to_path_buf()),
         page_seat,
         project_room,
         cost_cleanroom: true,
-        hold_rehearsal_s: num("release.follow.hold_rehearsal_s", 7200),
+        hold_rehearsal_s: 7200,
         outputs: fleetd_release::release_follow_outputs::OutputsSettings {
             keep: fleetd_release::release_follow_outputs::OutputsSettings::DEFAULT_KEEP as usize,
             per_tick: usize::try_from(num("release.follow.drop_outputs_per_tick", 0)).unwrap_or(0),
         },
-        release_proof_per_day: 2,
-        fab_home: fab_home(),
+        release_proof_per_day: 100,
+        ready_every_s: num("release.follow.ready_every_s", 0),
+        fab_home: fab.clone(),
     }
 }
 
@@ -899,13 +899,14 @@ fn corpus(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     let environ = |k: &str| std::env::var(k).ok();
     let rc = fleetd_seats::corpus::main(args, &environ, fleet_home(), &settings, None, now_f64(), out, err);
-    // The nightly pass also checks the day's compactions, unit identities, and keyed chat posts;
-    // what they find never changes the backup's own answer.
+    // The nightly pass also checks the day's compactions, unit identities, keyed chat posts, and
+    // owner-words completeness; what they find never changes the backup's own answer.
     if rc != 2 && !args.iter().any(|a| matches!(a.as_str(), "--dry" | "-h" | "--help")) {
         if let Some(global) = global_dir(args) {
             compaction_check(&global, now_f64(), out, err);
             unit_identity_check(&global, now_f64(), out, err);
             chat_key_audit(&global, now_f64(), out, err);
+            owner_words_audit(&global, now_f64(), out, err);
         }
     }
     rc
@@ -926,7 +927,6 @@ fn compaction_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn 
     let _ = write!(out, "{}", check::report(&doc));
     let owed = doc["owed"].as_array().cloned().unwrap_or_default();
     if saved.is_ok() && !owed.is_empty() {
-        let named = fold("carry.check_owner").and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty());
         let chat = crate::settings::Settings::load(global).ok().map(|s| root.join(s.chat_dir));
         let away = crate::away(global, chat.as_deref().unwrap_or(&root));
         let mut kept = Vec::new();
@@ -936,10 +936,9 @@ fn compaction_check(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn 
                 let record = fleetd_seats::record::record_read(&root, seat).ok().flatten().unwrap_or_default();
                 fleetd_seats::lead::candidates(global, chat.as_deref(), &record, &fold, now).into_iter().find(|lead| !lead.eq_ignore_ascii_case(seat))
             };
-            let asked = match (&page.class, &named) {
-                (None, _) => fleetd_bones::holder::choose("its own compaction", Some(seat), &away, lead),
-                (Some(_), Some(named)) => Some(fleetd_bones::holder::Asked { seat: named.clone(), why: None }),
-                (Some(_), None) => fleetd_bones::holder::Duties::new(global, away.clone(), crate::keeper(global)).ask("layer:memory", lead),
+            let asked = match &page.class {
+                None => fleetd_bones::holder::choose("its own compaction", Some(seat), &away, lead),
+                Some(_) => fleetd_bones::holder::Duties::new(global, away.clone(), crate::keeper(global)).ask("layer:memory", lead),
             };
             let lines = page.lines().join("\n");
             let (key, body) = match &page.class {
@@ -1140,6 +1139,130 @@ fn chat_key_audit(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn Wr
     }
 }
 
+const OWNER_WORDS_AUDIT_EVERY_S: f64 = 72_000.0;
+const OWNER_WORDS_AUDIT_DAYS: f64 = 2.0;
+const OWNER_WORDS_AUDIT_STAMP_REL: &str = ".state/owner-words.audit.json";
+const OWNER_WORDS_AUDIT_MAX_LINES: usize = 40;
+
+// writes: fleet's own
+fn owner_words_audit(global: &Path, now: f64, out: &mut dyn Write, err: &mut dyn Write) {
+    let stamp = global.join(OWNER_WORDS_AUDIT_STAMP_REL);
+    // fail-open-allow: a missing or corrupt stamp means no check recorded yet; run this pass.
+    let last_at = std::fs::read_to_string(&stamp)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+        .and_then(|doc| doc.get("at").and_then(Value::as_f64));
+    if last_at.is_some_and(|at| at <= now && now - at < OWNER_WORDS_AUDIT_EVERY_S) {
+        return;
+    }
+
+    let report = fleetd_hooks::ownerbackfill::audit(global, now, OWNER_WORDS_AUDIT_DAYS, None);
+    if report.not_measured.is_some() {
+        return;
+    }
+    let _ = writeln!(out, "{}", report.summary_line());
+
+    if !report.is_clean() {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "The daily owner-words audit (last {} days): {} typed in transcripts, {} recorded, {} missing, {} unknown, {} incomplete.",
+            OWNER_WORDS_AUDIT_DAYS as u64,
+            report.typed,
+            report.recorded,
+            report.missing.len(),
+            report.unknown.len(),
+            report.incomplete.len(),
+        ));
+        let mut shown = 0usize;
+        for item in &report.missing {
+            if shown >= OWNER_WORDS_AUDIT_MAX_LINES {
+                break;
+            }
+            lines.push(format!("- missing id={} at={} session={} offset={}", item.id, item.at, item.session, item.offset));
+            shown += 1;
+        }
+        if report.missing.len() > shown {
+            lines.push(format!("and {} more missing", report.missing.len() - shown));
+        }
+        let mut shown_unknown = 0usize;
+        let rem_unknown = OWNER_WORDS_AUDIT_MAX_LINES.saturating_sub(shown);
+        for item in &report.unknown {
+            if shown_unknown >= rem_unknown {
+                break;
+            }
+            lines.push(format!(
+                "- unknown id={} at={} session={} offset={} via={} to={}",
+                item.id, item.at, item.session, item.offset, item.via, item.to
+            ));
+            shown_unknown += 1;
+        }
+        if report.unknown.len() > shown_unknown {
+            lines.push(format!("and {} more unknown", report.unknown.len() - shown_unknown));
+        }
+        let mut shown_inc = 0usize;
+        let rem_inc = OWNER_WORDS_AUDIT_MAX_LINES.saturating_sub(shown + shown_unknown);
+        for note in &report.incomplete {
+            if shown_inc >= rem_inc {
+                break;
+            }
+            lines.push(format!("- incomplete: {note}"));
+            shown_inc += 1;
+        }
+        if report.incomplete.len() > shown_inc {
+            lines.push(format!("and {} more incomplete", report.incomplete.len() - shown_inc));
+        }
+        let text = lines.join("\n");
+        let day = (now.max(0.0) as u64) / 86_400;
+        let key = format!(
+            "owner-words-audit/{day}/{}/{}/{}",
+            report.missing.len(),
+            report.unknown.len(),
+            report.incomplete.len(),
+        );
+        if let Err(why) = owner_words_audit_tell(global, &text, &key) {
+            let _ = writeln!(err, "owner words audit: the notice did not send, kept for the next pass: {why}");
+            return;
+        }
+    }
+
+    let doc = serde_json::json!({
+        "v": 1,
+        "at": now,
+        "window_days": OWNER_WORDS_AUDIT_DAYS,
+        "typed": report.typed,
+        "recorded": report.recorded,
+        "missing": report.missing.len(),
+        "unknown": report.unknown.len(),
+        "incomplete": report.incomplete.len(),
+    });
+    let written = stamp
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map_or(Ok(()), fleetd_infra::fs::create_private_dirs)
+        .map_err(fleetd_infra::fs::ReplaceError::NotPublished)
+        .and_then(|()| {
+            fleetd_infra::fs::replace_atomic(
+                &stamp,
+                format!("{doc}\n").as_bytes(),
+                fleetd_infra::fs::ReplaceOptions { mode: 0o644 },
+            )
+        });
+    if let Err(why) = written {
+        let _ = writeln!(err, "owner words audit: the stamp {} did not write: {why}", stamp.display());
+    }
+}
+
+/// One keyed machine row for the daily owner-words audit: goes to `seats.integrator_seat`'s DM lane,
+/// or `alerts` when the estate names none. Never carries prompt body text.
+fn owner_words_audit_tell(global: &Path, text: &str, key: &str) -> Result<(), String> {
+    let seat = setting(global, "seats.integrator_seat").as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+    let (room, text) = match seat {
+        Some(seat) => (fleetd_chat::store::dm_room(&seat), fleetd_chat::store::address_dm_text(&seat, text)),
+        None => ("alerts".to_owned(), text.to_owned()),
+    };
+    post_machine_row(global, &room, "bones", &text, Some(key)).map(|_| ())
+}
+
 /// `ownerwords.py backfill ...` (duty 6, fleetd_hooks::ownerbackfill): the pass the `owner_words` timer runs.
 fn owner_words(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     // The clock bounds which transcripts the pass reads (`backfill_days`). A clock that does not read is refused, never
@@ -1232,8 +1355,11 @@ fn burndown(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(out, "burndown: setting burndown.projects names no project; nothing written");
         return 3;
     }
-    let pinned = setting(&global, "burndown.fab_home").as_str().unwrap_or("").to_string();
-    let fab = if pinned.is_empty() { fab_home() } else { Some(expand(&pinned, &global)) };
+    let fab = {
+        let mut scoped = std::collections::BTreeMap::new();
+        fleetd_infra::scoped_env::apply(&global, &mut scoped);
+        scoped.remove("FAB_HOME").map(PathBuf::from).or_else(fab_home)
+    };
     let Some(fab) = fab else {
         let _ = writeln!(err, "burndowntick: no fab home: set FAB_HOME");
         return 2;
@@ -1430,11 +1556,11 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
         front.file_name().map(|sha| sha.to_string_lossy().into_owned()).unwrap_or_default()
     };
     let state = global.join(crate::listen::DEFAULT_ROOT_DIR);
-    let sock_path = crate::listen::socket_path_for(global, &state);
+    let [run, sock] = crate::listen::SOCKET_REL;
     let max = 16 << 20;
     let node = |seat: &str| fleetd_seats::keycheck::recorded_node(global, &state, &read, Path::new("/proc"), seat);
     let role = |seat: &str| fleetd_seats::keycheck::recorded_role_rights(global, &state, seat);
-    let mut front = FrontSocket(sock_path.clone(), max);
+    let mut front = FrontSocket(state.join(run).join(sock), max);
     let mut check = fleetd_seats::keycheck::Check {
         front: &mut front,
         admin_key: state.join(crate::keys::ADMIN_KEY_FILE),
@@ -1444,7 +1570,7 @@ fn seat_keys_pass(global: &Path, fab_global: &Path, root: &Path, asked: &SeatKey
         node: &node,
         role: &role,
         ready_bounds,
-        sock: Some(sock_path),
+        sock: Some(state.join(run).join(sock)),
         release,
         apply: asked.apply,
         now: fleetd_infra::time::UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0),
@@ -1597,12 +1723,30 @@ fn registry_publish(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -
     rc
 }
 
-/// The verdicts on main as the score board reads them: of the measured checkout (`measured_repo`).
+/// The verdicts on main as the score board reads them: of the measured checkout (`measured_repo`), and after them one row
+/// of every other project that lands (`land.next.on`), by its name: what its newest verdict counts red, or why it did not
+/// read, so that none drops out of the reds by silence.
 pub(crate) fn main_verdicts(global: &Path) -> Result<Vec<serde_json::Value>, String> {
     let home = global.parent().unwrap_or(global);
     let repo = fleetd_gates::escalation::measured_repo(home, crate::phase::own_release_root().as_deref())
         .ok_or("no checkout is measured: land.meter.repo names none, and no release names its home repository")?;
-    Ok(crate::phase::main_read(global, &repo)?.verdicts)
+    let mut rows = crate::phase::main_read(global, &repo)?.verdicts;
+    let own = fleetd_land::lands::log_of(&global.join("land"), &fleetd_infra::routeread::project_identity(&repo));
+    for name in setting(global, "land.next.on").as_array().into_iter().flatten().filter_map(Value::as_str) {
+        let log = global.join("land").join(format!("{name}.jsonl"));
+        if own.as_deref() == Some(log.as_path()) {
+            continue;
+        }
+        let newest = crate::phase::log_read(&log).and_then(|read| {
+            let at = |v: &Value| v["at"].as_f64().unwrap_or(0.0);
+            read.verdicts.into_iter().max_by(|a, b| at(a).total_cmp(&at(b))).ok_or_else(|| "no test has answered there yet".to_owned())
+        });
+        rows.push(match newest {
+            Ok(v) => json!({"project": name, "at": v["at"], "red": v["red"]}),
+            Err(why) => json!({"project": name, "unread": why}),
+        });
+    }
+    Ok(rows)
 }
 
 /// Where the records of what a landed change costs are: fabd's state and the folder of the landing logs.
@@ -1707,7 +1851,6 @@ fn scoreboard(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 
         own_root,
         read_tasks: Some(&read_tasks),
         verdicts: Some(&verdicts),
-        board_read: None,
         cost: Some(cost_sources(&state_root, &fab_home)),
     };
     let unasked = match score_asked(&state_root) {
@@ -1956,8 +2099,8 @@ fn console_follow(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
         python: setting_override(&global, "consolefollow.python").and_then(|v| v.as_str().map(str::to_string)).unwrap_or(def.python),
         browser_require: def.browser_require,
         timeout_s: def.timeout_s,
-        walks: setting(&global, "consolefollow.walks").as_u64().unwrap_or(def.walks),
-        settle_s: setting(&global, "consolefollow.settle_s").as_u64().unwrap_or(def.settle_s),
+        walks: def.walks,
+        settle_s: def.settle_s,
     };
     let str_opt = |k: &str| setting(&global, k).as_str().filter(|s| !s.is_empty()).map(str::to_string);
     let site = cf::SiteSettings {
@@ -1966,17 +2109,9 @@ fn console_follow(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> 
         candidate: str_opt(cf::CANDIDATE_KEY),
         receipts_dir: setting(&global, cf::RECEIPTS_DIR_KEY).as_str().map(str::to_string),
     };
-    let str_list = |v: Value, fb: &[&str]| -> Vec<String> {
-        v.as_array()
-            .map(|a| a.iter().map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).collect())
-            .unwrap_or_else(|| fb.iter().map(|s| (*s).to_string()).collect())
-    };
     let mut widths: Vec<String> = fleetd_infra::CONSOLE_WALK_WIDTHS.iter().map(|s| (*s).to_string()).collect();
     widths.sort();
-    let surface = str_list(
-        setting_override(&global, cf::SURFACE_KEY).unwrap_or(Value::Null),
-        &["rust/crates/fleetd-console/src/**"],
-    );
+    let surface: Vec<String> = vec!["rust/crates/fleetd-console/src/**".to_string()];
     let mut host = ConsoleFollowRunner { widths, surface };
     let tree = d12::live_release_dir(&estate)
         .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent()?.parent().map(Path::to_path_buf)))
@@ -2078,7 +2213,7 @@ fn tmp_quota(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         return 2;
     };
     let settings = fleetd_housekeeping::settings::Settings::load(&global);
-    let conf = fleetd_housekeeping::tmp_quota::TmpQuotaConfig::from_settings(&settings);
+    let conf = fleetd_housekeeping::tmp_quota::TmpQuotaConfig::from_settings(&settings).with_test_env(&global);
     let front_root = crate::listen::state_root_from_env().unwrap_or_else(|_| global.join(crate::listen::DEFAULT_ROOT_DIR));
     crate::bind_web_leg(&front_root, &global);
     let pager = |text: &str| fleetd_actuators::notify_cli::owner_push(&global, text, "tmp quota", "storm", "tmp-quota", None);
@@ -2115,104 +2250,129 @@ fn vitals(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     write_cmd(&res, out, err)
 }
 
-/// `fleetd tick testsize run [--state-root DIR]`: one pass of the test-size hand. It opens one row at a time, for the test file that owes
-/// most, to the seat that works most in its crate. It measures with `checks testsize-hand` only when it is about to choose.
+/// `fleetd tick testsize run [--state-root DIR] [--dry-run]`: one pass of the two test keepers. The first measures what
+/// each finished day added to fleet's own tests and, after a day over zero, puts the list of what grew on one open row for its reader. The
+/// second reads what every project's test commands cost on Fab ([`crate::testtime`]): one row at a time per project, for its
+/// lead. `--dry-run` says what the second would open, and opens nothing.
 fn testsize(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    match testsize_pass(args) {
-        Ok(line) => {
-            let _ = writeln!(out, "testsize: {line}");
-            0
+    let dry = args.iter().any(|a| a == "--dry-run");
+    let mut rc = 0;
+    if !dry {
+        match testsize_pass(args) {
+            Ok(line) => {
+                let _ = writeln!(out, "testsize: {line}");
+            }
+            Err(why) => {
+                let _ = writeln!(err, "testsize: {why}");
+                rc = 1;
+            }
+        }
+    }
+    match testtime_pass(args, dry) {
+        Ok(lines) => {
+            for line in lines {
+                let _ = writeln!(out, "testtime: {line}");
+            }
         }
         Err(why) => {
-            let _ = writeln!(err, "testsize: {why}");
-            1
+            let _ = writeln!(err, "testtime: {why}");
+            rc = 1;
         }
     }
+    rc
 }
 
-/// The next row waits until the last one is over, or this old.
-const TESTSIZE_ROW_S: i64 = 86_400;
-const TESTSIZE_ROWS_A_DAY: usize = 5;
-/// A file that had its row is not named again for this long, and a crate's keeper is who landed most in it in this time.
-const TESTSIZE_AGAIN_S: i64 = 14 * 86_400;
-/// Growth below this is no debt: checks/settings.json test_size.slack_bytes.
-const TESTSIZE_SLACK: f64 = 2048.0;
-
-/// The core ms of one test file, by the landing log's own times of the tests in it. In a suite a file is a module; a module with a file of
-/// its own below this one is not this file's.
-fn testsize_core_ms(repo: &Path, tests: &serde_json::Map<String, Value>, file: &str) -> f64 {
-    let Some((part, inside)) = file.strip_prefix("rust/crates/").and_then(|f| f.split_once('/')) else { return 0.0 };
-    let module = inside.trim_end_matches(".rs").trim_end_matches("/mod").replace('/', "::");
-    let (unit, own) = (part.replace('-', "_"), module.strip_prefix("src::"));
-    let below = repo.join(file.trim_end_matches(".rs").trim_end_matches("/mod"));
-    let mine = |rest: &str| rest.split("::").next().is_some_and(|m| !below.join(format!("{m}.rs")).exists() && !below.join(m).exists());
-    let stem = module.rsplit("::").next().unwrap_or_default();
-    let of = |t: &&Value| {
-        let (program, name) = (t["program"].as_str().unwrap_or_default(), t["name"].as_str().unwrap_or_default());
-        t["part"] == part && match own {
-            Some(own) => program == unit && name.strip_prefix(own).and_then(|rest| rest.strip_prefix("::")).is_some_and(mine),
-            None => program == stem || program != unit && name.split("::").any(|w| w == stem),
-        }
+fn testtime_pass(args: &[String], dry: bool) -> Result<Vec<String>, String> {
+    let global = strip_state_root(args)?.0.or_else(|| global_dir(&[])).ok_or("no fleet home: set FLEET_HOME or pass --state-root")?;
+    // `tasks.fab_home` is the task settings' own key, in no catalog.
+    let own_home = fleetd_tasks::settings::Settings::load(&global).map(|st| st.union_fab_home.clone()).unwrap_or_default();
+    let fab_home = fleetd_tasks::commitproof::fab_home_for(&global, &own_home);
+    let fabd = cost_sources(&global, &fab_home).fabd_state.join("fabd.sqlite3");
+    let row_open = |id: &str| -> Result<bool, String> {
+        Ok(!matches!(fleetd_tasks::Tasks::open(&global).state_of(id)?.as_deref(), Some("done" | "abandoned")))
     };
-    tests.values().filter(of).filter_map(|t| t["core_ms"].as_f64()).sum()
-}
-
-/// The files in debt, the dearest first, size and core time together: the file, its crate, the bytes it grew by, its core ms.
-fn testsize_owing(repo: &Path, report: &Value, tests: &serde_json::Map<String, Value>) -> Vec<(String, String, f64, f64)> {
-    let mut files = Vec::new();
-    for unit in report["units"].as_array().into_iter().flatten().filter(|u| u["owed_bytes"].as_f64().unwrap_or(0.0) > TESTSIZE_SLACK) {
-        for grew in unit["grew"].as_array().into_iter().flatten() {
-            let (Some(file), Some(by)) = (grew["file"].as_str(), grew["delta_bytes"].as_f64().filter(|by| *by > TESTSIZE_SLACK)) else { continue };
-            files.push((file.to_owned(), unit["unit"].as_str().unwrap_or_default().to_owned(), by, testsize_core_ms(repo, tests, file)));
+    let mut file = |filing: &fleetd_gates::land::ports::Filing, path: Option<&str>| {
+        let mut words = crate::landtasks::report_args(filing);
+        if let Some(path) = path {
+            // Before the `--` that begins the title.
+            let at = words.iter().rposition(|w| w == "--").unwrap_or(words.len());
+            words.splice(at..at, ["--ref".to_owned(), path.to_owned()]);
         }
-    }
-    let (bytes, ms) = files.iter().fold((1.0, 1.0), |(b, m), f| (b + f.2, m + f.3));
-    files.sort_by(|a, b| (b.2 / bytes + b.3 / ms).total_cmp(&(a.2 / bytes + a.3 / ms)));
-    files
+        report_at_front(&global, words)
+    };
+    crate::testtime::pass(&global, &fab_home, &fabd, now_f64() as i64, dry, crate::testtime::Doors { row_open: &row_open, file: &mut file })
 }
 
-/// The seat that landed most lines under this folder since then, by the commits' own Fleet-Seat words.
-fn testsize_keeper(repo: &Path, folder: &str) -> Option<String> {
-    let mut git = std::process::Command::new("git");
-    git.arg("-C").arg(repo).args(["log", "--no-merges", "--numstat", "--format=@%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)"]);
-    git.arg(format!("--since={TESTSIZE_AGAIN_S} seconds ago")).arg("--").arg(folder).env("GIT_CONFIG_GLOBAL", "/dev/null");
-    let said = git.output().ok().filter(|o| o.status.success())?;
-    let (mut lines, mut seat) = (std::collections::BTreeMap::<String, u64>::new(), String::new());
-    for row in String::from_utf8_lossy(&said.stdout).lines() {
-        if let Some(of) = row.strip_prefix('@') {
-            seat = of.split(',').next().unwrap_or_default().trim().to_owned();
-        } else if !seat.is_empty() {
-            *lines.entry(seat.clone()).or_default() += row.split('\t').take(2).filter_map(|n| n.parse::<u64>().ok()).sum::<u64>();
-        }
-    }
-    lines.into_iter().max_by_key(|(_, n)| *n).map(|(seat, _)| seat)
+/// The running front opens a keeper's row, over its own socket: it holds the store of identities, and a second opening of it
+/// is refused.
+fn file_at_front(global: &Path, filing: &fleetd_gates::land::ports::Filing) -> Result<String, String> {
+    report_at_front(global, crate::landtasks::report_args(filing))
 }
 
-const TESTSIZE_BRIEF: &str = "Look for these in this order, and take the first that fits. (1) Tests whose feature is gone or stands twice go out WITH the doubled code: one fab client instead of two took 11,278 lines out on 12-26. (2) A test that starts our own program for every check loads it once and asks it many times: 219 s became 24 s. (3) Setup that stands in many tests becomes one helper. (4) A real wait becomes the event it waits for. \
-Never take a test out because it was never red, or because its faults are caught elsewhere. Tests of money, a login, a secret or a deletion stay. Another family reads it after it landed. \
-Done when both numbers of this file fell on main: measure before and after (one program: RUSTC_BOOTSTRAP=1 cargo test -- -Zunstable-options --report-time, by fab test; the landing log's time is an average over a program) and say both in the closing words. Where main has checks/test-ceilings.json, land it lowered with the change: checks testsize-hand -ceilings checks/test-ceilings.json. Nothing to take out: close it and say what you looked at.";
+/// One `task report` of these words, asked of the running front.
+fn report_at_front(global: &Path, words: Vec<String>) -> Result<String, String> {
+    use fleetd_seats::keycheck::Front;
+    let root = crate::listen::state_root_from_env().unwrap_or_else(|_| global.join(crate::listen::DEFAULT_ROOT_DIR));
+    let [run, sock] = crate::listen::SOCKET_REL;
+    let mut front = FrontSocket(root.join(run).join(sock), 16 << 20);
+    let asked = json!({"op": "task.report", "args": words, "cwd": global.to_string_lossy(), "whole": true});
+    let reply = front.call(&root.join(crate::keys::ADMIN_KEY_FILE), asked, Duration::from_secs(60))?;
+    if reply["ok"] != json!(true) {
+        return Err(reply["error"].as_str().map_or_else(|| reply.to_string(), str::to_owned));
+    }
+    crate::landtasks::row_in(&crate::landtasks::said(&reply["data"])?)
+}
+
+/// A test day begins at midnight in America/Los_Angeles, summer time aside.
+fn testsize_day(now: i64) -> i64 {
+    (now - 8 * 3600).div_euclid(86_400) * 86_400 + 8 * 3600
+}
+/// A day whose tests grew by less than this wants no reading.
+const TESTSIZE_DAY_LEAST: f64 = 8192.0;
+
+/// The reading list of a day whose tests grew over all crates: (test file or file with test modules, bytes), most first.
+fn testsize_reading(report: &Value) -> Vec<(String, f64)> {
+    let units = || report["units"].as_array().into_iter().flatten();
+    let mut out = Vec::new();
+    if units().filter_map(|u| u["day_bytes"].as_f64()).sum::<f64>() < TESTSIZE_DAY_LEAST {
+        return out;
+    }
+    for unit in units() {
+        let files = unit["grew"].as_array().into_iter().flatten();
+        out.extend(files.filter_map(|f| Some((f["file"].as_str()?.to_owned(), f["delta_bytes"].as_f64()?))));
+    }
+    out.sort_by(|a, b| b.1.total_cmp(&a.1));
+    out
+}
+
+/// Who reads the list: the project's own fab setting `tests.reader`, else the fleet's fab home's; else its lead.
+fn testsize_named_reader(fab_home: &Path, project: &str) -> Option<String> {
+    [project, "_global"].iter().find_map(|folder| {
+        let raw = fleetd_infra::fs::read_regular(&fab_home.join(folder).join("settings.json")).ok()?;
+        let said = serde_json::from_slice::<Value>(&raw).ok()?;
+        said["tests.reader"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+    })
+}
 
 // writes: fleet's own
 fn testsize_pass(args: &[String]) -> Result<String, String> {
     let global = strip_state_root(args)?.0.or_else(|| global_dir(&[])).ok_or("no fleet home: set FLEET_HOME or pass --state-root")?;
     let now = now_f64() as i64;
+    // The day that ended last: it is read once, whole.
+    let day = testsize_day(now) - 86_400;
+    let date = fleetd_infra::time::epoch_ts(day)[..10].to_owned();
     let book = global.join("testsize-rows.json");
     let read = |path: &Path| -> Result<Value, String> {
         let raw = fleetd_infra::fs::read_regular(path).map_err(|e| format!("{}: {e}", path.display()))?;
         serde_json::from_slice(&raw).map_err(|e| format!("{}: {e}", path.display()))
     };
-    let mut rows = if book.exists() { read(&book)?.as_array().cloned().unwrap_or_default() } else { Vec::new() };
-    let age = |row: &Value| now - row["at"].as_i64().unwrap_or(0);
-    if let Some(last) = rows.last().filter(|r| age(r) < TESTSIZE_ROW_S) {
-        let id = last["id"].as_str().unwrap_or_default();
-        let state = fleetd_tasks::Tasks::open(&global).state_of(id)?;
-        if !matches!(state.as_deref(), Some("done" | "abandoned")) {
-            return Ok(format!("{id} is open ({}, for {})", last["file"], last["owner"]));
-        }
-        if rows.iter().filter(|r| age(r) < TESTSIZE_ROW_S).count() >= TESTSIZE_ROWS_A_DAY {
-            return Ok(format!("{TESTSIZE_ROWS_A_DAY} rows in a day are enough"));
-        }
+    if book.exists() && read(&book)?["day"] == day {
+        return Ok(format!("{date} is read"));
     }
+    let done = || {
+        let text = serde_json::to_vec(&json!({"day": day})).map_err(|e| e.to_string())?;
+        fleetd_infra::fs::replace_atomic(&book, &text, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{}: {e}", book.display()))
+    };
     // The measured repo: land.meter.repo when named, else the release this binary runs from's home repository.
     let home = global.parent().unwrap_or(&global);
     let tree = crate::phase::own_release_root();
@@ -2226,64 +2386,49 @@ fn testsize_pass(args: &[String]) -> Result<String, String> {
     let (state, report) = (global.join("testsize-hand.json"), global.join("testsize-report.json"));
     let mut cmd = std::process::Command::new(release.join("bin").join("checks"));
     cmd.arg("testsize-hand").arg("-root").arg(&repo).arg("-settings").arg(release.join("checks").join("settings.json"));
-    cmd.arg("-state").arg(&state).arg("-report").arg(&report);
-    if let Some(log) = fleetd_land::lands::log_of(&global.join(fleetd_land::lands::FOLDER), &fleetd_infra::routeread::project_identity(&repo)) {
-        cmd.arg("-land-log").arg(log);
-    }
+    cmd.arg("-state").arg(&state).arg("-report").arg(&report).arg("-since").arg(fleetd_infra::time::epoch_ts(day));
     let got = cmd.output().map_err(|e| format!("the measuring hand did not start: {e}"))?;
     if !got.status.success() {
         return Err(format!("the measuring hand: {}", String::from_utf8_lossy(&got.stderr).trim()));
     }
-    let (report, state) = (read(&report)?, read(&state)?);
-    let named = |file: &str| rows.iter().any(|r| r["file"] == file && age(r) < TESTSIZE_AGAIN_S);
-    let none = serde_json::Map::new();
-    let owing = testsize_owing(&repo, &report, state["tests"].as_object().unwrap_or(&none));
-    let Some((file, unit, by, ms)) = owing.into_iter().find(|f| !named(&f.0)) else {
-        return Ok("no test file owes anything that had no row yet".into());
-    };
-    let head = report["head"].as_str().unwrap_or_default();
-    let folder = if file.starts_with("rust/crates/") { format!("rust/crates/{unit}") } else { unit.clone() };
-    let lead = fleetd_gates::escalation::lead(home, &fleetd_infra::fabhome::beside(home), tree.as_deref()).unwrap_or_default();
-    let keeper = testsize_keeper(&repo, &folder).unwrap_or_else(|| lead.clone());
+    let files = testsize_reading(&read(&report)?);
+    if files.is_empty() {
+        done()?;
+        return Ok(format!("tests did not grow enough since {date} to be read"));
+    }
+    let lead = fleetd_gates::escalation::lead(home, &fleetd_infra::fabhome::beside(home), tree.as_deref()).ok_or("no lead to read the tests")?;
+    // `tasks.fab_home` is the task settings' own key, in no catalog.
+    let own_home = fleetd_tasks::settings::Settings::load(&global).map(|st| st.union_fab_home.clone()).unwrap_or_default();
+    let fab_home = fleetd_tasks::commitproof::fab_home_for(&global, &own_home);
+    // Fleet's own tests are measured; fab knows that project as fleet-dev.
+    let reader = testsize_named_reader(&fab_home, "fleet-dev").unwrap_or_else(|| lead.clone());
+    let mut list: String = files.iter().take(60).map(|(f, b)| format!("\n  +{b:.0} bytes  {f}")).collect();
+    if files.len() > 60 {
+        list.push_str(&format!("\n  and {} smaller ones, in testsize-report.json", files.len() - 60));
+    }
+    // One cause a project: while its row is open, a later day is counted onto it and its list joins the row.
     let mut filing = fleetd_gates::land::ports::Filing {
-        cause: format!("testsize/{file}"),
-        event_id: format!("testsize/{file}/{now}"),
-        title: format!("make the tests of {file} smaller and faster: they owe {:.0} KB and take {:.0} core seconds", by / 1024.0, ms / 1000.0),
-        act: format!("take a lane, make {file} smaller or faster by the brief in the comment, land it"),
-        note: format!("{file} grew by {by:.0} bytes since the smallest its unit {unit} was (from 12-23 on), and its tests take {ms:.0} core ms by the landing log, at {}. {TESTSIZE_BRIEF}", head.get(..12).unwrap_or(head)),
+        cause: "testsize-reading".to_owned(),
+        event_id: format!("testsize-reading/{day}"),
+        title: "which new tests guard the same danger as another, and which guard nothing?".into(),
+        act: "read the new tests in the files listed and answer the two questions".into(),
+        note: format!("Tests grew since {date}. Which of the tests added then guard the same danger as another (make them rows of one table), and which guard nothing? No number to reach. A test guards something when a fault it catches would hurt: money, a login, a secret, lost data, a refusal, a revert, a release, or one that reached people. Name each test and what else proves the same (path:line). Files that grew, most first:{list}"),
         priority: "P2".into(),
         project: "fleet".to_owned(),
-        owner: keeper,
+        owner: reader,
         due: "24h".into(),
     };
-    // The running front opens the row, over its own socket: it holds the store of identities, and a second opening of it is refused.
-    let root = crate::listen::state_root_from_env().unwrap_or_else(|_| global.join(crate::listen::DEFAULT_ROOT_DIR));
-    let [run, sock] = crate::listen::SOCKET_REL;
-    let mut front = FrontSocket(root.join(run).join(sock), 16 << 20);
-    let mut file_row = |filing: &fleetd_gates::land::ports::Filing| -> Result<String, String> {
-        use fleetd_seats::keycheck::Front;
-        let asked = json!({"op": "task.report", "args": crate::landtasks::report_args(filing), "cwd": global.to_string_lossy(), "whole": true});
-        let reply = front.call(&root.join(crate::keys::ADMIN_KEY_FILE), asked, Duration::from_secs(60))?;
-        if reply["ok"] != json!(true) {
-            return Err(reply["error"].as_str().map_or_else(|| reply.to_string(), str::to_owned));
-        }
-        crate::landtasks::row_in(&crate::landtasks::said(&reply["data"])?)
-    };
-    let id = match file_row(&filing) {
+    let id = match file_at_front(&global, &filing) {
         Err(why) if filing.owner != lead => {
-            filing.note = format!("{} It was meant for {}, who landed most here: {why}.", filing.note, filing.owner);
+            filing.note = format!("{} It was meant for {}: {why}.", filing.note, filing.owner);
             filing.owner = lead;
-            file_row(&filing)
+            file_at_front(&global, &filing)
         }
         done => done,
     }
-    .map_err(|why| format!("the row for {file} was not opened: {why}"))?;
-    let said = format!("opened {id} for {}: {file}, {by:.0} bytes and {ms:.0} core ms", filing.owner);
-    rows.push(json!({"id": id, "file": file, "owner": filing.owner, "bytes": by, "core_ms": ms, "at": now}));
-    rows.retain(|r| age(r) < TESTSIZE_AGAIN_S);
-    let text = serde_json::to_vec_pretty(&rows).map_err(|e| e.to_string())?;
-    fleetd_infra::fs::replace_atomic(&book, &text, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }).map_err(|e| format!("{said}, but {}: {e}", book.display()))?;
-    Ok(said)
+    .map_err(|why| format!("the reading row was not filed: {why}"))?;
+    done()?;
+    Ok(format!("{id} holds {date}: {} files to read", files.len()))
 }
 
 #[cfg(test)]
@@ -2535,6 +2680,7 @@ mod tests {
         let live = String::from_utf8_lossy(&std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&repo).output().unwrap().stdout).trim().to_owned();
         git_(&["update-ref", "refs/remotes/origin/main", &live]);
         let mut s = super::follower_settings(&global, 1_700_000_000);
+        s.unit_dir = global.join("systemd/user");
         (s.repo, s.hook_homes, s.enabled) = (repo.clone(), Some(global.clone()), false);
         std::fs::write(global.join("settings.json"), "{\"release.watch\": \"none\"}").unwrap();
         fs::create_dir_all(&s.estate_root).unwrap();
@@ -2798,6 +2944,7 @@ mod tests {
             project_room: String::new(),
             cost_cleanroom: false,
             hold_rehearsal_s: 0,
+            ready_every_s: 0,
             outputs: fleetd_release::release_follow_outputs::OutputsSettings::off(),
             release_proof_per_day: 0,
             fab_home: None,
@@ -2845,6 +2992,18 @@ mod tests {
         assert!(units.join("fleet-release-follow.timer").exists());
         assert_eq!(fs::read_link(current.join("live")).expect("live link"), PathBuf::from(format!("releases/{sha}")));
         let _ = fs::remove_dir_all(&t);
+    }
+
+    /// A day over zero is now one reading list of what grew; a day under zero is none.
+    #[test]
+    fn a_day_of_test_growth_is_a_reading_list_and_a_day_under_zero_none() {
+        let day = |b: i64| serde_json::json!({"units": [
+            {"unit": "a", "day_bytes": 30000, "grew": [{"file": "a/t.rs", "delta_bytes": 9000}]},
+            {"unit": "b", "day_bytes": b, "grew": [{"file": "b/t.rs", "delta_bytes": 20000}]},
+        ]});
+        let files: Vec<String> = super::testsize_reading(&day(100)).into_iter().map(|f| f.0).collect();
+        assert_eq!(files, ["b/t.rs", "a/t.rs"]);
+        assert!(super::testsize_reading(&day(-40000)).is_empty());
     }
 }
 
@@ -2924,17 +3083,17 @@ mod running_image_tests {
         let global = mk("dm");
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demolc"}).to_string(),
         )
         .unwrap();
         super::unit_identity_tell(&global, "unit x.service posts with no bound key", "unit-identity-check/x.service/1")
             .expect("the tell posts");
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let room = fleetd_chat::store::dm_room("fleet-demojc");
+        let room = fleetd_chat::store::dm_room("fleet-demolc");
         let dm = fleetd_chat::read::read_room_all(&store, &room).unwrap_or_default();
         assert_eq!(dm.len(), 1, "one row in the integrator's DM lane: {dm:?}");
         let text = dm[0].text.as_deref().unwrap_or_default();
-        assert!(text.starts_with("@fleet-demojc "), "DM machine row must be addressed to the seat: {text:?}");
+        assert!(text.starts_with("@fleet-demolc "), "DM machine row must be addressed to the seat: {text:?}");
         assert!(text.contains("x.service posts with no bound key"), "{text:?}");
         let alerts = fleetd_chat::read::read_room_all(&store, "alerts").unwrap_or_default();
         assert!(alerts.is_empty(), "no row may leak into alerts while an integrator is named: {alerts:?}");
@@ -2968,7 +3127,7 @@ mod running_image_tests {
         // Deliberately NO release.follow.repo in settings.json: the release binary must not need a git checkout or python3.
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demolc"}).to_string(),
         )
         .unwrap();
 
@@ -3034,7 +3193,7 @@ mod running_image_tests {
         };
 
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let dm = fleetd_chat::store::dm_room("fleet-demojc");
+        let dm = fleetd_chat::store::dm_room("fleet-demolc");
 
         // Pass 1: names both planted-nightly.service and planted-gate@seat1.service together in ONE row, never auto-enrols.
         let (out1, err1) = run_pass(1_798_156_800.0);
@@ -3127,7 +3286,7 @@ mod running_image_tests {
         std::fs::write(fail_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat"), "not-a-dir").unwrap();
         std::fs::write(
             fail_global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demolc"}).to_string(),
         )
         .unwrap();
         let two_rows: Vec<crate::unit_identity::DailyRow> = [("fail-a.service", "fp-a"), ("fail-b.service", "fp-b")]
@@ -3163,7 +3322,7 @@ mod running_image_tests {
         std::fs::create_dir_all(cap_global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
         std::fs::write(
             cap_global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demolc"}).to_string(),
         )
         .unwrap();
         let many_rows: Vec<crate::unit_identity::DailyRow> = (0..43)
@@ -3228,7 +3387,7 @@ mod running_image_tests {
         std::fs::create_dir_all(&unit_dir).unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demolc"}).to_string(),
         )
         .unwrap();
         let script_a = tmp.join("a.sh");
@@ -3251,7 +3410,7 @@ mod running_image_tests {
         };
 
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let dm = fleetd_chat::store::dm_room("fleet-demojc");
+        let dm = fleetd_chat::store::dm_room("fleet-demolc");
 
         let all_refused = |units: &[&str]| -> Result<std::collections::BTreeMap<String, u64>, String> {
             Ok(units.iter().map(|u| ((*u).to_owned(), 1u64)).collect())
@@ -3294,7 +3453,7 @@ mod running_image_tests {
         std::fs::create_dir_all(global.join(crate::listen::DEFAULT_ROOT_DIR).join("chat")).unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demojc"}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demolc"}).to_string(),
         )
         .unwrap();
         let rows = vec![crate::unit_identity::DailyRow {
@@ -3305,7 +3464,7 @@ mod running_image_tests {
             enrol: "fleet unit enrol landed-a-card.service --name landed-a-card.service --apply".into(),
         }];
         let store = fleetd_chat::store::resolve_chat_store(&global, None);
-        let dm = fleetd_chat::store::dm_room("fleet-demojc");
+        let dm = fleetd_chat::store::dm_room("fleet-demolc");
 
         // Day 1: 0 refused calls -> stay silent (no DM), record in unit-identity-named.json.
         let (mut out1, mut err1) = (Vec::new(), Vec::new());
@@ -3431,5 +3590,100 @@ mod running_image_tests {
         assert_eq!(saved["missing_recent"], 0, "{saved}");
         assert_eq!(saved["checked_recent"], 1, "{saved}");
         let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn owner_words_audit_retries_after_send_failure_and_falls_back_to_alerts() {
+        let tmp = std::env::temp_dir().join(format!(
+            "tick-ow-audit-retry-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let home = tmp.join("u");
+        let global = home.join(".fleet/_global");
+        let state_root = global.join(crate::listen::DEFAULT_ROOT_DIR);
+        std::fs::create_dir_all(&state_root).unwrap();
+        // Blocking chat dir with a regular file forces post_machine_row to fail.
+        let chat_blocker = state_root.join("chat");
+        std::fs::write(&chat_blocker, "not a dir").unwrap();
+        let claude_home = home.join(".claude");
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({"door.hook_homes": [claude_home.to_string_lossy()]}).to_string(),
+        )
+        .unwrap();
+
+        let now = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
+        let at_iso = fleetd_infra::time::UtcTimestamp::from_unix_parts(now as i64 - 30, 0)
+            .unwrap()
+            .format_utc_seconds();
+        let secret = "synthetic-retry-secret-must-not-leak";
+        let transcript = claude_home.join("projects/-p/sess-retry.jsonl");
+        std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+        std::fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user", "isSidechain": false, "sessionId": "sess-retry", "promptId": "p-retry",
+                    "uuid": "ow-retry-1", "timestamp": at_iso, "origin": {"kind": "human"},
+                    "promptSource": "typed", "turnOrigin": "human",
+                    "message": {"role": "user", "content": secret},
+                })
+            ),
+        )
+        .unwrap();
+
+        // Pass 1: send fails -> stamp must NOT be written.
+        let (mut out1, mut err1) = (Vec::new(), Vec::new());
+        super::owner_words_audit(&global, now, &mut out1, &mut err1);
+        let stderr1 = String::from_utf8_lossy(&err1);
+        assert!(stderr1.contains("did not send, kept for the next pass"), "stderr1={stderr1}");
+        assert!(!global.join(super::OWNER_WORDS_AUDIT_STAMP_REL).exists(), "failed send must not stamp");
+
+        // Unblock chat dir: pass 2 on the same day retries, lands in `alerts`, stamps, and leaks zero body text.
+        std::fs::remove_file(&chat_blocker).unwrap();
+        std::fs::create_dir_all(&chat_blocker).unwrap();
+        let (mut out2, mut err2) = (Vec::new(), Vec::new());
+        super::owner_words_audit(&global, now + 60.0, &mut out2, &mut err2);
+        assert!(err2.is_empty(), "stderr2={}", String::from_utf8_lossy(&err2));
+        let store = fleetd_chat::store::resolve_chat_store(&global, None);
+        let alerts = fleetd_chat::read::read_room_all(&store, "alerts").unwrap_or_default();
+        assert_eq!(alerts.len(), 1, "expected 1 alert row: {alerts:?}");
+        let body = alerts[0].text.as_deref().unwrap_or_default();
+        assert!(body.contains("1 missing") && body.contains("ow-retry-1") && body.contains(&at_iso), "body={body}");
+        assert!(!body.contains(secret), "body leaked prompt text: {body}");
+        assert!(global.join(super::OWNER_WORDS_AUDIT_STAMP_REL).exists(), "successful send must stamp");
+
+        // Pass 3 one hour later: stamped -> skipped, no second alert.
+        let (mut out3, mut err3) = (Vec::new(), Vec::new());
+        super::owner_words_audit(&global, now + 3600.0, &mut out3, &mut err3);
+        assert!(out3.is_empty() && err3.is_empty(), "same-day pass must be skipped");
+        assert_eq!(fleetd_chat::read::read_room_all(&store, "alerts").unwrap_or_default().len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn follower_settings_reads_prebuild_during_watch_rollback() {
+        let tmp = std::env::temp_dir().join(format!("tick-prebuild-watch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(super::follower_settings(&tmp, 1_800_000_000).prebuild_during_watch, "shipped default is true");
+        std::fs::write(tmp.join("settings.json"), r#"{"release.follow.prebuild_during_watch": false}"#).unwrap();
+        assert!(!super::follower_settings(&tmp, 1_800_000_000).prebuild_during_watch, "canonical rollback false");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn follower_settings_reads_watch_cost_min_cores_override() {
+        let tmp = std::env::temp_dir().join(format!("tick-watch-min-cores-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(super::follower_settings(&tmp, 1_800_000_000).watch.cost.min_cores, 0.05);
+        std::fs::write(tmp.join("settings.json"), r#"{"release.follow.watch_cost_min_cores": 0.25}"#).unwrap();
+        assert_eq!(super::follower_settings(&tmp, 1_800_000_000).watch.cost.min_cores, 0.25);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

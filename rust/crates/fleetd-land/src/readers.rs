@@ -151,7 +151,7 @@ mod tests {
 
     #[test]
     fn two_names_of_one_family_are_not_another_familys_read() {
-        for (one, two) in [("claude", "anthropic"), ("gemini", "gemini-agy"), ("codex", "openai-api-astra"), ("claude", "anthropic-api-opus"), ("deepseek", "demolb")] {
+        for (one, two) in [("claude", "anthropic"), ("gemini", "gemini-agy"), ("codex", "openai-api-astra"), ("claude", "anthropic-api-opus"), ("deepseek", "demomb")] {
             for (family, of) in [(one, two), (two, one)] {
                 assert!(!counts("reader", family, "author", of), "{family} read for {of}");
             }

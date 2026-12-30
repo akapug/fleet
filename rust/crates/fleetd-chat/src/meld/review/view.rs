@@ -148,7 +148,7 @@ pub(crate) fn view(store: &ChatStore, settings: &Settings, duty: &SeatsDuty, cal
     lines.sort_by_key(|(rank, _)| *rank);
     let mut lines: Vec<String> = lines.into_iter().map(|(_, line)| line).collect();
     lines.extend(refused.iter().map(|(reason, seats)| format!("  {} can't: {reason}: {}", seats.len(), seats.join(", "))));
-    lines[0] = format!("review of {asked} by {author}{source}: of {} seat(s), {can} can take it now, {later} once free (an invite queues), {cant} can't, {unknown} UNKNOWN; blocking reasons ({SETTING_BLOCKING}): {blocks}", rows.len());
+    lines[0] = format!("review of {asked} by {author}{source}: of {} seat(s), {can} can take it now, {later} once free (an invite queues), {cant} can't, {unknown} UNKNOWN; blocking reasons: {blocks}", rows.len());
     if outside > 0 { lines.push(format!("  ({outside} seat(s) outside this review's project not listed)")); }
     if can == 0 {
         let why = if unknown > 0 { format!("no seat is known to take it now ({unknown} UNKNOWN)") } else { format!("nobody {CAN_TAKE} now") };

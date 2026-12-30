@@ -128,7 +128,7 @@ impl VisitExecutor {
         let results = config.data_dir.join("results");
         (!rows.is_empty()).then(|| Self {
             rows, timeout_s: config.default_job_timeout_secs,
-            local: LocalProcessExecutor::new(results.clone(), config.default_job_timeout_secs).with_poll(Duration::from_millis(config.executor_poll_ms)),
+            local: LocalProcessExecutor::new(results.clone(), config.default_job_timeout_secs).with_inputs_dir(config.inputs_dir()).with_poll(Duration::from_millis(config.executor_poll_ms)),
             results, waits: Mutex::default(),
         })
     }

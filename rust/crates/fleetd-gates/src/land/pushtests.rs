@@ -86,8 +86,6 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 const CAPACITY_TIMEOUT: Duration = Duration::from_secs(15);
 /// The wait for the reuse counter's latch: a count is not worth a longer hold of the push.
 const REUSE_LOCK_WAIT: Duration = Duration::from_secs(1);
-/// Oldest kept verdict a re-push may stand on before rerunning its whole selection: a tip waits up to an hour in a train.
-const REUSE_MAX_AGE_S: u64 = 7200;
 
 #[derive(Clone, Debug)]
 pub struct RungSettings {
@@ -167,7 +165,7 @@ impl Default for RungSettings {
             plain_unchecked: "allow".into(),
             not_the_tree: ZERO_RUN_REFUSE.into(),
             reuse: true,
-            reuse_age_s: REUSE_MAX_AGE_S,
+            reuse_age_s: 3600,
             destination: None,
             fab_home: None,
             fleet_home: None,
@@ -228,6 +226,9 @@ impl RungSettings {
             s.not_the_tree = v;
         }
         s.reuse = over(&doc, "push.tests_reuse", at).is_none_or(|v| v.as_bool() == Some(true));
+        if over(&doc, "push.tests_reuse_max_age_s", at).is_some() {
+            s.reuse_age_s = int("push.tests_reuse_max_age_s", 1, 86400).unwrap_or(0) as u64;
+        }
         if let Some(hosts) = over(&doc, "push.tests_exclude_hosts", at).and_then(Value::as_array) {
             if hosts.iter().all(Value::is_string) {
                 s.exclude_hosts = hosts.iter().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -331,7 +332,11 @@ fn live_bnw_lease_holder(fleet_home: &Path, pusher: &str, now: f64) -> Option<St
         return None;
     }
     let holder = seat?;
-    (holder == pusher).then(|| holder.to_owned())
+    let global = fleet_home.join("_global");
+    let front = global.join("fleetd-front");
+    let holder_now = fleetd_chat::current_seat_name(&global, &front, holder.to_owned());
+    let pusher_now = fleetd_chat::current_seat_name(&global, &front, pusher.to_owned());
+    holder_now.eq_ignore_ascii_case(&pusher_now).then_some(holder_now)
 }
 
 fn rung_priority(push: &Push<'_>, s: &RungSettings, now: f64) -> (Option<String>, Option<String>) {
@@ -340,8 +345,10 @@ fn rung_priority(push: &Push<'_>, s: &RungSettings, now: f64) -> (Option<String>
         return (gate, None);
     }
     let fleet_home = s.fleet_home.clone().unwrap_or_else(|| env_home("FLEET_HOME", ".fleet"));
-    let pusher = s.chat_name.clone().unwrap_or_else(|| std::env::var("FLEET_CHAT_NAME").unwrap_or_default());
-    match live_bnw_lease_holder(&fleet_home, pusher.trim(), now) {
+    let global = fleet_home.join("_global");
+    let raw = s.chat_name.clone().unwrap_or_else(|| std::env::var("FLEET_CHAT_NAME").unwrap_or_default());
+    let pusher = fleetd_chat::current_seat_name(&global, &global.join("fleetd-front"), raw.trim().to_owned());
+    match live_bnw_lease_holder(&fleet_home, &pusher, now) {
         Some(holder) => (gate, Some(holder)),
         None => (None, None),
     }
@@ -1158,6 +1165,46 @@ echo "test result: ok. 1 passed; 0 failed; 0 ignored"
         let _ = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: true }, &refs, &s_other);
         assert!(last_fab_line(&root).contains("--priority p0"), "land push must pass --priority p0");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rung_settings_reads_push_tests_reuse_max_age_s_override() {
+        let root = std::env::temp_dir().join(format!("pushtests-reuse-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("_global")).unwrap();
+        assert_eq!(RungSettings::read(&root, 1_800_000_000.0).reuse_age_s, 3600);
+        std::fs::write(root.join("_global/settings.json"), r#"{"push.tests_reuse_max_age_s": 7200}"#).unwrap();
+        assert_eq!(RungSettings::read(&root, 1_800_000_000.0).reuse_age_s, 7200);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renamed_agent_holds_bnw_lease_priority_under_old_chat_name() {
+        let (root, work, fleet, fab, base, head) = fixture("lease-prio-renamed");
+        let refs = format!("refs/heads/main {head} refs/heads/main {base}\n");
+        let now = job::now();
+        std::fs::create_dir_all(fleet.join("_global/.state")).unwrap();
+        std::fs::write(
+            fleet.join("_global/.state/actors.json"),
+            r#"{"by_name":{"old-fixer":"a1"},"actors":{"a1":{"canonical_name":"new-fixer"}}}"#,
+        ).unwrap();
+        std::fs::write(
+            fleet.join("_global/settings.json"),
+            serde_json::to_string(&json!({
+                "land.bnw_lease": "seat=new-fixer; fix=d11; granted_by=owner; expires=2099-01-01T00:00Z"
+            })).unwrap(),
+        ).unwrap();
+        let s = settings_for(&root, &fleet, &fab, Some("old-fixer"), now);
+        let said = push_tests(&Push { root: &work, trunk_ref: "refs/heads/main", land: false }, &refs, &s);
+        assert_eq!(said.rc, 0, "lease push failed: {:?}", said.lines);
+        let line = last_fab_line(&root);
+        assert!(line.contains("--priority p0"), "renamed lease holder must keep --priority p0: {line}");
+        assert!(
+            said.lines.iter().any(|l| l.contains("LEASE PUSH: new-fixer holds the BNW lease")),
+            "expected LEASE PUSH note for new-fixer: {:?}",
+            said.lines
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

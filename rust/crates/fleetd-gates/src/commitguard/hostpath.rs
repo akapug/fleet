@@ -25,9 +25,7 @@ fn hostpath_re() -> Regex {
     Regex::new(r"/(home|Users)/[a-zA-Z][a-zA-Z0-9._-]*/").expect("fixed pattern")
 }
 
-pub(super) fn is_sha(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
+pub(super) use fleetd_infra::crypto::is_full_sha as is_sha;
 
 pub fn ref_records(raw: &str) -> Result<Vec<[String; 4]>, String> {
     if raw.is_empty() {
@@ -274,16 +272,6 @@ fn config_has_match_exec_by(roots: &[(std::path::PathBuf, std::path::PathBuf)], 
     false
 }
 
-/// Account home from passwd (`getpwuid(getuid())`), which OpenSSH uses for `~/.ssh/config` instead of `$HOME`.
-fn account_home() -> Option<std::path::PathBuf> {
-    let uid = fleetd_infra::fs::current_uid();
-    fleetd_infra::account::home(fleetd_infra::account::Account::Uid(uid))
-        .ok()
-        .flatten()
-        .filter(|h| !h.is_empty())
-        .map(std::path::PathBuf::from)
-}
-
 fn ssh_config_of_with(
     repo: Option<&Repo>,
     args: &[String],
@@ -335,7 +323,8 @@ fn ssh_config_of_with(
 
 /// `ssh <args>` (`-G`), or None when the push may not run plain `ssh` directly to GitHub.
 fn ssh_config_of(repo: Option<&Repo>, args: &[String]) -> Option<String> {
-    let home = account_home()?;
+    // OpenSSH reads `~/.ssh/config` in the account's home, not in `$HOME`.
+    let home = fleetd_infra::account::own_home()?;
     let user = home.join(".ssh");
     let system = std::path::PathBuf::from("/etc/ssh");
     let roots = [(user.join("config"), user), (system.join("ssh_config"), system)];
@@ -345,7 +334,8 @@ fn ssh_config_of(repo: Option<&Repo>, args: &[String]) -> Option<String> {
 const GH_REST_FALLBACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One `gh repo view github.com/<slug> --json isPrivate,nameWithOwner`: Ok(private) or why not.
-/// Rejects renamed/redirected repos when `nameWithOwner` does not match `slug` case-insensitively.
+/// Rejects renamed/redirected repos when `nameWithOwner` does not match `slug` case-insensitively, but for the other name
+/// that projects.same_address gives this very repository.
 fn gh_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
     let mut cmd = std::process::Command::new("gh");
     cmd.args(["repo", "view", &format!("github.com/{slug}"), "--json", "isPrivate,nameWithOwner"]);
@@ -354,7 +344,11 @@ fn gh_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
             cmd.env(k, v);
         }
     }
-    match fleetd_infra::child::bounded(&mut cmd, None, GH_TIMEOUT) {
+    let ran = fleetd_infra::child::bounded(&mut cmd, None, GH_TIMEOUT);
+    if let Ok(b) = &ran {
+        fleetd_store::registry_publish::visibility::heard(repo.map(|r| r.env.as_slice()).unwrap_or(&[]), b.ok(), &b.err);
+    }
+    match ran {
         Ok(b) if b.ok() => {
             let v = serde_json::from_slice::<serde_json::Value>(&b.out)
                 .map_err(|_| "gh repo view gave invalid JSON".to_owned())?;
@@ -366,21 +360,26 @@ fn gh_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
                 .get("nameWithOwner")
                 .and_then(serde_json::Value::as_str)
                 .ok_or_else(|| "gh repo view gave no nameWithOwner".to_owned())?;
-            if !returned.eq_ignore_ascii_case(slug) {
+            if !returned.eq_ignore_ascii_case(slug) && !other_names(repo, slug).iter().any(|n| n.eq_ignore_ascii_case(returned)) {
                 return Err("gh repo view gave mismatched nameWithOwner".to_owned());
             }
             Ok(is_private)
         }
         Ok(b) if !b.finished() => Err("gh repo view timed out after 30s".into()),
+        Ok(b) if String::from_utf8_lossy(&b.err).contains("HTTP 401") => Err(SIGNED_OUT.to_owned()),
         Ok(b) => Err(format!("gh repo view exited {}", b.code().unwrap_or(-1))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err("gh is not installed (not found on PATH)".into()),
         Err(e) => Err(format!("cannot run gh ({})", e.kind())),
     }
 }
 
+// A sign-in failure explains why the read failed. It says nothing about repository identity or visibility.
+const SIGNED_OUT: &str = "gh repo view: GitHub refused the gh sign-in (HTTP 401); renew the sign-in on the hub";
+
 /// Bounded live exact-slug REST fallback via `fleetd_store::registry_publish::visibility::live_exact_slug`.
 fn gh_rest_private(repo: Option<&Repo>, slug: &str) -> Result<bool, String> {
     let env: &[(String, String)] = repo.map(|r| r.env.as_slice()).unwrap_or(&[]);
-    fleetd_store::registry_publish::visibility::live_exact_slug(slug, env, GH_REST_FALLBACK_TIMEOUT)
+    fleetd_store::registry_publish::visibility::live_exact_slug(slug, &other_names(repo, slug), env, GH_REST_FALLBACK_TIMEOUT)
 }
 
 /// Where a destination visibility verdict came from.
@@ -392,15 +391,9 @@ pub(crate) enum VisibilitySource {
     None,
 }
 
-/// Consult `judge.public_repos` and the shared host-authority visibility cache
-/// (`<fab_home>/_global/.state/<judge.visibility_cache>`) ONLY for an immediate `PUBLIC` veto.
-/// Public entries never expire; cached `private` is advisory only and NEVER lets a push pass
-/// without a live check.
-fn cached_public_veto(repo: Option<&Repo>, slug: &str) -> bool {
-    use fleetd_store::registry_publish::visibility;
-    use fleetd_store::settings::{catalog::Catalog, products::Product, val};
-    use std::path::{Path, PathBuf};
-
+/// The fab home and the fleet's global folder, as this push's environment names them.
+fn homes(repo: Option<&Repo>) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::path::PathBuf;
     let env = |key: &str| -> Option<String> {
         if let Some(r) = repo {
             if let Some((_, v)) = r.env.iter().rev().find(|(k, _)| k == key) {
@@ -409,7 +402,7 @@ fn cached_public_veto(repo: Option<&Repo>, slug: &str) -> bool {
         }
         std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())
     };
-    let Some(fab_home) = fleetd_infra::fabhome::fab_home_in(&env) else { return false };
+    let fab_home = fleetd_infra::fabhome::fab_home_in(&env)?;
     let home = env("HOME");
     let cwd = std::env::current_dir().ok();
     let fleet_home = env("FLEET_HOME")
@@ -417,7 +410,26 @@ fn cached_public_veto(repo: Option<&Repo>, slug: &str) -> bool {
         .map(|v| fleetd_infra::fabhome::absolute(&v, home.as_deref(), cwd.as_deref()))
         .or_else(|| home.as_deref().filter(|h| !h.is_empty()).map(|h| PathBuf::from(h).join(".fleet")))
         .unwrap_or_else(|| fab_home.clone());
-    let global = fleet_home.join("_global");
+    Some((fab_home, fleet_home.join("_global")))
+}
+
+/// The other names of the repository `slug` names, by projects.same_address alone; none when it does not read.
+fn other_names(repo: Option<&Repo>, slug: &str) -> Vec<String> {
+    homes(repo).map(|(_, global)| fleetd_infra::same_address::SameAddress::read(&global).other_github_names(slug)).unwrap_or_default()
+}
+
+/// Consult `judge.public_repos` and the shared host-authority visibility cache
+/// (`<fab_home>/_global/.state/<judge.visibility_cache>`) ONLY for an immediate `PUBLIC` veto.
+/// Public entries never expire; cached `private` is advisory only and NEVER lets a push pass
+/// without a live check. A mark on any name of the repository counts.
+fn cached_public_veto(repo: Option<&Repo>, slug: &str) -> bool {
+    use fleetd_store::registry_publish::visibility;
+    use fleetd_store::settings::{catalog::Catalog, products::Product, val};
+    use std::path::Path;
+
+    let Some((fab_home, global)) = homes(repo) else { return false };
+    let others = other_names(repo, slug);
+    let named = |name: &str| name.eq_ignore_ascii_case(slug) || others.iter().any(|o| o.eq_ignore_ascii_case(name));
 
     let settings = Product::fleet(&global, Some(&fab_home), Catalog::shipped_fleet_arc());
     if settings
@@ -425,7 +437,7 @@ fn cached_public_veto(repo: Option<&Repo>, slug: &str) -> bool {
         .map(|(v, _)| v)
         .as_ref()
         .and_then(val::as_list)
-        .is_some_and(|list| list.iter().any(|w| w.as_str().is_some_and(|s| s.eq_ignore_ascii_case(slug))))
+        .is_some_and(|list| list.iter().any(|w| w.as_str().is_some_and(named)))
     {
         return true;
     }
@@ -446,7 +458,7 @@ fn cached_public_veto(repo: Option<&Repo>, slug: &str) -> bool {
     let Some(repos) = doc["repos"].as_object() else { return false };
     repos
         .iter()
-        .filter(|(k, _)| k.eq_ignore_ascii_case(slug))
+        .filter(|(k, _)| named(k))
         .any(|(_, r)| r["visibility"].as_str().is_some_and(|v| v.eq_ignore_ascii_case("public")))
 }
 
@@ -550,6 +562,12 @@ pub(super) fn before_refusing(repo: &Repo, url: Option<&str>, kept_refuses: bool
 
 /// Every failed read of `gh repo view` says it in its why.
 pub(super) const READ_FAILED: &str = "gh repo view";
+
+/// The mark behind an UNKNOWN that is only such a read, for whoever lands: then a push is not refused, it waits. A remote that
+/// answers by another name was read, and has none.
+pub(super) fn blind(why: &str) -> String {
+    if why.contains(READ_FAILED) && !why.contains("gave mismatched") { format!(" {}", fleetd_land::enter_merge::BLIND) } else { String::new() }
+}
 
 fn source_in(repo: &Repo, url: Option<&str>, take_kept: bool) -> (&'static str, String, VisibilitySource) {
     let argv = super::history::push_argv();
@@ -981,7 +999,7 @@ pub fn main(args: &[String], repo: &Repo, global: &std::path::Path, stdin: &mut 
     if mode == "--readers" && rest.len() <= 2 {
         // The other scan passes on the one word PRIVATE, so a kept answer would refuse there.
         let (_, state, why, _) = readers(rest, repo, probe_path, true);
-        let _ = if why.is_empty() { writeln!(err, "{state}") } else { writeln!(err, "{state}: {why}") };
+        let _ = if why.is_empty() { writeln!(err, "{state}") } else { writeln!(err, "{state}: {why}{}", blind(&why)) };
         return 0;
     }
     if mode != "--pre-push" || rest.len() > 2 {
@@ -1073,7 +1091,10 @@ pub fn main(args: &[String], repo: &Repo, global: &std::path::Path, stdin: &mut 
     let at = |h: &Hit| format!("{}:{}", clip(&super::git::show(path_re.replace_all(&mask.shown(&h.path), "<host-path>").as_bytes())), h.line);
     // The friction ledger keeps this first line, so the file, the line and the command stand on it.
     let way = cure(repo, from_tip.map_or("HEAD", String::as_str), &base, &hits[0].blob);
-    let _ = writeln!(err, "{TAG} REFUSED: {n} host-path match{} in outgoing push{more}; {}: take the path out, then `{way}`",
+    // A private remote gets it, so where that was not read this comes first: it is why the line refuses, and there is nothing to cure yet.
+    let mark = blind(&why);
+    let unread = if mark.is_empty() { mark } else { format!("who can read the remote: UNKNOWN: {why}{mark}; if it is not private: ") };
+    let _ = writeln!(err, "{TAG} REFUSED: {unread}{n} host-path match{} in outgoing push{more}; {}: take the path out, then `{way}`",
         if n != 1 { "es" } else { "" }, at(&hits[0]));
     for h in hits.iter().take(NAMED_N) {
         let _ = writeln!(err, "{TAG}   {}: a host path", at(h));
@@ -1191,6 +1212,19 @@ mod tests {
         // HTTPS does not invoke ssh_g.
         let ssh_never = |_: &[String]| -> Option<String> { panic!("https must not call ssh_g") };
         assert_eq!(visibility_with(Some("https://github.com/Org/Repo.git"), Some(&ssh_never), &ok_gh), ("PRIVATE", String::new()));
+    }
+
+    // danger: secret: even after two sign-in failures, only a positive exact-name answer can prove private.
+    #[test]
+    fn signed_out_preserves_exact_slug_mismatch() {
+        let url = Some("https://github.com/Org/Repo.git");
+        let check = |veto: bool, rest: Result<bool, String>| {
+            visibility_with_live(url, None, &|_| veto, None, &|_| Err(SIGNED_OUT.into()), &|_| rest.clone()).0
+        };
+        assert_eq!(check(true, Ok(true)), "PUBLIC");
+        assert_eq!(check(false, Err("gh api repos gave mismatched or invalid visibility".into())), "UNKNOWN");
+        assert_eq!(check(false, Err("gh api repos check failed".into())), "UNKNOWN");
+        assert_eq!(check(false, Ok(true)), "PRIVATE");
     }
 
     #[test]
@@ -1481,5 +1515,16 @@ mod tests {
         assert!(cat_file_total <= 5, "expected O(1) cat-file spawns (<=5), saw {cat_file_total}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_gh_binary_names_missing_gh() {
+        let mut repo = Repo::at(".");
+        repo.env.push(("PATH".into(), "/nonexistent-empty-path-16565".into()));
+        let err = gh_private(Some(&repo), "owner/repo").expect_err("missing gh must fail closed");
+        assert!(
+            err.contains("gh is not installed"),
+            "missing gh must name missing binary, got: {err}"
+        );
     }
 }

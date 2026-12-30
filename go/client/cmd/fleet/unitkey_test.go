@@ -335,3 +335,21 @@ func TestMovedHandoffCheckIsRefusedWithoutNativeAnswer(t *testing.T) {
 		})
 	}
 }
+
+// danger: refusal: a unit enrolled under the current name would refuse a process whose env still declares its pre-rename FLEET_CHAT_NAME
+func TestUnitKeyAcceptsRenamedSeatEnv(t *testing.T) {
+	record, key := unitRig(t)
+	global := filepath.Dir(record)
+	if err := os.MkdirAll(filepath.Join(global, ".state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(global, ".state", "actors.json"),
+		[]byte(`{"by_name":{"old-bot":"a1"},"actors":{"a1":{"canonical_name":"stale-bot"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	named := "0::/user.slice/user-1000.slice/user@1000.service/app.slice/fleet-stale-bot.service\n"
+	got, name, why := unitKey(named, record, envOf(map[string]string{"FLEET_CHAT_NAME": "old-bot"}))
+	if got != key || name != "stale-bot" || why != "" {
+		t.Fatalf("unitKey refused renamed env: key=%q name=%q why=%q", got, name, why)
+	}
+}

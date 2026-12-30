@@ -399,7 +399,7 @@ pub(crate) fn daily_check(state_root: &Path, max_bytes: usize) -> Value {
                 .collect();
             json!({"state": doc.get("state"), "at": doc.get("at"), "late_after": doc.get("late_after"), "line": doc.get("line"), "seats": doc.get("seats"), "agents": hurt})
         }
-        Ok(None) => json!({"state": "unknown", "line": "it has not run yet"}),
+        Ok(None) => json!({"state": "new", "line": "it has not run yet"}),
         Err(why) => json!({"state": "unknown", "line": format!("its record does not read: {why}")}),
     }
 }

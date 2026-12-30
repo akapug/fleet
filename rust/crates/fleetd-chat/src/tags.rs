@@ -1,7 +1,8 @@
 
 use crate::address::scan_while;
 pub use fleetd_infra::chat_lead::lead_end;
-use crate::meld::block::{is_py_space, py_trim};
+use crate::meld::block::py_trim;
+use fleetd_infra::shell::is_py_space;
 use crate::names::names_match;
 use serde_json::{json, Map, Value};
 use std::sync::OnceLock;

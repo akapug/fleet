@@ -42,7 +42,7 @@ func TestWebReadStartsTheReleasesReaderOnlyAsAllowed(t *testing.T) {
 		}
 	}
 
-	for _, any := range []string{"'none' (default)", "'ours'"} {
+	for _, any := range []string{"'none'", "'ours'", "'auto' (default)"} {
 		word(any)
 		refused("no reader in the release, "+any, 69, "the web reader is not on this computer", call...)
 	}
@@ -54,17 +54,21 @@ func TestWebReadStartsTheReleasesReaderOnlyAsAllowed(t *testing.T) {
 	if err := os.WriteFile(reader, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	out, stderr, code := run(call...)
+	var out, stderr string
+	var code int
 	want := "[--mode][read][--at][https://example.org/][--pages][https://example.org/*][https://example.org/*?*][https://b.example/*][https://b.example/*?*][--parts][https://cdn.example/*][https://cdn.example/*?*][--][which page?]\n"
-	if code != 1 || out != want || stderr != "" {
-		t.Errorf("handed through: code %d out %q stderr %q, want 1 and %q", code, out, stderr, want)
+	for _, on := range []string{"'ours'", "'auto' (default)"} {
+		word(on)
+		if out, stderr, code = run(call...); code != 1 || out != want || stderr != "" {
+			t.Errorf("handed through, %s: code %d out %q stderr %q, want 1 and %q", on, code, out, stderr, want)
+		}
 	}
 	for _, extra := range [][]string{{"--mode", "ask"}, {"--mode=ask"}, {"--model-url", "http://x"}, {"--model", "m"}, {"--hands", "/x"}, {"--pages", "--mode"}} {
 		args := append(append([]string{"web", "read"}, extra...), call[2:]...)
 		refused(strings.Join(extra, " "), 2, "usage: fleet web read ", args...)
 	}
 	refused("no question", 2, "usage: fleet web read ", call[:len(call)-2]...)
-	for _, off := range []string{"'none' (default)", "'none'"} {
+	for _, off := range []string{"''", "'none'"} {
 		word(off)
 		refused("computer.use "+off, 69, "because computer.use is none", call...)
 	}

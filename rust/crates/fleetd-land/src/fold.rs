@@ -9,9 +9,8 @@
 //! own, which is a hunt's; every other row that is no answer; and all rows of the last hours. Age alone decides what may go: a
 //! part that stands still holds nothing back.
 //!
-//! Of the older rows that are no answer, those of the line that nobody follows go, and a landing that a listing has seen keeps
-//! how many tests were chosen for it, not their names: only the round that lists it next orders by them. A pass is written as a
-//! batch of one, which is shorter.
+//! Older line rows that nobody follows go. A landing keeps its first choice for the author and names still owed a retry:
+//! only a pass on a later head, not a listing, retires a choice. A pass is written as a batch of one, which is shorter.
 
 use crate::kinds::{Answer, Check, Oid, Proof, TestId};
 use crate::log::{Entry, Event, PassedBatch, PassedTest};
@@ -92,15 +91,18 @@ pub(crate) fn fold(rows: &[Entry], now_ms: u64) -> Vec<Entry> {
         let Some(&head) = heads.get(&place.commit) else { continue };
         listed.extend(reads.iter().map(|(t, _)| t).filter(|t| green.get(t).is_some_and(|g| head <= g.head)).map(|t| (t, n)));
     }
-    let seen = rows.iter().rposition(|e| matches!(e.event, Event::Listed { .. })).unwrap_or(0);
     let mut kept: Vec<Entry> = Vec::new();
     for (n, e) in old.iter().enumerate() {
         match &e.event {
             Event::Line(_) => {}
-            Event::Landed(l) if n < seen && !l.chosen.is_empty() => {
+            Event::Landed(l) if l.chosen.len() > 1 => {
+                // `behind::State::skips` looks past listings for a chosen retry. A later green
+                // supersedes that skip. The newest landing keeps its full first-round order.
+                let first = &l.chosen[0];
+                let count = l.chosen_count();
                 let mut l = l.clone();
-                l.touched.unnamed = l.chosen_count();
-                l.chosen = Vec::new();
+                l.chosen.retain(|t| t == first || green.get(t).is_none_or(|g| g.head <= n));
+                l.touched.unnamed = count - l.chosen.len() as u64;
                 kept.push(Entry::new(e.seq, e.at_ms, Event::Landed(l)));
             }
             Event::Answered(Proof { check: Check::Test(t), answer: Answer::Passed, place, .. }) if heads.contains_key(&place.commit) && green.get(t).is_some_and(|g| !g.is_in(n)) => {}

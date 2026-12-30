@@ -138,7 +138,7 @@ var RefusalMeaning = map[string]string{
 	"work_saturated":                "this fleetd's worker threads are all busy and its queue past them is full, so the call never started. Nothing changed; retry when a call ends",
 	"handler_deadline":              "this call exceeded fleetd's handler deadline before answering; its outcome may be unknown, so check state before retrying a write",
 	"response_too_large":            "the answer was larger than one frame may carry; ask for less (a narrower selector or a smaller --last)",
-	"page_expired":                  "the next page of this answer was no longer held for you (followed already, dropped for room, or past fleetd.page_hold_s), so any output above is incomplete; run the command again",
+	"page_expired":                  "the next page of this answer was no longer held for you (followed already, dropped for room, or past the 30 s page hold), so any output above is incomplete; run the command again",
 	"hook_unavailable":              "no hook policy is loaded in this fleetd, so it gave no answer and the call ran unchecked",
 	"secret_authority_denied": "your key no longer holds the tool_secrets.use capability (revoked, changed or never granted). " +
 		"Nothing ran; `fleetc session-whoami` shows the key's capabilities",

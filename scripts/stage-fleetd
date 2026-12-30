@@ -229,6 +229,7 @@ if [ -n "$client" ]; then
     [ -z "$p_checks" ] || wait "$p_checks" || rc=$?
     cat "$built/client.out" "$built/fabclient.out" "$built/checks.out" >&2
     [ "$rc" = 0 ] || exit "$rc"
+    python3 -I "$repo/scripts/routes-client" "$repo/go/kept-client/routes.json" "$built/routes-client.json"
 fi
 # What this makes, a fresh estate's releases/ above $dest too, is writable by its owner alone whatever umask it
 # was run under: the release follower's unit has UMask=0002, so every directory here was 0775.
@@ -310,7 +311,7 @@ if [ -n "$client" ]; then
     stage_bin "$built/fabc-client" "$dest/bin/fabc-client"
     stage_bin "$built/fabclient" "$dest/bin/fabclient"
     install -m 0644 -- "$repo/go/kept-client/routes.json" "$dest/routes.json"
-    install -m 0644 -- "$repo/go/kept-client/routes-client.json" "$dest/routes-client.json"
+    install -m 0644 -- "$built/routes-client.json" "$dest/routes-client.json"
     if [ -f "$built/checks" ]; then
         install -m 0755 -- "$built/checks" "$dest/bin/checks"
         mkdir -- "$dest/checks"

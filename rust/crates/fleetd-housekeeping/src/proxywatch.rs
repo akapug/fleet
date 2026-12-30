@@ -45,11 +45,14 @@ impl Default for ProxyAddrSettings {
 const UPSTREAM_IDLE_CONN_TIMEOUT: &str = "30s";
 const UPSTREAM_TLS_HANDSHAKE_TIMEOUT_S: i64 = 10;
 
+/// Comm names of bare-process seat proxies (not unit-backed).
+pub const PROXY_PROCESSES: &[&str] = &["cli-proxy-api", "cli-proxy-api-devin"];
+
 impl ProxyAddrSettings {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             units: s.words("proxyaddr.units"),
-            processes: s.words("proxyaddr.processes"),
+            processes: PROXY_PROCESSES.iter().map(|p| (*p).to_owned()).collect(),
             upstream_idle_conn_timeout: UPSTREAM_IDLE_CONN_TIMEOUT.to_owned(),
             upstream_tls_handshake_timeout_s: UPSTREAM_TLS_HANDSHAKE_TIMEOUT_S,
         }

@@ -201,7 +201,18 @@ mod tests {
             "timer:kernel:sub:lane-fill-nudge",
             "timer:kernel:tick:idle-seat",
             "timer:kernel:tick:lane-fill",
-            "timer:kernel:tick:not-whole", "timer:kernel:tick:reserve-park",
+            "timer:kernel:tick:not-whole",
+            "timer:kernel:tick:reserve-park",
+            "timer:pass:landmeter",
+            "timer:kernel:tick:wall-door",
+            "timer:kernel:tick:lane-capacity",
+            "timer:kernel:source:trunk",
+            "timer:pass:goal-rearm",
+            "timer:pass:incidents",
+            "timer:pass:chat-flush",
+            "timer:kernel:tick:stand-in",
+            "timer:pass:seat-events",
+            "timer:pass:chat-positions",
         ] {
             let reg = regs
                 .iter()

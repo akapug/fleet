@@ -15,7 +15,7 @@
 //! Code seat has its exit typed and held to its turn end, a vendor CLI seat is drained at its turn end, and the seat comes
 //! back on the same conversation. This pass types nothing, stops nothing and signals no Orca process.
 //!
-//! THE ORDER, each look (`bones.orca_roll.look_s`), under `orca.roll_old_daemon_seats` (off by default):
+//! THE ORDER, each 300 s look, under `orca.roll_old_daemon_seats` (off by default):
 //!
 //! THE OLD DAEMON IS NEVER STOPPED HERE. Once the seats this pass moved are all off, the report reads 0 seats on an old
 //! daemon, and EVERY seat the old daemon was seen hosting (`hosted`) is proven on a current one, it posts ONE row (to the escalation seat — this file's keeper, else the lead, else the trunk keeper's, keyed per old daemon) saying the old
@@ -53,12 +53,12 @@ pub(crate) fn asked(args: &[String]) -> bool {
 }
 /// How many of this pass's relaunches may be in flight at once.
 pub const MAX_INFLIGHT_KEY: &str = "orca.roll_max_inflight";
-/// How often the pass looks.
-pub const LOOK_KEY: &str = "bones.orca_roll.look_s";
+/// Seconds between Orca seat roll looks.
+const LOOK_S: f64 = 300.0;
 /// The lead, rolled last.
 pub const LEAD_KEY: &str = "seats.integrator_seat";
-/// How long an ask holds its slot while its turn has not ended: the queued relaunch's own drain bound.
-pub const DRAIN_KEY: &str = "seats.relaunch_drain_s";
+/// How long an ask holds its slot while its turn has not ended: the queued relaunch's own drain bound (600 s).
+pub const DRAIN_S: f64 = crate::relaunchstop::RELAUNCH_DRAIN_DEFAULT_S;
 
 /// What a pass reads of the machine.
 pub trait Readers: Send {
@@ -82,7 +82,7 @@ pub struct Watch<R: Readers> {
 #[derive(Default)]
 struct Roll {
     inflight: Map<String, Value>,
-    /// Asks past [`DRAIN_KEY`] whose asked process still runs on the old daemon: settled like `inflight`, holding no slot.
+    /// Asks past [`DRAIN_S`] whose asked process still runs on the old daemon: settled like `inflight`, holding no slot.
     waiting: Map<String, Value>,
     rolled: Map<String, Value>,
     stuck: Map<String, Value>,
@@ -178,7 +178,7 @@ impl Proof {
 const STALL_WHY_CHARS: usize = 320;
 
 /// A WAITING seat's place in a stall's `why`.
-const WAITING_WHY: &str = "waiting on its drain past `seats.relaunch_drain_s`: its queued relaunch stands, it holds no slot and was told once";
+const WAITING_WHY: &str = "waiting on its drain past the 600 s bound: its queued relaunch stands, it holds no slot and was told once";
 
 fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
@@ -272,8 +272,8 @@ impl<R: Readers> Watch<R> {
             return;
         }
         let since = roll.stalled.get("at").and_then(Value::as_f64).unwrap_or(now);
-        let body = format!("[ACT] @{{to}} {why}. It asks again every {LOOK_KEY} and says this once per stall; \
-                            `fleet q events --type {EVENT}` and /health's Orca daemons block show it. Nothing was typed or stopped.");
+        let body = format!("[ACT] @{{to}} {why}. It asks again every {} s and says this once per stall; \
+                            `fleet q events --type {EVENT}` and /health's Orca daemons block show it. Nothing was typed or stopped.", LOOK_S as u64);
         let result = self.post(&body, &format!("bones/orca-roll/stalled/{}", since as u64));
         roll.stalled.insert("delivered".into(), json!(result.is_ok()));
         roll.stalled.insert("page".into(), json!(result.clone().unwrap_or_else(|e| e)));
@@ -283,7 +283,7 @@ impl<R: Readers> Watch<R> {
 
     /// Settle the asks in flight and waiting on their drain against this look's report.
     fn settle(&self, old: &BTreeMap<String, Value>, proof: &Proof, now: f64, roll: &mut Roll, out: &mut Vec<Emitted>) {
-        let drain = num(&self.seams.setting, DRAIN_KEY, 600.0).max(0.0);
+        let drain = DRAIN_S;
         let asks: Vec<(String, Value, bool)> = roll.inflight.iter().map(|(s, a)| (s.clone(), a.clone(), false))
             .chain(roll.waiting.iter().map(|(s, a)| (s.clone(), a.clone(), true))).collect();
         for (seat, ask, waiting) in asks {
@@ -357,7 +357,7 @@ impl<R: Readers> Watch<R> {
             let ver = wait.get("daemon_version").and_then(Value::as_str).unwrap_or("UNKNOWN");
             let dpid = wait.get("daemon_pid").and_then(Value::as_u64).map_or_else(|| "UNKNOWN".to_owned(), |p| p.to_string());
             let body = format!("[FYI] @{{to}} the Orca roll asked {seat} (pid {pid}) a draining relaunch and it had no moment without a \
-                                turn, a helper or background work within {DRAIN_KEY} ({drain}s), so it still runs on the old Orca daemon {ver} (pid {dpid}). It now waits on its \
+                                turn, a helper or background work within {drain}s, so it still runs on the old Orca daemon {ver} (pid {dpid}). It now waits on its \
                                 drain without holding the roll, which asks the next seat; its queued relaunch stands and it is not \
                                 asked again. Nothing was interrupted: `fleet seat relaunch {seat} --now \"WHY\"` interrupts its turn.");
             let result = self.post(&body, &format!("bones/orca-roll/waiting/{seat}/{pid}"));
@@ -565,7 +565,7 @@ impl Readers for Live {
     }
 }
 
-/// The clock mount of a watch: at start, then every `bones.orca_roll.look_s`, each pass on the roll's own worker.
+/// The clock mount of a watch: at start, then every 300 s, each pass on the roll's own worker.
 pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
     let setting = watch.seams.setting.clone();
     Mount {
@@ -573,7 +573,7 @@ pub fn mount_of<R: Readers + 'static>(watch: Watch<R>) -> Mount {
         due_in: None,
         at_start: true,
         doc: "seats on an old Orca daemon are relaunched one at a time at their idle, lead last".into(),
-        body: Box::new(Worker::new(watch, "orca-roll", setting, LOOK_KEY, 300.0, Box::new(|_, _, _| {}))),
+        body: Box::new(Worker::new(watch, "orca-roll", setting, "", LOOK_S, Box::new(|_, _, _| {}))),
     }
 }
 

@@ -9,7 +9,7 @@ pub mod witness;
 
 use chain::{report_words, Checker, Snapshot};
 use fleetd_infra::duty::{Call, CliAnswer, Duty, Refusal, Writes, WORDS_OP};
-use fleetd_infra::notary_chain::{resolve_seat_log, SeatLogError};
+use fleetd_hooks::notary_chain::{resolve_seat_log, SeatLogError};
 use fleetd_infra::pyjson::{self, PyJson};
 use opinion::{digest, digest_lines, masked_digest, Embedder, Window};
 use serde_json::{Map, Value};
@@ -491,7 +491,7 @@ impl Notary {
         }
         let bad_value = || answer(vec![format!("{seat}: the notary log could not be read: ValueError")], 3);
         let param_name = genesis.param.as_deref().unwrap_or(&limits.param);
-        let param = fleetd_infra::slhdsa::param(param_name).ok_or_else(bad_value)?;
+        let param = fleetd_hooks::slhdsa::param(param_name).ok_or_else(bad_value)?;
         let box_hex = witnessed
             .iter()
             .flatten()
@@ -608,7 +608,7 @@ impl Notary {
 /// `None` stands for no such break: the segment's first entry chains from the fingerprint the witness holds, or
 /// none is found, or the record will not read.
 fn standing_gap(log_path: &Path, kept: i64, held_fp: &str) -> Option<String> {
-    let segs = fleetd_infra::notary_chain::closed_segments_with_ranges(log_path).ok()?;
+    let segs = fleetd_hooks::notary_chain::closed_segments_with_ranges(log_path).ok()?;
     let (seg_first, _, seg_path) = segs.into_iter().find(|(first, last, _)| *first == kept + 1 && *last > kept)?;
     // fail-open-allow: the standing gap only adds a word to the seat's row; status_check has already surfaced any unreadable log
     let Ok(file) = fleetd_infra::fs::open_no_follow(&seg_path, std::fs::OpenOptions::new().read(true), false) else {
@@ -956,6 +956,12 @@ fn writes_its_use(request: &Map<String, Value>) -> bool {
     fleetd_infra::duty::words(request).is_some_and(|words| words.iter().any(|w| w == UNMASKED))
 }
 
+/// A short commit id: 7 to 63 lowercase hexadecimal characters — the shape `git log` and fleet rows print, which is not
+/// a full sha (`receipt::is_sha`, 40 or 64) and so is never a receipt's key.
+fn is_short_sha(word: &str) -> bool {
+    fleetd_infra::crypto::is_lower_hex_range(word, 7, 63)
+}
+
 impl Duty for NotaryDuty {
     fn number(&self) -> u8 {
         1
@@ -975,6 +981,13 @@ impl Duty for NotaryDuty {
         if args.iter().take_while(|w| *w != "--").any(|w| w == "--help" || w == "-h") {
             return Ok(CliAnswer::out(0, vec![format!("{USAGE}\n{}", receipt::USAGE), DISCLAIMER.into()]).to_value());
         }
+        if let Some(w) = args.first().filter(|w| is_short_sha(w) && !receipt::is_sha(w)) {
+            return Ok(CliAnswer::refuse(
+                2,
+                format!("notary: {w} is a short commit id; give the full one: fleet notary $(git rev-parse {w})"),
+            )
+            .to_value());
+        }
         if args.first().is_some_and(|w| receipt::is_sha(w)) {
             let (_, fab_home) = fleetd_gates::land::duty::homes(&self.global);
             let cwd = call.request.get("cwd").and_then(Value::as_str);
@@ -993,6 +1006,58 @@ impl Duty for NotaryDuty {
         Some(self)
     }
 
+}
+
+#[cfg(test)]
+mod short_id_tests {
+    use super::*;
+    use fleetd_infra::duty::Roster;
+
+    #[test]
+    fn a_short_commit_id_names_git_rev_parse() {
+        struct NoRoster;
+        impl Roster for NoRoster {
+            fn known(&self, _: &str) -> Option<bool> {
+                Some(false)
+            }
+        }
+        let base = std::env::temp_dir().join(format!("g5notaryshort-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let global = base.join("fleetd-front");
+        std::fs::create_dir_all(&global).unwrap();
+        let duty = NotaryDuty::new(&global, &base);
+        let ask = |word: &str| {
+            let req = serde_json::json!({"words": ["notary", word]});
+            let out = duty
+                .call(&Call {
+                    op: WORDS_OP,
+                    request: req.as_object().unwrap(),
+                    caller: None,
+                    roster: &NoRoster,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                })
+                .unwrap_or_else(|e| panic!("notary must answer, never refuse the call: {e:?}"));
+            let field = |key: &str| {
+                out.get(key)
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "))
+                    .unwrap_or_default()
+            };
+            let rc = out.get("rc").and_then(Value::as_i64).unwrap_or(-1) as i32;
+            (rc, format!("{} {}", field("lines"), field("notes")))
+        };
+        let (rc, said) = ask("64884a1f6d8");
+        assert_eq!(rc, 2, "a short commit id answers with exit 2: {said}");
+        assert!(said.contains("git rev-parse"), "the short id must name git rev-parse: {said}");
+        assert!(said.contains("64884a1f6d8"), "{said}");
+        // keep: a full sha reads its receipt, never the short-id words.
+        let (rc_full, said_full) = ask(&"a".repeat(40));
+        assert!(!(rc_full == 2 && said_full.contains("short commit id")), "a full sha must read its receipt: {rc_full} {said_full}");
+        // keep: a word that is not hex keeps the usage as today.
+        let (_, said_usage) = ask("status");
+        assert!(!said_usage.contains("short commit id"), "{said_usage}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 pub fn cold_main(args: &[String]) -> i32 {

@@ -14,7 +14,7 @@ use crate::custodyserve::ordered_refs;
 use crate::record::rank_key;
 use crate::settings::Settings;
 use fleetd_bones::clock::{Body, Ctx, Mount, Outcome};
-use fleetd_bones::lane_passes::{idle_families, lanecap_offer_text, lanecap_standing_text, offer_sig, LaneCapOffer};
+use fleetd_bones::lane_passes::{idle_families, lanecap_offer_text, offer_sig, LaneCapOffer};
 use fleetd_bones::lanecap_sample::{record, sample, SampleInput, SampleSeat, SeatWaiting, LEDGER};
 use fleetd_bones::Bones;
 use serde_json::{Map, Value};
@@ -23,11 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const TICK: &str = "timer:kernel:tick:lane-capacity";
-const IDLE_WINDOW_S_KEY: &str = "bones.lanecap.idle_window_s";
 const INCIDENTS_LEAD_KEY: &str = "incidents.lead_seat";
-const STANDING_WORK_KEY: &str = "bones.lanecap.standing_work";
-/// A family drawing at these capacity modes is offered rows, never standing work.
-const STANDING_SKIP_MODES: [&str; 2] = ["SIP", "EMPTY"];
 const DEFAULT_IDLE_WINDOW_S: f64 = 900.0;
 const DEFAULT_IDLE_SHARE: f64 = 0.5;
 const DEFAULT_OFFER_ESCALATE_S: f64 = 1800.0;
@@ -58,8 +54,6 @@ struct IdleAlertState {
     meta_told: BTreeSet<String>,
     /// The seats told to finish first this turn (`finish_first`): no row is offered to them.
     finishing: BTreeSet<String>,
-    /// The seats told their standing work in this idle spell.
-    standing_said: BTreeSet<String>,
     /// Each seat's recorded role, as the last tick read the register.
     roles: BTreeMap<String, String>,
     /// Seat records directory (`<global>/fleetd-front/seats`) queried via `offer::seat_held_out_why` for queued fresh starts.
@@ -221,7 +215,7 @@ fn parse_follow_line(raw_line: &[u8]) -> Option<FollowRow> {
     };
     let offered = unclaimed_project.is_some().then(|| {
         let mut row = obj.clone();
-        row.retain(|key, _| offer::READ.contains(&key.as_str()) || ["comments", "refs"].contains(&key.as_str()) || ORDER_FIELDS.contains(&key.as_str()));
+        row.retain(|key, _| offer::READ.contains(&key.as_str()) || ["comments", "refs", "criteria", "check", "criteria_goal"].contains(&key.as_str()) || ORDER_FIELDS.contains(&key.as_str()));
         row.insert("status".to_owned(), Value::from("open"));
         Arc::new(row)
     });
@@ -292,9 +286,6 @@ struct Offerable {
     rows: RowMap,
     rules: Option<Rules>,
     order: Option<Settings>,
-    /// The offer's rules did not read.
-    unread: bool,
-    global: Option<PathBuf>,
 }
 
 impl Offerable {
@@ -338,7 +329,7 @@ fn offerable_rows_by_project(global: &Path, cap: u64, cache: &mut UnclaimedCache
         ids.retain(|id| !held.contains(id));
     }
     by_project.retain(|_, ids| !ids.is_empty());
-    Offerable { by_project, rows, rules: Some(rules), order: Some(order), unread: false, global: Some(global.to_path_buf()) }
+    Offerable { by_project, rows, rules: Some(rules), order: Some(order) }
 }
 
 /// Native rows alone, on purpose: the unclaimed routed rows belong to projects the owner paused and restarts
@@ -582,30 +573,6 @@ fn a_senior_role(global: &Path, records_dir: Option<&Path>, seat: &str, role: Op
     }
 }
 
-/// The standing briefs of `project`: each `bones.lanecap.standing_work` entry (shipped: none) whose glob matches and whose
-/// brief names its fixed `MEASURE:`. None for a seat recorded as lead or expert, or whose role takes no offer
-/// (`seats.role_traits`, trait offers).
-fn standing_for(global: &Path, records_dir: Option<&Path>, settings: &Map<String, Value>, seat: &str, role: Option<&str>, project: &str) -> Vec<String> {
-    if a_senior_role(global, records_dir, seat, role)
-        || settings.get(INCIDENTS_LEAD_KEY).and_then(Value::as_str).is_some_and(|lead| lead.trim() == seat)
-        || !takes_offers(&trait_rows(settings), seat, role)
-    {
-        return Vec::new();
-    }
-    let words = |key: &str| -> Option<Vec<String>> {
-        Some(settings.get(key)?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect())
-    };
-    words(STANDING_WORK_KEY)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|entry| {
-            let (glob, brief) = entry.split_once('|')?;
-            let brief = brief.trim();
-            (fleetd_infra::glob::fnmatch_case(project, glob.trim()) && brief.contains("MEASURE:")).then(|| brief.to_owned())
-        })
-        .collect()
-}
-
 fn escalate_text(seat: &str, rows: &[String], fam: &str, offered_at: f64, now: f64) -> String {
     let mins = ((now - offered_at).max(0.0) / 60.0).round() as u64;
     let preview: Vec<&str> = rows.iter().take(8).map(String::as_str).collect();
@@ -637,11 +604,7 @@ impl IdleAlertState {
         mut load_unclaimed: impl FnMut() -> Offerable,
         deliver: &DeliverFn,
     ) {
-        let window_s = num(
-            settings.get(IDLE_WINDOW_S_KEY).unwrap_or(&Value::Null),
-            DEFAULT_IDLE_WINDOW_S,
-        )
-        .max(0.0);
+        let window_s = DEFAULT_IDLE_WINDOW_S;
         let share = DEFAULT_IDLE_SHARE;
         let escalate_s = DEFAULT_OFFER_ESCALATE_S;
         let repeat_s = LANECAP_ALERT_REPEAT_S;
@@ -652,15 +615,6 @@ impl IdleAlertState {
             .filter(|s| !s.is_empty());
         let traits = trait_rows(settings);
 
-        // An idle spell ends when the seat is seen at its share of lanes again.
-        for seat in row.get("seats").and_then(Value::as_array).into_iter().flatten() {
-            let (name, run, eff) = (seat[0].as_str(), seat[3].as_f64(), seat[4].as_f64());
-            if let (Some(name), Some(run), Some(eff)) = (name, run, eff) {
-                if run >= share * eff {
-                    self.standing_said.remove(name);
-                }
-            }
-        }
         self.recent.push_back(row);
         while self
             .recent
@@ -680,7 +634,6 @@ impl IdleAlertState {
         let mut loaded_unclaimed: Option<Offerable> = None;
         let mut seat_projects: BTreeMap<String, String> = BTreeMap::new();
         for (fam, got) in &idle {
-            let spare = !got.mode.as_deref().is_some_and(|m| STANDING_SKIP_MODES.contains(&m));
             for (seat, project, _, _) in &got.seats {
                 seat_projects.insert(seat.clone(), project.clone());
             }
@@ -691,7 +644,7 @@ impl IdleAlertState {
             }
             let unclaimed = loaded_unclaimed.get_or_insert_with(&mut load_unclaimed);
             let stance = Stance { family: Some(fam.clone()), pool: None, mode: got.mode.clone() };
-            let bound_h = fleetd_seats::relaunchqueue::fresh_start_drain_h(settings);
+            let bound_h = fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H;
             let draining = |seat: &str| {
                 self.records_dir
                     .as_deref()
@@ -711,32 +664,6 @@ impl IdleAlertState {
                     let rows = unclaimed.takes(project, seat, &stance);
                     if !rows.is_empty() {
                         return Some((seat.as_str(), *run, *eff, rows));
-                    }
-                    // Optional work: said once an idle spell, outside the offers book, so no lead ever hears of it. Rules
-                    // that did not read judged no row, so nothing says none waits.
-                    if unclaimed.unread || !spare || (*run as f64) >= share * (*eff as f64) || self.standing_said.contains(seat) {
-                        return None;
-                    }
-                    if unclaimed.global.as_deref().is_some_and(|g| crate::health::quiet(g, project, now)) {
-                        return None;
-                    }
-                    let briefs = standing_for(&self.global, self.records_dir.as_deref(), settings, seat, self.roles.get(seat).map(String::as_str), project);
-                    if briefs.is_empty() {
-                        return None;
-                    }
-                    let text = lanecap_standing_text(&LaneCapOffer {
-                        seat,
-                        fam,
-                        pct: got.pct,
-                        mode: got.mode.as_deref(),
-                        running: *run,
-                        effective: *eff,
-                        rows: &briefs,
-                        window_s: window_s as u64,
-                        escalate_s: escalate_s as u64,
-                    });
-                    if deliver(seat, &text, &format!("lanes-idle-standing/{fam}/{seat}/{}", now as u64)).is_ok() {
-                        self.standing_said.insert(seat.clone());
                     }
                     None
                 })
@@ -796,7 +723,7 @@ impl IdleAlertState {
             .values()
             .flat_map(|v| v.iter().map(String::as_str))
             .collect();
-        let bound_h = fleetd_seats::relaunchqueue::fresh_start_drain_h(settings);
+        let bound_h = fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H;
         let mut keys: Vec<(String, String, String)> = self.offers.keys().cloned().collect();
         keys.sort_by(|a, b| self.offers[a].at.total_cmp(&self.offers[b].at));
         for key in keys {
@@ -846,11 +773,24 @@ impl IdleAlertState {
     }
 }
 
+const LANECAP_SAMPLE_S: f64 = 60.0;
+
+fn lanecap_sample_s(global: &Path) -> f64 {
+    let mut scoped = BTreeMap::new();
+    fleetd_infra::scoped_env::apply(global, &mut scoped);
+    scoped
+        .get("FLEETD_TEST_LANECAP_SAMPLE_S")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(LANECAP_SAMPLE_S)
+        .max(1.0)
+}
+
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = fleetd_bones::kernel::secs(ctx.now);
         let v = values_arc(&self.global);
-        let every = num(v.get("bones.lanecap.sample_s").unwrap_or(&Value::Null), 60.0).max(1.0);
+        let every = lanecap_sample_s(&self.global);
         ctx.wake_on(safe_duration(every));
         if v.get("bones.lanecap.enabled").and_then(Value::as_bool) == Some(false) {
             return Outcome::Unchanged;
@@ -923,7 +863,7 @@ impl Body for Tick {
                             Ok(got) => got,
                             Err(why) => {
                                 unread = Some(why);
-                                Offerable { unread: true, ..Offerable::default() }
+                                Offerable::default()
                             }
                         }
                     },
@@ -940,7 +880,7 @@ impl Body for Tick {
 /// Mount the lane-capacity sample tick on `bones`; its idle-lane offer is judged by [`offer::Rules`] over `ask_pattern`.
 #[allow(clippy::too_many_arguments)] // the sample's readers, one each, bound by the front
 pub fn mount(bones: &Bones, global: &Path, seats: Seats, verdicts: Verdicts, places: Places, modes: Modes, ask_pattern: offer::AskPattern, waiting: Waiting) -> Result<(), String> {
-    let every = bones.settings().raw("bones.lanecap.sample_s").and_then(Value::as_f64).unwrap_or(60.0).max(1.0);
+    let every = lanecap_sample_s(global);
     bones
         .mount(TICK, Mount {
             inputs: Vec::new(),
@@ -1006,42 +946,18 @@ mod tests {
         got
     }
 
-    // danger: reached-people: a seat nobody set standing work for is pushed onto it, or its lead is paged over optional work.
+    // danger: reached-people: an idle seat with no unclaimed project rows is not pushed onto made-up standing work.
     #[test]
-    fn standing_work_is_off_as_shipped_and_once_set_is_said_once_per_idle_spell_with_no_escalation() {
-        let mut cfg = settings(100.0, 0.5, 300.0);
-        // One sample every 50 s, as the tick takes them, far past offer_escalate_s.
-        let idle = (0..21).map(|i| (1000.0 + 50.0 * f64::from(i), 2)).collect::<Vec<_>>();
+    fn idle_seat_with_no_project_unclaimed_rows_gets_no_offer() {
+        let cfg = settings();
+        // One sample every 150 s, spanning past the 900 s idle window and 1800 s offer_escalate_s.
+        let idle = (0..21).map(|i| (1000.0 + 150.0 * f64::from(i), 2)).collect::<Vec<_>>();
         let got = standing_run(&cfg, "MIDDLE", &idle);
-        assert!(got.is_empty(), "the shipped default gives nothing: {got:?}");
-
-        cfg.insert("bones.lanecap.standing_work".into(), json!(["alpha|WORKFLOW w. MEASURE: m.", "alpha|no measure", "gamma*|MEASURE: not this project"]));
-        let got = standing_run(&cfg, "MIDDLE", &idle);
-        assert_eq!(got.iter().map(|g| g.0.as_str()).collect::<Vec<_>>(), ["worker-a"], "{got:?}");
-        assert!(got[0].1.contains("WORKFLOW w. MEASURE: m.") && !got[0].1.contains("no measure") && !got[0].1.contains("gamma"), "{got:?}");
-
-        // Busy again, then idle again: the next spell is told once more.
-        let two = (0..21).map(|i| (1000.0 + 50.0 * f64::from(i), if (8..11).contains(&i) { 6 } else { 2 })).collect::<Vec<_>>();
-        assert_eq!(standing_run(&cfg, "MIDDLE", &two).len(), 2);
-
-        // Never a lead or an expert, the incidents lead, or a role that takes no offer.
-        assert!(standing_run(&cfg, "SIP", &idle).is_empty());
-        for (key, value) in [
-            ("test.role", json!("lead")),
-            ("test.role", json!("expert")),
-            (INCIDENTS_LEAD_KEY, json!("worker-a")),
-            (fleetd_infra::role_traits::KEY, json!(["seat:worker-a=offers:off"])),
-        ] {
-            let mut kept = cfg.clone();
-            kept.insert(key.into(), value);
-            let got = standing_run(&kept, "MIDDLE", &idle);
-            assert!(got.is_empty(), "{key}: {got:?}");
-        }
+        assert!(got.is_empty(), "an idle seat with no unclaimed rows of its project gets nothing: {got:?}");
     }
 
-    fn settings(window_s: f64, _share: f64, _escalate_s: f64) -> Map<String, Value> {
+    fn settings() -> Map<String, Value> {
         let mut m = Map::new();
-        m.insert(IDLE_WINDOW_S_KEY.into(), json!(window_s));
         m.insert(INCIDENTS_LEAD_KEY.into(), json!("lead-seat"));
         m
     }
@@ -1061,32 +977,21 @@ mod tests {
     }
 
     #[test]
-    fn idle_window_s_zero_disables_idle_family_offers() {
-        let mut state = IdleAlertState::default();
-        let (sent, deliver) = captured();
-        let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/1".to_owned()])]);
-        let cfg = settings(0.0, 0.5, 1800.0);
-        state.evaluate(sample_row(1000.0, 0, 5), 1000.0, &cfg, &unclaimed, &deliver);
-        state.evaluate(sample_row(2000.0, 0, 5), 2000.0, &cfg, &unclaimed, &deliver);
-        assert!(sent.lock().unwrap().is_empty(), "idle_window_s=0 must suppress offers");
-    }
-
-    #[test]
     fn idle_share_and_offer_escalate_s_control_offers_and_escalations() {
         let (sent, deliver) = captured();
         let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
 
         // Family at 3/5 (60%): at/over default idle_share=0.5 it is NOT idle.
         let mut busy = IdleAlertState::default();
-        let cfg = settings(100.0, 0.5, 1800.0);
+        let cfg = settings();
         busy.evaluate(sample_row(1000.0, 3, 5), 1000.0, &cfg, &unclaimed, &deliver);
-        busy.evaluate(sample_row(1095.0, 3, 5), 1095.0, &cfg, &unclaimed, &deliver);
+        busy.evaluate(sample_row(1900.0, 3, 5), 1900.0, &cfg, &unclaimed, &deliver);
         assert!(sent.lock().unwrap().is_empty(), "60% running must not trigger under default idle_share=0.5");
 
-        // Family at 2/5 (40%): under default idle_share=0.5 it IS idle: offer fires once at 1095, then escalates past 1800s.
+        // Family at 2/5 (40%): under default idle_share=0.5 it IS idle: offer fires once at 1900, then escalates past 1800s.
         let mut state = IdleAlertState::default();
         state.evaluate(sample_row(1000.0, 2, 5), 1000.0, &cfg, &unclaimed, &deliver);
-        state.evaluate(sample_row(1095.0, 2, 5), 1095.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(1900.0, 2, 5), 1900.0, &cfg, &unclaimed, &deliver);
         {
             let got = sent.lock().unwrap();
             assert_eq!(got.len(), 1, "expected 1 offer DM: {got:?}");
@@ -1096,11 +1001,11 @@ mod tests {
         }
 
         // Before 1800s escalation (at +1700s): no escalation yet.
-        state.evaluate(sample_row(2795.0, 2, 5), 2795.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(3600.0, 2, 5), 3600.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 1);
 
         // At/past 1800s escalation (at +1805s): one escalation to incidents.lead_seat.
-        state.evaluate(sample_row(2900.0, 2, 5), 2900.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(3705.0, 2, 5), 3705.0, &cfg, &unclaimed, &deliver);
         {
             let got = sent.lock().unwrap();
             assert_eq!(got.len(), 2, "expected 1 escalation DM: {got:?}");
@@ -1110,7 +1015,7 @@ mod tests {
         }
 
         // Subsequent pass does not duplicate escalation.
-        state.evaluate(sample_row(2960.0, 2, 5), 2960.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(3765.0, 2, 5), 3765.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 2);
     }
 
@@ -1125,7 +1030,7 @@ mod tests {
             (Vec::new(), None, true),
         ] {
             let (sent, deliver) = captured();
-            let mut cfg = settings(100.0, 0.5, 300.0);
+            let mut cfg = settings();
             if !rows.is_empty() {
                 cfg.insert(fleetd_infra::role_traits::KEY.into(), json!(rows));
             }
@@ -1135,7 +1040,7 @@ mod tests {
                 state.roles.insert("worker-a".to_owned(), role.to_owned());
             }
             state.evaluate(sample_row(1000.0, 2, 5), 1000.0, &cfg, &unclaimed, &deliver);
-            state.evaluate(sample_row(1095.0, 2, 5), 1095.0, &cfg, &unclaimed, &deliver);
+            state.evaluate(sample_row(1900.0, 2, 5), 1900.0, &cfg, &unclaimed, &deliver);
             let got = sent.lock().unwrap();
             assert_eq!(got.len(), usize::from(offered), "{rows:?} as {role:?}: {got:?}");
             if offered {
@@ -1162,15 +1067,15 @@ mod tests {
             Ok(())
         });
         let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
-        let with_lead = settings(100.0, 0.5, 300.0);
+        let with_lead = settings();
         let mut no_lead = with_lead.clone();
         no_lead.remove(INCIDENTS_LEAD_KEY);
         let mut state = IdleAlertState::default();
-        for at in [1000.0, 1095.0, 2900.0] {
+        for at in [1000.0, 1900.0, 3705.0] {
             state.evaluate(sample_row(at, 2, 5), at, &no_lead, &unclaimed, &deliver);
         }
         assert_eq!(*tried.lock().unwrap(), 0, "no lead is named, so none is paged");
-        for at in [2960.0, 3020.0, 3080.0, 3140.0] {
+        for at in [3765.0, 3825.0, 3885.0, 3945.0] {
             state.evaluate(sample_row(at, 2, 5), at, &with_lead, &unclaimed, &deliver);
         }
         let landed = landed.lock().unwrap();
@@ -1261,7 +1166,7 @@ mod tests {
         // Lazy evaluation skips reading follow.jsonl when no family is idle and offers are empty.
         let mut alert = IdleAlertState::default();
         let deliver: DeliverFn = Arc::new(|_, _, _| Ok(()));
-        let cfg = settings(100.0, 0.5, 300.0);
+        let cfg = settings();
         let mut loads = 0usize;
         alert.evaluate_with_unclaimed(
             sample_row(1000.0, 4, 5),
@@ -1274,8 +1179,8 @@ mod tests {
             &deliver,
         );
         alert.evaluate_with_unclaimed(
-            sample_row(1095.0, 4, 5),
-            1095.0,
+            sample_row(1900.0, 4, 5),
+            1900.0,
             &cfg,
             || {
                 loads += 1;
@@ -1382,13 +1287,13 @@ mod tests {
         for (role, offered) in [("expert", false), ("lead", false), ("worker", true), ("", true), ("WORKER", true)] {
             let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
             let (sent, deliver) = captured();
-            let cfg = settings(100.0, 0.5, 300.0);
+            let cfg = settings();
             let mut state = IdleAlertState::default();
             if !role.is_empty() {
                 state.roles.insert("worker-a".to_owned(), role.to_owned());
             }
             state.evaluate(sample_row(1000.0, 2, 5), 1000.0, &cfg, &unclaimed, &deliver);
-            state.evaluate(sample_row(1095.0, 2, 5), 1095.0, &cfg, &unclaimed, &deliver);
+            state.evaluate(sample_row(1900.0, 2, 5), 1900.0, &cfg, &unclaimed, &deliver);
             let got = sent.lock().unwrap();
             assert_eq!(got.len(), usize::from(offered), "role {role:?}: {got:?}");
             if offered {
@@ -1463,12 +1368,40 @@ mod tests {
             Ok(())
         });
         let (mut state, mut cache) = (IdleAlertState::default(), UnclaimedCache::default());
-        for now in [1000.0, 1095.0] {
-            state.evaluate_with_unclaimed(sample_row(now, 1, 5), now, &settings(100.0, 0.5, 300.0),
+        for now in [1000.0, 1900.0] {
+            state.evaluate_with_unclaimed(sample_row(now, 1, 5), now, &settings(),
                 || offerable_rows_by_project(&dir, FOLLOW_CAP_BYTES, &mut cache, now, rules(), order()), &deliver);
         }
         let texts = sent.lock().unwrap().join("\n");
         assert!(texts.contains("claim door") && texts.contains("task/90, task/1.") && !texts.contains("task/2") && !texts.contains("task/3"), "{texts}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lanecap_holds_waits_for_and_same_day_future_hour_rows_until_due() {
+        let dir = std::env::temp_dir().join(format!("g5-lanecap-17505-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = crate::clock::parse_stamp("2026-12-30T13:30:00Z").unwrap();
+        let after = crate::clock::parse_stamp("2026-12-30T19:01:00Z").unwrap();
+        let due_14 = crate::clock::parse_stamp("2026-12-30T14:00:00Z").unwrap();
+        let lines = [
+            json!({"id": "task/1", "state": "open", "project": "alpha", "waits_for": "upgrade of 14:00", "due": due_14}).to_string(),
+            json!({"id": "task/2", "state": "open", "project": "alpha", "after": ["at:2026-12-30T14:00:00Z"]}).to_string(),
+            json!({"id": "task/3", "state": "open", "project": "alpha", "criteria": ["not before 2026-12-30T19:00Z"]}).to_string(),
+            json!({"id": "task/4", "state": "open", "project": "alpha", "after": ["task/99"]}).to_string(),
+            json!({"id": "task/5", "state": "open", "project": "alpha"}).to_string(),
+        ];
+        std::fs::write(dir.join("follow.jsonl"), lines.join("\n") + "\n").unwrap();
+        let mut cache = UnclaimedCache::default();
+        let mut got_before = offerable_rows_by_project(&dir, FOLLOW_CAP_BYTES, &mut cache, before, rules(), order())
+            .by_project.remove("alpha").unwrap_or_default();
+        got_before.sort();
+        assert_eq!(got_before, vec!["task/5"], "before their hour only task/5 is offerable: {got_before:?}");
+        let mut got_after = offerable_rows_by_project(&dir, FOLLOW_CAP_BYTES, &mut cache, after, rules(), order())
+            .by_project.remove("alpha").unwrap_or_default();
+        got_after.sort();
+        assert_eq!(got_after, vec!["task/1", "task/2", "task/3", "task/5"], "after their hour timed rows are offerable while task/4 still waits: {got_after:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1487,7 +1420,7 @@ mod tests {
             Ok(())
         });
         let unclaimed = BTreeMap::from([("fleet".to_owned(), vec!["task/42".to_owned()])]);
-        let cfg = settings(100.0, 0.5, 300.0);
+        let cfg = settings();
 
         let mut doc = queue::record(
             "worker-a",
@@ -1499,12 +1432,12 @@ mod tests {
 
         let mut state = IdleAlertState { records_dir: Some(records.clone()), global: dir.clone(), ..IdleAlertState::default() };
         state.evaluate(sample_row(1000.0, 1, 5), 1000.0, &cfg, &unclaimed, &deliver);
-        state.evaluate(sample_row(1095.0, 1, 5), 1095.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(1900.0, 1, 5), 1900.0, &cfg, &unclaimed, &deliver);
         assert!(sent.lock().unwrap().is_empty(), "draining seat must receive no idle-lane offer: {:?}", sent.lock().unwrap());
 
         // Past the 4h bound without the start coming: pause ends and offer resumes.
         let past = 1000.0 + 4.0 * 3600.0 + 120.0;
-        state.evaluate(sample_row(past - 95.0, 1, 5), past - 95.0, &cfg, &unclaimed, &deliver);
+        state.evaluate(sample_row(past - 900.0, 1, 5), past - 900.0, &cfg, &unclaimed, &deliver);
         state.evaluate(sample_row(past, 1, 5), past, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 1, "expired bound must re-enable idle-lane offer: {:?}", sent.lock().unwrap());
 
@@ -1514,10 +1447,10 @@ mod tests {
         doc.insert(queue::QUEUED_AT.into(), json!(1000.0));
         queue::write(&records, "worker-a", &doc).unwrap();
         state2.evaluate(sample_row(1000.0, 1, 5), 1000.0, &cfg, &unclaimed, &deliver);
-        state2.evaluate(sample_row(1095.0, 1, 5), 1095.0, &cfg, &unclaimed, &deliver);
+        state2.evaluate(sample_row(1895.0, 1, 5), 1895.0, &cfg, &unclaimed, &deliver);
         assert!(sent.lock().unwrap().is_empty());
         queue::remove(&records, "worker-a");
-        state2.evaluate(sample_row(1100.0, 1, 5), 1100.0, &cfg, &unclaimed, &deliver);
+        state2.evaluate(sample_row(1900.0, 1, 5), 1900.0, &cfg, &unclaimed, &deliver);
         assert_eq!(sent.lock().unwrap().len(), 1, "after fresh start completes, offer is on again");
 
         let _ = std::fs::remove_dir_all(&dir);

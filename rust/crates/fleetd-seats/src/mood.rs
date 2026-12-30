@@ -72,28 +72,29 @@ pub struct Knobs {
     pub stickers: Vec<String>,
 }
 
+/// Seconds a seat's mood check-in counts as fresh in fleet's count (one day).
+pub const FRESH_S: f64 = 86_400.0;
 /// Lock wait timeout in milliseconds for mood ledger writes.
 const MOOD_LOCK_WAIT_MS: u64 = 1000;
+/// Catalog of kudos stickers accepted by `fleet seat mood kudos`.
+const STICKERS_DEFAULT: [&str; 4] = ["gold-star", "rocket", "fixed-the-door", "generalized"];
 
 impl Knobs {
     pub fn read(settings: &Map<String, Value>) -> Knobs {
-        let int = |key: &str, default: i64, min: i64, max: i64| {
-            settings.get(key).and_then(Value::as_i64).filter(|n| (min..=max).contains(n)).unwrap_or(default)
-        };
         let words = |key: &str, default: &[&str]| match settings.get(key).and_then(Value::as_array) {
             Some(items) if items.iter().all(Value::is_string) => items.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
             _ => default.iter().map(|s| (*s).to_owned()).collect::<Vec<String>>(),
         };
         Knobs {
             enabled: settings.get("alive.mood") != Some(&Value::Bool(false)),
-            fresh_s: int("mood.fresh_s", 86400, 60, 2_592_000) as f64,
+            fresh_s: FRESH_S,
             lock_wait: Duration::from_millis(MOOD_LOCK_WAIT_MS),
             roll_bytes: 262_144_u64.min(ROLL_MAX),
             happy: HAPPY_WORDS_DEFAULT.iter().map(|s| (*s).to_owned()).collect(),
             unhappy: UNHAPPY_WORDS_DEFAULT.iter().map(|s| (*s).to_owned()).collect(),
             measured_levels: crate::moodsub::default_measured_levels(),
-            axes: words("mood.axes", &["landing", "hooks", "guards", "delegation", "release", "test-speed", "owner-surface", "seat-health", "ledger-reads", "review", "agent-chat"]),
-            stickers: words("mood.stickers", &["gold-star", "rocket", "fixed-the-door", "generalized"]),
+            axes: words("mood.axes", &["landing", "hooks", "guards", "delegation", "release", "test-speed", "owner-surface", "seat-health", "ledger-reads", "review", "agent-chat", "goal-loop"]),
+            stickers: STICKERS_DEFAULT.iter().map(|s| (*s).to_owned()).collect(),
         }
     }
 }
@@ -108,6 +109,8 @@ pub struct Ctx<'a> {
     /// The registered seats that have left the list ([`crate::home::left`]), or why their states did not read.
     pub left: &'a dyn Fn() -> Result<BTreeSet<String>, String>,
     pub roster: &'a dyn Roster,
+    /// The caller's longest jobs since a time: `(id, seconds, node)` (crate::seatwords::longest_seat_jobs).
+    pub longest_jobs: &'a dyn Fn(&str, f64) -> Vec<(String, f64, String)>,
     pub now: f64,
 }
 
@@ -340,13 +343,16 @@ fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
             lane => { fields.lane = lane.map(str::to_owned); Ok(fields) }
         }
     });
-    let fields = match checked {
+    let mut fields = match checked {
         Ok(fields) => fields,
         Err(why) => return CliAnswer::refuse(2, format!("fleet seat mood: {why}")),
     };
     let Some(seat) = ctx.caller.filter(|s| !s.is_empty()) else {
         return CliAnswer::refuse(1, "fleet seat mood: not recorded: this call names no seat".into());
     };
+    if let Some(blocker) = &mut fields.blocker {
+        name_the_jobs(blocker, || (ctx.longest_jobs)(seat, ctx.now - SLOW_JOB_LOOKBACK_S));
+    }
     let why = match record(&ctx.state_dir, seat, &fields, &ctx.knobs, ctx.now) {
         Ok(why) => why,
         Err(why) => return CliAnswer::refuse(1, format!("fleet seat mood: not recorded: {why}")),
@@ -363,6 +369,28 @@ fn set_verb(ctx: &Ctx<'_>, args: &[String]) -> CliAnswer {
         lines.push(format!("  axes: {}", fields.axes.iter().map(|(slug, (n, _))| format!("{slug}={n}")).collect::<Vec<_>>().join(", ")));
     }
     CliAnswer { lines, notes: why.map(|w| vec![format!("fleet seat mood: {w}")]).unwrap_or_default(), rc: 0 }
+}
+
+/// How far back a complaint of a slow build looks for the job it means.
+const SLOW_JOB_LOOKBACK_S: f64 = 7200.0;
+
+/// A `pain:slow-build` blocker that names no job gets the seat's longest ones of the last two hours, as many as the line holds.
+fn name_the_jobs(blocker: &mut String, jobs: impl FnOnce() -> Vec<(String, f64, String)>) {
+    if !pains_of(blocker).iter().any(|p| p == "slow-build") || blocker.contains("job_") {
+        return;
+    }
+    let mut held = false;
+    for (id, secs, node) in jobs() {
+        let one = format!("{}{id} {:.0} min on {node}", if held { ", " } else { " (fab: " }, secs / 60.0);
+        if blocker.chars().count() + one.chars().count() + 1 > LINE_MAX {
+            break;
+        }
+        blocker.push_str(&one);
+        held = true;
+    }
+    if held {
+        blocker.push(')');
+    }
 }
 
 fn mood_dir(state_dir: &Path) -> PathBuf {
@@ -919,7 +947,7 @@ fn measured(state_dir: &Path, seat: &str, levels: &BTreeMap<String, i64>) -> Opt
     Some((lvl, json!({"state": state, "level": lvl, "at": at, "score": score, "reason": reason})))
 }
 
-/// `mood.rollup`: every seat's face and the fleet's count per level. A reading past `mood.fresh_s` still shows, with its
+/// `mood.rollup`: every seat's face and the fleet's count per level. A reading past 24 h (`FRESH_S`) still shows, with its
 /// age, and counts as stale; then a fresh measured reading decides. The console reads it too: Home's Fleet mood tile and the
 /// Seats page's Mood column (fleetd-console roster.rs `mood_rollup`), so the CLI and the page count one way.
 pub fn rollup(state_dir: &Path, seats: &[(String, Value)], knobs: &Knobs, now: f64) -> Value {
@@ -1289,7 +1317,7 @@ fn give(ctx: &Ctx<'_>, seat: &str, sticker: &str, for_ref: Option<&str>, why: Op
     let catalog: Vec<String> = ctx.knobs.stickers.iter().map(|s| s.to_lowercase()).collect();
     if !is_word(&word) || !catalog.contains(&word) {
         let held = if catalog.is_empty() { "nothing, so giving is off".to_owned() } else { catalog.join(", ") };
-        return Err(format!("{} is not a sticker: the catalog (mood.stickers) holds {held}", repr(&word)));
+        return Err(format!("{} is not a sticker: the catalog holds {held}", repr(&word)));
     }
     let mut extra = Vec::new();
     for (key, value) in [("for", for_ref), ("why", why)] {

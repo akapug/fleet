@@ -408,11 +408,9 @@ impl HooksDuty {
             answer.insert("stopReason".into(), json!(reason));
             rendered.action = Value::Object(answer).to_string();
         }
-        let settings = &self.host.config().settings;
-        let chars_per_token = settings.get(TOKEN_CHARS_KEY).and_then(Value::as_i64).unwrap_or(0);
-        let tokens = answer_tokens(&rendered.action, &rendered.stderr, chars_per_token);
-        let budget = token_budget(settings.get(TOKEN_BUDGET_KEY), canonical_event.as_str());
-        let (action, stderr, exit) = if let Some(kind) = adapter {
+        let tokens = answer_tokens(&rendered.action, &rendered.stderr, 4);
+        let budget = token_budget(canonical_event.as_str());
+        let (action, stderr, exit, context_dropped) = if let Some(kind) = adapter {
             let adapted = self.adapters.translate_answer(
                 kind,
                 canonical_event,
@@ -438,13 +436,13 @@ impl HooksDuty {
                     .entry(kind.name().to_string())
                     .or_insert(0) += 1;
             }
-            (adapted.action, adapted.stderr, adapted.exit)
+            (adapted.action, adapted.stderr, adapted.exit, adapted.context_dropped)
         } else {
             let action = match self.owed_title(call, canonical_event, &norm_payload, proved).filter(|_| !rendered.denied) {
                 Some(title) => with_session_title(canonical_event, rendered.action, &title),
                 None => rendered.action,
             };
-            (action, rendered.stderr, rendered.exit)
+            (action, rendered.stderr, rendered.exit, false)
         };
 
         {
@@ -478,6 +476,28 @@ impl HooksDuty {
             if let Some(h) = harness { norm_payload.insert("_fleet_harness".into(), Value::String(h)); }
         }
         let mut after = evaluated.after;
+        if context_dropped {
+            after.retain(|e| {
+                !matches!(
+                    e.op.as_str(),
+                    "mood_ask_mark"
+                        | "lead_sentence_mark"
+                        | "consume_note"
+                        | "owed_told"
+                        | "mark_scope_note"
+                        | "hooktext_teach"
+                        | "consume_nag"
+                        | "chat_delivery_spend"
+                        | "editcheck_spend"
+                        | "editcheck_hint_spend"
+                        | "answer_held"
+                        | "session_pinned"
+                        | "powercompact_consume"
+                        | "powercompact_score"
+                        | "powercompact_rules"
+                )
+            });
+        }
         let turn_door_allowed = match canonical_event {
             Event::PreToolUse => {
                 let tool = norm_payload

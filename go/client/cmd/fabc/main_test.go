@@ -268,7 +268,8 @@ func (c *canned) handle(op string, fields map[string]any) map[string]any {
 			"replayed":   false,
 			"job":        c.jobID,
 			"state":      "ACCEPTED",
-			"project_id": c.project}
+			"project_id": c.project,
+			"job_record": map[string]any{"job_id": c.jobID, "land_priority": false, "kind": "TEST"}}
 	case "source.check":
 		tip, _ := fields["tip"].(string)
 		return map[string]any{"ok": true, "tree": "tree_" + tip,
@@ -320,7 +321,6 @@ func TestRunJobVerbs(t *testing.T) {
 	c := &canned{t: t, jobID: "job_1", project: "proj_env"}
 	s := setupEnv(t, c.handle)
 	for _, argv := range [][]string{
-		{"job", "list"},
 		{"job", "get", "job_a"},
 		{"job", "wait", "job_a"},
 		{"job", "log", "job_a"},
@@ -341,7 +341,7 @@ func TestRunJobVerbs(t *testing.T) {
 	for _, r := range s.Seen() {
 		ops = append(ops, r.Op)
 	}
-	want := "job.list job.get job.wait job.log job.get job.cancel job.resize job.resize job.resize job.reconcile job.top job.top config.get"
+	want := "job.get job.wait job.log job.get job.cancel job.resize job.resize job.resize job.reconcile job.top job.top config.get"
 	if strings.Join(ops, " ") != want {
 		t.Fatalf("ops = %q, want %q", strings.Join(ops, " "), want)
 	}
@@ -349,80 +349,12 @@ func TestRunJobVerbs(t *testing.T) {
 	seen := s.Seen()
 	for i, want := range []map[string]any{{"cores": float64(1)}, {"wall_ms": float64(1818 * 60000)},
 		{"cores": float64(2), "wall_ms": float64(30000)}} {
-		got := seen[6+i].Fields
+		got := seen[5+i].Fields
 		for _, name := range []string{"cores", "wall_ms"} {
 			if got[name] != want[name] {
 				t.Fatalf("resize %d %s = %v, want %v (fields %v)", i, name, got[name], want[name], got)
 			}
 		}
-	}
-}
-
-// danger: reached-people: the job list names the project it lists in its first line, so a reader off one checkout is not
-// told another project's jobs. The line goes on stderr in BOTH forms: --json stdout stays the clean doc (the output of
-// --json must not change), and the plain form's stdout stays the JSON array. --project wins and is what is said.
-func TestJobListNamesTheProjectItLists(t *testing.T) {
-	c := &canned{t: t, jobID: "job_1", project: "proj_env"}
-	s := setupEnv(t, c.handle)
-	// Plain form: the project is named on stderr, stdout stays the JSON array.
-	code, out, errout := captureLogCommand(t, "job", "list")
-	if code != 0 {
-		t.Fatalf("job list exit = %d, stderr=%q", code, errout)
-	}
-	if !strings.Contains(errout, "project proj_env") {
-		t.Fatalf("plain job list does not name the project: %q", errout)
-	}
-	if !strings.HasPrefix(strings.TrimSpace(out), "[") {
-		t.Fatalf("plain job list stdout is not the JSON array: %q", out)
-	}
-	// --json form: the project is still named on stderr, and stdout stays the clean doc.
-	code, out, errout = captureLogCommand(t, "job", "list", "--json")
-	if code != 0 {
-		t.Fatalf("job list --json exit = %d, stderr=%q", code, errout)
-	}
-	if !strings.Contains(errout, "project proj_env") {
-		t.Fatalf("--json job list does not name the project: %q", errout)
-	}
-	var doc map[string]any
-	if err := json.Unmarshal([]byte(out), &doc); err != nil {
-		t.Fatalf("--json job list stdout is not clean JSON: %v (%q)", err, out)
-	}
-	if _, has := doc["jobs"]; !has {
-		t.Fatalf("--json job list doc has no jobs: %q", out)
-	}
-	// --project wins: the named project is what is said.
-	code, _, errout = captureLogCommand(t, "job", "list", "--project", "chosen")
-	if code != 0 {
-		t.Fatalf("job list --project exit = %d, stderr=%q", code, errout)
-	}
-	if !strings.Contains(errout, "project chosen") {
-		t.Fatalf("--project does not win in the first line: %q", errout)
-	}
-	_ = s
-}
-
-func TestJobListRunningAsksLiveAndRefusesOtherWords(t *testing.T) {
-	c := &canned{t: t, jobID: "job_1", project: "proj_env"}
-	s := setupEnv(t, c.handle)
-	for _, argv := range [][]string{{"job", "list", "--running"}, {"job", "list"}} {
-		if code := run(argv); code != 0 {
-			t.Fatalf("%v exit = %d", argv, code)
-		}
-	}
-	seen := s.Seen()
-	if len(seen) != 2 || seen[0].Fields["live"] != true {
-		t.Fatalf("--running sent %+v, want live true", seen)
-	}
-	if _, ok := seen[1].Fields["live"]; ok {
-		t.Fatalf("a plain list sent live: %+v", seen[1].Fields)
-	}
-	for _, argv := range [][]string{{"job", "list", "--live"}, {"job", "list", "--runing"}, {"job", "list", "job_x"}} {
-		if code := run(argv); code != 1 {
-			t.Fatalf("%v exit = %d, want 1 (refused)", argv, code)
-		}
-	}
-	if len(s.Seen()) != 2 {
-		t.Fatalf("a refused list was sent: %+v", s.Seen())
 	}
 }
 
@@ -833,11 +765,41 @@ func TestPositionalArgsWithoutSeparatorHintDashDash(t *testing.T) {
 	}
 }
 
+func TestExactValuelessOnTestNamesTheCargoCall(t *testing.T) {
+	got, code := captureStderr(t, []string{"test", "some_module::some_test", "--exact"})
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if strings.Contains(got, "needs a value") {
+		t.Fatalf("said %q, want the working call and no needs-a-value", got)
+	}
+	if !strings.Contains(got, "This is the call that works:\n  fab test -- cargo test -- some_module::some_test --exact") {
+		t.Fatalf("said %q, want the working cargo call", got)
+	}
+	// A --exact that carries a value stays fab's ask, and says so.
+	got, code = captureStderr(t, []string{"test", "some_module::some_test", "--exact", "why"})
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	if !strings.Contains(got, "--exact WHY needs --cores N") {
+		t.Fatalf("said %q, want the cores ask refusal", got)
+	}
+}
+
 func TestRefFlagsSayRefNotCargo(t *testing.T) {
 	for _, flag := range []string{"--rev", "--sha", "--commit"} {
 		got := unknownTestArgs([]string{flag, "abc123"}, nil, "TEST")
 		if !strings.Contains(got, "--ref") || strings.Contains(got, "cargo's own") {
 			t.Fatalf("%s: got %q, want the --ref working form and no cargo sentence", flag, got)
+		}
+		for _, argv := range [][]string{
+			{flag, "abc123", "-p", "some-crate"},
+			{"-p", "some-crate", flag, "abc123"},
+		} {
+			got := unknownTestArgs(argv, nil, "TEST")
+			if !strings.Contains(got, "--ref") || strings.Contains(got, "cargo's own") {
+				t.Fatalf("%v: got %q, want the --ref working form first and no cargo sentence", argv, got)
+			}
 		}
 	}
 	got := unknownTestArgs([]string{"--package", "foo"}, nil, "TEST")

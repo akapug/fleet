@@ -27,6 +27,7 @@ export const descriptor: RungDescriptor = {
     "git.calls",
     "git.remote_slugs",
     "git.push_to",
+    "git.main_kept",
     "git.rev_parse",
     "path.realpath",
     "path.read",
@@ -1346,6 +1347,45 @@ function signedPostSays(what: string, line: string): Verdict {
   };
 }
 
+/** The repository whose request a forge command merges, "" for the one of its folder. Null: it merges none, or that cannot be
+ * read. `named` is a GH_REPO before the command. */
+function mergesIn(args: readonly ShellReadWord[], named: ShellWord | undefined): string | null {
+  if (hasReleaseHelp(args)) return null;
+  const texts = args.map((w) => w.text);
+  const literal = (slug: string): string | null => SLUG_EXACT.test(slug) ? slug : null;
+  if (texts[0] === "api") {
+    const puts = texts.some((t, i) => /^(?:-i*X=?|--method=)PUT$/i.test(t) || (/^PUT$/i.test(t) && /^(?:-i*X|--method)$/.test(texts[i - 1] ?? "")));
+    const path = texts.slice(1).map(normalizeApiPath).find((p) => /^repos\/[^/]+\/[^/]+\/pulls\/[^/]+\/merge$/i.test(p));
+    if (!puts || path === undefined) return null;
+    const slug = path.split("/").slice(1, 3).join("/");
+    return slug === "{owner}/{repo}" || slug === ":owner/:repo" ? "" : literal(slug);
+  }
+  if (texts[0] !== "pr" || texts[1] !== "merge" || texts.includes("--disable-auto")) return null;
+  let repo = named?.text ?? "";
+  texts.forEach((t, i) => {
+    if (t === "-R" || t === "--repo") repo = texts[i + 1] ?? "";
+    else if (t.startsWith("--repo=")) repo = t.slice(7);
+    else if (/^-R./.test(t)) repo = t.slice(2).replace(/^=/, "");
+  });
+  for (const t of texts) {
+    const url = /^https?:\/\/[^/]+\/([^/]+\/[^/]+)\/pull\/\d+(?:[/?#]|$)/i.exec(t);
+    if (url !== null) return literal(url[1]);
+  }
+  return repo === "" ? "" : literal(repo.replace(/\.git$/, "").split(/[/:]/).slice(-2).join("/"));
+}
+
+/** The refusal of a merge where people keep main. */
+function keptMain(slug: string, ownerLine: string): Verdict {
+  return {
+    kind: "refuse",
+    name: "kept-main",
+    reason: "people keep main of " + (slug === "" ? "this repository" : slug) + " (its setting land.main is `keep`): a person merges there, and no agent. " +
+      "Next: `fleet land enter` in the lane's folder hands the change over as a branch with a request; give the person its address. " +
+      "A person who wants it merged now runs: " + ownerLine + ". Or their own message to you lifts this for that turn, once " +
+      "`landing` stands in the setting hooks.owner_turn_pass_kinds, which only they set.",
+  };
+}
+
 /** Normalize a raw `gh api` endpoint URL or path (strip host, `/api/v3/`, query/fragment, and `.`/`..` segments). */
 function normalizeApiPath(raw: string): string {
   const stripped = raw.replace(/^https?:\/\/[^/]+\/(?:api\/v3\/)?/i, "").split(/[?#]/)[0];
@@ -1895,6 +1935,14 @@ export function judge(facts: Facts, host: Host): Verdict {
   // The forge CLIs a person could publish through. `call.programs` reads LOCAL commands only: a remote shell's text is
   // read for secrets, not judged here.
   const shell = host.fact("shell.parse");
+  for (const command of passed(descriptor.id + "/kept-main") ? [] : shell.commands) {
+    if (command.origin === "remote" || !forge.includes(command.program)) continue;
+    const slug = mergesIn(verbFirst(command.args), command.assigns["GH_REPO"]);
+    const dir = command.cwd_unsettled ? null : command.cwd;
+    if (slug === null || (slug === "" && dir === null)) continue;
+    const kept = host.fact("git.main_kept", slug === "" ? { dir, slug: null } : { dir: null, slug });
+    if (kept) return keptMain(slug, ownerCommand(command.program, command.args));
+  }
   for (const command of goesOut ? [] : shell.commands) {
     if (command.origin === "remote" || !forge.includes(command.program)) continue;
     const args = verbFirst(command.args);

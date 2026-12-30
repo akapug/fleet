@@ -426,6 +426,7 @@ pub fn sign_row(row: &mut ChatRow, seed: &[u8; 32]) -> Result<()> {
         pk: crypto::hex_encode(&pk),
         sig: crypto::hex_encode(&sig),
         at: None,
+        rc: None,
         extra: BTreeMap::new(),
     });
     Ok(())
@@ -665,6 +666,9 @@ pub struct ChatStore {
     pub session_fence_retry_s: f64,
     pub room_window_s: f64,
     pub dup_send_window_s: f64,
+    pub room_size_cap_bytes: u64,
+    pub scan_cap_bytes: usize,
+    pub reach_max_age_s: i64,
 }
 
 /// Asked right before a row of a store that carries it is written; shut, nothing is. A call holds one ([`ChatStore::with_gate`]).
@@ -711,6 +715,10 @@ impl ChatStore {
     const DEFAULT_SESSION_FENCE_RETRY_S: f64 = 0.5;
     const DEFAULT_ROOM_WINDOW_S: f64 = 604_800.0;
     const DEFAULT_DUP_SEND_WINDOW_S: f64 = 30.0;
+    pub const DEFAULT_ROOM_SIZE_CAP_BYTES: u64 = 2_097_152;
+    pub const DEFAULT_SCAN_CAP_BYTES: usize = 524_288;
+    pub const DEFAULT_REACH_MAX_AGE_S: i64 = 259_200;
+    pub const POSITIONS_KEEP_EVERY_S: i64 = 180;
 
     pub fn new(chat_dir: impl Into<PathBuf>, global_dir: impl Into<PathBuf>) -> Self {
         Self {
@@ -725,6 +733,9 @@ impl ChatStore {
             session_fence_retry_s: Self::DEFAULT_SESSION_FENCE_RETRY_S,
             room_window_s: Self::DEFAULT_ROOM_WINDOW_S,
             dup_send_window_s: Self::DEFAULT_DUP_SEND_WINDOW_S,
+            room_size_cap_bytes: Self::DEFAULT_ROOM_SIZE_CAP_BYTES,
+            scan_cap_bytes: Self::DEFAULT_SCAN_CAP_BYTES,
+            reach_max_age_s: Self::DEFAULT_REACH_MAX_AGE_S,
         }
     }
 
@@ -904,17 +915,25 @@ impl ChatStore {
 
     /// Hop-bounded `.dm-redirect` resolution (`ROOM_SCAN_CAP = 16`) with cycle detection.
     pub fn resolve_dm_target(&self, room: &str) -> Result<String> {
+        Ok(self.dm_lanes(room)?.pop().unwrap_or_default())
+    }
+
+    /// Every lane a DM to `room` may stand in, the one a new row goes to last: a rename leaves the old rows where they were.
+    pub fn dm_lanes(&self, room: &str) -> Result<Vec<String>> {
         let mut target = slug(room);
-        let mut seen = BTreeSet::new();
+        let mut lanes = Vec::new();
         for _hop in 0..ROOM_SCAN_CAP {
             if !target.starts_with(DM_PREFIX) {
-                return Ok(crate::roomname::key(&self.settings(), &target));
+                lanes.push(crate::roomname::key(&self.settings(), &target));
+                return Ok(lanes);
             }
-            if !seen.insert(target.clone()) {
+            if lanes.contains(&target) {
                 return Err(ChatError::RedirectLoop(target));
             }
-            match self.read_dm_redirect(&target)? {
-                None => return Ok(target),
+            let next = self.read_dm_redirect(&target)?;
+            lanes.push(target);
+            match next {
+                None => return Ok(lanes),
                 Some(next) => target = next,
             }
         }
@@ -923,7 +942,7 @@ impl ChatStore {
 
     /// Refuse a new row whose stored line (`line`, its newline included) passes the room line bound every room reader holds a line to (`fleetd_infra::lines::LINE_MAX_BYTES`), before the room changes: both room writers (this store's append and postop's signed append) call it on the final encoded row, so the poster hears the refusal and no row is half accepted.
     pub fn check_row_line(line: &[u8]) -> std::result::Result<(), String> {
-        let bound = fleetd_infra::lines::LINE_MAX_BYTES;
+        let bound = fleetd_infra::lines::line_max();
         let stored = line.strip_suffix(b"\n").unwrap_or(line).len();
         if stored > bound {
             return Err(format!(
@@ -942,6 +961,7 @@ impl ChatStore {
         sync: bool,
     ) -> Result<PathBuf> {
         self.may_write()?;
+        if row.foreign.as_ref().is_some_and(|f| !f.is_null()) { fleetd_infra::outside::came(self.fleet_global())?; }
         let shown = if row.text.as_deref().is_some_and(|s| s.contains('@') || s.contains("task/")) || row.extra.contains_key("dm") || row.rfrom.is_some() {
             serde_json::to_value(&*row)?.as_object().and_then(|m| crate::delivery::shown_answers(self, resolved, m))
         } else { None };
@@ -1133,7 +1153,10 @@ impl ChatStore {
             let holder = if key.0 == TAG_UNIT {
                 let unit = &named["units"][stem];
                 unit["key"].as_str().filter(|at| Path::new(at) == unit_dir.join(&key.1)).and_then(|_| unit["name"].as_str())
-            } else { Some(stem) };
+            } else {
+                // The public half of a key its seat no longer signs with (fleetd-seats duty/key_renew.rs): `<seat>@<its first 12 letters>`.
+                Some(stem.rsplit_once('@').filter(|(_, cut)| cut.len() == 12 && parsed.as_deref().is_some_and(|key| key.starts_with(cut))).map_or(stem, |(seat, _)| seat))
+            };
             if let (Some(pkh), Some(holder)) = (&parsed, holder) {
                 ring.insert(pkh.clone(), holder.to_owned());
             }

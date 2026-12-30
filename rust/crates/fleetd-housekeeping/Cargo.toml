@@ -6,6 +6,9 @@ license.workspace = true
 autotests = false
 description = "Fleet Duty 13: GC, health, diagnostics, watchers, and operational housekeeping."
 
+[lints]
+workspace = true
+
 [dependencies]
 fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }
@@ -19,13 +22,14 @@ fleetd-store = { path = "../fleetd-store" }
 # ledger-verify rehashes the task and Follow ledgers through duty 8's one chain verifier (fleetd_tasks::chain::verify).
 fleetd-tasks = { path = "../fleetd-tasks" }
 # Unified rusqlite feature set across the workspace (backup + limits + hooks) for the devin-stores monthly clean.
-rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.154"
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 # vitals.devices is a TOML a person writes (vitals.rs declared_drives).
-toml = "=0.8.23"
+toml.workspace = true
 
 [dev-dependencies]
+fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
 # Match Fab integration tests in the shared test build, without enabling fixture APIs in releases.
 fleetd-fab = { path = "../fleetd-fab", features = ["test-support"] }
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

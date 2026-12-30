@@ -6,7 +6,8 @@ use fleetd_infra::regex::{python as py_regex, Regex};
 use serde_json::Value;
 use std::path::Path;
 
-const SUPERSEDED_STATUSES: &[&str] = &["delete_eligible", "superseded"];
+/// Casefolded status names treated as the superseded stage.
+pub(crate) const SUPERSEDED_STATUSES: &[&str] = &["delete_eligible", "superseded"];
 const ROUTING_SEATS: &[&str] = &[
     "codex", "claude", "opus", "sonnet", "haiku", "fable", "grok", "kimi", "gemini", "devin",
     "qwen", "ds4", "deepseek", "glm", "cursor", "muse", "spark",
@@ -20,10 +21,12 @@ const ROUTING_SHAPES: &[&str] = &[
     r"(?m)^give {seat}\w*$",
     r"\bgive {seat}\w*\s+(?:the\s+|more\s+|its\s+)?(?:lanes?|rows?|work|builds?|reviews?|reads?)\b",
 ];
-const ROUTING_CONFIDENCE_CAP: f64 = 0.7;
-const DUP_NOTE_MIN_WORDS: usize = 5;
-const DUP_NOTE_MIN_PROBES: usize = 2;
-const DUP_NOTE_TOP_CELLS: usize = 2;
+/// Highest confidence a routing or capacity prior may hold.
+pub(crate) const ROUTING_CONFIDENCE_CAP: f64 = 0.7;
+pub(crate) const DUP_NOTE_MIN_WORDS: usize = 5;
+pub(crate) const DUP_NOTE_MIN_PROBES: usize = 2;
+pub(crate) const DUP_NOTE_TOP_CELLS: usize = 2;
+/// Casefolded placeholder source words that carry no premise warrant.
 const PREMISE_PLACEHOLDER_SOURCES: &[&str] = &[
     "human", "explicit", "agent", "agent-inferred", "inferred", "asked-once", "owner", "x", "-",
     "?", "none", "unknown",
@@ -73,35 +76,13 @@ fn escape_regex_literal(text: &str) -> String {
     out
 }
 
-/// Casefolded status names treated as the superseded stage.
-pub(crate) fn superseded_statuses(_state_root: &Path) -> Vec<String> {
-    SUPERSEDED_STATUSES.iter().map(|s| (*s).to_owned()).collect()
-}
-
-/// Seat/family words substituted for `{seat}` in routing shapes.
-pub(crate) fn routing_seats(_state_root: &Path) -> Vec<String> {
-    ROUTING_SEATS.iter().map(|s| (*s).to_owned()).collect()
-}
-
 /// Compiled case-insensitive routing/capacity shape matchers.
-pub(crate) fn routing_shape_regexes(state_root: &Path) -> Vec<Regex> {
-    let seats = routing_seats(state_root);
-    let seat_alt = if seats.is_empty() {
-        None
-    } else {
-        let escaped: Vec<String> = seats.iter().map(|s| escape_regex_literal(s)).collect();
-        Some(format!("(?:{})", escaped.join("|")))
-    };
+pub(crate) fn routing_shape_regexes() -> Vec<Regex> {
+    let escaped: Vec<String> = ROUTING_SEATS.iter().map(|s| escape_regex_literal(s)).collect();
+    let seat_alt = format!("(?:{})", escaped.join("|"));
     let mut compiled = Vec::new();
     for raw in ROUTING_SHAPES {
-        let expanded = if raw.contains("{seat}") {
-            let Some(ref alt) = seat_alt else {
-                continue;
-            };
-            raw.replace("{seat}", alt)
-        } else {
-            (*raw).to_owned()
-        };
+        let expanded = raw.replace("{seat}", &seat_alt);
         let pattern = format!("(?i){expanded}");
         if let Ok(re) = py_regex(&pattern) {
             compiled.push(re);
@@ -110,14 +91,9 @@ pub(crate) fn routing_shape_regexes(state_root: &Path) -> Vec<Regex> {
     compiled
 }
 
-/// Highest confidence a routing or capacity prior may hold.
-pub(crate) fn routing_confidence_cap(_state_root: &Path) -> f64 {
-    ROUTING_CONFIDENCE_CAP
-}
-
 /// Whether `statement` or any comma-separated keyword cell matches a configured routing/capacity shape.
-pub(crate) fn is_routing_prior(state_root: &Path, statement: &str, keywords: &str) -> bool {
-    let matchers = routing_shape_regexes(state_root);
+pub(crate) fn is_routing_prior(statement: &str, keywords: &str) -> bool {
+    let matchers = routing_shape_regexes();
     if matchers.is_empty() {
         return false;
     }
@@ -179,19 +155,9 @@ pub(crate) fn is_protected_rule(entry: &StoreEntry) -> bool {
         || entry.load_class == "always"
 }
 
-/// Thresholds `(min_words, min_probes, top_cells)` for near-duplicate notes on `fleet store add`.
-pub(crate) fn dup_note_thresholds(_state_root: &Path) -> (usize, usize, usize) {
-    (DUP_NOTE_MIN_WORDS, DUP_NOTE_MIN_PROBES, DUP_NOTE_TOP_CELLS)
-}
-
-/// Casefolded placeholder source words that carry no premise warrant.
-pub(crate) fn premise_placeholder_sources(_state_root: &Path) -> Vec<String> {
-    PREMISE_PLACEHOLDER_SOURCES.iter().map(|s| (*s).to_owned()).collect()
-}
-
 /// Whether `source` carries a premise warrant: non-empty, not an unfilled `<template>` slot,
 /// and not one of `store.premise_placeholder_sources` (casefolded).
-pub(crate) fn has_premise_warrant(state_root: &Path, source: &str) -> bool {
+pub(crate) fn has_premise_warrant(source: &str) -> bool {
     let trimmed = source.trim();
     if trimmed.is_empty() {
         return false;
@@ -205,8 +171,7 @@ pub(crate) fn has_premise_warrant(state_root: &Path, source: &str) -> bool {
         return false;
     }
     let low = trimmed.to_ascii_lowercase();
-    let placeholders = premise_placeholder_sources(state_root);
-    !placeholders.iter().any(|p| p == &low)
+    !PREMISE_PLACEHOLDER_SOURCES.contains(&low.as_str())
 }
 
 /// Effective mode for `fleet store add premise` when a new premise carries no warrant (`store.premise_warrant`).
@@ -331,8 +296,8 @@ mod tests {
         let root = temp_root("routing-cap");
         let now = 1_765_000_000.0;
 
-        assert!(is_routing_prior(&root, "Always route codex first", ""));
-        assert!(!is_routing_prior(&root, "Keep thermal latch shut", ""));
+        assert!(is_routing_prior("Always route codex first", ""));
+        assert!(!is_routing_prior("Keep thermal latch shut", ""));
 
         // cmd_add refuses above cap 0.70 even when dated and scoped.
         let (_out, err, rc) = cmd_add(
@@ -493,7 +458,7 @@ mod tests {
     fn premise_placeholder_sources_and_warrant_mode_defaults_match_shipped_catalog() {
         let root = temp_root("warrant-defaults");
         assert_eq!(premise_warrant_mode(&root), PremiseWarrantMode::Refuse);
-        let placeholders = premise_placeholder_sources(&root);
+        let placeholders = PREMISE_PLACEHOLDER_SOURCES.to_vec();
         assert_eq!(
             placeholders,
             vec![
@@ -513,11 +478,11 @@ mod tests {
         );
         for bad in ["", "   ", "human", "HUMAN", "inferred", "<who, when: their words>"] {
             assert!(
-                !has_premise_warrant(&root, bad),
+                !has_premise_warrant(bad),
                 "default should reject placeholder/template {bad:?}"
             );
         }
-        assert!(has_premise_warrant(&root, "owner 2026-12-18: keep the latch shut"));
+        assert!(has_premise_warrant("owner 2026-12-18: keep the latch shut"));
         drop_root(&root);
     }
 

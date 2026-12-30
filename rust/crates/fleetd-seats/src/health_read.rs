@@ -306,8 +306,7 @@ pub fn standing_api_reading(global: &Path, state_root: &Path, seat: &str, record
     let host = crate::duty::DutyHostSettings { global, state_root };
     let window_s = SEATHEALTH_API_WINDOW_S;
     let settings = ApiSettings::read(|key| host.get(key).ok());
-    let freeze_dir = host.get("proxy.freeze_record_dir")?;
-    let held = seat_hold(global, seat, record, freeze_dir.as_str().unwrap_or("freeze"), now).unwrap_or(None);
+    let held = seat_hold(global, seat, record, crate::lifecycle::FREEZE_RECORD_DIR, now).unwrap_or(None);
     let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty());
     let ended = session.and_then(|s| recorded_failure(global, s, now));
     let mut fold = ApiFold::new(global, window_s, 0.0);
@@ -343,7 +342,7 @@ impl Checkpoint for ApiState {
 
     fn save(&self) -> Value {
         let seats: Map<String, Value> = self.seats.iter().map(|(seat, rows)| {
-            let rows = rows.iter().map(|r| json!([bits_json(r.at), r.failed, r.sign, r.size, r.session, r.held])).collect();
+            let rows = rows.iter().map(|r| json!([bits_json(r.at), r.failed, r.sign, r.size, r.session, r.held, r.usage_limit, r.account])).collect();
             (seat.clone(), Value::Array(rows))
         }).collect();
         let retry: Map<String, Value> = self.retry.iter().map(|(k, v)| (k.clone(), bits_json(*v))).collect();
@@ -369,6 +368,8 @@ impl Checkpoint for ApiState {
                     size: a.get(3)?.as_i64(),
                     session: opt_str(a.get(4)),
                     held: a.get(5)?.as_bool()?,
+                    usage_limit: a.get(6).and_then(Value::as_bool).unwrap_or(false),
+                    account: opt_str(a.get(7)),
                 });
             }
             state.seats.insert(seat.clone(), kept);
@@ -851,13 +852,16 @@ pub struct WriteWatch {
     seats: BTreeMap<String, WritePrior>,
 }
 
+/// Disk write rate threshold (MB/s) at which a seat's write sensor fires (10 MB/s).
+pub const WRITE_MBPS_MAX_DEFAULT: f64 = 10.0;
+
 impl WriteWatch {
     /// Drop a seat's held counter (a hold, an unread CLI): its next read is a new baseline.
     pub fn forget(&mut self, seat: &str) {
         self.seats.remove(seat);
     }
 
-    /// The seat's disk write rate between this look and its last, firing at or over `max_mbps` (`seats.write_mbps_max`;
+    /// The seat's disk write rate between this look and its last, firing at or over `max_mbps` ([`WRITE_MBPS_MAX_DEFAULT`];
     /// 0 turns the sensor off) on two looks in a row: a burst that ended inside one look is named in the reading and pages
     /// nobody, since what it would ask for (interrupt the write) has nothing left to act on. `cli` is the seat's live CLI window `(pid, starttime)` or why there is none. A first look,
     /// or a new process, is a baseline: firing false, no rate yet.
@@ -865,7 +869,7 @@ impl WriteWatch {
         let unread = |why: String| WriteRecord { why: Some(why), ..WriteRecord::default() };
         if max_mbps.is_nan() || max_mbps <= 0.0 {
             self.forget(seat);
-            return unread("seats.write_mbps_max is 0: the write sensor is off".to_owned());
+            return unread("write_mbps_max is 0: the write sensor is off".to_owned());
         }
         let ident = match cli {
             None => return unread("no CLI process binding here".to_owned()),
@@ -893,7 +897,7 @@ impl WriteWatch {
         let over = mbps >= max_mbps;
         let firing = over && prior.since.is_some();
         let since = if over { prior.since.or(Some(prior.at)) } else { None };
-        let reading = format!("{}its CLI (pid {pid}) wrote {mbps:.1} MB/s to disk over {}s (write_bytes of its own threads; seats.write_mbps_max {max_mbps}){}",
+        let reading = format!("{}its CLI (pid {pid}) wrote {mbps:.1} MB/s to disk over {}s (write_bytes of its own threads; limit {max_mbps} MB/s){}",
             if firing { "WRITING: " } else { "" }, elapsed.round() as i64, if over && !firing { "; read again at the next look before it pages" } else { "" });
         self.seats.insert(seat.to_owned(), WritePrior { ident, at: now, threads, since });
         WriteRecord { firing: Some(firing), reading: Some(reading), why: None, since: since.filter(|_| firing), mbps: Some(mbps) }

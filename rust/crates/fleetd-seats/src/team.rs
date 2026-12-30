@@ -2,8 +2,8 @@
 //! `fleetd_infra::fs::shared_target`, its `projects`) names each project's path; the authored file
 //! (`<global>/registry-authored.json`, else fab's `.fab/_global/registry-authored.json` beside a hub's `_global`) holds
 //! each project's team under its key, or under `<key>/<sha1(path)[..8]>` for a re-registered path. An authored entry
-//! counts only at the project's current location. The team roles (`project_state.team_roles`) are
-//! the caller's settings read (`Policy::of`).
+//! counts only at the project's current location. The recognized team roles are fixed
+//! (`Policy::of`: lead, builder, reviewer, checker).
 
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// The largest registry, authored or settings file this reader decodes.
 const MAX_BYTES: usize = 4 << 20;
 const TEAM_OBJ_CACHE_CAP: usize = 32;
-/// `project_state.team_roles`'s default.
+/// Built-in authored team roles.
 const ROLES_DEFAULT: [&str; 4] = ["lead", "builder", "reviewer", "checker"];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,25 +24,13 @@ pub struct Policy {
 }
 
 impl Policy {
-    /// The policy from settings keys read through `get` (None: the key is unset, its default stands); Err when a key is
-    /// set to a shape the policy cannot hold.
-    pub fn of(get: impl Fn(&str) -> Option<Value>) -> Result<Policy, String> {
-        let (share_min, share_max) = (0, 100);
-        let roles = match get("project_state.team_roles") {
-            None => ROLES_DEFAULT.iter().map(|r| (*r).to_owned()).collect(),
-            Some(v) => {
-                let base: Vec<String> = ROLES_DEFAULT.iter().map(|r| (*r).to_owned()).collect();
-                let list = fleetd_infra::settings_keyed::resolve_delta(&base, &v).or_else(|| {
-                    let Value::Array(a) = v else { return None };
-                    a.iter().map(|w| w.as_str().filter(|s| !s.is_empty()).map(str::to_owned)).collect()
-                });
-                match list {
-                    Some(roles) if !roles.is_empty() && roles.iter().all(|s| !s.is_empty()) => roles,
-                    _ => return Err("project_state.team_roles is not a list of role words".into()),
-                }
-            }
-        };
-        Ok(Policy { share_min, share_max, roles })
+    /// The fixed authored-team policy (`0..=100` shares and [`ROLES_DEFAULT`]).
+    pub fn of(_get: impl Fn(&str) -> Option<Value>) -> Result<Policy, String> {
+        Ok(Policy {
+            share_min: 0,
+            share_max: 100,
+            roles: ROLES_DEFAULT.iter().map(|r| (*r).to_owned()).collect(),
+        })
     }
 }
 
@@ -171,6 +159,16 @@ pub(crate) fn registered_as<'a>(projects: &'a Map<String, Value>, name: &str) ->
     if hits.peek().is_some() { return hits.next().filter(|_| hits.next().is_none()); }
     let mut hits = projects.iter().filter(|(_, rec)| before(rec));
     hits.next().filter(|_| hits.next().is_none())
+}
+
+/// The key of the project `wanted` names (its name now or before, else its key), and those of `records` whose own record
+/// names it: whom `fleet stop --project` and the console's Stop both mean. None: no such project is registered.
+pub fn agents_of(global: &Path, wanted: &str, records: &std::collections::BTreeMap<String, Map<String, Value>>) -> Result<Option<(String, Vec<String>)>, String> {
+    let projects = registered(global)?;
+    let Some(key) = registered_as(&projects, wanted).map(|(key, _)| key.clone()).or_else(|| projects.contains_key(wanted).then(|| wanted.to_owned())) else { return Ok(None) };
+    let of = |record: &Map<String, Value>| record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).is_some_and(|p| led_on(&projects, p) == key);
+    let seats = records.iter().filter(|(_, record)| of(record)).map(|(seat, _)| seat.clone()).collect();
+    Ok(Some((key, seats)))
 }
 
 /// The key a project answers to now: `name` when the registry holds it, else the project [`registered_as`] leads it on to.
@@ -309,7 +307,7 @@ pub(crate) fn team_in_doc(doc: &Map<String, Value>, key: &str, rec_path: &str, p
         } else if seen.contains(&seat.to_ascii_lowercase()) {
             Some(format!("names {seat} twice"))
         } else if !policy.roles.iter().any(|r| r == role) {
-            Some(format!("gives {seat} the role {role:?}, which is outside project_state.team_roles ({allowed})"))
+            Some(format!("gives {seat} the role {role:?}, which is outside the allowed team roles ({allowed})"))
         } else {
             None
         };
@@ -370,6 +368,58 @@ pub(crate) fn lead_lazy(global: &Path, key: &str, policy: impl FnOnce() -> Resul
     }
     let policy = policy()?;
     Ok(team_in_doc(&doc, key, rec_path, &policy)?.and_then(|t| Team::lead(&t)))
+}
+
+/// A non-retired project led by a seat, with its authored `fleet projects say` sentence when present.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LedSaid {
+    pub project: String,
+    pub said_text: Option<String>,
+    pub said_ts: Option<f64>,
+}
+
+/// Every active (non-retired) registered project whose authored team names `seat` as its sole lead,
+/// together with its authored `said` sentence `(text, ts)` if written. Reads through the stat-cached
+/// registry and authored layer (`read_obj_shared`, 0 bytes read when unchanged).
+pub fn led_projects_said(global: &Path, seat: &str, policy: &Policy) -> Result<Vec<LedSaid>, String> {
+    let Some(authored) = authored_doc_shared(global)? else {
+        return Ok(Vec::new());
+    };
+    let Some(auth_projects) = authored.get("projects").and_then(Value::as_object) else {
+        return Err("the authored registry's projects are not a mapping".into());
+    };
+    let reg_projects = registered(global)?;
+    let mut out = Vec::new();
+    for (key, rec) in &reg_projects {
+        if crate::pytext::py_truthy(rec.get("retired")) {
+            continue;
+        }
+        let rec_path = rec.get("path").and_then(Value::as_str).unwrap_or("");
+        let Ok(Some(entry)) = authored_entry(auth_projects, key, rec_path) else {
+            continue;
+        };
+        if crate::pytext::py_truthy(entry.get("retired")) {
+            continue;
+        }
+        let Ok(Some(team)) = team_in_doc(&authored, key, rec_path, policy) else {
+            continue;
+        };
+        if !team.lead().is_some_and(|lead| lead.eq_ignore_ascii_case(seat)) {
+            continue;
+        }
+        let said = entry.get("said").and_then(Value::as_object);
+        let said_text = said
+            .and_then(|s| s.get("text"))
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+            .map(str::to_owned);
+        let said_ts = said
+            .and_then(|s| s.get("ts"))
+            .and_then(Value::as_f64)
+            .filter(|t| t.is_finite());
+        out.push(LedSaid { project: key.clone(), said_text, said_ts });
+    }
+    Ok(out)
 }
 
 /// The team policy this home's settings file holds (`<global>/settings.json`, a missing file the defaults).
@@ -796,25 +846,34 @@ pub fn diff(before: &[Value], after: &[Value]) -> Vec<String> {
     out
 }
 
-pub const SET_USAGE: &str = "usage: fleet team set PROJECT --expect V [--add SEAT:ROLE:FAMILY]... [--remove SEAT]... [--role SEAT:ROLE]... [--stand-ins SEAT,SEAT|none] [--wish TEXT|none] [--no-lead] --reason TEXT [--apply]\n  --expect is the version you read (fleet team PROJECT; 0 when none is authored). Leaving off --apply is a preview that writes nothing.\n  --stand-ins names who answers for the lead while it is out (seats.stand_in_after_min), the first one that can.\n  --wish is what the owner wants from the team this week, said to each of its agents; at most 200 characters.\n  Only the project's lead, the owner's door, or a seat holding seats.manage may change a team.";
+pub const SET_USAGE: &str = "usage: fleet team set PROJECT --expect V [--add SEAT:ROLE:FAMILY]... [--remove SEAT]... [--role SEAT:ROLE]... [--stand-ins SEAT,SEAT|none] [--wish TEXT|none] [--no-lead] --reason TEXT [--apply]\n  --expect is the version you read (fleet team PROJECT; 0 when none is authored). Leaving off --apply is a preview that writes nothing.\n  --stand-ins names who answers for the lead while it is out (after 30 min quiet), the first one that can.\n  --wish is what the owner wants from the team this week, said to each of its agents; at most 200 characters.\n  Only the project's lead, the owner's door, or a seat holding seats.manage may change a team.";
 
 /// `fleet team`'s usage: the read, and where the write is.
 pub const USAGE: &str = "usage: fleet team PROJECT... [--json] [--places: without counting helpers]\n  The team in its places: the chief, the lead and who stands in, then every agent of the project with who fills its place now, what it may change and its helpers; the version, who set it and why. Several projects are read together, with --json only. Reads only; fleet projects list names the projects.\n  fleet team set --help changes a team.";
+
+/// Whether every agent of this install may land in the project `project` (one of `listed` registered) without being
+/// on its team: it is the only, non-external project and its checkout is here, so every key's own checkout is it —
+/// the read [`also_lands`] prints as "every agent of this install".
+pub(crate) fn every_agent_lands(project: &Value, listed: usize) -> bool {
+    let external = project["external"].as_bool() == Some(true) || ["kind", "status"].iter().any(|f| project[*f] == "external");
+    let path = project["path"].as_str().unwrap_or("FOLDER");
+    listed == 1 && !external && Path::new(path).is_dir()
+}
 
 /// Who may land in the project without being on its team. The right (fleetd-land right.rs) lets a key land in the checkout it
 /// is bound to, and every ordinary seat's is the server's own repository. The server takes the only local project of the list
 /// for that one (fleetd-front derived_estate_home); with several, only its start says which, and that is not read here.
 fn also_lands(key: &str, project: &Value, listed: usize) -> String {
-    let external = project["external"].as_bool() == Some(true) || ["kind", "status"].iter().any(|f| project[*f] == "external");
     let path = project["path"].as_str().unwrap_or("FOLDER");
-    if listed == 1 && !external && Path::new(path).is_dir() {
+    if every_agent_lands(project, listed) {
         format!("May land without being on the team: every agent of this install, because {key} is its only project")
     } else {
         format!("May land without being on the team: every agent of this install, if the server was started for this project. To ask for one agent, in its own window: fleet land may {path}")
     }
 }
 
-fn set_line(key: &str, v: i64, spec: &str, reason: &str) -> String {
+/// The `fleet team set` line that puts `spec` on `key`'s team at version `v`, filled in by the caller; printed, never run here.
+pub(crate) fn set_line(key: &str, v: i64, spec: &str, reason: &str) -> String {
     format!("fleet team set {key} --expect {v} --add {spec} --reason {reason} --apply")
 }
 
@@ -1108,16 +1167,37 @@ pub fn serve_charted(global: &Path, words: &[String], caller: Option<&Value>, lo
 }
 
 #[cfg(test)]
-mod delta_tests {
+mod agents_of_tests {
     use super::*;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
 
     #[test]
-    fn policy_of_resolves_team_roles_words_delta() {
-        let policy = Policy::of(|k| match k {
-            "project_state.team_roles" => Some(serde_json::json!({"add": ["qa"], "drop": ["ops"]})),
-            _ => None,
-        }).expect("valid delta on project_state.team_roles must succeed");
-        assert!(policy.roles.iter().any(|r| r == "lead") && policy.roles.iter().any(|r| r == "qa"), "roles: {:?}", policy.roles);
-        assert!(!policy.roles.iter().any(|r| r == "ops"), "dropped role must be omitted: {:?}", policy.roles);
+    fn agents_of_matches_records_storing_project_key_when_name_differs() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-agents-of-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("registry.json"),
+            json!({"version": 1, "projects": {"kettles-repo": {"name": "Kettles", "path": "/srv/kettles"}}}).to_string(),
+        )
+        .unwrap();
+        let rec = |p: &str| json!({"project": p}).as_object().cloned().unwrap();
+        let records = BTreeMap::from([
+            ("bert".to_owned(), rec("kettles-repo")),
+            ("carl".to_owned(), rec("Kettles")),
+            ("dora".to_owned(), rec("other")),
+        ]);
+        let want = Some(("kettles-repo".to_owned(), vec!["bert".to_owned(), "carl".to_owned()]));
+        assert_eq!(agents_of(&dir, "kettles-repo", &records).unwrap(), want);
+        assert_eq!(agents_of(&dir, "Kettles", &records).unwrap(), want);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

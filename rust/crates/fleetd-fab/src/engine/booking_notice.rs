@@ -5,7 +5,7 @@ use fleetd_infra::time::Zone;
 use serde_json::{json, Value};
 use std::path::Path;
 use super::unplaced::provider;
-use crate::placement_health::{BOOKED_BY_KEY, CI_BACKLOG_ASK_KEY, IDLE_WARNED_KEY, SLOW_TOLD_KEY, YIELDED_KEY};
+use crate::placement_health::{BOOKED_BY_KEY, CI_BACKLOG_ASK_KEY, IDLE_WARNED_KEY, YIELDED_KEY};
 use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
 use std::time::Duration;
 
@@ -91,25 +91,27 @@ impl Policy {
 
     /// Each recipient hears it on its own route; delivered when any of them was, else every route's reason.
     fn deliver_each(&self, to: &[String], text: &str) -> Result<(), String> {
-        let (mut any, mut why) = (false, Vec::new());
+        let (mut any, mut why, mut seen) = (false, Vec::new(), BTreeSet::new());
         for who in to {
+            if !seen.insert(crate::route_read::holder_seat(who).unwrap_or(who)) { continue; }
             match self.deliver(who, text) { Ok(()) => any = true, Err(e) => why.push(format!("{who}: {e}")) }
         }
         if any { Ok(()) } else { Err(why.join("; ")) }
     }
 
-    /// To the seat itself, never the shared page.
+    /// To the seat itself, never the shared page. A helper holder (`SEAT/helper`) routes to its `SEAT`.
     fn deliver_own(&self, holder: &str, text: &str) -> Result<(), String> {
-        if self.dm.is_empty() || !crate::route_read::is_fabd_atom(holder) {
+        let Some(seat) = (!self.dm.is_empty()).then(|| crate::route_read::holder_seat(holder)).flatten() else {
             return Err("the holder is no seat name or node.book_end_notice_argv is empty".to_owned());
-        }
-        let argv: Vec<_> = self.dm.iter().map(|word| word.replace("{holder}", holder)).collect();
+        };
+        let argv: Vec<_> = self.dm.iter().map(|word| word.replace("{holder}", seat)).collect();
         provider(&argv, text, self.timeout)
     }
 
     fn deliver(&self, holder: &str, text: &str) -> Result<(), String> {
         let Err(why) = self.deliver_own(holder, text) else { return Ok(()) };
-        provider(&self.page, &format!("@{holder} {text} (its own notice: {why})"), self.timeout)
+        let mention = crate::route_read::holder_seat(holder).unwrap_or(holder);
+        provider(&self.page, &format!("@{mention} {text} (its own notice: {why})"), self.timeout)
             .map_err(|err| format!("{why}; page: {err}"))
     }
 }
@@ -130,7 +132,7 @@ fn pacific(t: u64) -> String {
 /// What a notice rides: a booking, or a running job.
 enum Rides { Booking { host: String, book_id: String }, Job(String) }
 
-/// A notice not yet delivered (a hold_without_work warning, a ci_backlog_yield yield, a job past its family's time): what
+/// A notice not yet delivered (a hold_without_work warning, a ci_backlog_yield yield, a silent job): what
 /// it rides, the record (`key`) there that carries its delivery state, and the names it goes to.
 struct Warning { on: Rides, key: &'static str, to: Vec<String>, text: String }
 
@@ -141,37 +143,42 @@ pub(crate) const FAR_PAST_FACTOR: &str = "job.far_past_grant_factor";
 pub(crate) const FAR_PAST_CORES: &str = "job.far_past_grant_cores";
 pub(crate) const FAR_PAST_WINDOW_S: &str = "job.far_past_grant_window_s";
 const FAR_PAST_KEY: &str = "far_past_told";
-/// A job whose log stood still this long while it kept a core busy on average is told of once a silence; 0 turns it off.
+/// A job whose log stood still this long is told of once a silence, one using under a tenth of a core (it waits, it does
+/// not work) after a third of it; 0 turns it off.
 pub(crate) const SILENT_BUSY_TELL_S: &str = "job.silent_busy_tell_s";
 const SILENT_BUSY_KEY: &str = "silent_busy_told";
 
-/// What the silence watch saw of one running attempt: how long its log has stood still, and the CPU it used meanwhile.
-pub(super) struct Mute { pub job_id: String, pub att_id: String, pub log_bytes: u64, pub mute_ms: u64, pub cpu_usec: u64 }
+/// What the silence watch saw of one running attempt: how long its log has stood still, the CPU it used meanwhile, and
+/// whether work of it runs that the CPU reading misses (`unread`: it is never taken to be quiet).
+pub(super) struct Mute { pub job_id: String, pub att_id: String, pub log_bytes: u64, pub mute_ms: u64, pub cpu_usec: u64, pub unread: bool }
 
 /// The record the notice worker delivers to a job's sender.
-fn told(job: &JobRecord, text: String, now_ms: u64) -> Value {
-    let to: Vec<&str> = job.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str).filter(|s| crate::route_read::is_fabd_atom(s)).into_iter().collect();
+fn told(global: Option<&Path>, job: &JobRecord, text: String, now_ms: u64) -> Value {
+    let to: Vec<String> = job.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str)
+        .and_then(crate::route_read::holder_seat)
+        .map(|s| crate::seat_lineage::current_name(global, s))
+        .into_iter().collect();
     let notice = if to.is_empty() { "no seat named" } else { "pending" };
     json!({ "at": now_ms / 1000, "to": to, "text": text, "notice": notice })
 }
 
 impl JobEngine {
     /// Each silence is told once: a new one begins when the log grew.
-    pub(super) fn mark_silent_busy(&self, seen: Vec<Mute>, now: u64) {
+    pub(super) fn mark_silent(&self, seen: Vec<Mute>, now: u64) {
         let Ok(mut store) = self.lock_store() else { return };
         let snap = store.snapshot();
         let tell_ms = self.live_setting(snap, SILENT_BUSY_TELL_S).and_then(Value::as_f64).map_or(1_800_000, |s| (s * 1000.0) as u64);
         if tell_ms == 0 { return; }
         let marks: Vec<(String, Value)> = seen.iter().filter_map(|m| {
             let cores = m.cpu_usec as f64 / 1000.0 / m.mute_ms as f64;
-            if m.mute_ms < tell_ms || cores < 1.0 { return None; }
+            if m.mute_ms < if !m.unread && cores < 0.1 { tell_ms / 3 } else { tell_ms } { return None; }
             let job = snap.jobs.get(&m.job_id).filter(|j| j.current_attempt_id.as_ref() == Some(&m.att_id))?;
             if job.extra.get(SILENT_BUSY_KEY).is_some_and(|t| t["att"] == json!(m.att_id) && t["log_bytes"] == json!(m.log_bytes)) { return None; }
             let (id, host, min) = (&job.job_id, job.assigned_host.as_deref()?, m.mute_ms / 60_000);
             // No line of its log goes in: it can hold a secret, and this text is kept on the job and printed when a DM fails.
             let since = pacific(now.saturating_sub(m.mute_ms) / 1000);
-            let text = format!("fab job {id} on {host} has printed nothing for {min} min while it used {cores:.1} cores (no new output since {since}). Its log: fab job log {id}. Nothing is ended; to end it: fab job cancel {id}");
-            let mut mark = told(job, text, now);
+            let text = format!("fab job {id} on {host} has printed nothing for {min} min and uses {cores:.2} cores: it may hang (no new output since {since}). Its log: fab job log {id}. If that is meant, it says so in $FAB_JOB_SCRATCH/expect: the minutes. Nothing is ended; to end it: fab job cancel {id}");
+            let mut mark = told(self.config.fleet_global_dir(), job, text, now);
             (mark["att"], mark["log_bytes"]) = (json!(m.att_id), json!(m.log_bytes));
             Some((job.job_id.clone(), mark))
         }).collect();
@@ -207,7 +214,7 @@ impl JobEngine {
                 let wall = j.extra.get(crate::engine::WALL_KEY).and_then(Value::as_u64).map_or_else(|| "none".to_owned(), |ms| format!("{:.1} h", ms as f64 / 3_600_000.0));
                 let (id, since, cores) = (&j.job_id, pacific(read[from].when_s as u64), used.ceil());
                 let text = format!("fab job {id} on {host} has used {used:.1} cores on a grant of {} since {since} while {host} is full (it refuses others: node_loaded); wall limit {wall}. Nothing is stopped: give it its real cores with --cores {cores} on its next submit, or end it: fab job cancel {id}", j.allocated_cores);
-                Some((id.clone(), told(j, text, now)))
+                Some((id.clone(), told(self.config.fleet_global_dir(), j, text, now)))
             }).collect()
         };
         record_marks(store.as_mut(), FAR_PAST_KEY, marks);
@@ -223,10 +230,10 @@ fn record_marks(store: &mut dyn FabStore, key: &str, marks: Vec<(String, Value)>
     if let Err(e) = store.commit() { eprintln!("fabd: notice ({key}) not recorded: {}", e.message); }
 }
 
-/// The running jobs whose submitter has not yet been told what fab saw of them: far past their family's time, or their grant.
+/// The running jobs whose submitter has not yet been told what fab saw of them: silent, or far past their grant.
 fn slow_notices(snap: &StoreSnapshot, policy: &Policy, now: u64) -> Vec<Warning> {
     if policy.dm.is_empty() { return Vec::new(); }
-    snap.jobs.values().filter(|j| j.state == JobState::Running).flat_map(|j| [SLOW_TOLD_KEY, FAR_PAST_KEY, SILENT_BUSY_KEY].map(|key| (j, key))).filter_map(|(j, key)| {
+    snap.jobs.values().filter(|j| j.state == JobState::Running).flat_map(|j| [FAR_PAST_KEY, SILENT_BUSY_KEY].map(|key| (j, key))).filter_map(|(j, key)| {
         let told = j.extra.get(key)?;
         let tried = told.get("notice_at").and_then(Value::as_u64);
         if told.get("notice").and_then(Value::as_str) != Some("pending") || tried.is_some_and(|at| now.saturating_sub(at) < policy.retry) { return None; }

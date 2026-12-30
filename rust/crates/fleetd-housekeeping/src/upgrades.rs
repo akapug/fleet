@@ -446,18 +446,28 @@ fn save_state(state_path: &Path, state: &Map<String, Value>) -> Result<(), Strin
         .map_err(|e| format!("write upgrades state ({e})"))
 }
 
-fn row_of(stage: &str, now_s: i64, outcome: &str, said: String) -> ReportRow {
+/// The shared fields of a report row: every literal in this pass carries them as-is. Fields that differ are set
+/// over the top (`..base_row(..)`); `watch`, `posted` and `deduped` stay as today everywhere.
+fn base_row(day: String, stage: String, outcome: &str, why: Option<String>) -> ReportRow {
     ReportRow {
         watch: Some("upgrades".into()),
-        day: Some(day_at(now_s)),
-        stage: stage.into(),
+        day: Some(day),
+        stage,
         outcome: outcome.into(),
         posted: false,
         deduped: false,
         row: None,
         key: None,
+        text: None,
+        why,
+    }
+}
+
+fn row_of(stage: &str, now_s: i64, outcome: &str, said: String) -> ReportRow {
+    ReportRow {
         text: Some(said.clone()),
         why: Some(said),
+        ..base_row(day_at(now_s), stage.into(), outcome, None)
     }
 }
 
@@ -491,16 +501,11 @@ fn post_outcome_row(
         Ok(Some(row_id)) if !row_id.is_empty() => (
             Some(row_id.clone()),
             ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day.to_owned()),
-                stage,
-                outcome: "updated".into(),
                 posted: true,
-                deduped: false,
                 row: Some(row_id),
                 key: Some(key),
                 text: Some(text),
-                why: None,
+                ..base_row(day.to_owned(), stage, "updated", None)
             },
         ),
         other => {
@@ -510,16 +515,10 @@ fn post_outcome_row(
             (
                 None,
                 ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day.to_owned()),
-                    stage,
-                    outcome: "post_failed".into(),
-                    posted: false,
-                    deduped: false,
-                    row: None,
                     key: Some(key),
                     text: Some(text),
                     why: Some(why),
+                    ..base_row(day.to_owned(), stage, "post_failed", None)
                 },
             )
         }
@@ -563,12 +562,12 @@ fn release_text(
     let rules_block = rules_recheck_lines(&dep.name, version, stale_rules);
     let Some(note) = note else {
         return format!(
-            "@{owner} UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.{}",
+            "@{owner} [ACT] UPGRADE {} {version} (cause: upgrade/{}/{version}). Follow fleet-maintenance Upgrades — read: {} | rehearsal: {} | act: {} | check: {} | way back: {}.{}",
             dep.name, dep.name, dep.what_to_read, dep.rehearsal, dep.act, dep.check, dep.way_back, rules_block
         );
     };
     let channel = note.channel.as_deref().map(|c| format!("channel {c}; ")).unwrap_or_default();
-    let mut text = format!("@{owner} UPGRADE {} {} → {} ({channel}cause: upgrade/{}/{version}).", dep.name, note.from, note.to, dep.name);
+    let mut text = format!("@{owner} [ACT] UPGRADE {} {} → {} ({channel}cause: upgrade/{}/{version}).", dep.name, note.from, note.to, dep.name);
     match note.reading.status.as_str() {
         "read" => {
             let (shown, rest) = crate::changes::shown(&note.reading.entries, 12);
@@ -777,33 +776,11 @@ where
     let lead_seat = lead_seat(fleet_global, &settings);
 
     if !fleetd_infra::parts::watch_releases(Some(&settings.text(fleetd_infra::parts::RELEASE))) {
-        return vec![ReportRow {
-            watch: Some("upgrades".into()),
-            day: Some(day),
-            stage: "dependencies".into(),
-            outcome: "verified_idle".into(),
-            posted: false,
-            deduped: false,
-            row: None,
-            key: None,
-            text: None,
-            why: Some("release.watch is none: no release is asked for".into()),
-        }];
+        return vec![base_row(day, "dependencies".into(), "verified_idle", Some("release.watch is none: no release is asked for".into()))];
     }
 
     if deps.is_empty() {
-        return vec![ReportRow {
-            watch: Some("upgrades".into()),
-            day: Some(day),
-            stage: "dependencies".into(),
-            outcome: "verified_idle".into(),
-            posted: false,
-            deduped: false,
-            row: None,
-            key: None,
-            text: None,
-            why: Some("upgrades.dependencies is empty".into()),
-        }];
+        return vec![base_row(day, "dependencies".into(), "verified_idle", Some("upgrades.dependencies is empty".into()))];
     }
 
     let state_path = state_path_under(fleet_global);
@@ -819,18 +796,7 @@ where
     let pre_state = match load_state(&state_path) {
         Ok(s) => s,
         Err(why) => {
-            return vec![ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day),
-                stage: "dependencies".into(),
-                outcome: "failed".into(),
-                posted: false,
-                deduped: false,
-                row: None,
-                key: None,
-                text: None,
-                why: Some(why),
-            }];
+            return vec![base_row(day, "dependencies".into(), "failed", Some(why))];
         }
     };
     let pre_filed = pre_state
@@ -876,16 +842,11 @@ where
                     .and_then(|m| m.get("row").and_then(Value::as_str))
                     .map(str::to_owned);
                 rows.push(ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day.clone()),
-                    stage: dep.name.clone(),
-                    outcome: "verified_idle".into(),
-                    posted: false,
                     deduped: true,
                     row: prior_row,
                     key: Some(key),
-                    text: None,
                     why: Some(format!("{} {version} already filed", dep.name)),
+                    ..base_row(day.clone(), dep.name.clone(), "verified_idle", None)
                 });
                 continue;
             }
@@ -894,16 +855,10 @@ where
             let text = release_text(&owner, dep, version, note.as_ref(), &stale_rules);
             filed_releases.insert(dep.name.clone(), json!({"version": version, "trial": tried}));
             rows.push(ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day.clone()),
-                stage: dep.name.clone(),
-                outcome: "updated".into(),
-                posted: false,
-                deduped: false,
-                row: None,
                 key: Some(key),
                 text: Some(text),
                 why: Some("dry run: no row or state written".into()),
+                ..base_row(day.clone(), dep.name.clone(), "updated", None)
             });
         }
         for (dep, have, stale) in &installed_rule_checks {
@@ -924,16 +879,10 @@ where
                 rules_recheck_lines(&dep.name, have, stale)
             );
             rows.push(ReportRow {
-                watch: Some("upgrades".into()),
-                day: Some(day.clone()),
-                stage: format!("{}:rules", dep.name),
-                outcome: "updated".into(),
-                posted: false,
-                deduped: false,
-                row: None,
                 key: Some(key),
                 text: Some(text),
                 why: Some("dry run: no row or state written".into()),
+                ..base_row(day.clone(), format!("{}:rules", dep.name), "updated", None)
             });
         }
     } else if !observed.is_empty() || !installed_rule_checks.is_empty() {
@@ -944,50 +893,17 @@ where
         let _guard = match LockGuard::try_exclusive(&lock_path) {
             Ok(g) => g,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                return vec![ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day),
-                    stage: "dependencies".into(),
-                    outcome: "busy".into(),
-                    posted: false,
-                    deduped: false,
-                    row: None,
-                    key: None,
-                    text: None,
-                    why: Some("upgrades lock is held by another pass".into()),
-                }];
+                return vec![base_row(day, "dependencies".into(), "busy", Some("upgrades lock is held by another pass".into()))];
             }
             Err(e) => {
-                return vec![ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day),
-                    stage: "dependencies".into(),
-                    outcome: "failed".into(),
-                    posted: false,
-                    deduped: false,
-                    row: None,
-                    key: None,
-                    text: None,
-                    why: Some(format!("upgrades lock failed ({e})")),
-                }];
+                return vec![base_row(day, "dependencies".into(), "failed", Some(format!("upgrades lock failed ({e})")))];
             }
         };
 
         let mut state = match load_state(&state_path) {
             Ok(s) => s,
             Err(why) => {
-                return vec![ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day),
-                    stage: "dependencies".into(),
-                    outcome: "failed".into(),
-                    posted: false,
-                    deduped: false,
-                    row: None,
-                    key: None,
-                    text: None,
-                    why: Some(why),
-                }];
+                return vec![base_row(day, "dependencies".into(), "failed", Some(why))];
             }
         };
 
@@ -1016,16 +932,11 @@ where
                     .and_then(|m| m.get("row").and_then(Value::as_str))
                     .map(str::to_owned);
                 rows.push(ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day.clone()),
-                    stage: dep.name.clone(),
-                    outcome: "verified_idle".into(),
-                    posted: false,
                     deduped: true,
                     row: prior_row,
                     key: Some(key),
-                    text: None,
                     why: Some(format!("{} {version} already filed", dep.name)),
+                    ..base_row(day.clone(), dep.name.clone(), "verified_idle", None)
                 });
                 continue;
             }
@@ -1078,35 +989,13 @@ where
             state.insert("filed_releases".into(), Value::Object(filed_releases));
             state.insert("filed_rule_rechecks".into(), Value::Object(filed_rule_rechecks));
             if let Err(e) = save_state(&state_path, &state) {
-                rows.push(ReportRow {
-                    watch: Some("upgrades".into()),
-                    day: Some(day.clone()),
-                    stage: "dependencies".into(),
-                    outcome: "state_failed".into(),
-                    posted: false,
-                    deduped: false,
-                    row: None,
-                    key: None,
-                    text: None,
-                    why: Some(e),
-                });
+                rows.push(base_row(day.clone(), "dependencies".into(), "state_failed", Some(e)));
             }
         }
     }
 
     if rows.is_empty() {
-        rows.push(ReportRow {
-            watch: Some("upgrades".into()),
-            day: Some(day),
-            stage: "dependencies".into(),
-            outcome: "verified_idle".into(),
-            posted: false,
-            deduped: false,
-            row: None,
-            key: None,
-            text: None,
-            why: Some("no new dependency releases observed".into()),
-        });
+        rows.push(base_row(day, "dependencies".into(), "verified_idle", Some("no new dependency releases observed".into())));
     }
     rows
 }

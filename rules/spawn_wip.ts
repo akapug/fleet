@@ -24,9 +24,9 @@ export const descriptor: RungDescriptor = {
   facts: [
     "payload:tool_input", "payload:cwd", "env:HOME",
     "setting:spawn.wip_mode", "setting:spawn.wip_seat_max", "setting:spawn.wip_project_max",
-    "setting:spawn.wip_lane_age_h", "setting:spawn.wip_repos", "setting:spawn.wip_base", "setting:spawn.wip_refs",
-    "setting:spawn.wip_cache_s", "setting:spawn.wip_git_s", "setting:spawn.wip_stale_s", "setting:spawn.wip_verdicts_path",
-    "setting:spawn.wip_settled_verdicts", "setting:spawn.new_work_needs_owner_clearance",
+    "setting:spawn.wip_lane_age_h", "setting:spawn.wip_repos",
+    "setting:spawn.wip_cache_s", "setting:spawn.wip_verdicts_path",
+    "setting:spawn.new_work_needs_owner_clearance",
     "lanes.unlanded", "lanes.content_landed", "seat.of",
   ],
 };
@@ -195,8 +195,8 @@ function wip(host: Host, brief: string, refuseMode: boolean): Wip {
   if (seatMax <= 0 && projectMax <= 0) return NO_WIP;
   const repo = namedRepo(host, brief);
   if (repo === null) return NO_WIP;
-  const base = text(host, "spawn.wip_base") || "origin/main";
-  const seconds = num(host, "spawn.wip_git_s", 3);
+  const base = "origin/main";
+  const seconds = 3;
   const verdicts = verdictsPath(host);
   const cacheS = refuseMode ? 0 : num(host, "spawn.wip_cache_s", 300);
   const minAgeH = num(host, "spawn.wip_lane_age_h", 12);
@@ -204,12 +204,12 @@ function wip(host: Host, brief: string, refuseMode: boolean): Wip {
   const got = host.fact("lanes.unlanded", {
     at: repo,
     base,
-    refs: text(host, "spawn.wip_refs") || "refs/remotes/origin/lane/",
+    refs: "refs/heads/lane/",
     seconds,
     cache_s: cacheS,
     min_age_h: minAgeH,
     verdicts: verdicts.path,
-    settle: words(host, "spawn.wip_settled_verdicts"),
+    settle: ["SUPERSEDED-BY", "MERGED-FORWARD"],
     name_max: nameMax * 3,
     // Refuse mode judges every lane the seat bound counts; advise only the ones it would name.
     mine_max: refuseMode ? 100000 : nameMax * 3,
@@ -218,7 +218,7 @@ function wip(host: Host, brief: string, refuseMode: boolean): Wip {
     own: refuseMode ? "" : seatName(host),
   });
   if ("unread" in got) return { refuse: null, note: "the unlanded lanes of " + repo + " are UNKNOWN (" + got.unread + ")." };
-  const staleS = num(host, "spawn.wip_stale_s", 3600);
+  const staleS = 3600;
   if (got.stale_why !== null && got.age_s > staleS) {
     return { refuse: null, note: "the lane read of " + repo + " is " + Math.floor(got.age_s) + " s old (" + got.stale_why + "); not counted." };
   }

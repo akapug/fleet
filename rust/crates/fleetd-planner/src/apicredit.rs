@@ -23,14 +23,16 @@ use crate::settings::Settings;
 use crate::tokencost;
 use fleetd_infra::ledger_resume::{self, bits_json, bits_of, checkpoint_path, fold_kept_since, window_start, Checkpoint, LedgerCursor};
 use fleetd_infra::time::{civil_from_days, days_from_civil, UtcTimestamp};
+use fleetd_seats::walldoor::CreditRest;
 use fleetd_seats::health::{clock_day_hm, credit_empty};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub const BUDGETS_KEY: &str = "capacity.api_credit_budgets";
+/// A person's own word on when the last of a balance may be spent; 0 never unlocks it.
 pub const DRAIN_KEY: &str = "capacity.api_credit_drain_days";
-pub fn empty_seats(root: &Path, now: f64) -> BTreeMap<String, Option<(f64, f64)>> {
+pub fn empty_seats(root: &Path, now: f64) -> BTreeMap<String, Option<CreditRest>> {
     let Ok(s) = Settings::load(root) else { return BTreeMap::new() };
     let Ok(register) = crate::capacity::read_register_with_front(root, &s) else { return BTreeMap::new() };
     let credit = Credit::load_with_register(root, &s, now, Some(&register));
@@ -69,6 +71,8 @@ pub struct Budget {
     pub orchestrators: BTreeSet<String>,
     /// The family this key is the reserve of (`fallback_of=<family>`): held while that family has room (module doc).
     pub fallback_of: Option<String>,
+    /// The vendor account this key spends and what that account held (`account=<name>:<usd>`): the board sums its keys.
+    pub account: Option<(String, f64)>,
 }
 
 fn valid_key(key: &str) -> bool {
@@ -91,10 +95,13 @@ pub fn parse(word: &str) -> Result<Budget, String> {
     if !valid_key(key) {
         return Err(format!("{word:?}: {key:?} is not a seat or family word"));
     }
-    let mut out = Budget { key: key.to_owned(), first: None, per_cycle: None, reserve: 0.0, orchestrators: BTreeSet::new(), fallback_of: None };
+    let mut out = Budget { key: key.to_owned(), first: None, per_cycle: None, reserve: 0.0, orchestrators: BTreeSet::new(), fallback_of: None, account: None };
     for term in terms.split(',').map(str::trim) {
         if let Some(r) = term.strip_prefix("reserve=") {
             out.reserve = usd(r, "reserve")?;
+        } else if let Some(account) = term.strip_prefix("account=") {
+            let (name, amount) = account.split_once(':').filter(|(name, _)| valid_key(name)).ok_or_else(|| format!("{word:?}: account={account} is not <name>:<usd>"))?;
+            out.account = Some((name.to_owned(), usd(amount, "account balance")?));
         } else if let Some(orch) = term.strip_prefix("orchestrator=") {
             let orch = orch.trim();
             if !valid_key(orch) {
@@ -238,8 +245,25 @@ impl VendorWord {
         }
     }
 
+    // One wall per attempt, not per row: duplicate refusals (even from a second seat) do not
+    // move the deadline. Rows arrive out of order; at most four six-hour windows fit on day one.
+    fn empty_rest(&self, first: f64, cycle: &Cycle, now: f64) -> (f64, f64) {
+        let mut since = first;
+        let cutoff = cycle.start + DAY;
+        while self.good < cycle.start && since < cutoff {
+            let retry = (since + 6.0 * HOUR).min(cutoff).min(cycle.end);
+            let Some(next) = self.empty_since(retry, now) else { return (since, retry) };
+            since = next;
+        }
+        (since, cycle.end)
+    }
+
     fn empty_since(&self, start: f64, now: f64) -> Option<f64> {
         self.empty.iter().copied().filter(|t| (start..=now).contains(t)).min_by(f64::total_cmp)
+    }
+
+    fn refused_up_to(&self, now: f64) -> Option<f64> {
+        self.empty.iter().copied().filter(|t| *t <= now).max_by(f64::total_cmp)
     }
 }
 
@@ -582,6 +606,10 @@ pub struct Account {
     pub unread: u64,
     /// When the vendor began to refuse the key for an empty balance (module doc, THE VENDOR'S WORD): `remaining` is then 0.
     pub empty_since: Option<f64>,
+    /// While the key's seats rest (the wall door): since when, and until when. To a first-day retry or renewal at EMPTY; else, with today's
+    /// part spent (the bank under the reserve), to the next day's accrual.
+    pub rest: Option<(f64, f64)>,
+    pub refused_at: Option<f64>,
     /// The gate's reason when the key may start no row.
     pub gated: Option<String>,
 }
@@ -680,7 +708,8 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
     let Some(cycle) = b.cycle(now) else {
         return Ok(Account { key: b.key.clone(), cycle: Cycle { start: now, end: now, usd: 0.0, stage: "ended" }, spent: 0.0,
                             remaining: 0.0, banked: 0.0, daily: 0.0, reserve: b.reserve, days_left: 0, drain_usd: 0.0,
-                            orchestration_usd: 0.0, drain_campaign_usd: 0.0, requests: 0, unread: 0, empty_since: None,
+                            orchestration_usd: 0.0, drain_campaign_usd: 0.0, requests: 0, unread: 0, empty_since: None, rest: None,
+                            refused_at: None,
                             gated: Some(format!("api credit {}: its only budget ended and no cycle follows it", b.key)) });
     };
     let setting = tokencost::setting_of(s);
@@ -688,6 +717,9 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
     let days = ((cycle.end - cycle.start) / DAY).ceil().max(1.0) as usize;
     let mut per_day = vec![0.0; days];
     let (mut requests, mut unread, mut unpriced) = (0u64, 0u64, BTreeSet::new());
+    // A row that names no model is priced as the key's latest one that does: one such row shut a whole key's gate. A
+    // key with no named row stays unread.
+    let usual = f.cells.keys().filter(|(k, m, _)| k == &b.key && !m.is_empty()).max_by_key(|(_, _, hour)| hour).map(|(_, m, _)| m);
     for ((key, model, hour), cell) in &f.cells {
         let at = *hour as f64 * HOUR;
         if key != &b.key || at + HOUR <= cycle.start || at > now {
@@ -695,7 +727,8 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
         }
         requests += cell.requests;
         unread += cell.unread;
-        let usd = price_cell(model, cell, &setting, rates, &mut unpriced);
+        let priced_as = if model.is_empty() { usual.unwrap_or(model) } else { model };
+        let usd = price_cell(priced_as, cell, &setting, rates, &mut unpriced);
         if cell.requests > 0 {
             let i = (((at - cycle.start) / DAY).floor().max(0.0) as usize).min(days - 1);
             per_day[i] += usd;
@@ -716,7 +749,8 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
         spent += spend;
     }
     let days_left = days - today;
-    let empty_since = f.vendor.get(&b.key).and_then(|w| w.empty_since(cycle.start, now));
+    let vendor = f.vendor.get(&b.key);
+    let empty_since = vendor.and_then(|w| w.empty_since(cycle.start, now));
     let remaining = if empty_since.is_some() { 0.0 } else { cycle.usd - spent };
     let in_drain_window = drain_days > 0 && days_left <= drain_days;
     let drain_start_day = days.saturating_sub(drain_days);
@@ -752,6 +786,11 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
                            tokencost::PRICES_KEY));
     }
 
+    // THE DAY'S PART: a gate at row start alone held nobody back (one key spent $90 of an $18.60 day), so a family's
+    // reserve aside, a key with its bank spent rests its seats until the next day adds to it.
+    let day = cycle.start + today as f64 * DAY;
+    let rest = empty_since.zip(vendor).map(|(at, word)| word.empty_rest(at, &cycle, now))
+        .or_else(|| (bank < b.reserve && b.fallback_of.is_none()).then(|| (day, (day + DAY).min(cycle.end))));
     let base_gated = if let Some(at) = empty_since {
         Some(format!("api credit {}: the vendor says empty since {}", b.key, clock_day_hm(at)))
     } else if remaining < b.reserve {
@@ -777,7 +816,9 @@ fn account(b: &Budget, f: &SpendFold, s: &Settings, now: f64, bank_days: f64, dr
     };
     Ok(Account {
         key: b.key.clone(), cycle, spent, remaining, banked: bank, daily, reserve: b.reserve, days_left,
-        drain_usd, orchestration_usd, drain_campaign_usd, requests, unread, empty_since, gated,
+        drain_usd, orchestration_usd, drain_campaign_usd, requests, unread, empty_since, rest,
+        refused_at: rest.as_ref().and_then(|_| vendor.and_then(|w| w.refused_up_to(now))),
+        gated,
     })
 }
 
@@ -789,10 +830,11 @@ fn drain_days(s: &Settings) -> usize {
     s.number(DRAIN_KEY).filter(|d| d.is_finite() && *d >= 0.0).map_or(DRAIN_DAYS, |d| d.floor() as usize)
 }
 
-/// The mode words that open a fallback key (upper-cased; UNKNOWN never opens one).
+/// The modes a fallback key's family must read to open it; formerly `capacity.api_credit_fallback_modes`.
 const FALLBACK_MODES: [&str; 1] = ["WALLED"];
 
-fn fallback_modes() -> Vec<String> {
+/// The mode words that open a fallback key (upper-cased; UNKNOWN never opens one).
+fn fallback_modes(_s: &Settings) -> Vec<String> {
     FALLBACK_MODES.iter().map(|m| (*m).to_owned()).collect()
 }
 
@@ -822,14 +864,14 @@ pub enum FamilyVerdict {
 pub struct Fallback {
     pub family: String,
     pub verdict: FamilyVerdict,
-    /// The modes that open the key.
+    /// The modes that open the key (`capacity.api_credit_fallback_modes`).
     pub opens: Vec<String>,
 }
 
 impl Fallback {
     /// The family's verdict at `now` over the modes ledger's newest row per family (`rows`, keyed by `modes::family_word`).
     pub fn read(family: &str, rows: &Result<BTreeMap<String, Value>, String>, s: &Settings, now: f64) -> Fallback {
-        let opens = fallback_modes();
+        let opens = fallback_modes(s);
         let verdict = match rows {
             Err(why) => FamilyVerdict::Unread(format!("the modes ledger did not read: {why}")),
             Ok(rows) => match rows.get(&crate::modes::family_word(family, s)) {
@@ -914,6 +956,8 @@ pub struct Credit {
     pub accounts: BTreeMap<String, Result<Account, String>>,
     /// Each `fallback_of=<family>` key's family verdict (module doc, THE FALLBACK).
     pub fallbacks: BTreeMap<String, Fallback>,
+    /// Each key whose word names its vendor account, with what that account held.
+    pub shared: BTreeMap<String, (String, f64)>,
     /// Keys whose word names fallback_of= but does not parse, each with why: held at 0 lanes, never ungated.
     pub broken: BTreeMap<String, String>,
     /// Words that did not parse, each with why: said on the board, never a silent drop.
@@ -935,7 +979,7 @@ impl Credit {
     ) -> Credit {
         let (budgets, unread_words, broken) = budgets(s);
         if budgets.is_empty() {
-            return Credit { accounts: BTreeMap::new(), fallbacks: BTreeMap::new(), broken, unread_words };
+            return Credit { accounts: BTreeMap::new(), fallbacks: BTreeMap::new(), shared: BTreeMap::new(), broken, unread_words };
         }
         // The modes ledger is read only when a key names a family to fall back for: the wake's fast headroom path reads
         // nothing more for a budget without one.
@@ -960,7 +1004,8 @@ impl Credit {
         let accounts = budgets.iter()
             .map(|b| (b.key.clone(), folded.as_ref().map_err(Clone::clone).and_then(|f| account(b, f, s, now, bank_days(s), drain_days(s)))))
             .collect();
-        Credit { accounts, fallbacks, broken, unread_words }
+        let shared = budgets.iter().filter_map(|b| Some((b.key.clone(), b.account.clone()?))).collect();
+        Credit { accounts, fallbacks, shared, broken, unread_words }
     }
 
     /// No key reads and none is held: nothing here gates any seat.
@@ -973,11 +1018,15 @@ impl Credit {
         [Some(seat), family].into_iter().flatten().find(|k| self.accounts.contains_key(*k) || self.broken.contains_key(*k))
     }
 
-    /// Since when the vendor has refused the key of a seat of `family` as empty, and when it renews; `Some(None)` for a
-    /// key read as not empty, None for an unread one and a seat no key names.
-    pub fn empty(&self, seat: &str, family: Option<&str>) -> Option<Option<(f64, f64)>> {
+    /// [`Account::rest`] of the key of a seat of `family`; `Some(None)` for a key read as open, None for an unread one and
+    /// a seat no key names.
+    pub fn empty(&self, seat: &str, family: Option<&str>) -> Option<Option<CreditRest>> {
         let a = self.accounts.get(self.key_of(seat, family)?)?.as_ref().ok()?;
-        Some(a.empty_since.map(|since| (since, a.cycle.end)))
+        Some(a.rest.map(|(since, until)| CreditRest {
+            since, until,
+            retry_after_renewal: (a.empty_since.is_some() && until < a.cycle.end).then_some(since - a.cycle.start),
+            refused_at: a.refused_at,
+        }))
     }
 
     /// The gate for a seat of `family`: its own key's, else its family's; None when no key names it or it may start a row.
@@ -1018,7 +1067,7 @@ impl Credit {
 
     /// The capacity board's lines: one per key, and one per word that did not read.
     pub fn lines(&self) -> Vec<String> {
-        let mut out: Vec<String> = self.accounts.iter().map(|(key, got)| {
+        let mut out: Vec<String> = self.accounts.iter().filter(|(key, _)| !self.shared.contains_key(*key)).map(|(key, got)| {
             let fallback = self.fallbacks.get(key);
             let held = fallback.and_then(|f| f.held(key));
             let clause = fallback.map_or_else(String::new, |f| f.clause(got.as_ref().ok()));
@@ -1042,6 +1091,19 @@ impl Credit {
             Err(why) => format!("  api-credit {key}: UNKNOWN ({why}){clause}; 0 lanes, no wake: an unread meter is never room"),
             }
         }).collect();
+        // ONE ACCOUNT, ONE SUM: its keys spend the same dollars, so what is left is the account's and each key shows its part.
+        for (name, held) in self.shared.values().map(|(name, held)| (name, *held)).collect::<BTreeMap<_, _>>() {
+            let parts: Vec<_> = self.accounts.iter().filter(|(key, _)| self.shared.get(*key).is_some_and(|(n, _)| n == name)).collect();
+            let spent: f64 = parts.iter().filter_map(|(_, got)| got.as_ref().ok()).map(|a| a.spent).sum();
+            let unread = if parts.iter().any(|(_, got)| got.is_err()) { ", a key UNKNOWN" } else { "" };
+            out.push(format!("  api-credit account {name}: {} of {} spent, {} left, counted by fleet{unread}", money(spent), money(held), money((held - spent).max(0.0))));
+            out.extend(parts.iter().map(|(key, got)| match got {
+                Ok(a) => format!("    {key}: {} of it{}", money(a.spent), a.empty_since.map_or_else(
+                    || a.gated.as_ref().map_or_else(String::new, |why| format!("; 0 lanes, no wake: {why}")),
+                    |at| format!("; EMPTY, the vendor says empty since {}; 0 lanes, no wake", clock_day_hm(at)))),
+                Err(why) => format!("    {key}: UNKNOWN ({why}); 0 lanes, no wake"),
+            }));
+        }
         out.extend(self.broken.iter().map(|(key, why)| format!("  api-credit {key}: 0 lanes, no wake: {why}")));
         out.extend(self.unread_words.iter().map(|why| format!("  api-credit word UNKNOWN ({BUDGETS_KEY}): {why}")));
         out

@@ -6,7 +6,6 @@
 use crate::pages_b2::{arr_field as rows, qenc, qv, sv, val_str};
 use crate::press::{form, END};
 use crate::render::esc;
-use fleetd_infra::time::{UtcTimestamp, Zone};
 use serde_json::{json, Map, Value};
 
 struct Form {
@@ -18,8 +17,10 @@ struct Form {
     read: &'static str,
     /// Whether a signed-in phone or laptop may press it too, as it could before. The others are pressed on the hub.
     device: bool,
-    draw: fn(&str, &Value, &Map<String, Value>) -> String,
+    draw: Draw,
 }
+
+type Draw = fn(&str, &Value, &Map<String, Value>, Option<CapClock>) -> String;
 
 const FORMS: &[Form] = &[
     Form { key: "cap", page: "capacity", path: "/capacity?tab=seats", read: "/api/owner/capacity", device: true, draw: cap },
@@ -32,7 +33,7 @@ const FORMS: &[Form] = &[
     Form { key: "project", page: "projects", path: "/projects", read: "", device: false, draw: project },
     Form { key: "model", page: "models", path: "/models", read: "", device: false, draw: model },
     Form { key: "proposal", page: "models", path: "/models", read: "", device: false, draw: proposal },
-    Form { key: "tree", page: "models", path: "/models", read: "", device: false, draw: |_, _, _| String::new() },
+    Form { key: "tree", page: "models", path: "/models", read: "", device: false, draw: |_, _, _, _| String::new() },
     Form { key: "tray", page: "sessions", path: "/sessions", read: "", device: false, draw: tray },
     Form { key: "session", page: "sessions", path: "/sessions", read: "", device: false, draw: session },
     Form { key: "task", page: "work", path: "/work", read: "/api/owner/task/notes", device: false, draw: task },
@@ -52,6 +53,26 @@ const FORMS: &[Form] = &[
 /// The door's own reading of one thing, by its route and the name asked for.
 pub(crate) type Reading<'a> = &'a dyn Fn(&str, &str) -> Result<Value, (u16, String)>;
 
+/// The owner's clock a limit's end day reads in: the zone `clock.zone` names, and the instant a `YYYY-MM-DD` day ends on it (`Zone::day_end`, the moment `read_cap_word` lifts a cap word at).
+pub(crate) struct CapClock { zone: fleetd_infra::time::Zone }
+
+impl CapClock {
+    pub(crate) fn new(zone: fleetd_infra::time::Zone) -> Self { Self { zone } }
+
+    /// The instant `day` (`YYYY-MM-DD`) ends on the owner's clock: the next local midnight in [`Self::zone`]. None
+    /// when the day is no date, or its end leaves years 0001-9999.
+    fn day_end(&self, day: &str) -> Option<i64> {
+        let (y, m, d) = fleetd_infra::time::parse_date(day)?;
+        self.zone.day_end(y, m, d)
+    }
+
+    /// The moment `day` ends, said on the owner's clock: "Jan 6, 12:00 AM". None for no date, so the caller shows the
+    /// word as it stands.
+    fn moment(&self, day: &str) -> Option<String> {
+        self.day_end(day).map(|end| crate::look::moment_in(&self.zone, end as f64))
+    }
+}
+
 /// The address of the form `key` asks for, on its page.
 pub(crate) fn href(key: &str, value: &str) -> String {
     let Some(f) = FORMS.iter().find(|f| f.key == key) else { return "/on-you".to_owned() };
@@ -67,8 +88,8 @@ pub(crate) fn href_of(query: &Map<String, Value>) -> Option<String> {
     Some(to)
 }
 
-/// The form this page's address asks for, over the rest of the page. `hub`: he is at the hub's own address.
-pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Reading<'_>) -> Option<String> {
+/// The form this page's address asks for, over the rest of the page.
+pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Reading<'_>, cap: Option<CapClock>) -> Option<String> {
     // One agent's limit opens on the Agents page too, where its helpers are read, and closes back to where he was.
     let here = |f: &&Form| query.contains_key(f.key) && (f.page == page || (page == "seats" && f.key == "cap"));
     let Some(f) = FORMS.iter().find(here) else {
@@ -78,10 +99,10 @@ pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Rea
     let body = if !hub && !f.device {
         r#"<p class="notice">This one is pressed on the computer fleet runs on.</p>"#.to_owned()
     } else if f.read.is_empty() {
-        (f.draw)(asked, &Value::Null, query)
+        (f.draw)(asked, &Value::Null, query, cap)
     } else {
         match read(f.read, asked) {
-            Ok(now) => (f.draw)(asked, &now, query),
+            Ok(now) => (f.draw)(asked, &now, query, cap),
             // A file of the release service that is not there: the path is for whoever sets it up, not for the sentence.
             Err((_, why)) if f.key == "break-glass" && why.contains("(os error 2)") => format!(r#"<p class="notice warn" title="{}">This cannot be done here: the release service is not set up.</p>"#, esc(&why)),
             Err((_, why)) => format!(r#"<p class="notice warn">It could not be opened: {}.</p>"#, esc(why.trim_end_matches('.'))),
@@ -93,7 +114,8 @@ pub(crate) fn panel(page: &str, query: &Map<String, Value>, hub: bool, read: Rea
         "" => "/seats".to_owned(),
         seat => format!("/seats?seat={}", qenc(seat)),
     };
-    let back = if f.key == "tray" { String::new() } else { format!(r#"<p class="sub"><a class="pill" href="{}">Close</a></p>"#, esc(&from)) };
+    // A project's forms stand in the fold of its own page, which closes them.
+    let back = if matches!(f.key, "tray" | "project") { String::new() } else { format!(r#"<p class="sub"><a class="pill" href="{}">Close</a></p>"#, esc(&from)) };
     Some(format!(r#"<section class="asked-form" id="form">{body}{back}</section>"#))
 }
 
@@ -122,7 +144,7 @@ fn when(v: Option<&Value>) -> String {
 fn count(limit: Option<i64>) -> String { limit.map_or_else(|| "without a limit".to_owned(), |n| n.to_string()) }
 
 /// An agent's number is the one its door gives now; what is set is said beside it when another rule decides.
-fn cap(name: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn cap(name: &str, now: &Value, _: &Map<String, Value>, cap: Option<CapClock>) -> String {
     let (set, (from, _)) = (whole(now, "limit"), limit_source(name, sv(now, "source")));
     let said = match (whole(now, "now"), set) {
         (run, _) if no_limit(sv(now, "source")) => {
@@ -139,11 +161,11 @@ fn cap(name: &str, now: &Value, _: &Map<String, Value>) -> String {
         (Some(n), Some(limit)) if n > limit => format!("Now {n}. The limit is {limit}, from {from}, and another rule stands above it."),
         (Some(n), _) => format!("Now {n}, from {from}."),
     };
-    limit_form(name, now, &format!("How many helpers {} may run", esc(name)), &said)
+    limit_form(name, now, &format!("How many helpers {} may run", esc(name)), &said, cap)
 }
 
 /// A family's number is one sum for all its agents (fleetd-planner capacity.rs `shared_word`); the other two are for each.
-fn family_cap(family: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn family_cap(family: &str, now: &Value, _: &Map<String, Value>, cap: Option<CapClock>) -> String {
     let (set, source) = (count(whole(now, "limit")), sv(now, "source"));
     let said = if source.starts_with("the card of") {
         format!("Now {set} for each of them, from the list of families. That number goes first: a limit set here changes nothing.")
@@ -152,11 +174,11 @@ fn family_cap(family: &str, now: &Value, _: &Map<String, Value>) -> String {
     } else {
         format!("Now {set} for all of them together.")
     };
-    limit_form(family, now, &format!("How many helpers all {} agents may run together", esc(family)), &said)
+    limit_form(family, now, &format!("How many helpers all {} agents may run together", esc(family)), &said, cap)
         + r#"<p class="sub">An agent with a limit of its own keeps that one, and its helpers count here too.</p>"#
 }
 
-fn limit_form(name: &str, now: &Value, title: &str, said: &str) -> String {
+fn limit_form(name: &str, now: &Value, title: &str, said: &str, cap: Option<CapClock>) -> String {
     let limit = whole(now, "limit");
     let word = sv(now, "word");
     let ends = word.split(':').find_map(|c| c.strip_prefix("valid_until=").or_else(|| c.strip_prefix("until="))).unwrap_or_default();
@@ -164,32 +186,28 @@ fn limit_form(name: &str, now: &Value, title: &str, said: &str) -> String {
     let end_word = if ends.is_empty() {
         String::new()
     } else {
-        let moment = UtcTimestamp::parse_iso_utc(ends)
-            .map(|t| crate::look::moment((t.unix_parts().0 + 86_400) as f64))
+        let moment = cap.as_ref().and_then(|cap| cap.moment(ends))
             .unwrap_or_else(|| ends.to_owned());
         format!(" The limit set for {} {} {}.", esc(name), if sv(now, "source").contains(word) { "holds until" } else { "stopped at" }, esc(&moment))
     };
     let out = if word.is_empty() { "" } else { r#"<button name="n" value="default" data-drop="until" formnovalidate>Take this limit out</button>"# };
     let setting = limit_source(name, sv(now, "source")).1;
     let setting = if setting.is_empty() { String::new() } else { format!(r#" title="setting {setting}""#) };
-    let now_epoch = crate::owner_reads::now_epoch();
-    let today = UtcTimestamp::from_unix_parts(now_epoch, 0).map(|t| t.format_utc_seconds().chars().take(10).collect::<String>()).unwrap_or_default();
-    // The label stands before a day is picked: name the clock at which this day ends, on the reader's clock.
-    let day_end = Zone::local().offset_at(now_epoch) + (now_epoch.div_euclid(86_400) + 1) * 86_400;
-    let end_clock = {
-        let (h, m) = ((day_end / 3600) % 24, (day_end / 60) % 60);
-        let (h12, half) = (if h % 12 == 0 { 12 } else { h % 12 }, if h < 12 { "AM" } else { "PM" });
-        format!("{h12}:{m:02} {half}")
-    };
+    // The first day he can pick is today on the clock a limit is lifted by, as the refusal of a past day reads it: the UTC
+    // day hid today from him every evening. With no clock bound the door alone refuses a past day.
+    let first = cap.as_ref().map_or_else(String::new, |cap| {
+        let (y, m, d) = cap.zone.date_at(crate::owner_reads::now_epoch());
+        format!(r#" min="{y:04}-{m:02}-{d:02}""#)
+    });
     format!(
-        r#"{}<h2>{title}</h2><p class="sub"{setting}>{}{end_word}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until this day, {end_clock}<input name="until" type="date" min="{today}"></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button>{out}{END}"#,
+        r#"{}<h2>{title}</h2><p class="sub"{setting}>{}{end_word}</p><label>At most<input name="n" type="number" min="0" step="1" data-as="number" value="{}" required></label><label>Until the end of this day<input name="until" type="date"{first}></label>{WHY}<button>Set the limit</button><button name="n" value="-1" data-as="number" formnovalidate>No limit</button>{out}{END}"#,
         form("/api/owner/capacity/set", &format!("cap:{name}"), &json!({"name": name, "expected": now["version"]})),
         esc(said), limit.filter(|_| !unlimited).map_or_else(String::new, |n| n.to_string()),
     )
 }
 
 /// The word that decides is -1, "no limit". The reading gives it as the width the spawn door starts at most
-/// (`fleetd_infra::DECLARED_UNCAPPED_WIDTH`), which is not a number anyone set for this name.
+/// (`subagent_cap.declared_uncapped_width`), which is not a number anyone set for this name.
 fn no_limit(source: &str) -> bool {
     source.rsplit_once('(').and_then(|(_, word)| word.split_once('=')).is_some_and(|(_, n)| n.starts_with('-'))
 }
@@ -208,7 +226,7 @@ fn limit_source(name: &str, source: &str) -> (String, &'static str) {
     }
 }
 
-fn declare(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn declare(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let names: Vec<&str> = rows(now, "families").iter().filter_map(Value::as_str).collect();
     format!(
         r#"{}<h2>Declare a budget</h2><p class="sub">Agents read your colour for a family beside the measured one, until it ends.</p><label>Family<select name="family">{}</select></label><label>Colour<select name="colour"><option value="YELLOW">Yellow: slow down</option><option value="ORANGE">Orange: only what matters</option><option value="RED">Red: stop</option></select></label><label>For<select name="until"><option value="24h">24 hours</option><option value="7d">7 days</option></select></label><label>Why<input name="reason" data-else="Declared on the console" placeholder="Optional"></label><button>Declare it</button>{END}"#,
@@ -216,7 +234,7 @@ fn declare(_: &str, now: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn codex_reset(member: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn codex_reset(member: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let left = now.get("balance").and_then(|b| whole(b, "available"));
     let label = match sv(now, "label") { "" => "this account", l => l };
     let why = sv(now, "why");
@@ -230,7 +248,7 @@ fn codex_reset(member: &str, now: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn account(id: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn account(id: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let may = now.get("editable").and_then(Value::as_bool) == Some(true);
     let row = now.get("row").unwrap_or(&Value::Null);
     let lock = if may { "" } else { " readonly" };
@@ -251,7 +269,7 @@ fn account(id: &str, now: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn homes(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn homes(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let Some(all) = now.as_array() else { return not_read(now, "The sign-in folders").unwrap_or_else(|| r#"<p class="notice warn">The sign-in folders did not read.</p>"#.into()) };
     let list: String = all.iter().map(|h| {
         let on = |k: &str| h.get(k).and_then(Value::as_bool) == Some(true);
@@ -282,16 +300,16 @@ fn homes(_: &str, now: &Value, _: &Map<String, Value>) -> String {
 
 // -- Projects and models -------------------------------------------------------------------------------------------------
 
-fn project(name: &str, _: &Value, _: &Map<String, Value>) -> String {
+fn project(name: &str, _: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let id = |what: &str| format!("project-{what}:{name}");
     let reason = r#"<label>Why<input name="reason" data-else="Changed on the console" placeholder="Optional"></label>"#;
     format!(
-        r#"<h2>{}</h2><div class="presses">{}<h3>Light</h3><p class="sub">Yours stands over the measured one until you clear it.</p><label>Colour<select name="colour"><option value="green">Green</option><option value="yellow">Yellow</option><option value="orange">Orange</option><option value="red">Red</option><option value="clear">Clear mine</option></select></label>{reason}<button>Set the light</button>{END}{}<h3>How it ships</h3><p class="sub">Gated waits for the whole check. Fast lands first and is checked after, for the hours you give it.</p><label>Mode<select name="mode"><option value="gated">Gated</option><option value="fast">Fast</option></select></label><label>Hours, for fast<input name="hours" type="number" min="0" step="any" data-as="number"></label>{WHY}<button>Save</button>{END}</div>"#,
-        esc(name), form("/api/owner/projects/state", &id("light"), &json!({"name": name})), form("/api/owner/ship/mode", &id("ship"), &json!({"project": name})),
+        r#"<div class="presses">{}<h3>Light</h3><p class="sub">Yours stands over the measured one until you clear it.</p><label>Colour<select name="colour"><option value="green">Green</option><option value="yellow">Yellow</option><option value="orange">Orange</option><option value="red">Red</option><option value="clear">Clear mine</option></select></label>{reason}<button>Set the light</button>{END}{}<h3>How it ships</h3><p class="sub">Gated waits for the whole check. Fast lands first and is checked after, for the hours you give it.</p><label>Mode<select name="mode"><option value="gated">Gated</option><option value="fast">Fast</option></select></label><label>Hours, for fast<input name="hours" type="number" min="0" step="any" data-as="number"></label>{WHY}<button>Save</button>{END}</div>"#,
+        form("/api/owner/projects/state", &id("light"), &json!({"name": name})), form("/api/owner/ship/mode", &id("ship"), &json!({"project": name})),
     )
 }
 
-fn model(name: &str, _: &Value, _: &Map<String, Value>) -> String {
+fn model(name: &str, _: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     if name.is_empty() { return String::new(); }
     format!(
         r#"<h2>{}</h2><div class="presses">{}<h3>Move it</h3><p class="sub">One step up or down in use, or out of the ranking.</p>{WHY}<button name="action" value="promote">Promote</button><button name="action" value="demote">Demote</button><button name="action" value="unrank">Take its rank off</button>{END}{}<h3>Your rank</h3><label>Rank<input name="rank" type="number" step="any" data-as="number" required></label>{WHY}<button>Save the rank</button>{END}</div>"#,
@@ -300,7 +318,7 @@ fn model(name: &str, _: &Value, _: &Map<String, Value>) -> String {
 }
 
 /// `which` is [`proposal_word`]: the place in the list, and what stood there when the list was drawn.
-fn proposal(which: &str, _: &Value, _: &Map<String, Value>) -> String {
+fn proposal(which: &str, _: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let mut parts = which.splitn(4, '|');
     let (Some(Ok(index)), Some(name), Some(role), Some(at)) = (parts.next().map(str::parse::<u64>), parts.next(), parts.next(), parts.next()) else { return String::new() };
     format!(
@@ -315,7 +333,7 @@ pub(crate) fn proposal_word(index: usize, p: &Value) -> String {
 
 // -- Sessions ------------------------------------------------------------------------------------------------------------
 
-fn tray(ids: &str, _: &Value, _: &Map<String, Value>) -> String {
+fn tray(ids: &str, _: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let all: Vec<Value> = ids.split(',').filter(|s| !s.is_empty()).map(|id| json!({"session": id})).collect();
     if all.is_empty() { return String::new(); }
     let n = all.len();
@@ -325,7 +343,7 @@ fn tray(ids: &str, _: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn session(sid: &str, _: &Value, _: &Map<String, Value>) -> String {
+fn session(sid: &str, _: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let short: String = sid.chars().take(8).collect();
     format!(
         r#"<h2>Session {}</h2><div class="presses">{}<h3>Open it in another folder</h3><p class="sub">Changes the folder it opens in. What was said is not moved.</p><label>Folder<input name="cwd" placeholder="/the/full/path" required autocapitalize="off" spellcheck="false"></label><button>Save</button><button name="cwd" value="null" data-as="json" formnovalidate>Back to its own folder</button>{END}{}<h3>Make a smaller copy</h3><p class="sub">A new session you can open; this one never changes.</p><label>Keep<select name="preset"><option value="lean">Lean</option><option value="window20k">The last 20,000 tokens</option><option value="window">As many tokens as I say</option></select></label><label>Tokens<input name="tokens" type="number" min="1" step="1" data-as="number" placeholder="Only for the last choice"></label><button name="dry" value="true" data-as="json" data-busy="Counting…">Show what it would drop</button><button name="dry" value="false" data-as="json" data-busy="Copying…">Make the copy</button>{END}</div>"#,
@@ -335,7 +353,7 @@ fn session(sid: &str, _: &Value, _: &Map<String, Value>) -> String {
 
 // -- Work ----------------------------------------------------------------------------------------------------------------
 
-fn task(id: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn task(id: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let notes = not_read(now, "Its comments").unwrap_or_else(|| {
         let all = rows(now, "comments");
         if all.is_empty() { return r#"<p class="sub">No comments yet.</p>"#.into(); }
@@ -344,13 +362,15 @@ fn task(id: &str, now: &Value, _: &Map<String, Value>) -> String {
             format!(r#"<div class="note"><p class="sub"><b>{}</b> {at}</p><p>{}</p></div>"#, esc(match sv(c, "author") { "" => sv(c, "by"), a => a }), esc(sv(c, "text")))
         }).collect()
     });
+    let title = sv(now, "title");
+    let title = if title.is_empty() { String::new() } else { format!(r#"<p>{}</p>"#, esc(title)) };
     format!(
-        r#"{}<h2>{}</h2><label>Your comment<textarea name="text" rows="4" required></textarea></label><button data-busy="Posting…">Comment</button>{END}<h3>Comments, newest first</h3>{notes}"#,
-        form("/api/owner/task/comment", &format!("comment:{id}"), &json!({"id": id})), esc(id),
+        r#"{}<h2>{}</h2>{}<label>Your comment<textarea name="text" rows="4" required></textarea></label><button data-busy="Posting…">Comment</button>{END}<h3>Comments, newest first</h3>{notes}"#,
+        form("/api/owner/task/comment", &format!("comment:{id}"), &json!({"id": id})), esc(id), title,
     )
 }
 
-fn force(id: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn force(id: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let holder = sv(now, "owner");
     format!(
         r#"{}<h2>Give {} to someone else</h2><p class="sub">Held by {}. It moves even if a check says no. Who holds it now loses it and is told, with your reason and how to undo it.</p><label>To<input name="to" placeholder="An agent's name" required autocapitalize="off"></label><label>Why<input name="reason" required></label><button data-busy="Moving…">Move it</button>{END}"#,
@@ -360,7 +380,7 @@ fn force(id: &str, now: &Value, _: &Map<String, Value>) -> String {
 
 // -- Landed --------------------------------------------------------------------------------------------------------------
 
-fn break_glass(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn break_glass(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let short = |v: &Value, k: &str| esc(&sv(v, k).chars().take(12).collect::<String>());
     let last = now.get("last").filter(|l| l.is_object()).map_or_else(String::new, |l| {
         let ended = match sv(l, "state") {
@@ -383,7 +403,7 @@ fn break_glass(_: &str, now: &Value, _: &Map<String, Value>) -> String {
 
 // -- Switches ------------------------------------------------------------------------------------------------------------
 
-fn toggle(name: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn toggle(name: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let t = now.get("toggles").and_then(|t| t.get(name)).unwrap_or(&Value::Null);
     if t.is_null() || sv(t, "status") == "UNKNOWN" { return format!(r#"<p class="notice warn">{} did not read, so it is neither on nor off here.</p>"#, esc(name)); }
     let on = t.get("enabled").and_then(Value::as_bool) == Some(true);
@@ -393,7 +413,7 @@ fn toggle(name: &str, now: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn dial(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn dial(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let n = |k: &str| whole(now, k).map_or_else(String::new, |n| n.to_string());
     let by = if now.get("authored").and_then(Value::as_bool) == Some(true) { format!("set by {}", esc(sv(now, "by"))) } else { "as it ships".into() };
     let problem = match sv(now, "problem") { "" => String::new(), p => format!(r#"<p class="notice warn">{}</p>"#, esc(p)) };
@@ -403,7 +423,7 @@ fn dial(_: &str, now: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn modules(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn modules(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     if let Some(why) = not_read(now, "The parts of fleet") { return why; }
     let run = now.get("loo").unwrap_or(&Value::Null);
     let active = sv(run, "state") == "active";
@@ -434,7 +454,7 @@ fn modules(_: &str, now: &Value, _: &Map<String, Value>) -> String {
     format!(r#"<h2>The parts of fleet</h2><div class="presses">{presets}{trial}</div><div class="presses">{pieces}</div>"#)
 }
 
-fn piece(name: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn piece(name: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let on = now.get("installed").and_then(Value::as_bool) == Some(true);
     let plan: String = rows(now, "plan").iter().map(|l| format!("<li>{}</li>", esc(&val_str(l)))).collect();
     let refused = sv(now, "refused");
@@ -447,7 +467,7 @@ fn piece(name: &str, now: &Value, _: &Map<String, Value>) -> String {
 
 // -- Skills and files ----------------------------------------------------------------------------------------------------
 
-fn skill(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn skill(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let (off, name) = (now.get("disabled").and_then(Value::as_bool) == Some(true), sv(now, "name"));
     let head = format!(r#"<h2>{} is {}</h2><p class="sub">In {}.</p>"#, esc(name), if off { "off" } else { "on" }, esc(sv(now, "home")));
     if now.get("release").is_some_and(|r| r.as_bool() != Some(false) && !r.is_null()) { return format!(r#"{head}<p class="notice">It ships with fleet, so it changes with a release, not here.</p>"#); }
@@ -457,7 +477,7 @@ fn skill(_: &str, now: &Value, _: &Map<String, Value>) -> String {
     )
 }
 
-fn config(path: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn config(path: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     let may = now.get("editable").and_then(Value::as_bool) == Some(true);
     let revision = now.get("revision").cloned().unwrap_or(Value::Null);
     let says = if may { "The old file is kept first, the new one is checked, then it is saved in one step.".to_owned() } else { format!("It can only be read here: {}.", sv(now, "reason").trim_end_matches('.')) };
@@ -475,7 +495,7 @@ fn config(path: &str, now: &Value, _: &Map<String, Value>) -> String {
 
 // -- Rules, notes, the next restart, resting groups ----------------------------------------------------------------------
 
-fn store_review(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn store_review(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     if let Some(why) = not_read(now, "The rules waiting for you") { return why; }
     let all = rows(now, "entries");
     let list: String = all.iter().map(|e| {
@@ -490,7 +510,7 @@ fn store_review(_: &str, now: &Value, _: &Map<String, Value>) -> String {
     format!(r#"<h2>Rules waiting for you</h2><p class="sub">{}</p>{list}"#, if all.is_empty() { "None." } else { "An approved rule holds for every agent it names from then on." })
 }
 
-fn reboot(_: &str, now: &Value, query: &Map<String, Value>) -> String {
+fn reboot(_: &str, now: &Value, query: &Map<String, Value>, _: Option<CapClock>) -> String {
     let plan = now.get("plan").unwrap_or(&Value::Null);
     let saved = sv(plan, "preset");
     let pick = match qv(query, "preset") { "" if !saved.is_empty() => saved, "" => sv(now, "default_preset"), p => p };
@@ -515,7 +535,7 @@ fn reboot(_: &str, now: &Value, query: &Map<String, Value>) -> String {
     )
 }
 
-fn furlough(_: &str, now: &Value, _: &Map<String, Value>) -> String {
+fn furlough(_: &str, now: &Value, _: &Map<String, Value>, _: Option<CapClock>) -> String {
     if let Some(why) = not_read(now, "Who is at rest") { return why; }
     let seats = rows(now, "seats");
     let list: String = seats.iter().map(|s| {
@@ -534,7 +554,11 @@ mod tests {
     use super::*;
 
     fn open(page: &str, query: Value, reading: Value) -> String {
-        panel(page, query.as_object().unwrap(), true, &|_, _| Ok(reading.clone())).unwrap_or_default()
+        open_cap(page, query, reading, None)
+    }
+
+    fn open_cap(page: &str, query: Value, reading: Value, cap: Option<CapClock>) -> String {
+        panel(page, query.as_object().unwrap(), true, &|_, _| Ok(reading.clone()), cap).unwrap_or_default()
     }
 
     /// Every word of the address the door's two pages answered to has a form here, on a page the console serves.
@@ -561,16 +585,20 @@ mod tests {
         assert!(html.contains("Held by seat-a") && html.contains("&quot;expected&quot;:&quot;seat-a&quot;"), "{html}");
         let html = open("configs", json!({"config": "/x/y"}), json!({"editable": true, "content": "</textarea><script>", "revision": "r1", "backups": []}));
         assert!(!html.contains("<script>") && html.contains("&quot;revision&quot;:&quot;r1&quot;"), "{html}");
+        let la = fleetd_infra::time::Zone::load(std::path::Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").expect("zoneinfo");
+        let html = open_cap("capacity", json!({"cap": "seat-a"}), json!({"name": "seat-a", "limit": 3, "now": 3, "source": "seat-a=3:valid_until=2026-01-05", "word": "seat-a=3:valid_until=2026-01-05"}), Some(CapClock::new(la)));
+        assert!(html.contains("holds until Jan 6, 12:00 AM"), "the day's end is named on his clock, not the UTC day: {html}");
+        assert!(!html.contains("Jan 5, 4:00 PM"), "the UTC day's end must not be said: {html}");
     }
 
     #[test]
     fn what_did_not_read_says_so_and_a_phone_is_not_shown_what_it_may_not_press() {
         assert!(open("on-you", json!({"store": "1"}), json!({"unavailable": true, "why": "store dir unreadable"})).contains("did not read: store dir unreadable"));
-        let refused = panel("work", json!({"task": "task/9"}).as_object().unwrap(), true, &|_, _| Err((404, "task/9 does not exist".into()))).unwrap();
+        let refused = panel("work", json!({"task": "task/9"}).as_object().unwrap(), true, &|_, _| Err((404, "task/9 does not exist".into())), None).unwrap();
         assert!(refused.contains("could not be opened: task/9 does not exist") && !refused.contains("<form"), "{refused}");
-        let phone = |key: &str, page: &str| panel(page, json!({key: "x"}).as_object().unwrap(), false, &|path, _| { assert_eq!(path, "/api/owner/capacity", "nothing else is read for a phone"); Ok(json!({"limit": 1})) }).unwrap();
+        let phone = |key: &str, page: &str| panel(page, json!({key: "x"}).as_object().unwrap(), false, &|path, _| { assert_eq!(path, "/api/owner/capacity", "nothing else is read for a phone"); Ok(json!({"limit": 1})) }, None).unwrap();
         assert!(phone("cap", "capacity").contains("<form"));
         assert!(!phone("config", "configs").contains("<form"));
-        assert!(panel("work", &Map::new(), true, &|_, _| panic!("nothing was asked")).is_none());
+        assert!(panel("work", &Map::new(), true, &|_, _| panic!("nothing was asked"), None).is_none());
     }
 }

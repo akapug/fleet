@@ -404,7 +404,7 @@ fn find_all(said: &Said, record: &OwnerWords, stamped: &[&str], by: (&str, Optio
 }
 
 /// The record id of what he typed in his console, by the chat row it became.
-fn record_id(place: &str) -> String {
+pub fn record_id(place: &str) -> String {
     let hash = fleetd_infra::crypto::sha256_hex(format!("console\0{place}").as_bytes());
     format!("{}-{}-{}-{}-{}", &hash[..8], &hash[8..12], &hash[12..16], &hash[16..20], &hash[20..32])
 }
@@ -422,10 +422,16 @@ pub(crate) fn typed_record(settings: &Settings, row: &Row) -> Option<String> {
     if word("origin") != Some("web") {
         return None;
     }
-    let (place, text) = (word("id")?, word("text")?);
+    typed_at(settings, word("id")?, word("text")?, None)
+}
+
+/// The start of the id of the record that he typed `text` on a signed-in device of his as the chat row `place`, and in `room`
+/// where one is given.
+pub(crate) fn typed_at(settings: &Settings, place: &str, text: &str, room: Option<&str>) -> Option<String> {
     let path = record_file(settings);
     let (prompts, id) = (owner_prompts(&path).ok()?, record_id(place));
-    let his = prompts.named(&id).into_iter().map(|n| &prompts.at(n).row).any(|p| p.console.is_some() && p.place == place && p.not_his.is_none() && p.text == text);
+    let his = prompts.named(&id).into_iter().map(|n| &prompts.at(n).row)
+        .any(|p| p.console.as_deref().is_some_and(|there| room.is_none_or(|room| room == there)) && p.place == place && p.not_his.is_none() && p.text == text);
     (his && !withdrawn(&path).ok()?(&id)).then(|| id.chars().take(ID_SHOWN).collect())
 }
 
@@ -528,6 +534,8 @@ pub fn wake_whole(settings: &Settings, short_id: &str, seen_prefix: &str, seat: 
     if short_id.len() < ID_SHOWN || !short_id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
+    // Where he wrote it stands behind his words (`render::shared_note`) and is none of them.
+    let seen_prefix = seen_prefix.rfind(crate::render::SHARED_NOTE).map_or(seen_prefix, |at| &seen_prefix[..at]);
     let trimmed = strip_cut_tail(crate::doorbell::strip_tail(seen_prefix));
     let visible = trimmed
         .split_once(", named past the cut: ")

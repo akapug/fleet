@@ -291,7 +291,7 @@ fn a_call_ended_while_a_sentence_is_on_its_way_posts_nothing() {
             let _ = s.read(&mut [0u8; 65_536]);
             asked.send(()).unwrap();
             goes.recv().unwrap();
-            let said = json!({"choices": [{"message": {"content": json!({"action": "answer", "say": "All is well."}).to_string()}}]}).to_string();
+            let said = json!({"choices": [{"message": {"content": "All is well."}}]}).to_string();
             let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{said}", said.len());
         });
         let line = Line::new(if ended { "ended" } else { "goes-on" }, &url, crate::registry::default_write_routes().clone());
@@ -313,6 +313,45 @@ fn a_call_ended_while_a_sentence_is_on_its_way_posts_nothing() {
             assert_eq!(line.rows().len(), before.len());
         }
     }
+}
+
+/// danger: secret: somebody who is not signed in gets the app's file or another file of the hub
+#[test]
+fn the_calling_apps_files_go_to_a_signed_in_device_of_his_alone() {
+    let line = Line::new("own-app", "http://127.0.0.1:9/v1", crate::registry::default_write_routes().clone());
+    let dir = line.root.join("_global/fleet-call");
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, text) in [("FleetCall.apk", "THE-APP"), ("LICENSE.txt", "THE-LICENCE"), ("version.txt", "96.1.7-fleet1\n")] {
+        std::fs::write(dir.join(name), text).unwrap();
+    }
+    let ask = |line: &Line, from: u8, verb: &str, cookie: &str| line.send(from, verb, &format!("Cookie: {cookie}\r\n"), "");
+    let own = line.cookie.clone();
+    for (file, words) in [("FleetCall.apk", "THE-APP"), ("LICENSE.txt", "THE-LICENCE")] {
+        let get = format!("GET /fleet-call/{file}");
+        let answer = ask(&line, 5, &get, &own);
+        assert!(status(&answer) == "200" && answer.ends_with(&format!("\r\n\r\n{words}")) && answer.contains(&format!("Content-Length: {}\r\n", words.len())), "{answer}");
+        let head = ask(&line, 5, &format!("HEAD /fleet-call/{file}"), &own);
+        assert!(status(&head) == "200" && !head.contains(words), "{head}");
+        // The hub's own address, a device without the sign-in, and another device with this one's cookie.
+        for (from, cookie) in [(0, own.as_str()), (5, "fleet_owner=no"), (6, own.as_str())] {
+            let refused = ask(&line, from, &get, cookie);
+            assert_eq!((status(&refused), refused.contains(words)), ("404", false), "{from} {refused}");
+            assert_eq!(refused, ask(&line, from, "GET /no-such-page", cookie), "as for a page that is not there");
+        }
+    }
+    assert!(line.press(5, &own, "call").contains("\"own\":\"96.1.7-fleet1\""));
+    for other in ["version.txt", "../settings.json", "%2e%2e/settings.json", "FleetCall.apk/../../settings.json"] {
+        let answer = ask(&line, 5, &format!("GET /fleet-call/{other}"), &own);
+        assert!(status(&answer) != "200" && !answer.contains("owner_logins"), "{other}: {answer}");
+    }
+    // A link in the folder is not followed, and without the three files nothing is offered.
+    std::fs::remove_file(dir.join("FleetCall.apk")).unwrap();
+    std::os::unix::fs::symlink(line.root.join("_global/settings.json"), dir.join("FleetCall.apk")).unwrap();
+    for file in ["FleetCall.apk", "LICENSE.txt"] {
+        let answer = ask(&line, 5, &format!("GET /fleet-call/{file}"), &own);
+        assert_eq!((status(&answer), answer.contains("owner_logins")), ("404", false), "{answer}");
+    }
+    assert!(line.press(5, &own, "call").contains("\"own\":null"));
 }
 
 /// danger: login: another device of his speaks with the phone's key
@@ -345,7 +384,50 @@ fn a_call_key_is_the_one_phones() {
     assert!(!line.send(0, &lane, &key_headers(&second), "").contains("LANE-WORDS"));
     assert_eq!(status(&line.send(0, "POST /api/window/call", &key_headers(&second), "{}")), "403");
     let told = line.press(5, &line.cookie, "call");
-    assert!(told.ends_with("{\"state\":\"none\"}"), "{told}");
+    assert!(told.contains("\"state\":\"none\""), "{told}");
+}
+
+/// danger: login: a door for calls that nobody opened; refusal: calls that cannot work and do not say why
+#[test]
+fn nothing_listens_unasked_and_what_calls_lack_is_said() {
+    assert!(ConsoleSettings::default().call_program.is_empty(), "no program of one's own as shipped");
+    let line = Line::with_calls("lacks", "http://127.0.0.1:9/v1", crate::registry::default_write_routes().clone(), Vec::new(), 0);
+    assert!(line.console.start_calls_on("lo", IpAddr::V4(HUB)).is_none(), "nothing listens");
+    let release = line.root.join("release");
+    let program = release.join("contrib/phone-call");
+    let find = |private| line.console.calls.find(private, Some(&release));
+    let said = || line.console.calls.missing().unwrap_or_default();
+    assert!(find(true).is_none() && said().contains("does not carry"), "{}", said());
+    std::fs::create_dir_all(&program).unwrap();
+    std::fs::write(program.join("call.py"), "print('Calls need the library libopus.so.0 on this computer.')\n").unwrap();
+    assert!(find(false).is_none() && said().contains("private network"), "{}", said());
+    assert!(find(true).is_none() && said() == "Calls need the library libopus.so.0 on this computer.", "{}", said());
+    let told = line.press(5, &line.cookie, "call");
+    assert!(told.contains("\"state\":\"none\"") && told.contains("\"missing\":\"Calls need the library libopus.so.0"), "{told}");
+    std::fs::write(program.join("call.py"), "").unwrap();
+    let words = find(true).expect("all is there");
+    // The release's own program hears and speaks through servers of one's own: the page names the first one missing.
+    let told = line.press(5, &line.cookie, "call");
+    assert!(told.contains("\"state\":\"none\"") && told.contains("console.voice_stt"), "{told}");
+    assert_eq!((words.len(), line.console.calls.missing()), (3, None));
+    assert!(words[2].ends_with("contrib/phone-call/call.py"), "{words:?}");
+
+    // The app a page offers is the one the document names.
+    let doc = include_str!("../../../../../docs/install.md");
+    let app: Value = serde_json::from_str::<Value>(told.split("\r\n\r\n").nth(1).unwrap()).unwrap()["app"].take();
+    for field in ["version", "play", "fdroid", "github"] {
+        assert!(doc.contains(app[field].as_str().unwrap()), "{field}: {app}");
+    }
+}
+
+/// danger: refusal: the first call of a fresh install ends at once, as its page finds no lane to draw
+#[test]
+fn a_call_draws_the_voice_fronts_lane_before_anybody_has_written_in_it() {
+    let (line, _) = with_line("first-call");
+    let key = line.grant();
+    std::fs::remove_file(ChatStore::new(line.root.join("chat"), &line.root).room_path(&dm_room("voice-front"))).unwrap();
+    let drawn = line.send(0, &format!("GET /chat/{}", dm_room("voice-front")), &key_headers(&key), "");
+    assert!(status(&drawn) == "200" && drawn.contains(r#"data-write="dm""#), "{drawn:.600}");
 }
 
 /// The stand-in for the program that speaks a call: it keeps what it was given, answers on file 3, and hangs up when told.

@@ -16,17 +16,17 @@ With a seat and a model, the model is recorded as the seat's launch model and ap
 moves to holds the session's tokens, else at the session's next turn end or compact boundary that can take it. Nothing \
 is changed by help.";
 
-const SUFFIX_KEY: &str = "seat.model_window_suffix";
 /// Context window token count for wide-window (`[1m]`) models.
 const MODEL_WINDOW_WIDE: i64 = 1_000_000;
 /// Context window token count for standard-window models.
 const MODEL_WINDOW_BASE: i64 = 200_000;
 const MODEL_PROBE_TTL_S: f64 = 3600.0;
-pub(super) const TIERS_KEY: &str = "seat.model_tiers";
+pub(super) const MODEL_TIERS: [&str; 4] = ["haiku", "sonnet", "opus", "fable"];
 pub(super) const TIER_MODELS_KEY: &str = "seat.model_tier_models";
 const WINDOWS_KEY: &str = "seat.model_windows";
 const AUTO_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
-const QUIET_KEY: &str = "seats.rest_quiet_s";
+/// Seconds `fleet seat rest` / `/model` waits for an interrupted or running turn to end (30 s).
+pub const REST_QUIET_DEFAULT_S: f64 = 30.0;
 /// The capabilities that let a caller other than the seat or its authored project lead switch its model.
 const SWITCH_CAPS_KEY: &str = "seat.model_switch_caps";
 const OPTIONS: &str = "additionalModelOptionsCache";
@@ -35,7 +35,7 @@ const CONFIRM_READS: usize = 3;
 const CONFIRM_TAIL: usize = 24;
 const READBACK_TAIL: usize = 12;
 const READ_TICK_S: f64 = 0.1;
-/// Turn-end wait poll stride when `seats.rest_quiet_s >= 2.0`: waiting up to 30 s for an LLM turn
+/// Turn-end wait poll stride when `quiet_s >= 2.0`: waiting up to 30 s for an LLM turn
 /// to finish does not need 10 Hz `session_turn` polling (300x counters + transcript tail + /proc/net).
 /// Pane dialog confirmation (`CONFIRM_READS`) keeps `READ_TICK_S = 0.1`, and `send()` still runs a
 /// fresh `turn_end_ready(..., wait = false)` double-read right before typing `/model`.
@@ -68,18 +68,16 @@ impl Knobs {
             }
         };
         let int = |key: &str, def: i64| s.get(key).and_then(Value::as_i64).filter(|n| *n > 0).unwrap_or(def);
-        let num = |key: &str, def: f64| s.get(key).and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0).unwrap_or(def);
         Ok(Knobs {
-            // `str(home.setting(SUFFIX_KEY) or "")`: a null suffix is empty, an absent one the shipped `[1m]`.
-            suffix: match s.get(SUFFIX_KEY) { Some(Value::String(v)) => v.clone(), Some(_) => String::new(), None => "[1m]".into() },
+            suffix: crate::recipe::MODEL_WINDOW_SUFFIX.to_owned(),
             wide: MODEL_WINDOW_WIDE,
             base: MODEL_WINDOW_BASE,
             ttl_s: MODEL_PROBE_TTL_S,
-            tiers: words(TIERS_KEY, &["haiku", "sonnet", "opus", "fable"]),
+            tiers: MODEL_TIERS.iter().map(|w| (*w).to_owned()).collect(),
             tier_models: words(TIER_MODELS_KEY, &["haiku=claude-haiku-5-5", "sonnet=claude-sonnet-5-5", "opus=claude-opus-5-5", "fable=claude-fable-5-2"]),
             windows: words(WINDOWS_KEY, &["devin/swe-2-flash=262000", "devin/deepseek-v4-1-flash-1017-high=1050000", "deepseek-v4.1-flash-free=1000000"]),
             auto_window: int(AUTO_WINDOW_KEY, 1_000_000),
-            quiet_s: num(QUIET_KEY, 30.0),
+            quiet_s: REST_QUIET_DEFAULT_S,
             tail_bytes: crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT,
             // A missing setting takes the shipped grant. Never silently add a grant or
             // salvage part of the list when a present policy does not read as words.
@@ -134,7 +132,7 @@ impl crate::recipe::Settings for FoldSettings<'_> {
             Ok(m) => m,
             Err(why) => return crate::recipe::Lookup::Unreadable(why),
         };
-        let folded = self.0.get(key).ok();
+        let folded = crate::ownaccount::counted_value(self.1, key, self.0.get(key).ok());
         let timed = map.get("_settings_until").and_then(Value::as_object).is_some_and(|u| u.contains_key(key));
         if let Some(raw) = map.get(key) {
             if !timed && folded.as_ref() != Some(raw) {
@@ -587,8 +585,9 @@ fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Va
     if !matches!(text(record, "harness"), Some(crate::recipe::CLAUDE_NATIVE | crate::recipe::CLAUDE_PROXY)) {
         return Err("only Claude Code's known model command may be typed".into());
     }
+    let quiet_s = duty.timings.rest_quiet_s.unwrap_or(k.quiet_s);
     let deadline = std::time::Instant::now()
-        .checked_add(safe_duration_secs(k.quiet_s))
+        .checked_add(safe_duration_secs(quiet_s))
         .unwrap_or_else(std::time::Instant::now);
     loop {
         let (turn, turn_why) = match text(record, "session") {
@@ -603,7 +602,7 @@ fn turn_end_ready(duty: &SeatsDuty, host: &dyn PaneHost, record: &Map<String, Va
         };
         let remaining = deadline.saturating_duration_since(std::time::Instant::now()).as_secs_f64();
         if !wait || remaining <= 0.0 { return Err(why); }
-        let tick = if k.quiet_s >= 2.0 { TURN_WAIT_TICK_S } else { READ_TICK_S };
+        let tick = if quiet_s >= 2.0 { TURN_WAIT_TICK_S } else { READ_TICK_S };
         sleep(tick.min(remaining));
     }
 }
@@ -1302,7 +1301,7 @@ mod tests {
             for dir in [global.join("seats"), chat.clone(), home.join("projects/p"), base.join("hl")] {
                 fs::create_dir_all(dir).unwrap();
             }
-            let settings = json!({"seats.rest_quiet_s": 0, "seats.presence_settle_s": 0, "seats.pane_host": "headless",
+            let settings = json!({"seats.presence_settle_s": 0, "seats.pane_host": "headless",
                                   "seats.headless_state_root": base.join("hl").to_str().unwrap()});
             fs::write(global.join("settings.json"), settings.to_string()).unwrap();
             let account = json!({"additionalModelOptionsCache": [{"value": "claude-fable-5-2[1m]"}],
@@ -1331,6 +1330,7 @@ mod tests {
         fn duty(&self) -> SeatsDuty {
             let fake = self.fake.clone();
             let mut duty = SeatsDuty::new(&self.global, &self.global, Some(self.chat.clone()));
+            duty.timings.rest_quiet_s = Some(0.0);
             duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(fake.clone()) as Box<dyn PaneHost>)));
             duty
         }

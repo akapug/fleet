@@ -198,6 +198,9 @@ func TestOnlyAnUnpackedDeliveryIsConfirmed(t *testing.T) {
 				if req["op"] == "job.artifacts" {
 					return c.reply, c.stream
 				}
+				if req["op"] == "job.get" {
+					return map[string]any{"ok": true, "job": map[string]any{"state": "SUCCEEDED"}}, nil
+				}
 				if got, err := os.ReadFile(filepath.Join(base, "job_1", "out.json")); err != nil || string(got) != body {
 					t.Errorf("confirmed before the delivery stood: %q, %v", got, err)
 				}

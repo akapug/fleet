@@ -95,7 +95,7 @@ impl Bar {
                 const PAIN_SEATS_BAR: i64 = 3;
                 PAIN_SEATS_BAR
             },
-            pain_priority: text("frictionpilot.pain_priority", "P1"),
+            pain_priority: "P1".to_owned(),
             window_s: WINDOW_S,
             settle_s: SETTLE_S,
             bump_every_s: BUMP_EVERY_S,

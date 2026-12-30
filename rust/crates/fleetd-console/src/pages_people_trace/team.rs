@@ -28,7 +28,11 @@ struct Tree<'a> {
 /// Nothing to look at now: its line folds away. One that is down, deaf or walled stands with those at work.
 fn rests(r: &AgentRow<'_>) -> bool { matches!(r.word(), "At rest" | "Not read") || r.raw["asleep"].is_string() || is_left_out(&r.state) }
 
-pub(super) fn is_up(r: &AgentRow<'_>) -> bool { !rests(r) && !is_proven_down(&r.state) }
+/// At work or able to be: what a card tells the doing of, and who can be added to a team.
+pub(super) fn is_here(r: &AgentRow<'_>) -> bool { !rests(r) && !is_proven_down(&r.state) }
+
+/// What a count of "up" counts: no Deaf one, which no message reaches.
+fn is_up(r: &AgentRow<'_>) -> bool { is_here(r) && r.word() != "Deaf" }
 
 fn name_link(r: &AgentRow<'_>) -> String {
     let face = if r.face.is_empty() { String::new() } else { format!("<i>{}</i> ", esc(&r.face)) };
@@ -82,10 +86,10 @@ impl Tree<'_> {
             let (to, word) = if self.to == r.seat { (String::new(), "Close") } else { (format!("&amp;to={}#write", qenc(&r.seat)), "Write") };
             format!(r#" · <a class="pill" href="/seats?tab=team&amp;project={}{to}">{word}</a>"#, qenc(self.project))
         } else { String::new() };
-        let mut out = format!(r#"<div class="tm-c" data-seat="{}"><p class="n"><b>{}</b><span class="s{tone}">{}{age}</span></p><p class="pl">{}{}{write}</p>"#, esc(&r.seat), name_link(r), esc(word), self.place(office, false), if helpers.is_empty() && !rests(r) { format!(" · {} helpers{}", esc(&r.helpers()), if r.running.or(r.kids).is_some_and(|n| n > 0) { ", names not known" } else { "" }) } else { String::new() });
+        let mut out = format!(r#"<div class="tm-c" data-seat="{}"><p class="n"><b>{}</b><span class="s{tone}">{}{age}</span></p><p class="pl">{}{}{write}</p>"#, esc(&r.seat), name_link(r), esc(word), self.place(office, false), if helpers.is_empty() && !rests(r) { format!(" · {}{}", esc(&crate::look_seats::helpers_said(&r.helpers())), if r.running.or(r.kids).is_some_and(|n| n > 0) { ", names not known" } else { "" }) } else { String::new() });
         if let Some(area) = office["area"].as_str() { let _ = write!(out, r#"<p class="ar" title="{0}">Area: {0}</p>"#, esc(area)); }
         let trouble = trouble_of(r, self.now_s, self.zone).filter(|t| !t.starts_with("Unhappy"));
-        if self.hand.signed_in && is_up(r) {
+        if self.hand.signed_in && is_here(r) {
             let (doing, named, since) = doing_since(r, &self.tasks);
             let since = since.map(|since| match since {
                 Since::Helper(Some(age)) => format!("a helper, moved {} ago", ago_words(age)),
@@ -111,7 +115,7 @@ impl Tree<'_> {
         out.push_str(&self.waiting_line(r));
         out.push_str(&self.asked(r));
         if !helpers.is_empty() {
-            let _ = write!(out, r#"<details><summary>{} helpers</summary>{}</details>"#, esc(&r.helpers()), helpers.iter().map(|h| format!("<p>{}</p>", helper_html(h))).collect::<String>());
+            let _ = write!(out, r#"<details><summary>{}</summary>{}</details>"#, esc(&crate::look_seats::helpers_said(&r.helpers())), helpers.iter().map(|h| format!("<p>{}</p>", helper_html(h))).collect::<String>());
         }
         out + "</div>"
     }
@@ -295,7 +299,7 @@ pub(super) fn draw(all: &[AgentRow<'_>], (hand, query): (Hand<'_>, &Map<String, 
     if let Some(wish) = chart.as_ref().ok().and_then(|chart| chart["wish"].as_str()).filter(|_| hand.signed_in) { let _ = write!(out, "<p>{}</p>", esc(wish)); }
     styles_row(hand.press, reads, out);
     let chip = |&(name, (up, unread)): &(&str, (usize, bool))| {
-        let up = match (up, unread) { (0, true) => "?".into(), (_, true) => format!("{up}+?"), _ => up.to_string() };
+        let up = match (up, unread) { (0, true) => "not read".into(), (_, true) => format!("{up}, some not read"), _ => up.to_string() };
         format!(r#"<a class="pill{}" href="/seats?tab=team&amp;project={}">{} {up}</a>"#, if name == project { r#" ok" aria-current="true"# } else { "" }, qenc(name), esc(name))
     };
     let (shown, idle): (Vec<_>, Vec<_>) = projects.iter().partition(|p| p.1 != (0, false) || p.0 == project);

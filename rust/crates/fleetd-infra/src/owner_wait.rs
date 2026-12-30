@@ -169,6 +169,8 @@ pub const CARD_ANSWERS: [(&str, &str); 4] = [
 
 pub const TRIED_KEY: &str = "tried";
 
+pub const NOT_READ_BACK_KEY: &str = "not_read_back";
+
 /// The plain name [`judge_card`] asks `tried` under, in the refusal it already prints.
 const TRIED_PLAIN: &str = "what was tried without him, by which means, and what the search in our own history found";
 
@@ -678,14 +680,38 @@ fn blocked_without(haystack: &str, needle: &str) -> bool {
 /// which had 93.3% FP in peer-to-peer chat where "you" is another seat.
 /// Skips `>` blockquotes, fenced code blocks, paired `"..."` / `'...'` / `` `...` `` spans, and passes whenever
 /// the unquoted body carries the uppercase `ASKED` escape marker (`ASKED: <where you looked>`).
-pub fn hands_back_to_owner(text: &str, owners: &[String]) -> Option<&'static str> {
+pub fn hands_back_to_owner(text: &str, owners: &[String]) -> Option<HandBack> {
     let plain = unquoted_prose(text);
     if plain.trim().is_empty() || carries_word(&plain, "ASKED") {
         return None;
     }
-    let low = crate::ownerwords::fold(&plain).to_lowercase();
-    if word_bounded_match(&low, "[owner decision]", false) {
-        return Some("[owner decision]");
+    let flat = crate::ownerwords::fold(&plain);
+    let (label, needle) = matched_handback(&flat.to_lowercase(), owners)?;
+    // Only for the telling, the verdict stands: the first sentence that meets the same words alone, else the whole text.
+    let sentence = flat
+        .split_inclusive(['.', '!', '?'])
+        .find(|s| matched_handback(&s.to_lowercase(), owners).is_some_and(|(_, n)| n == needle))
+        .unwrap_or(&flat)
+        .trim();
+    let low = sentence.to_lowercase();
+    let at = low.find(&needle).map_or(0, |i| low[..i].chars().count());
+    let words = sentence.chars().skip(at).take(needle.chars().count()).collect();
+    Some(HandBack { label, words, sentence: crate::ownerwords::excerpt(sentence, at, 100) })
+}
+
+/// What the hand-back check met: its `label` for the ledger, then the `words` that matched and the `sentence` they stand in
+/// (cut short), both as the writer has them.
+#[derive(Debug, PartialEq)]
+pub struct HandBack {
+    pub label: &'static str,
+    pub words: String,
+    pub sentence: String,
+}
+
+/// The matching rules over folded, lowercased prose: the first that fires, as its label and the words it looked for.
+fn matched_handback(low: &str, owners: &[String]) -> Option<(&'static str, String)> {
+    if word_bounded_match(low, "[owner decision]", false) {
+        return Some(("[owner decision]", "[owner decision]".to_owned()));
     }
     const NEGATABLE_HANDBACKS: &[(&str, &str)] = &[
         ("ask him in your pane", "ask him in your pane"),
@@ -709,51 +735,52 @@ pub fn hands_back_to_owner(text: &str, owners: &[String]) -> Option<&'static str
         ("awaiting owner decision", "owner decision"),
     ];
     for &(needle, label) in NEGATABLE_HANDBACKS {
-        if word_bounded_match(&low, needle, true) {
-            return Some(label);
+        if word_bounded_match(low, needle, true) {
+            return Some((label, needle.to_owned()));
         }
     }
-    if blocked_without(&low, "without his word") {
-        return Some("without his word");
+    if blocked_without(low, "without his word") {
+        return Some(("without his word", "without his word".to_owned()));
     }
-    if blocked_without(&low, "without the owner's word") {
-        return Some("without owner's word");
+    if blocked_without(low, "without the owner's word") {
+        return Some(("without owner's word", "without the owner's word".to_owned()));
     }
     for raw in owners {
         let name = raw.trim().trim_start_matches('@').to_lowercase();
         if name.is_empty() {
             continue;
         }
-        if name != "owner" && word_bounded_match(&low, &format!("ask {name}"), true) {
-            return Some("ask owner");
+        if name != "owner" && word_bounded_match(low, &format!("ask {name}"), true) {
+            return Some(("ask owner", format!("ask {name}")));
         }
         // "NAME's call hold" and "NAME's call row" name a thing on the board; they ask nothing.
         let call = format!("{name}'s call");
         let unnamed = low.replace(&format!("{call} hold"), "").replace(&format!("{call} row"), "");
         if word_bounded_match(&unnamed, &call, true) {
-            return Some("owner's call");
+            return Some(("owner's call", call));
         }
-        if blocked_without(&low, &format!("without {name}'s word")) {
-            return Some("without owner's word");
+        let without = format!("without {name}'s word");
+        if blocked_without(low, &without) {
+            return Some(("without owner's word", without));
         }
-        if word_bounded_match(&low, &format!("needs {name}'s yes"), true)
-            || word_bounded_match(&low, &format!("need {name}'s yes"), true)
-        {
-            return Some("needs owner's yes");
+        for yes in [format!("needs {name}'s yes"), format!("need {name}'s yes")] {
+            if word_bounded_match(low, &yes, true) {
+                return Some(("needs owner's yes", yes));
+            }
         }
     }
     None
 }
 
 /// Refusal wording when `hands_back_to_owner` triggers on a chat row or task comment without `ASKED:`.
-pub fn handback_refusal(door: &str, matched: &str) -> String {
+pub fn handback_refusal(door: &str, hit: &HandBack) -> String {
+    let HandBack { words, sentence, .. } = hit;
     format!(
-        "{door}: REFUSED — this hands a question back to the owner ({matched}) without checking his prior words first \
-         (YOYE: yes once, yes everywhere — premise:never-manufacture-an-owner-gate-for-your-own-job). Nothing was sent.\n  \
-         Check owner-words / standing rules first; if it is already covered, decide and act without handing it back.\n  \
-         If this is genuinely owner-only (money, logins, public release, irreversible delete) or still unresolved after checking, \
-         resend with `ASKED: <where you looked>` in the text.\n  \
-         If the text asks nothing and only names these words, put them in \"double quotes\" or backticks and resend: quoted words are not read."
+        "{door}: REFUSED — this hands a question back to the owner: \"{words}\" in \"{sentence}\". Nothing was sent.\n  \
+         Check owner-words / standing rules first (YOYE: yes once, yes everywhere — premise:never-manufacture-an-owner-gate-for-your-own-job); \
+         if it is already covered, decide and act without handing it back.\n  \
+         Rewrite and resend: still unresolved or owner-only (money, logins, public release, irreversible delete; not the next release, \
+         nor restarting what is already signed in), add `ASKED: <where you looked>`; nothing asked, put \"{words}\" in double quotes (quoted words are not read)."
     )
 }
 
@@ -767,9 +794,10 @@ pub const HAND_BACK_GUARD: &str = "hand-back";
 pub fn hand_back_at(
     text: &str, owners: &[String], door: &str, modes: impl FnOnce() -> GuardModes, global_dir: &std::path::Path, seat: &str, counted: bool,
 ) -> Result<Option<String>, String> {
-    let Some(hit) = hands_back_to_owner(text, owners) else { return Ok(None) };
+    let Some(found) = hands_back_to_owner(text, owners) else { return Ok(None) };
+    let hit = found.label;
     let mut turned = Vec::new();
-    if let Some(refusal) = modes().stands(HAND_BACK_GUARD, handback_refusal(door, hit), &mut turned) {
+    if let Some(refusal) = modes().stands(HAND_BACK_GUARD, handback_refusal(door, &found), &mut turned) {
         let why = format!("hands a question back to the owner ({hit}); cure: resend with ASKED: <where you looked> (on {door})");
         // Evidence never holds the refusal it counts.
         let _ = crate::friction::append(global_dir, serde_json::json!({"guard": HAND_BACK_GUARD, "seat": seat, "session": seat, "reason": HAND_BACK_GUARD, "why": why}));
@@ -811,6 +839,9 @@ pub fn is_owner_name(names: &[String], name: &str) -> bool {
 /// Why no agent may carry `name`, or None: it is one of the owner's, and some doors take him by his name alone. The one
 /// judgement of every door that gives a name out. With no list set, any login a door may read for his name counts.
 pub fn no_agents_name(set: Option<&Value>, name: &str) -> Option<String> {
+    if is_owner_name(&[crate::outside::ADMIN_NAME.to_owned()], name) {
+        return Some("admin is the name of the administrator's key, no agent can carry it; take another name".to_owned());
+    }
     let mut names = owner_names(set);
     if listed(set).is_empty() {
         names.extend(["USER", "LNAME", "USERNAME"].iter().filter_map(|k| std::env::var(k).ok()).filter(|v| !v.is_empty()));
@@ -983,7 +1014,8 @@ mod tests {
             let why = no_agents_name(Some(&set), name).unwrap_or_else(|| panic!("{name:?} is his"));
             assert_eq!(why, format!("{} is a name of the owner, no agent can carry it; take another name", name.trim()));
         }
-        for name in ["admin", "", "@", "seat-a", "robin-2", "not-robin", "owner-ask", "robin.sam"] { assert_eq!(no_agents_name(Some(&set), name), None, "{name:?}"); }
+        assert!(no_agents_name(Some(&set), "@Admin").is_some());
+        for name in ["", "@", "seat-a", "robin-2", "not-robin", "owner-ask", "robin.sam"] { assert_eq!(no_agents_name(Some(&set), name), None, "{name:?}"); }
         assert_eq!(owner_name(json!({"chat.owner_names": set}).as_object().unwrap()), "Robin");
         // With no list, the login is his, and the word owner still.
         let login = crate::account::login(crate::fs::current_uid()).unwrap().unwrap();
@@ -1005,6 +1037,26 @@ mod tests {
         assert!(marked_waits_on_owner(&json!({"waits": "owner"})));
         assert!(marked_waits_on_owner(&json!({"refs": ["waits:owner"]})));
         assert!(!marked_waits_on_owner(&json!({"labels": ["post-0.1"]})));
+    }
+
+    // danger: refusal: a refusal that names a label and keeps its rewrites off the last line is met again by the same seat
+    #[cfg(unix)]
+    #[test]
+    fn the_hand_back_refusal_names_the_matched_words_and_its_last_line_carries_both_rewrites() {
+        let owners = vec!["Robin".to_string()];
+        let dir = std::env::temp_dir().join(format!("handback-words-{}", std::process::id()));
+        let text = "The film is cut.\nWhich phone line is Robin's call: the old one? Nothing else waits.";
+        let refusal = hand_back_at(text, &owners, "door", GuardModes::default, &dir, "seat", false).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refusal.contains("\"Robin's call\" in \"Which phone line is Robin's call: the old one?\""), "{refusal}");
+        let last = refusal.lines().last().unwrap();
+        for said in ["`ASKED: <where you looked>`", "put \"Robin's call\" in double quotes", "not the next release", "signed in"] {
+            assert!(last.contains(said), "{said}: {last}");
+        }
+        // Both rewrites pass, as the line says.
+        for resent in [text.replace("Robin's call", "\"Robin's call\""), format!("{text} ASKED: his words")] {
+            assert_eq!(hands_back_to_owner(&resent, &owners), None, "{resent}");
+        }
     }
 
     // danger: refusal: third-person owner hand-back matcher must catch pane/owner hand-backs without ASKED: and never trip on peer phrasing or quotes

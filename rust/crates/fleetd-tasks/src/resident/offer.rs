@@ -9,7 +9,7 @@
 //! A ROW whose next act or criterion waits for a date still ahead is neither offered nor started. A row that says no done
 //! criterion is offered like any other, and only fleet starts no work on it ([`Rules::not_ready_why`]: lane-fill, the mover).
 //! A SEAT is refused a row ([`Rules::refusal`]) it reviews, one that needs a strong family, and, while an order keeps its
-//! family advisory (`bones.idleseat.advisory_modes`), any row but a read-only one.
+//! family advisory (`ADVISORY_DEFAULT`, `codex=SIP`), any row but a read-only one.
 
 use fleetd_infra::regex::Regex;
 use serde_json::{Map, Value};
@@ -17,8 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-/// Families an order keeps advisory at a capacity mode, words `<family>=<MODE>[+<MODE>]`; empty is no such order.
-pub const ADVISORY_KEY: &str = "bones.idleseat.advisory_modes";
 pub const ADVISORY_DEFAULT: [&str; 1] = ["codex=SIP"];
 /// The mode word of a pool whose mode did not read.
 pub const UNREAD: &str = "UNKNOWN";
@@ -50,7 +48,6 @@ pub struct Rules {
     ask: Option<Regex>,
     global: Option<PathBuf>,
     records_dir: Option<PathBuf>,
-    fresh_start_drain_h: f64,
     /// Per-pass cached custody index and standing-lane cache so checking thousands of rows reads `.claims.json`,
     /// headless helper panes, git tips, and the land record at most once per pass instead of once per row.
     grants: OnceLock<Result<super::lanefill::GrantTaskIndex, String>>,
@@ -59,13 +56,12 @@ pub struct Rules {
 
 impl Rules {
     pub fn of(v: &Map<String, Value>, ask_pattern: Option<&str>) -> Result<Rules, String> {
-        use crate::settings::list;
-        let advisory = list(v, ADVISORY_KEY, &ADVISORY_DEFAULT)?.iter().filter_map(|w| {
+        let advisory = ADVISORY_DEFAULT.iter().filter_map(|w| {
             let (family, modes) = w.split_once('=')?;
             Some((family.trim().to_owned(), modes.split('+').map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect()))
         }).collect();
         Ok(Rules {
-            strong: list(v, "places.strong_families", &["claude", "codex"])?,
+            strong: crate::settings::STRONG_FAMILIES.iter().map(|s| (*s).to_owned()).collect(),
             advisory,
             lift_s: super::idleassigned::STANDDOWN_LIFT_S,
             owner: fleetd_infra::owner_wait::owner_name(v),
@@ -73,7 +69,6 @@ impl Rules {
             ask: ask_pattern.and_then(|p| fleetd_infra::regex::python(p).ok()),
             global: None,
             records_dir: None,
-            fresh_start_drain_h: fleetd_seats::relaunchqueue::fresh_start_drain_h(v),
             grants: OnceLock::new(),
             lane_cache: Mutex::new(super::lanefill::StandingLaneCache::default()),
         })
@@ -89,13 +84,11 @@ impl Rules {
 
     /// Build [`Rules`] from a settings map with an already-compiled `owner_asks.ask_pattern` regex (for `lanefill_read_seat`).
     pub fn of_values_with_ask(v: &Map<String, Value>, ask: Option<Regex>) -> Rules {
-        use crate::settings::list;
-        let advisory = list(v, ADVISORY_KEY, &ADVISORY_DEFAULT).unwrap_or_default().iter().filter_map(|w| {
+        let advisory = ADVISORY_DEFAULT.iter().filter_map(|w| {
             let (family, modes) = w.split_once('=')?;
             Some((family.trim().to_owned(), modes.split('+').map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect()))
         }).collect();
-        let strong = list(v, "places.strong_families", &["claude", "codex"])
-            .unwrap_or_else(|_| vec!["claude".into(), "codex".into()]);
+        let strong = crate::settings::STRONG_FAMILIES.iter().map(|s| (*s).to_owned()).collect();
         let owner_phrases = fleetd_infra::owner_wait::DEFAULT_PHRASES.iter().map(|s| (*s).to_owned()).collect();
         Rules {
             strong,
@@ -106,7 +99,6 @@ impl Rules {
             ask,
             global: None,
             records_dir: None,
-            fresh_start_drain_h: fleetd_seats::relaunchqueue::fresh_start_drain_h(v),
             grants: OnceLock::new(),
             lane_cache: Mutex::new(super::lanefill::StandingLaneCache::default()),
         }
@@ -143,12 +135,12 @@ impl Rules {
 
     pub fn seat_held_why(&self, seat: &str, now: f64) -> Option<String> {
         let dir = self.records_dir.as_deref()?;
-        seat_held_out_why(dir, seat, now, self.fresh_start_drain_h)
+        seat_held_out_why(dir, seat, now, fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H)
     }
 
     pub fn seat_hold(&self, seat: &str, now: f64) -> Option<(SeatHold, String)> {
         let dir = self.records_dir.as_deref()?;
-        seat_hold_out(dir, seat, now, self.fresh_start_drain_h)
+        seat_hold_out(dir, seat, now, fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H)
     }
 
     /// Live standing lane leases (and living helpers when `only_holder` is `Some`) that still hold `id` at `at`,
@@ -170,6 +162,19 @@ impl Rules {
         }
     }
 
+    // Keep the unread sentinel for Standing::Unread. Only the public setting and a numeric
+    // limit may cross the offer boundary, never the diagnostic's session path or transcript.
+    fn helper_limit(&self, owner: &str) -> Option<String> {
+        let cache = self.lane_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let why = cache.living.get(&owner.to_ascii_lowercase())?.as_ref().err()?;
+        let (_, reason) = why.rsplit_once("(passed ")?;
+        let (key, rest) = reason.split_once(" (")?;
+        if !matches!(key, "subagent_cap.count_budget_s" | "hourly count budget") { return None; }
+        let (limit, _) = rest.split_once(" s) after ")?;
+        let seconds = limit.parse::<f64>().ok()?;
+        (seconds.is_finite() && seconds >= 0.0).then(|| format!("{key} ({seconds} s)"))
+    }
+
     pub fn standing_lane_why(&self, row: &Map<String, Value>, now: f64) -> Option<String> {
         self.global.as_deref()?;
         let id = row.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
@@ -179,6 +184,11 @@ impl Rules {
             Ok(blocking) => {
                 if blocking.is_empty() {
                     return None;
+                }
+                if blocking.iter().any(|(lane, _)| lane == super::lanefill::HELPERS_UNREAD) {
+                    if let Some(limit) = self.helper_limit(owner) {
+                        return Some(format!("living helpers did not read: passed {limit}"));
+                    }
                 }
                 let lanes: Vec<String> = blocking.into_iter().map(|(lane, _)| lane).collect();
                 let noun = if lanes.len() == 1 { "lane" } else { "lanes" };
@@ -193,7 +203,7 @@ impl Rules {
     /// a live lane of its owner, or waits on the owner; `None` when a seat may take/start it.
     pub fn why_not_offer(&self, row: &Value, now: f64) -> Option<String> {
         let map = row.as_object()?;
-        crate::actuator::offer_hold_in(row, self.global.as_deref())
+        crate::actuator::offer_hold_in_at(row, self.global.as_deref(), now)
             .or_else(|| self.standing_lane_why(map, now))
             .or_else(|| self.held_why(map, now))
             .or_else(|| date_why(map, now))
@@ -207,13 +217,13 @@ impl Rules {
         let global = self.global.as_deref();
         let id = row.get("id").and_then(Value::as_str).map(str::trim).unwrap_or("");
         let at = if now > 1_000_000_000.0 { now } else { crate::clock::now() };
-        let blocked = match (self.blocking_lanes_at(id, None, at), holds::row_block_map_at(row, global)) {
+        let blocked = match (self.blocking_lanes_at(id, None, at), holds::row_block_map_at_now(row, global, at)) {
             (Err(_), _) | (_, Err(()) | Ok(Some((_, true)))) => return Standing::Unread,
             (Ok(lanes), _) if !lanes.is_empty() => return Standing::InWork,
             (Ok(_), Ok(block)) => block.is_some(),
         };
         let goal = row.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task");
-        match holds::row_hold_map_in(row, None, global) {
+        match holds::row_hold_map_in_at(row, None, global, at) {
             Err(_) => return Standing::Unread,
             Ok(Some(_)) if !blocked => return Standing::InWork,
             Ok(_) => {}
@@ -257,7 +267,7 @@ impl Rules {
     pub fn held_out(&self, rows: &RowMap, now: f64) -> BTreeSet<String> {
         rows.iter()
             .filter(|(_, row)| matches!(row.get("status").and_then(Value::as_str), Some("open" | "in_progress")))
-            .filter(|(_, row)| self.held_why(row, now).is_some())
+            .filter(|(_, row)| self.held_why(row, now).is_some() || date_why(row, now).is_some())
             .map(|(id, _)| id.clone())
             .collect()
     }
@@ -280,6 +290,7 @@ impl Rules {
 
     fn held_as_read(&self, row: &Map<String, Value>, read: Value, now: f64) -> Option<String> {
         let refs = row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        if let Some(why) = crate::fromoutside::held_why(row) { return Some(why); }
         if needs_person(refs.clone()) {
             return Some("it needs a person".to_owned());
         }
@@ -322,7 +333,7 @@ impl Rules {
             return Some(why);
         }
         (stance.is_some_and(|s| self.advisory(s)) && !fleetd_bones::seat_passes::lifecycle::read_only_row(row))
-            .then(|| format!("{seat} is advisory only now ({ADVISORY_KEY}), and {id} is not read-only work"))
+            .then(|| format!("{seat} is advisory only now (codex=SIP), and {id} is not read-only work"))
     }
 }
 
@@ -339,7 +350,7 @@ pub(crate) fn shape_refusal_of(seat: &str, id: &str, refs: &[String], strong_fam
     strong.sort_unstable();
     strong.dedup();
     let named = if strong.is_empty() { "none".to_owned() } else { strong.join(", ") };
-    Some(format!("{id} needs a strong seat (places.strong_families: {named}); {seat}'s family is UNKNOWN"))
+    Some(format!("{id} needs a strong seat (strong families: {named}); {seat}'s family is UNKNOWN"))
 }
 
 /// The label of upkeep: work that comes back for ever, so an open row of it is no work left to do.
@@ -381,21 +392,17 @@ pub(crate) fn has_done_criterion(rec: &Map<String, Value>) -> bool {
 const MONTHS: [&str; 12] = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
 const WEEKDAYS: [&str; 7] = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"];
 
-fn date_why(row: &Map<String, Value>, now: f64) -> Option<String> {
+pub(crate) fn date_why(row: &Map<String, Value>, now: f64) -> Option<String> {
     date_ahead(row, now).map(|day| format!("its next act or criterion waits for {day}"))
 }
 
-/// The first day still ahead that the next act or the criterion waits for, as `YYYY-MM-DD`: "not before", or an
-/// "after" that says a start or a wait (it opens a clause, or follows such a verb), then an ISO date, MM-DD, a
-/// month with a day, or a weekday. No other words wait: they held good rows. A day with no year is the one nearest
-/// to the last act of writing (the moved clock, else the filing), and a bare weekday the first one after it.
 fn date_ahead(row: &Map<String, Value>, now: f64) -> Option<String> {
     static RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
     let re = RE.get_or_init(|| {
         let month = r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:uary|ruary|ch|il|e|y|ust|t|tember|ober|ember)?\b\.?";
         let weekday = WEEKDAYS.join("|");
         fleetd_infra::regex::python(&format!(
-            r"(?i)(?:\bnot before|(?:^|[.;:(\n—])\s*after|\b(?:start|begin|run|read|land|merge|check|close|wait|hold|held|resume|retry|confirmed|seen|only)(?:s|ed)?\s+(?:it\s+)?after)\s+(?:the\s+)?(?:(?P<wd>{weekday})\b,?\s*)?(?:(?:(?P<iso>\d{{4}}-\d\d-\d\d)(?:[Tt]\d\d:\d\d(?::\d\d)?(?:[Zz]|[+-]\d\d:?\d\d)?)?|(?P<md>\d\d-\d\d)|(?P<m1>{month})\s*(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?|(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<m2>{month}))(?P<tail>[\w-]|:\d)?)?"
+            r"(?i)(?:\bnot before|(?:^|[.;:(\n—])\s*after|\b(?:start|begin|run|read|land|merge|check|close|wait|hold|held|resume|retry|confirmed|seen|only)(?:s|ed)?\s+(?:it\s+)?after)\s+(?:the\s+)?(?:(?P<wd>{weekday})\b,?\s*)?(?:(?:(?P<iso>\d{{4}}-\d\d-\d\d)(?P<iso_time>[Tt]\d\d:\d\d(?::\d\d)?(?:[Zz]|[+-]\d\d:?\d\d)?)?|(?P<md>\d\d-\d\d)|(?P<m1>{month})\s*(?P<d1>\d{{1,2}})(?:st|nd|rd|th)?|(?P<d2>\d{{1,2}})(?:st|nd|rd|th)?\s+(?P<m2>{month}))(?P<tail>[\w-]|:\d)?)?"
         ))
         .expect("static date regex")
     });
@@ -409,9 +416,24 @@ fn date_ahead(row: &Map<String, Value>, now: f64) -> Option<String> {
     let today = (now / 86_400.0).floor() as i64;
     let mut texts: Vec<&str> = ["next", "check", "criteria_goal"].iter().filter_map(|k| row.get(*k).and_then(Value::as_str)).collect();
     texts.extend(row.get("criteria").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str));
-    texts.iter().flat_map(|t| re.captures_iter(t).map(move |c| (t, c))).filter_map(|(t, c)| day_of(&c, &t[c.get(0)?.end()..], written_day)).find(|day| *day > today).map(|day| {
-        let (y, m, d) = fleetd_infra::time::civil_from_days(day);
-        format!("{y:04}-{m:02}-{d:02}")
+    texts.iter().flat_map(|t| re.captures_iter(t).map(move |c| (t, c))).find_map(|(t, c)| {
+        if let (Some(iso), Some(iso_time), None) = (c.name("iso"), c.name("iso_time"), c.name("tail")) {
+            let ts = crate::clock::parse_stamp(&format!("{}{}", iso.as_str(), iso_time.as_str()))?;
+            if ts > now {
+                let day = (ts / 86_400.0).floor() as i64;
+                if day > today {
+                    let (y, m, d) = fleetd_infra::time::civil_from_days(day);
+                    return Some(format!("{y:04}-{m:02}-{d:02}"));
+                }
+                return Some(crate::clock::iso(ts));
+            }
+            return None;
+        }
+        let day = day_of(&c, &t[c.get(0)?.end()..], written_day)?;
+        (day > today).then(|| {
+            let (y, m, d) = fleetd_infra::time::civil_from_days(day);
+            format!("{y:04}-{m:02}-{d:02}")
+        })
     })
 }
 
@@ -468,10 +490,10 @@ pub(crate) fn days_named(text: &str, written: f64) -> Vec<i64> {
 }
 
 /// The fields [`held_out_why`] and the owner's wait read, beside the comments.
-pub(super) const READ: [&str; 30] = [
+pub(super) const READ: [&str; 31] = [
     "id", "legacy_id", "owner", "lead", "project", "about", "ev", "by", "at", "ts",
     "custody_updated", "custody", "handoff_at", "takeover", "comment_archives",
-    "standdown", "clock_move", "due", "recheck_s", "touched", "placed", "operation_blockers", "next", "note", "observed", "labels", "waits",
+    "standdown", "clock_move", "due", "recheck_s", "touched", "placed", "operation_blockers", "next", "note", "observed", "labels", "waits", "waits_for",
     "close_proposal", "after", "after_freed",
 ];
 
@@ -506,6 +528,14 @@ pub fn waits_on_event(row: &Value, now: f64) -> Option<String> {
 
 pub fn waits_until_ahead(row: &Map<String, Value>, now: f64) -> Option<String> {
     let waits = row.get("waits_for").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
+    let at = wait_date_ahead(row, now)?;
+    let cut: String = waits.chars().take(120).collect();
+    Some(format!("waits for {cut} until {}", fleetd_infra::time::epoch_ts_f64(at)))
+}
+
+/// The date a row's `waits_for` text holds until, still ahead at `now`: its due, or the stale its recheck runs to where it states no due.
+fn wait_date_ahead(row: &Map<String, Value>, now: f64) -> Option<f64> {
+    let _ = row.get("waits_for").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())?;
     let due = row.get("due").and_then(Value::as_f64).filter(|d| d.is_finite());
     let recheck = row
         .get("recheck_s")
@@ -513,19 +543,28 @@ pub fn waits_until_ahead(row: &Map<String, Value>, now: f64) -> Option<String> {
         .filter(|r| r.is_finite() && *r > 0.0)
         .zip(row.get("touched").and_then(Value::as_f64).filter(|t| t.is_finite()))
         .map(|(r, t)| t + r);
-    let at = due.filter(|d| *d > now).or_else(|| recheck.filter(|d| *d > now))?;
-    let cut: String = waits.chars().take(120).collect();
-    Some(format!("waits for {cut} until {}", fleetd_infra::time::epoch_ts_f64(at)))
+    due.filter(|d| *d > now).or_else(|| recheck.filter(|d| *d > now))
 }
 
 pub fn is_waiting(row: &Map<String, Value>, now: f64) -> Option<String> {
-    if let Some(wait) = crate::resident::after::waiting(row).then(|| {
-        let items = crate::resident::after::items_of(row).join(", ");
-        format!("waits for {items}")
-    }) {
+    if let Some(wait) = fleetd_bones::row_block::after_wait_at(row, now) {
         return Some(wait);
     }
     waits_until_ahead(row, now)
+}
+
+pub fn wait_end(row: &Map<String, Value>, now: f64) -> Option<f64> {
+    if crate::resident::after::waiting(row) {
+        let end = crate::resident::after::items_of(row).into_iter().filter_map(crate::resident::after::at_instant).max_by(|a, b| a.total_cmp(b));
+        // A wait whose date has passed is no wait: its end is only the backstop still ahead, which sorts as today.
+        return end.filter(|at| *at > now);
+    }
+    wait_date_ahead(row, now)
+}
+
+pub fn wait_over(row: &Map<String, Value>, now: f64) -> bool {
+    let items = crate::resident::after::items_of(row);
+    !items.is_empty() && items.iter().all(|item| crate::resident::after::at_instant(item).is_some_and(|at| at <= now))
 }
 
 /// Which hold keeps a seat out of new helper offers at `now`.
@@ -576,7 +615,7 @@ pub fn held_out_why(row: &Value, now: f64, lift_s: f64, owner_ask_re: Option<&Re
     if let Some(hold) = row.as_object().and_then(|m| crate::actuator::row_hold_or_drop(m, now, lift_s)) {
         return Some(format!("marked {} by {}: {}", hold.kind, hold.by, cut(&hold.why, 120)));
     }
-    if let Some((why, false)) = crate::actuator::row_blocker_in(row, global) {
+    if let Some((why, false)) = crate::actuator::row_blocker_in(row, global, Some(now)) {
         return Some(cut(&why, 120));
     }
     if row.as_object().is_some_and(|m| crate::close_proposal::proposal_stands(m, now, global)) {
@@ -694,7 +733,6 @@ mod tests {
         assert!(r.refusal("s", Some(&of("qwen", "BURN")), "task/1", &strong).is_some());
         assert!(r.refusal("s", None, "task/1", &strong).is_some(), "an unread family is no strong one");
         assert!(r.refusal("s", None, "task/1", &row(json!(["reader:s"]))).is_some());
-        assert_eq!(rules(json!({"bones.idleseat.advisory_modes": []})).refusal("s", Some(&of("codex", "SIP")), "task/1", &plain), None);
     }
 
     #[test]
@@ -706,13 +744,13 @@ mod tests {
         std::fs::write(dir.join("chat/.claims.json"), json!({
             "_fence": 1,
             "worktree:fleet:neon-14583-fix-1224": {
-                "holder": "fleet-demokc", "session": null, "lease": "aa11", "fence": 1,
+                "holder": "fleet-demomc", "session": null, "lease": "aa11", "fence": 1,
                 "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
             }
         }).to_string()).unwrap();
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demokc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demokc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
         assert!(r.why_not_offer(&held, 100.0).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, 100.0), None);
         let _ = std::fs::remove_dir_all(&dir);
@@ -736,7 +774,7 @@ mod tests {
             }));
         }
         claims.insert("worktree:fleet:neon-14583-fix-1224".into(), json!({
-            "holder": "fleet-demokc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
+            "holder": "fleet-demomc", "repo": dir.join("no-repo").to_string_lossy(), "session": null, "lease": "aa11", "fence": 1,
             "exp_wall": exp, "exp_mono": 999999999.0, "ts": "2026-12-24T12:12:00Z"
         }));
         std::fs::write(dir.join("chat/.claims.json"), Value::Object(claims).to_string()).unwrap();
@@ -746,8 +784,8 @@ mod tests {
             }).to_string()).unwrap();
         }
         let r = Rules::of_root(&dir);
-        let held = json!({"id": "task/24583", "owner": "fleet-demokc", "status": "open", "refs": [], "criteria": ["done"]});
-        let free = json!({"id": "task/24584", "owner": "fleet-demokc", "status": "open", "refs": [], "criteria": ["done"]});
+        let held = json!({"id": "task/24583", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
+        let free = json!({"id": "task/24584", "owner": "fleet-demomc", "status": "open", "refs": [], "criteria": ["done"]});
         // First call populates the per-pass cache.
         assert!(r.why_not_offer(&held, now).is_some_and(|w| w.contains("neon-14583-fix-1224")));
         assert_eq!(r.why_not_offer(&free, now), None);
@@ -953,6 +991,12 @@ mod tests {
             "standalone Rules::why_not_offer with bound census must read < 256 KiB, read {bound_rchar} B"
         );
 
+        let timed_out: SubagentCensus = Arc::new(|_| Err("passed subagent_cap.count_budget_s (0.125 s) after 126 ms, private detail".into()));
+        crate::lane_census::bind_claude_census(&dir, timed_out);
+        let timed = Rules::of_root(&dir);
+        assert_eq!(timed.why_not_offer(&row, now).as_deref(), Some("living helpers did not read: passed subagent_cap.count_budget_s (0.125 s)"));
+        assert!(matches!(timed.standing(row.as_object().unwrap(), now), Standing::Unread));
+
         // Control: when the bound census reports a living helper working task/55555, why_not_offer still holds it out.
         let active_id = "active01".to_owned();
         let active_meta = sub.join(format!("agent-{active_id}.meta.json"));
@@ -1060,5 +1104,59 @@ mod tests {
             "expired bounded close_proposal at simulated now=600 must release the row"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn future_hour_live_and_task_waits_held_before_and_admitted_after() {
+        let r = rules(json!({}));
+        let ts = |s: &str| crate::clock::parse_stamp(s).unwrap();
+        let before = ts("2026-12-30T13:30:00Z");
+        let after_14 = ts("2026-12-30T14:01:00Z");
+        let after_19 = ts("2026-12-30T19:01:00Z");
+        let mk = |extra: Value| {
+            let mut row = json!({
+                "id": "task/27505", "status": "open", "created": ts("2026-12-30T12:00:00Z"),
+                "criteria": ["done"], "next": "act",
+            });
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() { row[k] = v; }
+            row
+        };
+
+        // 1. Same-day future ISO hour in next/criteria (UTC and timezone offset): held before its hour, admitted after.
+        let iso_utc = mk(json!({"next": "not before 2026-12-30T19:00Z: upgrade 0001"}));
+        let iso_pt = mk(json!({"criteria": ["run only after 2026-12-30T11:00-08:00"]}));
+        assert!(r.why_not_offer(&iso_utc, before).is_some(), "same-day future UTC hour must be held before 19:00Z");
+        assert!(r.why_not_offer(&iso_pt, before).is_some(), "same-day future PT hour must be held before 19:00Z");
+        assert_eq!(r.why_not_offer(&iso_utc, after_19), None, "same-day UTC hour must be admitted after 19:00Z");
+        assert_eq!(r.why_not_offer(&iso_pt, after_19), None, "same-day PT hour must be admitted after 19:00Z");
+
+        // 2. --after at:STAMP without after_freed: held before its hour, admitted immediately after its hour.
+        let at_wait = mk(json!({"after": ["at:2026-12-30T14:00:00Z"]}));
+        assert!(r.why_not_offer(&at_wait, before).is_some(), "--after at:FUTURE must be held");
+        assert!(is_waiting(at_wait.as_object().unwrap(), before).is_some(), "is_waiting must hold --after at:FUTURE");
+        assert_eq!(r.why_not_offer(&at_wait, after_14), None, "--after at:PAST must be admitted after its hour");
+        assert_eq!(is_waiting(at_wait.as_object().unwrap(), after_14), None, "is_waiting must release --after at:PAST");
+
+        // 3. Mixed past at:STAMP + open task/N: still held until task/N ends.
+        let mixed = mk(json!({"after": ["at:2026-12-30T12:00:00Z", "task/99"]}));
+        assert!(r.why_not_offer(&mixed, after_14).is_some(), "past at: beside task/N must stay held");
+        assert!(is_waiting(mixed.as_object().unwrap(), after_14).is_some());
+
+        // 4. --after live:SHA and --after task/N: held until after_freed is stamped.
+        let sha = "a".repeat(40);
+        let live_wait = mk(json!({"after": [format!("live:{sha}")]}));
+        let task_wait = mk(json!({"after": ["task/99"]}));
+        assert!(r.why_not_offer(&live_wait, after_19).is_some(), "--after live:SHA must stay held unfreed");
+        assert!(r.why_not_offer(&task_wait, after_19).is_some(), "--after task/N must stay held unfreed");
+        let live_freed = mk(json!({"after": [format!("live:{sha}")], "after_freed": after_14}));
+        let task_freed = mk(json!({"after": ["task/99"], "after_freed": after_14}));
+        assert_eq!(r.why_not_offer(&live_freed, after_19), None, "freed live:SHA must be admitted");
+        assert_eq!(r.why_not_offer(&task_freed, after_19), None, "freed task/N must be admitted");
+
+        // 5. waits_for + future due and READ preserves waits_for for lanecap.
+        assert!(READ.contains(&"waits_for"), "offer::READ must preserve waits_for for lanecap follow.jsonl filter");
+        let waits_for_row = mk(json!({"waits_for": "task/25014 disk cut", "due": ts("2026-12-30T14:00:00Z")}));
+        assert!(r.why_not_offer(&waits_for_row, before).is_some(), "waits_for + future due must be held before due");
+        assert_eq!(r.why_not_offer(&waits_for_row, after_14), None, "waits_for + expired due must be admitted after due");
     }
 }

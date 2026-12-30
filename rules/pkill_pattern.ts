@@ -20,10 +20,10 @@
 // letter ending it. Every one of those is the rung's own table, read from the installed help.
 //
 // THE UNIT-STOP ARM: a `systemctl` stop, restart or kill of a `judge.unit_stop_units` unit refuses unless the
-// command sets `judge.unit_stop_reason_env` (`FLEET_WHY='<why>' systemctl...`); refused or run, each act is an
-// `intent_append` effect whose text names the verdict, argv, units, reason, session, agent and the caller's pid
-// tree (`caller.lineage`, the host's read of the socket peer's /proc tree). The host stamps the time in Pacific
-// and the seat when it writes.
+// command sets `FLEET_WHY` (`FLEET_WHY='<why>' systemctl...`); refused or run, each act is an `intent_append`
+// effect whose text names the verdict, argv, units, reason, session, agent and the caller's pid tree
+// (`caller.lineage`, the host's read of the socket peer's /proc tree). The host stamps the time in Pacific and the
+// seat when it writes.
 //
 // NOT EXPRESSED: nothing. It launches no process (the count is the fact's); its writes are the friction row's and the
 // intent line's effects.

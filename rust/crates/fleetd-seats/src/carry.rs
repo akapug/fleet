@@ -596,8 +596,9 @@ pub fn carry_env(global_dir: &Path, settings: &Map<String, Value>) -> BTreeMap<S
         ("FLEET_FACTS_FILE".into(), st.join("rulehost/seat-facts.json").to_string_lossy().into_owned()),
         ("CLAUDE_CODE_ENABLE_FUNCTION_HOOKS".into(), "1".into()),
     ]);
-    for (e, k) in [("FLEET_CARRY_TAIL_PCT", "compaction.carry_tail_pct"), ("FLEET_CARRY_MAX_PCT", "compaction.carry_max_pct")] {
-        if let Some(n) = settings.get(k).and_then(Value::as_i64) { env.insert(e.into(), n.to_string()); }
+    env.insert("FLEET_CARRY_TAIL_PCT".into(), "10".into());
+    if let Some(n) = settings.get("compaction.carry_max_pct").and_then(Value::as_i64) {
+        env.insert("FLEET_CARRY_MAX_PCT".into(), n.to_string());
     }
     // Read by plugins/fleet-carry/hooks/register.ts at each compaction.
     let names = settings.get("skills.restore_drop_stale").and_then(Value::as_bool).unwrap_or(true);
@@ -632,7 +633,7 @@ fn cells_of(seats: &Map<String, Value>, name: &str) -> [String; 7] {
     let get = |k: &str| seats.get(name).and_then(Value::as_object).and_then(|m| m.get(k));
     let (used, cap) = (get("lanes_used").filter(|v| !v.is_null()), get("lanes_cap").filter(|v| !v.is_null()));
     let lanes = if used.is_none() && cap.is_none() { "UNKNOWN".into() } else { format!("{}/{}", cell(used), cell(cap)) };
-    let pool = get("pool_group").and_then(Value::as_str).filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    let pool = get("pool_group").and_then(Value::as_str).filter(|s| fleetd_infra::crypto::is_lower_hex(s, 16));
     [cell(get("family")), cell(get("model")), pool.unwrap_or("UNKNOWN").into(), lanes, cell(get("project")), cell(get("role")), cell(get("state"))]
 }
 

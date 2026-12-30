@@ -435,6 +435,12 @@ func resending(op string, door *Door, call func() (map[string]any, error)) (map[
 				"would meet it, and the node's answer is its inventory when the pass ends", un.Msg)
 			return reply, err
 		}
+		if op == "node.gc" && !un.Unsent {
+			line := fmt.Sprintf("%s; it may have reached a fabd and its pass may still be running there: sending it "+
+				"again would meet that pass, and the node's answer is its inventory when the pass ends", un.Msg)
+			errLine("%s", line)
+			return reply, &Unreachable{Msg: line, Closed: un.Closed}
+		}
 		if sent != nil {
 			un = afterSent(op, sent, un)
 			err = un
@@ -764,8 +770,7 @@ func streamRaw(conn net.Conn, path string, offset, length int64) error {
 	return err
 }
 
-// fullSleep is the wait between full refusals; a test swaps it.
-var fullSleep = time.Sleep
+var fullSleep = func(ctx context.Context, delay time.Duration) error { return followSleep(ctx, delay) }
 
 // admitted is one call, made again while fabd refuses its connection as full (connectionsFull): that refusal comes
 // before dispatch, so nothing ran, whatever the op. It is made again client.submit_full_attempts times, each after
@@ -782,7 +787,9 @@ func admitted(op string, door *Door, call func() (map[string]any, error)) (map[s
 		wait := reconnectDraw(backoff << tried)
 		errLine("fabd refused the connection as full (%s); asking %s again in %.1f s, %d of %d (client.submit_full_attempts)",
 			full.Detail, op, wait.Seconds(), tried+1, attempts)
-		fullSleep(wait)
+		if err := fullSleep(context.Background(), wait); err != nil {
+			return reply, err
+		}
 	}
 }
 
@@ -793,11 +800,15 @@ func admitted(op string, door *Door, call func() (map[string]any, error)) (map[s
 // out and got no answer (sent), the refusals running out say nothing of it: the call may have reached a fabd, so
 // it ends UNKNOWN (afterSent), never a plain full refusal a caller reads as not admitted and submits again.
 func CallRetrying(b *Binding, request proto.Request, sayKey string) (map[string]any, error) {
+	return CallRetryingContext(context.Background(), b, request, sayKey)
+}
+
+func CallRetryingContext(ctx context.Context, b *Binding, request proto.Request, sayKey string) (map[string]any, error) {
 	attempts, backoff := doorSetting(b.Gateway, "submit_full_attempts"), doorSetting(b.Gateway, "submit_full_backoff_s")
 	var sent *Unreachable // a dial of an earlier attempt that went out: a full refusal after it does not unsend it
 	wasFull := false
 	for tried := int64(0); ; tried++ {
-		reply, err := callAnsweredSince(b, request, sayKey, &sent)
+		reply, err := callAnsweredSince(ctx, b, request, sayKey, &sent)
 		full := connectionsFull(err)
 		if full == nil {
 			// A drop after a full refusal is the same busy fabd: one more try of the same request and key, not the end.
@@ -808,7 +819,9 @@ func CallRetrying(b *Binding, request proto.Request, sayKey string) (map[string]
 			delay := seconds(backoff) << tried
 			errLine("%s; fabd refused the connection as full before that, so the same request is asked again in %g s, %d of %d (client.submit_full_attempts)",
 				un.Msg, delay.Seconds(), tried+1, attempts)
-			fullSleep(delay)
+			if err := fullSleep(ctx, delay); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		wasFull = true
@@ -823,7 +836,9 @@ func CallRetrying(b *Binding, request proto.Request, sayKey string) (map[string]
 		delay := seconds(backoff) << tried
 		errLine("fabd refused the connection as full (%s); asking again in %g s, %d of %d (client.submit_full_attempts)",
 			full.Detail, delay.Seconds(), tried+1, attempts)
-		fullSleep(delay)
+		if err := fullSleep(ctx, delay); err != nil {
+			return nil, err
+		}
 	}
 }
 
@@ -831,17 +846,19 @@ func CallRetrying(b *Binding, request proto.Request, sayKey string) (map[string]
 // appends the UNKNOWN retry hint, exactly as client.py does.
 func callAnswered(b *Binding, request proto.Request, sayKey string) (map[string]any, error) {
 	var sent *Unreachable
-	return callAnsweredSince(b, request, sayKey, &sent)
+	return callAnsweredSince(context.Background(), b, request, sayKey, &sent)
 }
 
 // callAnsweredSince is callAnswered remembering, in *sent, the first dial that went out, across CallRetrying's attempts.
-func callAnsweredSince(b *Binding, request proto.Request, sayKey string, sent **Unreachable) (map[string]any, error) {
+func callAnsweredSince(ctx context.Context, b *Binding, request proto.Request, sayKey string, sent **Unreachable) (map[string]any, error) {
 	var last *Unreachable
 	for i := 0; i <= len(retryDelays); i++ {
 		if i > 0 {
-			time.Sleep(retryDelays[i-1])
+			if err := followSleep(ctx, retryDelays[i-1]); err != nil {
+				return nil, err // the caller's limit came first: no more dials
+			}
 		}
-		reply, err := dial(b, request, "", 0, -1, sinkTo{}, callTimeout)
+		reply, err := dialContext(ctx, b, request, nil, sinkTo{}, callTimeout)
 		if err == nil {
 			return reply, nil
 		}
@@ -1044,6 +1061,27 @@ func NumIntOK(v any) (int64, bool) {
 		return n, true
 	}
 	return 0, false
+}
+
+// Names reads a list of names whatever the decoder kept it as: []string (the go client's own exclude_hosts), []any (a
+// JSON reply) or one string. An empty or absent field reads as an empty list, never a nil the caller must test.
+func Names(v any) []string {
+	out := []string{}
+	switch list := v.(type) {
+	case []string:
+		out = append(out, list...)
+	case []any:
+		for _, item := range list {
+			if name := Str(item); name != "" {
+				out = append(out, name)
+			}
+		}
+	case string:
+		if list != "" {
+			out = append(out, list)
+		}
+	}
+	return out
 }
 
 // Str reads a reply's string field; absent reads as "".

@@ -507,14 +507,25 @@ impl NodeBooking {
     pub fn booked_cores(&self) -> Option<u64> { self.extra.get("cores").and_then(Value::as_u64).filter(|c| *c > 0) }
     /// Whether `actor` made it for the name that holds it: a seat books under its own name, and fab knows the seat by its principal.
     pub fn made_by(&self, actor: &str) -> bool { self.extra.get(crate::placement_health::BOOKED_BY_KEY).and_then(Value::as_str) == Some(actor) }
-    /// The seat or session that asks (`from`, node.book `from`: what the caller's client says of itself) is the one
-    /// that made it.
-    pub fn made_from(&self, from: &Value) -> bool {
-        let made = self.extra.get(crate::placement_health::BOOKED_FROM_KEY);
-        ["seat", "session"].iter().any(|k| from.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty() && made.and_then(|m| m.get(*k)).and_then(Value::as_str) == Some(v)))
+    /// The principal used to start the drain, even if a seat signed as its own maker. Older rows have only the owner.
+    pub(crate) fn resolved_holder(&self) -> Option<&str> {
+        self.extra.get(crate::placement_health::HOLDER_PRINCIPAL_KEY).and_then(Value::as_str).filter(|p| !p.is_empty())
+    }
+    /// Whether `actor` holds it: the holder's name is its own (through seat rename lineage when `global` is set),
+    /// or `fab book set` found the name to be that principal's (HOLDER_PRINCIPAL_KEY) and another made it.
+    pub fn held_by_in(&self, global: Option<&std::path::Path>, actor: &str) -> bool {
+        crate::seat_lineage::same_seat(global, &self.owner, actor)
+            || !self.made_by(actor) && self.resolved_holder().is_some_and(|p| crate::seat_lineage::same_seat(global, p, actor))
+    }
+    /// The seat or session that asks (`from`, node.book `from`: what the caller's client says of itself) is the one that made it,
+    /// resolving seat names through `global`'s rename lineage.
+    pub fn made_from_in(&self, global: Option<&std::path::Path>, from: &Value) -> bool {
+        crate::seat_lineage::same_from(global, self.extra.get(crate::placement_health::BOOKED_FROM_KEY), from)
     }
     /// It is `actor`'s own, as `fab book HOST end --id B` asks it: in its name, made by it, or made from the same seat or session.
-    pub fn is_own_of(&self, actor: &str, from: &Value) -> bool { self.owner == actor || self.made_by(actor) || self.made_from(from) }
+    pub fn is_own_of_in(&self, global: Option<&std::path::Path>, actor: &str, from: &Value) -> bool {
+        self.held_by_in(global, actor) || self.made_by(actor) || self.made_from_in(global, from)
+    }
     /// Asked with `--whole WHY`: a restart, a cool-down or a reading that wants the node empty. Idle is what it is for,
     /// so it is lent to nobody and stands until its hours end or its holder ends it.
     pub fn asked_whole(&self) -> bool { self.extra.get("whole").and_then(Value::as_str).is_some() }

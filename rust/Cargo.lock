@@ -3,6 +3,12 @@
 version = 4
 
 [[package]]
+name = "adler2"
+version = "2.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -220,7 +226,7 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "fleetd-actuators"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
@@ -234,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-bones"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-infra",
  "serde",
@@ -243,10 +249,11 @@ dependencies = [
 
 [[package]]
 name = "fleetd-chat"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
+ "fleetd-room",
  "fleetd-seats",
  "fleetd-store",
  "rusqlite",
@@ -256,16 +263,20 @@ dependencies = [
 
 [[package]]
 name = "fleetd-console"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
+ "fleetd-console",
  "fleetd-hooks",
  "fleetd-infra",
  "fleetd-land",
+ "fleetd-line",
+ "fleetd-room",
  "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
+ "miniz_oxide",
  "rusqlite",
  "rustls",
  "rustls-pki-types",
@@ -275,11 +286,10 @@ dependencies = [
 
 [[package]]
 name = "fleetd-fab"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-fab",
  "fleetd-infra",
- "fleetd-judge",
  "once_cell",
  "rusqlite",
  "serde",
@@ -289,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-front"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-actuators",
  "fleetd-bones",
@@ -301,8 +311,10 @@ dependencies = [
  "fleetd-housekeeping",
  "fleetd-infra",
  "fleetd-land",
+ "fleetd-line",
  "fleetd-planner",
  "fleetd-release",
+ "fleetd-room",
  "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
@@ -316,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-front-tests"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-actuators",
  "fleetd-bones",
@@ -329,6 +341,7 @@ dependencies = [
  "fleetd-housekeeping",
  "fleetd-infra",
  "fleetd-planner",
+ "fleetd-room",
  "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
@@ -339,13 +352,14 @@ dependencies = [
 
 [[package]]
 name = "fleetd-gates"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
  "fleetd-infra",
  "fleetd-land",
  "fleetd-release",
+ "fleetd-seats",
  "fleetd-store",
  "fleetd-tasks",
  "serde",
@@ -354,7 +368,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-hooks"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -371,7 +385,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-housekeeping"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -388,7 +402,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-infra"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "base64ct",
  "blake3",
@@ -407,16 +421,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "fleetd-judge"
-version = "0.1.11"
-dependencies = [
- "fleetd-infra",
- "serde_json",
-]
-
-[[package]]
 name = "fleetd-land"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-infra",
  "fleetd-seats",
@@ -428,8 +434,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleetd-line"
+version = "0.1.12"
+dependencies = [
+ "fleetd-chat",
+ "fleetd-infra",
+ "fleetd-room",
+ "fleetd-seats",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fleetd-planner"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -444,7 +462,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-release"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -458,11 +476,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "fleetd-room"
+version = "0.1.12"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fleetd-seats"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-infra",
+ "fleetd-seats",
  "once_cell",
  "rusqlite",
  "serde",
@@ -474,7 +501,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-source-checks"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "regex-lite",
  "serde",
@@ -484,7 +511,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-store"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "base64ct",
  "fleetd-infra",
@@ -496,7 +523,7 @@ dependencies = [
 
 [[package]]
 name = "fleetd-tasks"
-version = "0.1.11"
+version = "0.1.12"
 dependencies = [
  "fleetd-bones",
  "fleetd-chat",
@@ -600,6 +627,15 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+
+[[package]]
+name = "miniz_oxide"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1fa76a2c86f704bdb222d66965fb3d63269ce38518b83cb0575fca855ebb6316"
+dependencies = [
+ "adler2",
+]
 
 [[package]]
 name = "once_cell"

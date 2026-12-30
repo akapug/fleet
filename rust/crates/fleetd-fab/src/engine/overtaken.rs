@@ -34,7 +34,7 @@ const CLIENTS_BACK_MS: u64 = 5 * 60_000;
 const GIT_A_LOOK: Duration = Duration::from_secs(5);
 
 fn commit(v: Option<&Value>) -> Option<&str> {
-    v.and_then(Value::as_str).filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+    v.and_then(Value::as_str).filter(|s| fleetd_infra::crypto::is_full_sha(s))
 }
 
 /// The submit's `lane_head` as its job keeps it.
@@ -55,7 +55,10 @@ pub(crate) fn lane_head_spec(v: &Value) -> Result<Value, String> {
 type Scope = (String, String, String);
 fn scope(j: &JobRecord) -> Scope { (j.project.clone(), j.repo.clone(), j.submitted_by.clone()) }
 
-fn seat(j: &JobRecord) -> &str { j.extra.get("serves").and_then(|s| s["seat"].as_str()).unwrap_or("") }
+fn seat(global: Option<&std::path::Path>, j: &JobRecord) -> String {
+    let raw = j.extra.get("serves").and_then(|s| s["seat"].as_str()).unwrap_or("");
+    crate::seat_lineage::current_name(global, raw)
+}
 
 #[derive(Default)]
 pub(super) struct Heads {
@@ -70,10 +73,10 @@ pub(super) struct Heads {
 }
 
 impl Heads {
-    fn hear(&mut self, j: &JobRecord) {
+    fn hear(&mut self, global: Option<&std::path::Path>, j: &JobRecord) {
         let Some(said) = j.extra.get(LANE_HEAD_KEY) else { return };
         let (Some(lane), Some(head)) = (said["lane"].as_str(), said["head"].as_str()) else { return };
-        let newest = self.lanes.entry((scope(j), lane.to_owned())).or_default().entry(seat(j).to_owned()).or_default();
+        let newest = self.lanes.entry((scope(j), lane.to_owned())).or_default().entry(seat(global, j)).or_default();
         if j.created_ms > newest.0 { *newest = (j.created_ms, head.to_owned()); }
         let Some(trunk) = said["trunk"].as_str() else { return };
         let heads = self.trunks.entry(scope(j)).or_default();
@@ -115,7 +118,7 @@ struct Waiter { id: String, scope: Scope, lane: String, seat: String, tip: Strin
 impl JobEngine {
     /// The submit path's word on a lane: a job that starts and ends between two looks is heard too.
     pub(super) fn hear_lane_head(&self, job: &JobRecord) {
-        if job.extra.contains_key(LANE_HEAD_KEY) { if let Ok(mut heads) = self.lane_heads.lock() { heads.hear(job); } }
+        if job.extra.contains_key(LANE_HEAD_KEY) { if let Ok(mut heads) = self.lane_heads.lock() { heads.hear(self.config.fleet_global_dir(), job); } }
     }
 
     /// Background work of the bulk class that has never started, that any node may take, and whose commit was its lane's
@@ -156,10 +159,11 @@ impl JobEngine {
             let grace_ms = self.config.client_lost_grace_s.saturating_mul(1000).max(LOOK_EVERY_MS);
             let Ok(mut heads) = self.lane_heads.lock() else { return Vec::new() };
             let live = self.live_job_ids(snap);
-            let waiting: Vec<Waiter> = live.iter(snap).inspect(|j| heads.hear(j))
+            let g = self.config.fleet_global_dir();
+            let waiting: Vec<Waiter> = live.iter(snap).inspect(|j| heads.hear(g, j))
                 .filter(|j| waited_ms(j, now) >= OVERTAKEN_AFTER_MS && self.may_be_overtaken(j) && !self.awaited(j, now, grace_ms))
                 .filter_map(|j| Some(Waiter {
-                    id: j.job_id.clone(), scope: scope(j), lane: j.extra.get(LANE_HEAD_KEY)?["lane"].as_str()?.to_owned(), seat: seat(j).to_owned(),
+                    id: j.job_id.clone(), scope: scope(j), lane: j.extra.get(LANE_HEAD_KEY)?["lane"].as_str()?.to_owned(), seat: seat(g, j),
                     tip: j.extra.get("tip")?.as_str()?.to_owned(), bare: PathBuf::from(j.extra.get("source_bare_dir")?.as_str()?),
                     trunk: j.extra.get(LANE_HEAD_KEY)?["trunk"].as_str().map(str::to_owned),
                 })).collect();

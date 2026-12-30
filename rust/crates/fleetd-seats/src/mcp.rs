@@ -10,8 +10,8 @@
 
 use crate::pytext::truthy;
 use crate::recipe::Settings;
+use fleetd_infra::filecache::StatCache;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -81,80 +81,24 @@ impl McpFileStamp {
     }
 }
 
-struct CachedMcpDoc {
-    tick: u64,
+/// What the cache holds per path: the stamp the doc was read at, when that read happened, and whether it
+/// was past the racy window (an entry read inside it answers [`shown_document`] alone).
+#[derive(Clone, Copy)]
+struct McpCachedStamp {
     stamp: McpFileStamp,
+    /// Wall time of the read this entry holds: a shown page answers it only within [`shown_stale_ns`].
+    read_ns: i128,
     /// Read past the racy window. An entry read inside it answers [`shown_document`] alone.
     settled: bool,
-    read_ns: i128,
-    doc: Arc<Map<String, Value>>,
-    approx_bytes: usize,
 }
 
-#[derive(Default)]
-struct McpDocCache {
-    tick: u64,
-    bytes: usize,
-    entries: BTreeMap<PathBuf, CachedMcpDoc>,
-}
-
-impl McpDocCache {
-    fn remove_path(&mut self, path: &Path) {
-        if let Some(old) = self.entries.remove(path) {
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-    }
-
-    fn insert(
-        &mut self,
-        path: PathBuf,
-        (stamp, settled): (McpFileStamp, bool),
-        doc: Arc<Map<String, Value>>,
-        raw_bytes: usize,
-    ) {
-        if raw_bytes > MCP_DOC_CACHE_MAX_ITEM_BYTES {
-            self.remove_path(&path);
-            return;
-        }
-        // Account for parsed serde_json Map overhead (~2x raw JSON bytes) + path + entry metadata.
-        let approx_bytes = path
-            .as_os_str()
-            .len()
-            .saturating_add(raw_bytes.saturating_mul(2))
-            .saturating_add(128);
-        if approx_bytes > MCP_DOC_CACHE_MAX_BYTES {
-            self.remove_path(&path);
-            return;
-        }
-        self.remove_path(&path);
-        while self.entries.len() >= MCP_DOC_CACHE_MAX_ENTRIES
-            || self.bytes.saturating_add(approx_bytes) > MCP_DOC_CACHE_MAX_BYTES
-        {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.remove_path(&oldest);
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.bytes = self.bytes.saturating_add(approx_bytes);
-        self.entries.insert(
-            path,
-            CachedMcpDoc { tick, stamp, settled, read_ns: fleetd_infra::time::unix_now_ns().unwrap_or(0), doc, approx_bytes },
-        );
-    }
-}
+type McpDocCache = StatCache<PathBuf, Arc<Map<String, Value>>, McpCachedStamp>;
 
 static MCP_DOC_CACHE: OnceLock<Mutex<McpDocCache>> = OnceLock::new();
 
 fn mcp_doc_cache() -> &'static Mutex<McpDocCache> {
     MCP_DOC_CACHE.get_or_init(|| {
-        Mutex::new(McpDocCache::default())
+        Mutex::new(StatCache::new(MCP_DOC_CACHE_MAX_ENTRIES).with_max_bytes(MCP_DOC_CACHE_MAX_BYTES))
     })
 }
 
@@ -279,28 +223,32 @@ fn read_document(path: &Path, limit: u64, missing: bool, shown: bool) -> Result<
     let pre = confined_settled_stamp(path);
     match pre {
         Some((stamp, settled)) => {
-            let recent = |e: &CachedMcpDoc| shown && fleetd_infra::time::unix_now_ns()
-                .is_some_and(|now| now - e.read_ns < fleetd_infra::filecache::IDLE.as_nanos() as i128);
             if stamp.len > limit {
                 if let Ok(mut c) = mcp_doc_cache().lock() {
-                    c.remove_path(path);
+                    c.remove(path);
                 }
             } else if settled || shown {
-                if let Ok(mut c) = mcp_doc_cache().lock() {
-                    if c.entries.get(path).is_some_and(|e| recent(e) || e.settled && settled && e.stamp == stamp) {
-                        c.tick = c.tick.wrapping_add(1);
-                        let tick = c.tick;
-                        if let Some(entry) = c.entries.get_mut(path) {
-                            entry.tick = tick;
-                            return Ok(Arc::clone(&entry.doc));
-                        }
-                    }
+                // A shown page answers a held entry only while that read is within the idle window (ten
+                // minutes from the READ, never renewed by hits); any other reader answers only a settled
+                // stamp match.
+                let hit = mcp_doc_cache()
+                    .lock()
+                    .map(|mut c| c.get_if(path, |held, _| {
+                        shown
+                            && fleetd_infra::time::unix_now_ns().is_some_and(|now| {
+                                now - held.read_ns < fleetd_infra::filecache::IDLE.as_nanos() as i128
+                            })
+                            || (held.settled && settled && held.stamp == stamp)
+                    }).cloned())
+                    .unwrap_or(None);
+                if let Some(doc) = hit {
+                    return Ok(doc);
                 }
             }
         }
         None => {
             if let Ok(mut c) = mcp_doc_cache().lock() {
-                c.remove_path(path);
+                c.remove(path);
             }
         }
     }
@@ -333,7 +281,22 @@ fn read_document(path: &Path, limit: u64, missing: bool, shown: bool) -> Result<
             raw.len()
         };
         if let Ok(mut c) = mcp_doc_cache().lock() {
-            c.insert(path.to_path_buf(), (post_stamp, settled), Arc::clone(&doc), cache_bytes);
+            if cache_bytes > MCP_DOC_CACHE_MAX_ITEM_BYTES {
+                c.remove(path);
+                return Ok(doc);
+            }
+            // Account for parsed serde_json Map overhead (~2x raw JSON bytes) + path + entry metadata.
+            let approx_bytes = path
+                .as_os_str()
+                .len()
+                .saturating_add(cache_bytes.saturating_mul(2))
+                .saturating_add(128);
+            c.put(
+                path.to_path_buf(),
+                McpCachedStamp { stamp: post_stamp, read_ns: fleetd_infra::time::unix_now_ns().unwrap_or(0), settled },
+                Arc::clone(&doc),
+                approx_bytes,
+            );
         }
     }
     Ok(doc)

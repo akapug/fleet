@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 /// The handlers the front answers itself.
-pub const FRONT_OPS: [&str; 3] = ["ops.stats", "refusal.notice", "session.whoami"];
-const FRONT_VERBS: [&str; 23] = [
+pub const FRONT_OPS: &[&str] = &["ops.stats", "refusal.notice", "session.whoami"];
+const FRONT_VERBS: &[&str] = &[
     "capabilities", "capsule", "claude-changes", "cmd", "costprobe", "fleet", "harness", "launch", "loop",
     "models", "now", "proc", "projects", "search", "shared-ff", "ship", "transcript", "tuning", "utilization", "who",
     "slice-limits", "w0 validate", "w0 dry-round",
@@ -81,7 +81,7 @@ fn front_words_write(request: &Map<String, Value>) -> bool {
         Some(&"launch") => fleetd_seats::start_writes(&words[1..]),
         Some(&"now") => crate::now::writes(&words),
         Some(&"models") => fleetd_store::settings::models::writes(&words[1..]),
-        // `projects add|state|repoint|forget|restore|remove-clone|onboard` write only with --apply, `say` with a name; every
+        // `projects add|account|state|repoint|forget|restore|remove-clone|onboard` write only with --apply, `say` with a name; every
         // other word reads.
         Some(&"projects") => words.contains(&"--apply") || (words.get(1) == Some(&"say") && words[2..].iter().any(|w| !w.starts_with("--"))),
         Some(&"harness") => crate::harness::writes(&words[1..]),
@@ -229,11 +229,11 @@ impl Duty for FrontDuty {
     }
 
     fn ops(&self) -> &[&'static str] {
-        &FRONT_OPS
+        FRONT_OPS
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &FRONT_VERBS
+        FRONT_VERBS
     }
 
     /// `fleet launch` serves duty 2's in-place start here; ask for the same narrow peer-env read as `fleet seat launch`.
@@ -268,7 +268,11 @@ impl Duty for FrontDuty {
                 }
                 if words.first().map(String::as_str) == Some("projects") {
                     let by = call.caller_text("name").unwrap_or("");
-                    return crate::projects::answer(&self.state_root, &self.global, &words, call.request.get("cwd").and_then(Value::as_str), by, call.caller);
+                    if words.get(1).map(String::as_str) == Some("account-key") {
+                        let pid = call.request.get("pid").and_then(Value::as_i64).and_then(|pid| i32::try_from(pid).ok());
+                        return Ok(crate::projects::account::hand_key(&self.seats, &self.state_root, &self.global, &words[2..], call.caller, pid));
+                    }
+                    return crate::projects::answer(&self.state_root, &self.global, &words, call.request.get("cwd").and_then(Value::as_str), by, call.caller, call.stdin());
                 }
                 if words.first().map(String::as_str) == Some("who") {
                     return Ok(self.seats.who(&words[1..]).to_value());

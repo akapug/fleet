@@ -1,7 +1,8 @@
 
 use crate::address::{py_word, scan_while};
-use crate::meld::block::{is_py_space, py_trim};
+use crate::meld::block::py_trim;
 use crate::tags::starts_lit;
+use fleetd_infra::shell::is_py_space;
 use serde_json::{json, Map, Value};
 
 pub const SILENT: &str = "SILENT";

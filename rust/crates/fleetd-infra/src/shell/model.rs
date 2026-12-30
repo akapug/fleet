@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
-/// Python `str.isspace()` (Unicode whitespace plus ASCII 0x1C..=0x1F and 0x85).
+/// Python `str.isspace()` (Unicode whitespace plus the C0 separators U+001C..U+001F; U+0085 is
+/// already White_Space). The one copy every `py_space`/`is_py_space` twin delegates to.
 pub fn is_py_space(c: char) -> bool {
-    c.is_whitespace() || matches!(c as u32, 0x001C..=0x001F | 0x0085)
+    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
 /// Trailing path component after the last `/`.

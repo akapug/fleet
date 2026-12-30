@@ -8,16 +8,20 @@ use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// The fold child's data bound in bytes (RLIMIT_DATA), and the bound the front's guard holds a source's fold to.
-pub const MEMORY_KEY: &str = "compaction.fold_child_memory_bytes";
+/// The fold child's data bound in bytes (RLIMIT_DATA, 10.5 GiB), and the bound the front's guard holds a source's fold to.
+pub const MEMORY_BYTES_DEFAULT: u64 = 11_274_289_152;
+/// Label in fold-bound refusal prose for the fixed child memory bound.
+const MEMORY_LABEL: &str = "fold child memory bound";
 /// Measured bytes of a fold's working set per byte of its source.
 const WORKING_SET_RATIO_DEFAULT: f64 = 6.0;
 /// Label in fold-bound refusal prose for the fixed working-set ratio (`WORKING_SET_RATIO`).
 const RATIO_LABEL: &str = "fold working-set ratio";
 const CHILD_TIMEOUT_S: u64 = 1800;
-/// `compaction.fold_source_tail_bytes`: the tail window an over-bound fold reads instead of its whole source (0 keeps
+/// The tail window (1 GiB) an over-bound fold reads instead of its whole source (0 keeps
 /// an over-bound source refused).
-pub const TAIL_WINDOW_KEY: &str = "compaction.fold_source_tail_bytes";
+pub const TAIL_WINDOW_BYTES_DEFAULT: u64 = 1_073_741_824;
+/// Label in fold-bound refusal prose for the fixed tail window bound.
+const TAIL_WINDOW_LABEL: &str = "fold source tail window";
 pub const RECEIPT_KEY: &str = "compaction.fold_receipt_wait_s";
 /// Seconds a finished fold's work dir under `<fleet global>/.state/folds/<session>/`
 /// (the fold before placement, a `.refused` fold, a `--from` check's prepared file) is kept after nothing in it changed.
@@ -49,10 +53,6 @@ impl Limits {
     /// Read every bound; one that does not read, or reads out of range, refuses the fold (never a guessed bound).
     pub fn read(settings: &dyn crate::host::Settings) -> Result<Limits, String> {
         let num = |key: &str| settings.number(key).map_err(|e| e.to_string());
-        let memory = num(MEMORY_KEY)?;
-        if !(memory >= 1.0 && memory <= u64::MAX as f64) {
-            return Err(format!("{MEMORY_KEY} must be a positive byte count (got {memory})"));
-        }
         let ratio = WORKING_SET_RATIO_DEFAULT;
         let timeout = Duration::from_secs(CHILD_TIMEOUT_S);
         let wait = num(RECEIPT_KEY)?;
@@ -62,21 +62,17 @@ impl Limits {
         } else {
             return Err(format!("{RECEIPT_KEY} must not be negative (got {wait})"));
         };
-        let tail = num(TAIL_WINDOW_KEY)?;
-        if !(tail >= 0.0 && tail <= u64::MAX as f64) {
-            return Err(format!("{TAIL_WINDOW_KEY} must be a byte count (got {tail})"));
-        }
         Ok(Limits {
-            memory_bytes: memory as u64,
+            memory_bytes: MEMORY_BYTES_DEFAULT,
             working_set_ratio: ratio,
             timeout,
             receipt_wait,
-            source_tail_bytes: tail as u64,
+            source_tail_bytes: TAIL_WINDOW_BYTES_DEFAULT,
         })
     }
 
     /// THE FRONT'S GUARD: a source whose fold would need more than the child's bound folds from its tail window
-    /// (`compaction.fold_source_tail_bytes`) when that window's own fold fits the bound; otherwise it is refused with a
+    /// (1 GiB by default) when that window's own fold fits the bound; otherwise it is refused with a
     /// named reason before any process starts, never served into an out-of-memory kill.
     pub fn window(&self, source_bytes: u64) -> Result<ReadWindow, String> {
         if !self.working_set_ratio.is_finite() || self.working_set_ratio <= 0.0 {
@@ -95,13 +91,13 @@ impl Limits {
             return Ok(ReadWindow::Tail(tail));
         }
         let tail_why = if tail > 0 {
-            format!("; and the tail window ({TAIL_WINDOW_KEY} {tail} bytes, needing about {} bytes) does not fit either", tail_need.round() as u64)
+            format!("; and the tail window ({TAIL_WINDOW_LABEL} {tail} bytes, needing about {} bytes) does not fit either", tail_need.round() as u64)
         } else {
             String::new()
         };
         Err(format!(
             "working_set_over_bound: the source is {source_bytes} bytes and its fold needs about {} bytes ({RATIO_LABEL} {}), \
-             over {MEMORY_KEY} {}{tail_why}",
+             over {MEMORY_LABEL} {}{tail_why}",
             need.round() as u64,
             self.working_set_ratio,
             self.memory_bytes
@@ -148,7 +144,7 @@ pub fn run_child(exe: Option<&Path>, job: &Value, limits: &Limits) -> Value {
         // Rust answers a failed allocation by printing this and aborting: the bound held, in the child, not the front.
         if err.contains("memory allocation of") || status.signal() == Some(fleetd_infra::proc::SIGABRT) {
             return unfinished(format!(
-                "the fold's child ran out of its memory bound ({MEMORY_KEY} {} bytes) and ended; nothing was made",
+                "the fold's child ran out of its memory bound ({MEMORY_LABEL} {} bytes) and ended; nothing was made",
                 limits.memory_bytes
             ));
         }
@@ -177,7 +173,7 @@ pub struct Jobs {
 #[derive(Debug)]
 pub enum NotStarted {
     Busy(Map<String, Value>),
-    /// The fold children running now hold the memory budget (`compaction.fold_child_memory_bytes` is what ALL of them
+    /// The fold children running now hold the memory budget (10.5 GiB is what ALL of them
     /// may hold together: they share the front's unit and its MemoryMax): their records.
     MemoryHeld(Vec<Map<String, Value>>),
     /// Its record could not be written, so nothing ran.
@@ -472,9 +468,7 @@ mod hardening_tests {
 
     fn base_settings() -> MapSettings {
         let mut m = BTreeMap::new();
-        m.insert(MEMORY_KEY.to_owned(), json!(1024 * 1024));
         m.insert(RECEIPT_KEY.to_owned(), json!(5.0));
-        m.insert(TAIL_WINDOW_KEY.to_owned(), json!(0));
         MapSettings(m)
     }
 

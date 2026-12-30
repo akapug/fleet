@@ -16,12 +16,12 @@ use crate::attendance::{edge, field, repair_due, truthy, Attendance, Attended, T
 use crate::beaconcensus::{age, arm_recipes, cardinality_line, own_arm, remedy_for_seat, render_with, summary, Beacons, SeatSide, SENDER};
 use crate::beacons as registry;
 use fleetd_infra::duty::CliAnswer;
-use fleetd_seats::duty::TypeAs;
+use fleetd_seats::duty::{TypeAs, TURN_RUNS};
 use fleetd_seats::wake::panewake::{nag_line, wake_line, Ledger, Row};
 use serde_json::{json, Map, Value};
 use std::cell::RefCell;
 use std::time::Instant;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The cardinality episode latch under `<global>/.state`: {seat: {"episode": id, "alerted": bool}}.
@@ -34,6 +34,23 @@ pub const PARTS_STATE: &str = "beacon-pass-parts.json";
 
 /// How fleet's line to an agent on another computer begins after its name (duty 8's lane-fill writes it).
 pub const READY_ON: &str = "[fleet] ready on ";
+
+/// Match the signed project in the opening ask, not a mention or command quoted later.
+/// stand::untaken wraps the flagged ask; land::next posts it directly. A notice
+/// without a runnable full tip, a read-first ask or an area read is not for a guest.
+fn landing_read(body: &str, seat: &str, project: &str) -> bool {
+    let Some(ask) = body.strip_prefix(&format!("[ACT] @{seat} ")) else { return false };
+    let rank = match ask.strip_prefix(&format!("fleet land, {project}: [ACT] ")) {
+        Some(inner) => inner.strip_prefix("URGENT (deletes/migration — read before live) ").unwrap_or(inner),
+        None => ask.strip_prefix("URGENT ").unwrap_or(ask),
+    };
+    let Some((_, subject)) = rank.strip_prefix("first-rank read (").and_then(|s| s.split_once("), ")) else { return false };
+    let Some(change) = subject.strip_prefix(&format!("{project}: ")) else { return false };
+    let Some((notice, run)) = change.split_once(" — run: fleet land read ") else { return false };
+    notice.contains(" landed flagged unread (") && run.split_once(' ').is_some_and(|(tip, args)| {
+        tip.len() == 40 && tip.bytes().all(|b| b.is_ascii_hexdigit()) && args.split_whitespace().next() == Some("WORDS")
+    })
+}
 
 pub type Status = Option<(&'static str, String)>;
 
@@ -50,7 +67,7 @@ impl Offer {
     pub(crate) fn from_row(settings: &crate::settings::Settings, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> Option<Self> {
         let id = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_owned();
         let dm = room.is_none() || truthy(row.get("dm"));
-        let meld = !dm && (truthy(row.get("meld")) || row.get("text").and_then(Value::as_str).is_some_and(|t| t.contains("[MELD ")));
+        let meld = !dm && (truthy(row.get("meld")) || fleetd_infra::chat_lead::heard(row).is_some_and(|t| t.contains("[MELD ")));
         let owner_line = crate::wake::speaker_header(row, settings)
             .starts_with(crate::names::OWNER_HEADER)
             .then(|| {
@@ -76,9 +93,34 @@ pub trait PaneSide {
     /// One line through the `fleet seat type` door, marked `[from beacons]` (the hold gate, the empty-box proof, the
     /// presence box): the one typer every fleetd pass shares.
     fn type_line(&self, seat: &str, line: &str) -> TypeAs;
-    /// A setting as the front's catalog resolves it, read at each use (`chat.wake_beaconless`, `seats.box_stuck_s`).
+    /// A setting as the front's catalog resolves it, read at each use.
     fn setting(&self, key: &str) -> Value;
+    /// Whether a turn of `seat`, which has no window, runs now; None when that did not read.
+    fn turn_runs(&self, seat: &str) -> Option<bool> {
+        Some(self.no_agent(seat).is_none())
+    }
+    /// How long a person's line may stand in a pane's input box before the waker tells its project lead (default 600 s).
+    fn box_stuck_s(&self) -> f64 {
+        BOX_STUCK_DEFAULT_S
+    }
 }
+
+/// The most messages one turn's line names, as a ring's (doorbell.rs).
+const TURN_ROWS_MAX: usize = 24;
+/// How old a row's second turn is before its end is judged: the process census is that long behind a start.
+const TURN_SETTLE_S: f64 = 60.0;
+
+/// The turn a windowless seat is started on: every message that waits, oldest first, and how it ends.
+fn turn_line(ids: &[String]) -> String {
+    let (count, them) = if ids.len() == 1 { ("A message waits".to_owned(), "it") } else { (format!("{} messages wait", ids.len()), "each, oldest first") };
+    format!("[from {SENDER}] {count} for you: fleet chat read --id {} \u{b7} read {them} whole (--full) and answer where it was asked (--reply-to its id); where no answer is needed, `fleet chat ack ID done`. Then end your turn: a later message starts your next one, in this same session.", ids.join(","))
+}
+
+/// How long a person's line may stand at rest in a pane's input box before telling its project lead (600 s).
+pub const BOX_STUCK_DEFAULT_S: f64 = 600.0;
+
+/// So long after it was asked an agent that has not answered yet is told again of its row ([`Beacons::ring`]): three times.
+const RING_AGAIN_S: [f64; 3] = [300.0, 1800.0, 10_800.0];
 
 #[derive(Debug)]
 pub struct PaneHeld {
@@ -86,6 +128,12 @@ pub struct PaneHeld {
     last_attention: BTreeMap<String, f64>,
     box_since: BTreeMap<String, f64>,
     box_told: BTreeSet<String>,
+    /// The newest row of each seat whose wake was held: its sender was told it goes in by itself.
+    owed: BTreeMap<String, String>,
+    /// The windowless seats whose waiting rows could not start a turn yet, and those a turn is being started for now, with
+    /// whether another row asked meanwhile.
+    turns_owed: BTreeSet<String>,
+    turns_starting: BTreeMap<String, bool>,
     origin: Instant,
 }
 
@@ -96,6 +144,9 @@ impl Default for PaneHeld {
             last_attention: BTreeMap::new(),
             box_since: BTreeMap::new(),
             box_told: BTreeSet::new(),
+            owed: BTreeMap::new(),
+            turns_owed: BTreeSet::new(),
+            turns_starting: BTreeMap::new(),
             origin: fleetd_infra::time::instant_now(),
         }
     }
@@ -124,10 +175,6 @@ struct Put<'a> {
 
 fn row_of(offer: &Offer) -> Row {
     Row { dm: offer.dm, text: if offer.meld { "[MELD ".to_owned() } else { String::new() } }
-}
-
-fn setting_num(side: &dyn PaneSide, key: &str) -> f64 {
-    side.setting(key).as_f64().filter(|f| f.is_finite()).unwrap_or(0.0)
 }
 
 fn num(v: Option<&Value>) -> Option<f64> {
@@ -410,8 +457,16 @@ impl Beacons {
     }
 
     fn record_typed(&self, seat: &str, row_id: &str) {
+        self.record_all(seat, [row_id.to_owned()]);
+    }
+
+    fn record_all(&self, seat: &str, keys: impl IntoIterator<Item = String>) {
         let mut ledger = self.ledger_of(seat);
-        ledger.record(row_id, json!(now_epoch()));
+        for key in keys { ledger.record(&key, json!(now_epoch())); }
+        self.keep_ledger(seat, &ledger);
+    }
+
+    fn keep_ledger(&self, seat: &str, ledger: &Ledger) {
         let path = self.ledger_path(seat);
         if let (Some(dir), Ok(bytes)) = (path.parent(), ledger.to_bytes()) {
             let _ = std::fs::create_dir_all(dir);
@@ -441,7 +496,11 @@ impl Beacons {
         }
         // The door marks the line `[from beacons]`, so the nag's own `[fleet]` mark would say the source twice.
         let line = p.line.strip_prefix("[fleet] ").unwrap_or(p.line);
-        let receipt = match side.type_line(p.seat, line) {
+        let typed = match p.row_id {
+            Some(id) => crate::delivery::typing_row(&self.store, p.seat, id, || side.type_line(p.seat, line), |t| matches!(t, TypeAs::Sent(_))),
+            None => side.type_line(p.seat, line),
+        };
+        let receipt = match typed {
             TypeAs::Sent(receipt) => {
                 held.box_since.remove(p.seat);
                 held.box_told.remove(p.seat);
@@ -450,7 +509,7 @@ impl Beacons {
             TypeAs::Held(why) => return Some(("held-seat", why)),
             TypeAs::Refused(why) if why.contains(fleetd_seats::host::PERSONS_LINE) => {
                 let since = *held.box_since.entry(p.seat.to_owned()).or_insert(at);
-                let span = setting_num(side, "seats.box_stuck_s");
+                let span = side.box_stuck_s();
                 let tell = span > 0.0 && at - since >= span && held.box_told.insert(p.seat.to_owned());
                 drop(held);
                 if tell && !self.tell_box_stuck(p.seat, at - since) {
@@ -481,27 +540,181 @@ impl Beacons {
 
     pub(crate) fn wake(&self, side: &dyn PaneSide, seat: &str, row: &Offer, room: Option<&str>) -> Status {
         let record = side.record(seat)?;
+        if !self.seats.guest(seat) && fleetd_seats::recipe::headless(&record) {
+            return self.turn(side, seat, Some(&row.id));
+        }
         let rearm = !self.seats.guest(seat) && !self.seats.hookless(&record);
         let arm = rearm.then(|| own_arm(&self.settings, &record, seat).said());
         let line = offer_wake_line(seat, row, room, arm.as_deref(), true)?;
-        const WAKE_BEACONLESS: bool = true;
-        if rearm && !WAKE_BEACONLESS {
-            return Some(("skipped", "wake disabled".to_owned()));
+        if rearm && !side.setting("chat.wake_beaconless").as_bool().unwrap_or(true) {
+            return Some(("skipped", "wake disabled by chat.wake_beaconless".to_owned()));
         }
         if let Some(why) = side.no_agent(seat) {
             return Some(("skipped", why));
         }
-        self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false })
+        let status = self.put(side, &Put { seat, line: &line, row_id: Some(&row.id), reserve: None, typed: None, what: "one read line", beaconless: rearm, respect_attention: false });
+        // The owner's row stands whole in that line: its agent has been shown it, as by a read.
+        if let (Some(("sent", _)), Some(_)) = (&status, &row.owner_line) {
+            let room = room.map_or_else(|| crate::store::dm_room(seat), str::to_owned);
+            if let Err(why) = crate::delivery::record_whole(&self.store, &room, seat, std::slice::from_ref(&row.id)) {
+                eprintln!("fleetd: the row {} typed whole into {seat}'s pane was not kept as shown: {why}", row.id);
+            }
+        }
+        let mut held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        match status.as_ref().map(|s| s.0) {
+            Some("held" | "held-seat") => { held.owed.insert(seat.to_owned(), row.id.clone()); }
+            Some("sent" | "already") => { held.owed.remove(seat); }
+            _ => {}
+        }
+        status
     }
 
-    /// A person's line has stood in `seat`'s input box for `stood_s`, past `seats.box_stuck_s`, and every line fleet owes
+    /// THE WAKE OF A SEAT WITH NO WINDOW: one turn for every message that waits, started where a pane seat's line would be
+    /// typed (fleetd-seats turndoor.rs), in the session the seat had. A message that comes while a turn runs stays owed and
+    /// goes with the others into the next. A turn that ended and left its row unanswered (it was killed, its provider refused
+    /// it) is started once more for that row, never a third time: its lead is told, as of a start that failed
+    /// `RESUME_TRIES_PER_BOOT` times. Every step stands in the seat's ledger, so a restart of fleet repeats none.
+    /// `offered`: the row a post just wrote. None when nothing waits.
+    fn turn(&self, side: &dyn PaneSide, seat: &str, offered: Option<&str>) -> Status {
+        let held = || self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The start runs outside the waker's lock: it takes seconds, and may itself post a row that asks this waker.
+        match held().turns_starting.entry(seat.to_owned()) {
+            Entry::Occupied(mut asked) => {
+                asked.insert(true);
+                return Some(("held-seat", "a turn of it is being started, and this message goes into the next one".to_owned()));
+            }
+            Entry::Vacant(free) => { free.insert(false); }
+        }
+        let (status, owed) = self.turn_started(side, seat, offered);
+        let mut held = held();
+        let asked = held.turns_starting.remove(seat).unwrap_or(false);
+        if owed || asked { held.turns_owed.insert(seat.to_owned()); } else { held.turns_owed.remove(seat); }
+        status
+    }
+
+    /// [`Self::turn`]'s one look. -> what it came to, and whether the seat is still owed a turn.
+    fn turn_started(&self, side: &dyn PaneSide, seat: &str, offered: Option<&str>) -> (Status, bool) {
+        use crate::beaconcensus::{GUEST_AGAIN, GUEST_TOLD, TURN, TURN_FAILED};
+        // One small file answers for a seat at rest, however long its messages wait.
+        let (rests, why) = self.seats.rest(seat, now_epoch());
+        if !rests.is_empty() {
+            return (Some(("held-seat", why)), true);
+        }
+        match side.turn_runs(seat) {
+            Some(false) => {}
+            Some(true) => return (Some(("held-seat", format!("{TURN_RUNS}, and this message goes into the next one"))), true),
+            None => return (Some(("held-seat", "whether a turn of it runs did not read, so it is asked again".to_owned())), true),
+        }
+        let (now, ledger) = (now_epoch(), self.ledger_of(seat));
+        let stamp = |lead: &str, id: &str| num(ledger.rows.get(&format!("{lead}{id}")));
+        let mut rows = crate::pending::Pending { store: &self.store, settings: &self.settings }.turn_rows(seat);
+        if let Some(id) = offered.filter(|id| !rows.iter().any(|r| r.id == **id)) {
+            rows.push(crate::inbox::TurnRow { id: id.to_owned(), room: crate::store::dm_room(seat), from: String::new(), waits: true });
+        }
+        let (mut due, mut lost) = (Vec::new(), Vec::new());
+        for row in rows.iter().filter(|r| stamp(GUEST_TOLD, &r.id).is_none()) {
+            let Some(at) = stamp(TURN, &row.id) else {
+                if row.waits { due.push(row.id.clone()); }
+                continue;
+            };
+            // Read, asking nothing, and the seat spoke there since: said is done, whether or not it named the row.
+            if !row.waits && self.spoke_since(seat, row, at) {
+                continue;
+            }
+            match stamp(GUEST_AGAIN, &row.id) {
+                None => due.push(row.id.clone()),
+                Some(at) if now - at >= TURN_SETTLE_S => lost.push(row),
+                Some(_) => {}
+            }
+        }
+        if !lost.is_empty() {
+            let waits: Vec<String> = lost.iter().filter(|r| r.waits).map(|r| r.id.clone()).collect();
+            if waits.is_empty() || self.tell_turn_lost(seat, &waits, "two turns were started for it and neither answered") {
+                self.record_all(seat, lost.iter().map(|r| format!("{GUEST_TOLD}{}", r.id)));
+            }
+        }
+        // What one line can name; the rest starts the turn after it.
+        due.truncate(TURN_ROWS_MAX);
+        if due.is_empty() {
+            return (Some(("already", "a turn was already started for every message that waits".to_owned())), false);
+        }
+        match side.type_line(seat, &turn_line(&due)) {
+            TypeAs::Sent(receipt) => {
+                self.record_all(seat, due.iter().flat_map(|id| {
+                    let lead = if stamp(TURN, id).is_some() { GUEST_AGAIN } else { TURN };
+                    [id.clone(), format!("{lead}{id}")]
+                }));
+                let with = if due.len() == 1 { "its message".to_owned() } else { format!("the {} messages that wait", due.len()) };
+                // Owed until its end is seen: a turn that was killed is started once more then, not at the next whole pass.
+                (Some(("sent", format!("{receipt} on {with}"))), true)
+            }
+            TypeAs::Held(why) => (Some(("held-seat", why)), true),
+            TypeAs::Refused(why) => {
+                // As often as the boot pass starts an agent again: what fails twice fails for a cause somebody must cure.
+                let tries = fleetd_seats::wake::boot::RESUME_TRIES_PER_BOOT as u64;
+                let failed = |id: &str| (1..tries).take_while(|n| stamp(&format!("{TURN_FAILED}{n}/"), id).is_some()).count() as u64 + 1;
+                let (over, again): (Vec<String>, Vec<String>) = due.into_iter().partition(|id| failed(id) >= tries);
+                self.record_all(seat, again.iter().map(|id| format!("{TURN_FAILED}{}/{id}", failed(id))));
+                if !over.is_empty() && self.tell_turn_lost(seat, &over, &format!("its next turn did not start in {tries} tries: {why}")) {
+                    self.record_all(seat, over.iter().map(|id| format!("{GUEST_TOLD}{id}")));
+                }
+                (Some(("skipped", format!("its next turn did not start: {why}"))), !again.is_empty())
+            }
+            TypeAs::Usage => (Some(("skipped", "the line was empty".to_owned())), false),
+        }
+    }
+
+    /// Whether `seat` wrote a row where `row` was asked, or to its writer, at `since` or later.
+    fn spoke_since(&self, seat: &str, row: &crate::inbox::TurnRow, since: f64) -> bool {
+        [row.room.clone(), crate::store::dm_room(&row.from)].iter().any(|room| {
+            crate::rows::read_checked_path(&self.store, &self.store.room_key_path(room)).rows.iter().any(|m| {
+                m.get("from").and_then(Value::as_str).is_some_and(|from| from.eq_ignore_ascii_case(seat))
+                    && num(m.get("ts")).or_else(|| m.get("ts").and_then(Value::as_str).and_then(fleetd_seats::fold::parse_iso8601)).is_some_and(|at| at >= since.floor())
+            })
+        })
+    }
+
+    /// `rows` of a windowless seat that no turn will answer by itself: one row in the pass's room, addressed to its project
+    /// lead. -> the row was delivered.
+    fn tell_turn_lost(&self, seat: &str, rows: &[String], why: &str) -> bool {
+        let mention = self.lead_for(seat).map(|lead| format!("@{lead} ")).unwrap_or_default();
+        let text = format!(
+            "{mention}beacons: A MESSAGE GOT NO ANSWER: seat {seat} has no window, and {why}. Fleet starts no further turn for it. The {}: `fleet chat read --id {}`. What its last turn printed: `fleet seat peek {seat}`. By hand: `fleet seat resume {seat}`.",
+            if rows.len() == 1 { "message" } else { "messages" }, rows.join(","),
+        );
+        self.machine_post(&text, &format!("turn-lost:{seat}:{}", rows.join(","))).unwrap_or(false)
+    }
+
+    /// The read of row `id` of `room`, which waits for an answer of `seat`, typed into its pane: once in each run of its
+    /// program, for what was typed before the program started anew was read by nobody, and once more at each of
+    /// [`RING_AGAIN_S`] after `asked`, for an agent can end its turn and forget it. To be asked again and again while the answer
+    /// is out. None for a seat that something else than its pane wakes.
+    pub fn ring(&self, side: &dyn PaneSide, seat: &str, room: &str, id: &str, asked: f64) -> Status {
+        let record = side.record(seat).filter(|record| self.seats.hookless(record) && !self.seats.guest(seat))?;
+        if fleetd_seats::recipe::headless(&record) {
+            return self.turn(side, seat, Some(id));
+        }
+        let mut ledger = self.ledger_of(seat);
+        if let Some(typed) = ledger.rows.get(id).and_then(|at| num(Some(at))) {
+            let forgotten = RING_AGAIN_S.iter().any(|s| typed < asked + s && asked + s <= now_epoch());
+            if !forgotten && !self.seats.process_start(seat, &record).is_ok_and(|started| started > typed) {
+                return Some(("already", format!("row {id} was already typed into its pane")));
+            }
+            ledger.rows.remove(id);
+            self.keep_ledger(seat, &ledger);
+        }
+        self.wake(side, seat, &Offer { id: id.to_owned(), dm: false, meld: false, owner_line: None }, Some(room))
+    }
+
+    /// A person's line has stood in `seat`'s input box for `stood_s`, past [`BOX_STUCK_DEFAULT_S`] (600 s), and every line fleet owes
     /// the seat waits behind it: one row in the pass's room, addressed to its project lead, once a standing (the waker
     /// forgets it once a line goes in). Nothing is ever typed over the line. -> the row was delivered.
     fn tell_box_stuck(&self, seat: &str, stood_s: f64) -> bool {
         let mention = self.lead_for(seat).map(|lead| format!("@{lead} ")).unwrap_or_default();
         let text = format!(
-            "{mention}beacons: A LINE STANDS IN THE BOX — seat {seat}: a person's line has stood in its input box for {}, past seats.box_stuck_s. Fleet types nothing over it, so the lines it owes the seat wait until the box is empty or the line is sent. Look at the pane (`fleet seat where {seat}`).",
-            age(stood_s)
+            "{mention}beacons: A LINE STANDS IN THE BOX — seat {seat}: a person's line has stood in its input box for {} (limit {} s). Fleet types nothing over it, so the lines it owes the seat wait until the box is empty or the line is sent. Look at the pane (`fleet seat where {seat}`).",
+            age(stood_s),
+            BOX_STUCK_DEFAULT_S as i64,
         );
         let key = format!("box-stuck:{seat}:{}", (now_epoch() - stood_s) as i64);
         self.machine_post(&text, &key).unwrap_or(false)
@@ -525,6 +738,9 @@ impl Beacons {
         self.put(side, &Put { seat, line: &line, row_id, reserve: Some(ask.reserve), typed: Some(ask.typed), what: "the re-arm nag", beaconless: false, respect_attention: true })
     }
 
+    fn held_row(&self, seat: &str) -> Option<String> {
+        self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).owed.get(seat).cloned()
+    }
     fn seen(&self, seat: &str) -> Option<f64> {
         self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.get(seat).copied()
     }
@@ -733,19 +949,20 @@ impl Beacons {
         let pending = crate::pending::Pending { store: &self.store, settings: &self.settings };
         for (seat, stamp) in ended {
             let Ok(asks) = pending.open_asks(seat) else { continue };
-            // (asker) -> (how many open [ACT] rows it owes this seat, one of their ids)
-            let mut owed: BTreeMap<String, (usize, String)> = BTreeMap::new();
+            // (asker) -> (how many open [ACT] rows it owes this seat, the one standing EARLIEST in its room)
+            let mut owed: BTreeMap<String, (usize, Option<&crate::inbox::OpenAsk>)> = BTreeMap::new();
             for ask in &asks {
                 if !ask.act {
                     continue;
                 }
-                let held = owed.entry(ask.from.clone()).or_insert((0, String::new()));
+                let held = owed.entry(ask.from.clone()).or_insert((0, None));
                 held.0 += 1;
-                if held.1.is_empty() {
-                    held.1 = ask.id.clone();
+                if held.1.is_none_or(|held| (held.room.as_str(), held.start) > (ask.room.as_str(), ask.start)) {
+                    held.1 = Some(ask);
                 }
             }
-            for (asker, (count, ask_id)) in owed {
+            for (asker, (count, ask)) in owed {
+                let Some(ask) = ask else { continue };
                 let plural = count != 1;
                 let reason = format!(
                     "{seat} has ended; give its {} open {} to somebody else or withdraw {}",
@@ -756,7 +973,7 @@ impl Beacons {
                 let _ = crate::ackop::tell_ask_state(
                     &self.store,
                     &crate::ackop::AskStateChange {
-                        ask_id: &ask_id,
+                        ask_id: ask.id.as_str(),
                         asker: &asker,
                         from_state: "open",
                         to_state: "nobody there",
@@ -829,16 +1046,28 @@ impl Beacons {
         self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner).seen.insert(seat.to_owned(), newest);
     }
 
-    pub(crate) fn guest_row(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> bool {
+    fn guest_row(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>, verifier: Option<&crate::render::Verifier<'_>>) -> bool {
         let text = |m: &Map<String, Value>, k: &str| m.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+        let body = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
         let ready = format!("@{seat} {READY_ON}");
-        if text(row, "from").as_deref() == Some("bones") && text(row, "text").is_some_and(|t| t.contains(&ready)) {
+        if text(row, "from").as_deref() == Some("bones") && body.contains(&ready) {
             return self.seats.guest_on_our_key(seat);
         }
         let guest = self.seats.record(seat);
         let (Some(own), Some(project), Some(from)) = (text(&guest, "room"), text(&guest, "project"), text(row, "from")) else { return false };
-        if room != Some(own.as_str()) || from.eq_ignore_ascii_case(seat) || crate::wait::is_service_sender(&self.settings, row)
-            || crate::address::declared_fyi(&text(row, "text").unwrap_or_default()) {
+        if room != Some(own.as_str()) || from.eq_ignore_ascii_case(seat) || crate::address::declared_fyi(body) {
+            return false;
+        }
+        if from == "auto-land" {
+            if row.contains_key("dm") || row.contains_key("closes") || !self.seats.guest_on_our_key(seat)
+                || !landing_read(body, seat, &project) {
+                return false;
+            }
+            // The pass already holds a verifier. At post time load one only for this candidate.
+            let (state, signer) = verifier.map_or_else(|| crate::render::Verifier::new(&self.store).verify(row), |v| v.verify(row));
+            return state == crate::store::STATE_VERIFIED && signer.as_deref() == Some("machine:auto-land");
+        }
+        if crate::wait::is_service_sender(&self.settings, row) {
             return false;
         }
         text(&self.seats.record(&from), "project").as_deref() == Some(project.as_str())
@@ -846,8 +1075,8 @@ impl Beacons {
     }
 
     /// Whether `seat` is a guest a post's row starts no session of ([`Self::guest_row`]).
-    pub(crate) fn guest_keeps(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>) -> bool {
-        self.seats.guest(seat) && (self.guest_reads_itself(seat) || !self.guest_row(seat, row, room))
+    pub(crate) fn guest_keeps(&self, seat: &str, row: &Map<String, Value>, room: Option<&str>, verifier: Option<&crate::render::Verifier<'_>>) -> bool {
+        self.seats.guest(seat) && (self.guest_reads_itself(seat) || !self.guest_row(seat, row, room, verifier))
     }
 
     pub(crate) fn guest_reads_itself(&self, seat: &str) -> bool { self.seats.guest_reads_itself(seat) }
@@ -868,13 +1097,41 @@ impl Beacons {
     /// seat's session bound, and a pane seat whose main files none (a Devin main) reads "session binding UNKNOWN" there
     /// once its one-shot wait has exited.
     fn inbox_offer(&self, seat: &str) -> Option<((Offer, Option<String>), f64)> {
-        let may = |row: &Map<String, Value>, room: Option<&str>| !self.guest_keeps(seat, row, room);
-        let (row, room, at) = crate::pending::Pending { store: &self.store, settings: &self.settings }.newest_unread(seat, &may)?;
+        let may = |row: &Map<String, Value>, room: Option<&str>, verifier: &crate::render::Verifier| !self.guest_keeps(seat, row, room, Some(verifier));
+        let (row, room, at) = crate::pending::Pending { store: &self.store, settings: &self.settings }.newest_unread(seat, self.held_row(seat).as_deref(), &may)?;
         if at <= self.seen(seat).unwrap_or(0.0) {
             return None;
         }
         let offer = Offer::from_row(&self.settings, seat, &row, room.as_deref())?;
         Some(((offer, room), at))
+    }
+
+    /// The newest unread row of a seat only its pane wakes, typed into it. -> it went in now.
+    fn offer_unread(&self, side: &dyn PaneSide, seat: &str) -> bool {
+        let Some(((offer, room), newest)) = self.inbox_offer(seat) else { return false };
+        let status = self.wake(side, seat, &offer, room.as_deref()).map(|s| s.0);
+        if matches!(status, Some("sent" | "already")) {
+            self.mark_seen(seat, newest);
+        }
+        status == Some("sent")
+    }
+
+    /// Is a wake held, whose sender was told that it goes in by itself?
+    pub fn wakes_held(&self) -> bool {
+        let held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        !held.owed.is_empty() || !held.turns_owed.is_empty()
+    }
+
+    /// Every held wake of a seat only its pane wakes, offered again, whatever the census lists: an agent that has not used chat yet is on no roster, and a message from before its first turn was offered to it never again.
+    pub fn offer_held(&self, side: &dyn PaneSide) -> Vec<String> {
+        let (held, turns) = {
+            let held = self.pane.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            (held.owed.keys().cloned().collect::<Vec<_>>(), held.turns_owed.clone())
+        };
+        let typed = held.into_iter()
+            .filter(|seat| side.record(seat).is_some_and(|record| self.seats.hookless(&record)) && self.offer_unread(side, seat));
+        let started = turns.into_iter().filter(|seat| matches!(self.turn(side, seat, None), Some(("sent", _))));
+        typed.chain(started).collect()
     }
 
     fn owed_offer(&self, seat: &str, row: &Value) -> Option<((Offer, Option<String>), f64)> {
@@ -920,15 +1177,15 @@ impl Beacons {
                 }
                 continue;
             }
+            if pane && fleetd_seats::recipe::headless(&self.seats.record(seat)) && !self.seats.guest(seat) {
+                if matches!(self.turn(side, seat, None), Some(("sent", _))) {
+                    typed.push(seat.to_owned());
+                }
+                continue;
+            }
             if pane {
-                if let Some(((o, room), newest)) = self.inbox_offer(seat) {
-                    let status = self.wake(side, seat, &o, room.as_deref()).map(|s| s.0);
-                    if matches!(status, Some("sent" | "already")) {
-                        self.mark_seen(seat, newest);
-                    }
-                    if status == Some("sent") {
-                        typed.push(seat.to_owned());
-                    }
+                if self.offer_unread(side, seat) {
+                    typed.push(seat.to_owned());
                 }
                 continue;
             }

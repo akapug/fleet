@@ -59,7 +59,7 @@ fn corrected(text: &str, tok: &str, found: &[Finding]) -> bool {
 fn lines(text: &str, f: &Finding, found: &[Finding], skip: bool) -> String {
     let (tok, prefix, real) = f;
     let mid = prefix.as_deref().map_or_else(String::new, |p| format!(
-        "\n  Its {}-char prefix {p} DOES resolve here, to a DIFFERENT object:\n      you wrote:  {tok}\n      resolves:   {}\n  If you meant that object, the rest of the token is not its hex —\n  a padded short sha looks exactly like this.",
+        "Its {}-char prefix {p} DOES resolve here, to a DIFFERENT object:\n      you wrote:  {tok}\n      resolves:   {}\n  If you meant that object, the rest of the token is not its hex —\n  a padded short sha looks exactly like this.\n",
         p.len(), real.as_deref().unwrap_or("")
     ));
     let tail = match (padded(f), skip, prefix) {
@@ -72,11 +72,9 @@ fn lines(text: &str, f: &Finding, found: &[Finding], skip: bool) -> String {
             "  REFUSED — a {}-char prefix resolving to a different object is measured, not ambiguous.\n  Resolve it instead: TIP=$(git rev-parse {p}) and interpolate $TIP.\n  Quoting this token to correct it is the one honest case: {SKIP_ENV}=1,\n  with the correct sha quoted beside it.",
             p.len()
         ),
-        _ => "  Sent anyway — this is a warning, never a block.".into(),
+        _ => format!("fleet: WARNING, sent anyway: {tok} names no object in this checkout; that does not prove it wrong (another repo, a fork, a lane not fetched here)"),
     };
-    format!(
-        "fleet: WARNING — a 40-hex sha in this message does not name an object\n  in this checkout:  {tok}\n  This is NOT proof the sha is wrong. It may name a commit in an upstream\n  repo, in another fork, or in a lane whose objects were never fetched here.\n  All that was measured is that THIS checkout cannot resolve it.{mid}\n{tail}"
-    )
+    format!("{mid}{tail}")
 }
 
 /// `judge`: (refused?, the warning blocks), from what the client measured (`client.shas`, `client.sha_skip`).
@@ -93,6 +91,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn the_last_line_of_a_sha_warning_says_what_it_warns_of() {
+        let tok = "0123456789abcdef0123456789abcdef01234567";
+        let near = json!({"shas": [{"token": tok, "prefix": "0123456", "real": "0123456fffffffffffffffffffffffffffffffff"}]});
+        for client in [json!({"shas": [{"token": tok, "prefix": null, "real": null}]}), near] {
+            let (refused, said) = judge(&format!("land {tok}"), Some(&client));
+            let last = said[0].lines().last().unwrap();
+            assert!(!refused && last.contains(tok) && last.contains("checkout") && last.to_lowercase().contains("sent"), "{last:?}");
+        }
+        let two = "89abcdef0123456789abcdef0123456789abcdef";
+        let (_, said) = judge(&format!("land {tok} and {two}"), Some(&json!({"shas": [{"token": tok, "prefix": null, "real": null}, {"token": two, "prefix": null, "real": null}]})));
+        assert!(said.len() == 2 && said.iter().zip([tok, two]).all(|(s, t)| s.lines().last().unwrap().contains(t)), "each on its own: {said:?}");
+    }
+
+    #[test]
     fn a_padded_prefix_is_refused_and_an_unknown_sha_only_warned() {
         let tok = "0123456789abcdef0123456789abcdef01234567";
         let real = "0123456789ffffffffffffffffffffffffffffff";
@@ -101,7 +113,8 @@ mod tests {
         assert!(refused && said[0].contains("REFUSED — a 10-char prefix"));
         let unknown = json!({"shas": [{"token": tok, "prefix": null, "real": null}]});
         let (refused, said) = judge(&format!("land {tok}"), Some(&unknown));
-        assert!(!refused && said[0].ends_with("Sent anyway — this is a warning, never a block."));
+        let warned: Vec<&str> = said[0].lines().collect();
+        assert!(!refused && warned.len() == 1 && warned[0].contains(tok) && warned[0].contains("sent anyway"), "{:?}", said[0]);
         assert_eq!(judge("no sha here", Some(&client)), (false, vec![]));
     }
 }

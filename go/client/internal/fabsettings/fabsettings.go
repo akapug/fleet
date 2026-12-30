@@ -20,8 +20,9 @@ import (
 type Reader struct {
 	tree, fabHome string
 	files         map[string]settingsFile
-	laws          map[string]*settingLaw
+	laws          map[string]*Law
 	catalog       map[string]json.RawMessage // the catalog's entries, its parts folded in, read once per Reader
+	Shipped map[string]*Law
 }
 
 type settingsFile struct {
@@ -32,10 +33,10 @@ type settingsFile struct {
 // New is a reader over the catalog under tree (a release or checkout root holding fleetd/fab-defaults.json) and the
 // settings files under fabHome.
 func New(tree, fabHome string) *Reader {
-	return &Reader{tree: tree, fabHome: fabHome, files: map[string]settingsFile{}, laws: map[string]*settingLaw{}}
+	return &Reader{tree: tree, fabHome: fabHome, files: map[string]settingsFile{}, laws: map[string]*Law{}}
 }
 
-type settingLaw struct {
+type Law struct {
 	Type    string       `json:"type"`
 	Scope   string       `json:"scope"`
 	Default any          `json:"default"`
@@ -46,11 +47,18 @@ type settingLaw struct {
 	Was     []string     `json:"was"`
 }
 
-func (r *Reader) law(key string) (*settingLaw, error) {
+func (r *Reader) law(key string) (*Law, error) {
 	if law, ok := r.laws[key]; ok {
 		return law, nil
 	}
 	path := filepath.Join(r.tree, "fleetd", "fab-defaults.json")
+	if r.Shipped != nil && (r.tree == "" || !statExists(path)) {
+		if law, ok := r.Shipped[key]; ok {
+			r.laws[key] = law
+			return law, nil
+		}
+		return nil, fmt.Errorf("fab setting %s: unknown setting key", key)
+	}
 	if r.catalog == nil {
 		catalog, err := catalogKeys(path)
 		if err != nil {
@@ -62,7 +70,7 @@ func (r *Reader) law(key string) (*settingLaw, error) {
 	if !ok {
 		return nil, errors.New(path + " ships no " + key)
 	}
-	law := &settingLaw{}
+	law := &Law{}
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	if err := dec.Decode(law); err != nil {
@@ -72,7 +80,13 @@ func (r *Reader) law(key string) (*settingLaw, error) {
 	return law, nil
 }
 
-func (l *settingLaw) valueError(key string, value any) string {
+// statExists reports whether path exists as any file type.
+func statExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func (l *Law) valueError(key string, value any) string {
 	switch l.Type {
 	case "int", "number":
 		n, ok := value.(json.Number)
@@ -226,7 +240,7 @@ func ResolveWordsDelta(base, raw any) ([]any, bool) {
 }
 
 // pick is settings_products.py _pick for one layer: (value, the layer names it, refusal).
-func (r *Reader) pick(key, path string, law *settingLaw, base any) (any, bool, error) {
+func (r *Reader) pick(key, path string, law *Law, base any) (any, bool, error) {
 	got := r.file(path)
 	if got.why != "" {
 		return nil, false, fmt.Errorf("fab setting %s: %s %s", key, path, got.why)

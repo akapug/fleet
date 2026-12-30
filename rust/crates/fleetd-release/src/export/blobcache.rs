@@ -15,6 +15,7 @@ use crate::ReleaseError;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::fs::read_regular;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::Hash;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -161,32 +162,45 @@ pub(crate) fn repo_cache_key(repo: &Path) -> Arc<PathBuf> {
     Arc::new(start)
 }
 
-type BlobHits = Vec<(String, Arc<Vec<u8>>)>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct BlobKey {
-    repo: Arc<PathBuf>,
-    oid: String,
-}
+/// Compaction floor: the `order` deque is pruned of stale stamps once it grows past
+/// `entries.len() * 2` or this floor, whichever is larger.
+const ORDER_COMPACT_FLOOR: usize = 256;
+/// The check cache holds at most `CHECK_CACHE_MAX_ENTRIES` outcomes, so it keeps the floor its
+/// own cap made meaningful rather than the 256 the byte-heavy caches carry.
+const CHECK_ORDER_COMPACT_FLOOR: usize = 64;
+/// Bound meaning "no single item may exceed this": caches bounded only by their total byte cap.
+const NO_ITEM_CAP: usize = usize::MAX;
 
-struct BlobSlot {
-    bytes: Arc<Vec<u8>>,
+struct LruSlot<V> {
+    value: V,
+    approx_bytes: usize,
     stamp: u64,
 }
 
-/// Strictly bounded LRU mapping `(repo_common_dir, blob_oid) -> Arc<Vec<u8>>`.
-pub(crate) struct BlobCache {
-    entries: HashMap<BlobKey, BlobSlot>,
-    order: VecDeque<(BlobKey, u64)>,
+/// Strictly bounded least-recently-used cache: `entries` answers by key, `order` carries the
+/// recency stamps and `held_bytes` the approximate bytes charged against the byte cap.
+///
+/// One shape serves every cache the export page keeps. Each site keeps its own key type, its own
+/// entry and byte caps and its own approximate-byte estimate, which [`Lru::insert`] is handed;
+/// a cure to the bounds lands here once and holds for all of them.
+struct Lru<K, V> {
+    entries: HashMap<K, LruSlot<V>>,
+    order: VecDeque<(K, u64)>,
     seq: u64,
     held_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
     max_item_bytes: usize,
+    order_floor: usize,
 }
 
-impl BlobCache {
-    pub(crate) fn new(max_entries: usize, max_bytes: usize, max_item_bytes: usize) -> Self {
+impl<K, V> Lru<K, V>
+where
+    K: Clone + Eq + Hash,
+    V: Clone,
+{
+    fn new(max_entries: usize, max_bytes: usize, max_item_bytes: usize, order_floor: usize) -> Self {
         Self {
             entries: HashMap::new(),
             order: VecDeque::new(),
@@ -195,11 +209,12 @@ impl BlobCache {
             max_entries,
             max_bytes,
             max_item_bytes,
+            order_floor,
         }
     }
 
     #[cfg(test)]
-    pub(crate) fn held_bytes(&self) -> usize {
+    fn held_bytes(&self) -> usize {
         self.held_bytes
     }
 
@@ -209,78 +224,116 @@ impl BlobCache {
     }
 
     fn compact_order_if_needed(&mut self) {
-        let limit = self.entries.len().saturating_mul(2).max(256);
+        let limit = self.entries.len().saturating_mul(2).max(self.order_floor);
         if self.order.len() > limit {
             self.order
                 .retain(|(k, g)| self.entries.get(k).is_some_and(|s| s.stamp == *g));
         }
     }
 
-    pub(crate) fn get(&mut self, repo: &Arc<PathBuf>, oid: &str) -> Option<Arc<Vec<u8>>> {
-        let key = BlobKey { repo: Arc::clone(repo), oid: oid.to_owned() };
-        let stamp = self.next_stamp();
-        let bytes = {
-            let slot = self.entries.get_mut(&key)?;
-            slot.stamp = stamp;
-            Arc::clone(&slot.bytes)
-        };
-        self.order.push_back((key, stamp));
-        self.compact_order_if_needed();
-        Some(bytes)
-    }
-
-    pub(crate) fn get_many(
-        &mut self,
-        repo: &Arc<PathBuf>,
-        oids: &BTreeSet<String>,
-    ) -> (BlobHits, BTreeSet<String>) {
-        let mut hits = Vec::new();
-        let mut misses = BTreeSet::new();
-        for oid in oids {
-            match self.get(repo, oid) {
-                Some(bytes) => hits.push((oid.clone(), bytes)),
-                None => {
-                    misses.insert(oid.clone());
+    /// Drop the least recently marked entry, skipping stale `order` heads. `false` when nothing
+    /// live is left to drop.
+    fn evict_one(&mut self) -> bool {
+        while let Some((evict_key, evict_stamp)) = self.order.pop_front() {
+            if self.entries.get(&evict_key).is_some_and(|s| s.stamp == evict_stamp) {
+                if let Some(removed) = self.entries.remove(&evict_key) {
+                    self.held_bytes = self.held_bytes.saturating_sub(removed.approx_bytes);
                 }
+                return true;
             }
         }
-        (hits, misses)
+        false
     }
 
-    pub(crate) fn insert(&mut self, repo: &Arc<PathBuf>, oid: String, bytes: Arc<Vec<u8>>) {
-        let len = bytes.len();
-        if self.max_entries == 0 || len > self.max_item_bytes || len > self.max_bytes {
+    /// Take a setting cap: 0 disables the cache and drops everything held, a smaller cap evicts
+    /// least-recently-used entries down to it.
+    fn sync_cap(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.min(VERDICT_CACHE_MAX_ENTRIES);
+        if self.max_entries == 0 {
+            self.entries.clear();
+            self.order.clear();
+            self.held_bytes = 0;
             return;
         }
-        let key = BlobKey { repo: Arc::clone(repo), oid };
+        while self.entries.len() > self.max_entries {
+            if !self.evict_one() {
+                break;
+            }
+        }
+    }
+
+    /// Restamp `key` as most recently used and hand back what it holds, or `None` when the cache
+    /// holds nothing for it — including when its entry cap is 0, which admits nothing to hold.
+    fn get(&mut self, key: &K) -> Option<V> {
+        if self.max_entries == 0 {
+            return None;
+        }
+        let stamp = self.next_stamp();
+        let value = {
+            let slot = self.entries.get_mut(key)?;
+            slot.stamp = stamp;
+            slot.value.clone()
+        };
+        self.order.push_back((key.clone(), stamp));
+        self.compact_order_if_needed();
+        Some(value)
+    }
+
+    /// Store `value` under `key`, charging the caller's `approx_bytes` against both caps and
+    /// evicting least-recently-used entries to make room. An item larger than either cap is
+    /// skipped without evicting anything; a key already held takes the new value.
+    fn insert(&mut self, key: K, value: V, approx_bytes: usize) {
+        if self.max_entries == 0 || approx_bytes > self.max_bytes || approx_bytes > self.max_item_bytes {
+            return;
+        }
         let stamp = self.next_stamp();
         if let Some(existing) = self.entries.get_mut(&key) {
+            self.held_bytes = self
+                .held_bytes
+                .saturating_sub(existing.approx_bytes)
+                .saturating_add(approx_bytes);
+            existing.value = value;
+            existing.approx_bytes = approx_bytes;
             existing.stamp = stamp;
             self.order.push_back((key, stamp));
             self.compact_order_if_needed();
             return;
         }
         while self.entries.len() >= self.max_entries
-            || self.held_bytes.saturating_add(len) > self.max_bytes
+            || self.held_bytes.saturating_add(approx_bytes) > self.max_bytes
         {
-            let Some((evict_key, evict_stamp)) = self.order.pop_front() else {
+            if !self.evict_one() {
                 break;
-            };
-            if self.entries.get(&evict_key).is_some_and(|s| s.stamp == evict_stamp) {
-                if let Some(removed) = self.entries.remove(&evict_key) {
-                    self.held_bytes = self.held_bytes.saturating_sub(removed.bytes.len());
-                }
             }
         }
-        if self.entries.len() < self.max_entries && self.held_bytes.saturating_add(len) <= self.max_bytes {
-            self.held_bytes = self.held_bytes.saturating_add(len);
-            self.entries.insert(key.clone(), BlobSlot { bytes, stamp });
+        if self.entries.len() < self.max_entries && self.held_bytes.saturating_add(approx_bytes) <= self.max_bytes {
+            self.held_bytes = self.held_bytes.saturating_add(approx_bytes);
+            self.entries.insert(
+                key.clone(),
+                LruSlot {
+                    value,
+                    approx_bytes,
+                    stamp,
+                },
+            );
             self.order.push_back((key, stamp));
             self.compact_order_if_needed();
         }
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BlobKey {
+    repo: Arc<PathBuf>,
+    oid: String,
+}
+
+fn blob_key(repo: &Arc<PathBuf>, oid: &str) -> BlobKey {
+    BlobKey {
+        repo: Arc::clone(repo),
+        oid: oid.to_owned(),
+    }
+}
 /// Complete key for deterministic `ExportMode::Check` outcomes (without target history audit).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CheckCacheKey {
@@ -370,12 +423,6 @@ pub(crate) fn is_cacheable_check_outcome(outcome: &ExportOutcome) -> bool {
         })
 }
 
-struct CheckSlot {
-    outcome: ExportOutcome,
-    approx_bytes: usize,
-    stamp: u64,
-}
-
 fn outcome_approx_bytes(o: &ExportOutcome) -> usize {
     let refusals_bytes: usize = o
         .refusals
@@ -389,100 +436,6 @@ fn outcome_approx_bytes(o: &ExportOutcome) -> usize {
         .saturating_add(refusals_bytes)
         .saturating_add(warnings_bytes)
         .saturating_add(256)
-}
-
-/// Strictly bounded LRU mapping `CheckCacheKey -> ExportOutcome`.
-pub(crate) struct CheckCache {
-    entries: HashMap<CheckCacheKey, CheckSlot>,
-    order: VecDeque<(CheckCacheKey, u64)>,
-    seq: u64,
-    held_bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl CheckCache {
-    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            seq: 0,
-            held_bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    fn next_stamp(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
-    }
-
-    fn compact_order_if_needed(&mut self) {
-        let limit = self.entries.len().saturating_mul(2).max(64);
-        if self.order.len() > limit {
-            self.order
-                .retain(|(k, g)| self.entries.get(k).is_some_and(|s| s.stamp == *g));
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &CheckCacheKey) -> Option<ExportOutcome> {
-        let stamp = self.next_stamp();
-        let outcome = {
-            let slot = self.entries.get_mut(key)?;
-            slot.stamp = stamp;
-            slot.outcome.clone()
-        };
-        self.order.push_back((key.clone(), stamp));
-        self.compact_order_if_needed();
-        Some(outcome)
-    }
-
-    pub(crate) fn insert(&mut self, key: CheckCacheKey, outcome: ExportOutcome) {
-        if !is_cacheable_check_outcome(&outcome) {
-            return;
-        }
-        let approx = outcome_approx_bytes(&outcome);
-        if self.max_entries == 0 || approx > self.max_bytes {
-            return;
-        }
-        let stamp = self.next_stamp();
-        if let Some(existing) = self.entries.get_mut(&key) {
-            self.held_bytes = self.held_bytes.saturating_sub(existing.approx_bytes);
-            self.held_bytes = self.held_bytes.saturating_add(approx);
-            existing.outcome = outcome;
-            existing.approx_bytes = approx;
-            existing.stamp = stamp;
-            self.order.push_back((key, stamp));
-            self.compact_order_if_needed();
-            return;
-        }
-        while self.entries.len() >= self.max_entries
-            || self.held_bytes.saturating_add(approx) > self.max_bytes
-        {
-            let Some((evict_key, evict_stamp)) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.get(&evict_key).is_some_and(|s| s.stamp == evict_stamp) {
-                if let Some(removed) = self.entries.remove(&evict_key) {
-                    self.held_bytes = self.held_bytes.saturating_sub(removed.approx_bytes);
-                }
-            }
-        }
-        if self.entries.len() < self.max_entries && self.held_bytes.saturating_add(approx) <= self.max_bytes {
-            self.held_bytes = self.held_bytes.saturating_add(approx);
-            self.entries.insert(
-                key.clone(),
-                CheckSlot {
-                    outcome,
-                    approx_bytes: approx,
-                    stamp,
-                },
-            );
-            self.order.push_back((key, stamp));
-            self.compact_order_if_needed();
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -511,124 +464,6 @@ fn verdict_approx_bytes(key: &ScrubVerdictKey, v: &CachedScrubVerdict) -> usize 
         .saturating_add(96)
 }
 
-struct ScrubVerdictSlot {
-    verdict: CachedScrubVerdict,
-    approx_bytes: usize,
-    stamp: u64,
-}
-
-/// Strictly bounded LRU mapping `(repo, oid, mode, path, policy_digest) -> CachedScrubVerdict`.
-pub(crate) struct ScrubVerdictCache {
-    entries: HashMap<ScrubVerdictKey, ScrubVerdictSlot>,
-    order: VecDeque<(ScrubVerdictKey, u64)>,
-    seq: u64,
-    held_bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl ScrubVerdictCache {
-    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            seq: 0,
-            held_bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    fn next_stamp(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
-    }
-
-    fn compact_order_if_needed(&mut self) {
-        let limit = self.entries.len().saturating_mul(2).max(256);
-        if self.order.len() > limit {
-            self.order
-                .retain(|(k, g)| self.entries.get(k).is_some_and(|s| s.stamp == *g));
-        }
-    }
-
-    fn evict_one(&mut self) -> bool {
-        while let Some((evict_key, evict_stamp)) = self.order.pop_front() {
-            if self.entries.get(&evict_key).is_some_and(|s| s.stamp == evict_stamp) {
-                if let Some(removed) = self.entries.remove(&evict_key) {
-                    self.held_bytes = self.held_bytes.saturating_sub(removed.approx_bytes);
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn sync_cap(&mut self, max_entries: usize) {
-        self.max_entries = max_entries.min(VERDICT_CACHE_MAX_ENTRIES);
-        if self.max_entries == 0 {
-            self.entries.clear();
-            self.order.clear();
-            self.held_bytes = 0;
-            return;
-        }
-        while self.entries.len() > self.max_entries {
-            if !self.evict_one() {
-                break;
-            }
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &ScrubVerdictKey) -> Option<CachedScrubVerdict> {
-        if self.max_entries == 0 {
-            return None;
-        }
-        let stamp = self.next_stamp();
-        let verdict = {
-            let slot = self.entries.get_mut(key)?;
-            slot.stamp = stamp;
-            slot.verdict.clone()
-        };
-        self.order.push_back((key.clone(), stamp));
-        self.compact_order_if_needed();
-        Some(verdict)
-    }
-
-    pub(crate) fn insert(&mut self, key: ScrubVerdictKey, verdict: CachedScrubVerdict) {
-        let approx = verdict_approx_bytes(&key, &verdict);
-        if self.max_entries == 0 || approx > self.max_bytes {
-            return;
-        }
-        let stamp = self.next_stamp();
-        if let Some(existing) = self.entries.get_mut(&key) {
-            self.held_bytes = self.held_bytes.saturating_sub(existing.approx_bytes);
-            self.held_bytes = self.held_bytes.saturating_add(approx);
-            existing.verdict = verdict;
-            existing.approx_bytes = approx;
-            existing.stamp = stamp;
-            self.order.push_back((key, stamp));
-            self.compact_order_if_needed();
-            return;
-        }
-        while self.entries.len() >= self.max_entries
-            || self.held_bytes.saturating_add(approx) > self.max_bytes
-        {
-            if !self.evict_one() {
-                break;
-            }
-        }
-        if self.entries.len() < self.max_entries && self.held_bytes.saturating_add(approx) <= self.max_bytes {
-            self.held_bytes = self.held_bytes.saturating_add(approx);
-            self.entries.insert(
-                key.clone(),
-                ScrubVerdictSlot { verdict, approx_bytes: approx, stamp },
-            );
-            self.order.push_back((key, stamp));
-            self.compact_order_if_needed();
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct NameCountKey {
     pub repo: Arc<PathBuf>,
@@ -645,145 +480,66 @@ fn name_count_approx_bytes(key: &NameCountKey) -> usize {
         .saturating_add(64)
 }
 
-struct NameCountSlot {
-    body_count: usize,
-    approx_bytes: usize,
-    stamp: u64,
+/// Store a check outcome under `key`, keeping only the deterministic results
+/// [`is_cacheable_check_outcome`] admits, and charge its own size estimate.
+fn check_cache_insert(cache: &mut Lru<CheckCacheKey, ExportOutcome>, key: CheckCacheKey, outcome: ExportOutcome) {
+    if !is_cacheable_check_outcome(&outcome) {
+        return;
+    }
+    let approx = outcome_approx_bytes(&outcome);
+    cache.insert(key, outcome, approx);
 }
 
-/// Strictly bounded LRU mapping `(repo, oid, path, policy_digest) -> body_count` for `export name-counts`.
-pub(crate) struct NameCountsCache {
-    entries: HashMap<NameCountKey, NameCountSlot>,
-    order: VecDeque<(NameCountKey, u64)>,
-    seq: u64,
-    held_bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
+/// Store a scrub verdict under `key`, charging the verdict's own size estimate against the key.
+fn scrub_verdict_insert(
+    cache: &mut Lru<ScrubVerdictKey, CachedScrubVerdict>,
+    key: ScrubVerdictKey,
+    verdict: CachedScrubVerdict,
+) {
+    let approx = verdict_approx_bytes(&key, &verdict);
+    cache.insert(key, verdict, approx);
 }
 
-impl NameCountsCache {
-    pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            seq: 0,
-            held_bytes: 0,
-            max_entries,
-            max_bytes,
-        }
-    }
-
-    fn next_stamp(&mut self) -> u64 {
-        self.seq = self.seq.wrapping_add(1);
-        self.seq
-    }
-
-    fn compact_order_if_needed(&mut self) {
-        let limit = self.entries.len().saturating_mul(2).max(256);
-        if self.order.len() > limit {
-            self.order
-                .retain(|(k, g)| self.entries.get(k).is_some_and(|s| s.stamp == *g));
-        }
-    }
-
-    fn evict_one(&mut self) -> bool {
-        while let Some((evict_key, evict_stamp)) = self.order.pop_front() {
-            if self.entries.get(&evict_key).is_some_and(|s| s.stamp == evict_stamp) {
-                if let Some(removed) = self.entries.remove(&evict_key) {
-                    self.held_bytes = self.held_bytes.saturating_sub(removed.approx_bytes);
-                }
-                return true;
-            }
-        }
-        false
-    }
-
-    pub(crate) fn sync_cap(&mut self, max_entries: usize) {
-        self.max_entries = max_entries.min(VERDICT_CACHE_MAX_ENTRIES);
-        if self.max_entries == 0 {
-            self.entries.clear();
-            self.order.clear();
-            self.held_bytes = 0;
-            return;
-        }
-        while self.entries.len() > self.max_entries {
-            if !self.evict_one() {
-                break;
-            }
-        }
-    }
-
-    pub(crate) fn get(&mut self, key: &NameCountKey) -> Option<usize> {
-        if self.max_entries == 0 {
-            return None;
-        }
-        let stamp = self.next_stamp();
-        let count = {
-            let slot = self.entries.get_mut(key)?;
-            slot.stamp = stamp;
-            slot.body_count
-        };
-        self.order.push_back((key.clone(), stamp));
-        self.compact_order_if_needed();
-        Some(count)
-    }
-
-    pub(crate) fn insert(&mut self, key: NameCountKey, body_count: usize) {
-        let approx = name_count_approx_bytes(&key);
-        if self.max_entries == 0 || approx > self.max_bytes {
-            return;
-        }
-        let stamp = self.next_stamp();
-        if let Some(existing) = self.entries.get_mut(&key) {
-            existing.body_count = body_count;
-            existing.stamp = stamp;
-            self.order.push_back((key, stamp));
-            self.compact_order_if_needed();
-            return;
-        }
-        while self.entries.len() >= self.max_entries
-            || self.held_bytes.saturating_add(approx) > self.max_bytes
-        {
-            if !self.evict_one() {
-                break;
-            }
-        }
-        if self.entries.len() < self.max_entries && self.held_bytes.saturating_add(approx) <= self.max_bytes {
-            self.held_bytes = self.held_bytes.saturating_add(approx);
-            self.entries.insert(
-                key.clone(),
-                NameCountSlot { body_count, approx_bytes: approx, stamp },
-            );
-            self.order.push_back((key, stamp));
-            self.compact_order_if_needed();
-        }
-    }
+/// Store a `name-counts` body count under `key`, charging the key's own size estimate.
+fn name_count_insert(cache: &mut Lru<NameCountKey, usize>, key: NameCountKey, body_count: usize) {
+    let approx = name_count_approx_bytes(&key);
+    cache.insert(key, body_count, approx);
 }
 
 struct ExportCaches {
-    blobs: Mutex<BlobCache>,
-    checks: Mutex<CheckCache>,
-    scrub_verdicts: Mutex<ScrubVerdictCache>,
-    name_counts: Mutex<NameCountsCache>,
+    blobs: Mutex<Lru<BlobKey, Arc<Vec<u8>>>>,
+    checks: Mutex<Lru<CheckCacheKey, ExportOutcome>>,
+    scrub_verdicts: Mutex<Lru<ScrubVerdictKey, CachedScrubVerdict>>,
+    name_counts: Mutex<Lru<NameCountKey, usize>>,
 }
 
 static GLOBAL_CACHES: OnceLock<ExportCaches> = OnceLock::new();
 
 fn global_caches() -> &'static ExportCaches {
     GLOBAL_CACHES.get_or_init(|| ExportCaches {
-        blobs: Mutex::new(BlobCache::new(
+        blobs: Mutex::new(Lru::new(
             BLOB_CACHE_MAX_ENTRIES,
             BLOB_CACHE_MAX_BYTES,
             BLOB_CACHE_MAX_ITEM_BYTES,
+            ORDER_COMPACT_FLOOR,
         )),
-        checks: Mutex::new(CheckCache::new(CHECK_CACHE_MAX_ENTRIES, CHECK_CACHE_MAX_BYTES)),
-        scrub_verdicts: Mutex::new(ScrubVerdictCache::new(
+        checks: Mutex::new(Lru::new(
+            CHECK_CACHE_MAX_ENTRIES,
+            CHECK_CACHE_MAX_BYTES,
+            NO_ITEM_CAP,
+            CHECK_ORDER_COMPACT_FLOOR,
+        )),
+        scrub_verdicts: Mutex::new(Lru::new(
             VERDICT_CACHE_DEFAULT_ENTRIES,
             VERDICT_CACHE_MAX_BYTES,
+            NO_ITEM_CAP,
+            ORDER_COMPACT_FLOOR,
         )),
-        name_counts: Mutex::new(NameCountsCache::new(
+        name_counts: Mutex::new(Lru::new(
             VERDICT_CACHE_DEFAULT_ENTRIES,
             VERDICT_CACHE_MAX_BYTES,
+            NO_ITEM_CAP,
+            ORDER_COMPACT_FLOOR,
         )),
     })
 }
@@ -804,7 +560,17 @@ pub(crate) fn read_git_blobs_cached(
             .blobs
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        cache.get_many(repo_key, oids)
+        let mut hits: Vec<(String, Arc<Vec<u8>>)> = Vec::new();
+        let mut misses = BTreeSet::new();
+        for oid in oids {
+            match cache.get(&blob_key(repo_key, oid)) {
+                Some(bytes) => hits.push((oid.clone(), bytes)),
+                None => {
+                    misses.insert(oid.clone());
+                }
+            }
+        }
+        (hits, misses)
     };
     let mut out = BTreeMap::new();
     for (oid, arc_bytes) in hits {
@@ -832,7 +598,8 @@ pub(crate) fn read_git_blobs_cached(
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         for (oid, shared) in fetched {
-            cache.insert(repo_key, oid, shared);
+            let len = shared.len();
+            cache.insert(blob_key(repo_key, &oid), shared, len);
         }
     }
     Ok(out)
@@ -856,7 +623,7 @@ pub(crate) fn check_cache_get(
         .checks
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    cache.insert(key.clone(), disk_hit.clone());
+    check_cache_insert(&mut cache, key.clone(), disk_hit.clone());
     Some(disk_hit)
 }
 
@@ -874,7 +641,7 @@ pub(crate) fn check_cache_put(
             .checks
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        cache.insert(key.clone(), outcome.clone());
+        check_cache_insert(&mut cache, key.clone(), outcome.clone());
     }
     if max_entries > 0 {
         if let Some(disk) = disk {
@@ -928,7 +695,8 @@ pub(crate) fn scrub_verdict_get_many(
                 .unwrap_or_else(PoisonError::into_inner);
             for &(path, mode, oid) in &misses {
                 if let Some(v) = disk_hits.get(path) {
-                    cache.insert(
+                    scrub_verdict_insert(
+                        &mut cache,
                         ScrubVerdictKey {
                             repo: Arc::clone(repo_key),
                             oid: oid.to_owned(),
@@ -970,7 +738,7 @@ pub(crate) fn scrub_verdict_insert_many(
                 path: path.clone(),
                 policy_digest: policy_digest.to_owned(),
             };
-            cache.insert(key, verdict.clone());
+            scrub_verdict_insert(&mut cache, key, verdict.clone());
         }
     }
     if let (Some(disk), false) = (disk, computed.is_empty()) {
@@ -1020,7 +788,8 @@ pub(crate) fn name_counts_get_many(
                 .unwrap_or_else(PoisonError::into_inner);
             for &(oid, path) in &misses {
                 if let Some(&count) = disk_hits.get(&(oid.to_owned(), path.to_owned())) {
-                    cache.insert(
+                    name_count_insert(
+                        &mut cache,
                         NameCountKey {
                             repo: Arc::clone(repo_key),
                             oid: oid.to_owned(),
@@ -1060,13 +829,14 @@ pub(crate) fn name_counts_insert_many(
                 path: path.clone(),
                 policy_digest: policy_digest.to_owned(),
             };
-            cache.insert(key, *body_count);
+            name_count_insert(&mut cache, key, *body_count);
         }
     }
     if let (Some(disk), false) = (disk, computed.is_empty()) {
         disk.name_counts_insert_many(repo_key, policy_digest, computed, max_entries);
     }
 }
+
 
 #[cfg(test)]
 mod tests {
@@ -1110,39 +880,40 @@ mod tests {
     #[test]
     fn blob_cache_enforces_entry_byte_and_item_bounds_with_lru_eviction() {
         let repo = Arc::new(PathBuf::from("/tmp/r/.git"));
-        let mut cache = BlobCache::new(3, 100, 60);
+        let mut cache = Lru::new(3, 100, 60, ORDER_COMPACT_FLOOR);
 
         // Oversized single item (> 60 B) must be skipped without evicting anything.
-        cache.insert(&repo, "oid1".into(), Arc::new(vec![1u8; 40]));
-        cache.insert(&repo, "oid2".into(), Arc::new(vec![2u8; 40]));
-        cache.insert(&repo, "huge".into(), Arc::new(vec![9u8; 61]));
+        cache.insert(blob_key(&repo, "oid1"), Arc::new(vec![1u8; 40]), 40);
+        cache.insert(blob_key(&repo, "oid2"), Arc::new(vec![2u8; 40]), 40);
+        cache.insert(blob_key(&repo, "huge"), Arc::new(vec![9u8; 61]), 61);
         assert_eq!(cache.held_bytes(), 80);
-        assert!(cache.get(&repo, "huge").is_none());
+        assert!(cache.get(&blob_key(&repo, "huge")).is_none());
 
         // Touch oid1 so oid2 becomes LRU; inserting 40 B more must evict oid2 (to fit 100 B cap).
-        assert_eq!(cache.get(&repo, "oid1").unwrap().as_slice(), &[1u8; 40]);
-        cache.insert(&repo, "oid3".into(), Arc::new(vec![3u8; 40]));
+        assert_eq!(cache.get(&blob_key(&repo, "oid1")).unwrap().as_slice(), &[1u8; 40]);
+        cache.insert(blob_key(&repo, "oid3"), Arc::new(vec![3u8; 40]), 40);
         assert_eq!(cache.held_bytes(), 80);
-        assert!(cache.get(&repo, "oid1").is_some(), "recently touched oid1 must survive");
-        assert!(cache.get(&repo, "oid2").is_none(), "LRU oid2 must be evicted");
-        assert!(cache.get(&repo, "oid3").is_some());
+        assert!(cache.get(&blob_key(&repo, "oid1")).is_some(), "recently touched oid1 must survive");
+        assert!(cache.get(&blob_key(&repo, "oid2")).is_none(), "LRU oid2 must be evicted");
+        assert!(cache.get(&blob_key(&repo, "oid3")).is_some());
 
         // Entry-count bound (max 3): inserting two small items evicts LRU once past 3 entries.
-        cache.insert(&repo, "oid4".into(), Arc::new(vec![4u8; 10]));
-        cache.insert(&repo, "oid5".into(), Arc::new(vec![5u8; 10]));
+        cache.insert(blob_key(&repo, "oid4"), Arc::new(vec![4u8; 10]), 10);
+        cache.insert(blob_key(&repo, "oid5"), Arc::new(vec![5u8; 10]), 10);
         assert!(cache.held_bytes() <= 100);
     }
 
     #[test]
     fn check_cache_enforces_bounds_and_skips_reach_unavailable() {
-        let mut cache = CheckCache::new(2, 64 * 1024);
+        let mut cache = Lru::new(2, 64 * 1024, NO_ITEM_CAP, CHECK_ORDER_COMPACT_FLOOR);
 
         let k1 = sample_check_key("c1");
         let k2 = sample_check_key("c2");
         let k3 = sample_check_key("c3");
         let k_unavail = sample_check_key("c_unavail");
 
-        cache.insert(
+        check_cache_insert(
+            &mut cache,
             k_unavail.clone(),
             sample_outcome(
                 false,
@@ -1151,11 +922,11 @@ mod tests {
         );
         assert!(cache.get(&k_unavail).is_none(), "ReachUnavailable must never be cached");
 
-        cache.insert(k1.clone(), sample_outcome(true, Vec::new()));
-        cache.insert(k2.clone(), sample_outcome(false, Vec::new()));
+        check_cache_insert(&mut cache, k1.clone(), sample_outcome(true, Vec::new()));
+        check_cache_insert(&mut cache, k2.clone(), sample_outcome(false, Vec::new()));
         // Touch k1 so k2 is LRU.
         assert!(cache.get(&k1).is_some());
-        cache.insert(k3.clone(), sample_outcome(true, Vec::new()));
+        check_cache_insert(&mut cache, k3.clone(), sample_outcome(true, Vec::new()));
         assert!(cache.get(&k1).is_some());
         assert!(cache.get(&k2).is_none(), "LRU k2 must be evicted");
         assert!(cache.get(&k3).is_some());
@@ -1164,7 +935,7 @@ mod tests {
     #[test]
     fn verdict_caches_enforce_setting_cap_and_disable_at_zero() {
         let repo = Arc::new(PathBuf::from("/tmp/repo/.git"));
-        let mut scrub = ScrubVerdictCache::new(2, 64 * 1024);
+        let mut scrub = Lru::new(2, 64 * 1024, NO_ITEM_CAP, ORDER_COMPACT_FLOOR);
         let mk = |oid: &str, path: &str| ScrubVerdictKey {
             repo: Arc::clone(&repo),
             oid: oid.to_owned(),
@@ -1177,40 +948,99 @@ mod tests {
             refusals: Vec::new(),
             warnings: Vec::new(),
         };
-        scrub.insert(mk("o1", "a.rs"), v(10));
-        scrub.insert(mk("o2", "b.rs"), v(20));
+        scrub_verdict_insert(&mut scrub, mk("o1", "a.rs"), v(10));
+        scrub_verdict_insert(&mut scrub, mk("o2", "b.rs"), v(20));
         assert!(scrub.get(&mk("o1", "a.rs")).is_some());
-        scrub.insert(mk("o3", "c.rs"), v(30));
+        scrub_verdict_insert(&mut scrub, mk("o3", "c.rs"), v(30));
         assert!(scrub.get(&mk("o1", "a.rs")).is_some());
         assert!(scrub.get(&mk("o2", "b.rs")).is_none(), "LRU o2 evicted");
         scrub.sync_cap(0);
-        scrub.insert(mk("o4", "d.rs"), v(40));
+        scrub_verdict_insert(&mut scrub, mk("o4", "d.rs"), v(40));
 
-        let mut counts = NameCountsCache::new(2, 64 * 1024);
+        let mut counts = Lru::new(2, 64 * 1024, NO_ITEM_CAP, ORDER_COMPACT_FLOOR);
         let nk = |oid: &str, path: &str| NameCountKey {
             repo: Arc::clone(&repo),
             oid: oid.to_owned(),
             path: path.to_owned(),
             policy_digest: "p1".to_owned(),
         };
-        counts.insert(nk("o1", "a.rs"), 1);
-        counts.insert(nk("o2", "b.rs"), 2);
+        name_count_insert(&mut counts, nk("o1", "a.rs"), 1);
+        name_count_insert(&mut counts, nk("o2", "b.rs"), 2);
         assert_eq!(counts.get(&nk("o1", "a.rs")), Some(1));
-        counts.insert(nk("o3", "c.rs"), 3);
+        name_count_insert(&mut counts, nk("o3", "c.rs"), 3);
         assert_eq!(counts.get(&nk("o2", "b.rs")), None);
         counts.sync_cap(0);
     }
 
     #[test]
     fn check_cache_skips_unreadable_list_refusals() {
-        let mut cache = CheckCache::new(4, 64 * 1024);
+        let mut cache = Lru::new(4, 64 * 1024, NO_ITEM_CAP, CHECK_ORDER_COMPACT_FLOOR);
         for class in [ScrubClass::PrivateNamesUnknown, ScrubClass::PrivateNeedlesUnknown] {
             let key = sample_check_key(class.code());
-            cache.insert(
+            check_cache_insert(
+                &mut cache,
                 key.clone(),
                 sample_outcome(false, vec![ScrubFinding::new(class, "list", "unreadable")]),
             );
             assert!(cache.get(&key).is_none(), "{class:?} must never be cached");
         }
+    }
+
+    /// One shape now carries all four caches, so the bounds that used to be written four times are
+    /// proved once, on every cache the export page keeps: each answers only what its own cap
+    /// admitted, and a cap of 0 drops what it held.
+    #[test]
+    fn lru_bounds_hold_for_every_cache_the_export_page_keeps() {
+        let repo = Arc::new(PathBuf::from("/tmp/repo/.git"));
+
+        let mut blobs = Lru::new(2, 100, 60, ORDER_COMPACT_FLOOR);
+        blobs.insert(blob_key(&repo, "kept"), Arc::new(vec![1u8; 40]), 40);
+        blobs.insert(blob_key(&repo, "huge"), Arc::new(vec![9u8; 61]), 61);
+        assert!(blobs.get(&blob_key(&repo, "huge")).is_none(), "over the item cap");
+        assert_eq!(blobs.held_bytes(), 40, "a skipped item charges nothing");
+
+        let mut checks = Lru::new(1, 64 * 1024, NO_ITEM_CAP, CHECK_ORDER_COMPACT_FLOOR);
+        check_cache_insert(&mut checks, sample_check_key("c1"), sample_outcome(true, Vec::new()));
+        check_cache_insert(
+            &mut checks,
+            sample_check_key("c_reach"),
+            sample_outcome(false, vec![ScrubFinding::new(ScrubClass::ReachUnavailable, "reach.json", "timed out")]),
+        );
+        assert!(checks.get(&sample_check_key("c1")).is_some());
+        assert!(
+            checks.get(&sample_check_key("c_reach")).is_none(),
+            "ReachUnavailable must never be cached"
+        );
+
+        let mut scrub = Lru::new(1, 64 * 1024, NO_ITEM_CAP, ORDER_COMPACT_FLOOR);
+        let verdict_key = |oid: &str| ScrubVerdictKey {
+            repo: Arc::clone(&repo),
+            oid: oid.to_owned(),
+            mode: "100644".to_owned(),
+            path: "a.rs".to_owned(),
+            policy_digest: "p1".to_owned(),
+        };
+        let verdict = CachedScrubVerdict {
+            blob_len: 10,
+            refusals: Vec::new(),
+            warnings: Vec::new(),
+        };
+        scrub_verdict_insert(&mut scrub, verdict_key("o1"), verdict.clone());
+        scrub.sync_cap(0);
+        assert!(scrub.get(&verdict_key("o1")).is_none(), "a cap of 0 disables the cache");
+
+        let mut counts = Lru::new(1, 64 * 1024, NO_ITEM_CAP, ORDER_COMPACT_FLOOR);
+        let count_key = |oid: &str| NameCountKey {
+            repo: Arc::clone(&repo),
+            oid: oid.to_owned(),
+            path: "a.rs".to_owned(),
+            policy_digest: "p1".to_owned(),
+        };
+        name_count_insert(&mut counts, count_key("o1"), 7);
+        assert_eq!(counts.get(&count_key("o1")), Some(7));
+        name_count_insert(&mut counts, count_key("o1"), 9);
+        assert_eq!(counts.get(&count_key("o1")), Some(9), "a held key takes the new value");
+        counts.sync_cap(0);
+        assert_eq!(counts.get(&count_key("o1")), None, "a cap of 0 disables the cache");
     }
 }

@@ -22,6 +22,8 @@ const REFLEX_TAG: &str = "REFLEX: ";
 const POSTURE_TAG: &str = "[fleet posture] ";
 const STATE_TAG: &str = "[fleet state] ";
 
+const SHORT_POSTURE: &str = "[fleet posture] passive: one headline line.";
+
 #[derive(Default)]
 struct ReflexEntry {
     id: String,
@@ -137,7 +139,7 @@ struct HeldReflexDir {
     entries: std::sync::Arc<Vec<CachedReflex>>,
 }
 
-fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedReflex>> {
+fn load_reflex_dir(dir: &Path) -> std::sync::Arc<Vec<CachedReflex>> {
     use std::sync::{Arc, Mutex, OnceLock};
     static CACHE: OnceLock<Mutex<Vec<HeldReflexDir>>> = OnceLock::new();
     let Ok(read_dir) = fs::read_dir(dir) else { return Arc::new(Vec::new()) };
@@ -220,7 +222,7 @@ fn load_reflex_dir(global_dir: &Path, dir: &Path) -> std::sync::Arc<Vec<CachedRe
     let wall = fleetd_infra::time::UtcTimestamp::now()
         .map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
         .unwrap_or(0.0);
-    let racy = fleetd_store::store_jit::racy_s(global_dir);
+    let racy = fleetd_store::store_jit::RACY_S;
     if cacheable && files.iter().all(|s| wall - s.changed_s() >= racy) {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         fleetd_infra::filecache::hold_newest(&mut held, REFLEX_DIR_CACHE_CAP, HeldReflexDir { dir: dir.to_path_buf(), files, entries: Arc::clone(&entries) }, |a, b| a.dir == b.dir);
@@ -293,7 +295,7 @@ pub(crate) struct ActReflex {
 
 /// The live act reflexes of the global folder, by id. A project's own folder holds none (`fleet reflex add --verb` writes here).
 pub(crate) fn act_reflexes(global_dir: &Path) -> Vec<ActReflex> {
-    let entries = load_reflex_dir(global_dir, &global_dir.join("reflexes"));
+    let entries = load_reflex_dir(&global_dir.join("reflexes"));
     let mut out: Vec<ActReflex> = entries
         .iter()
         .filter_map(|e| {
@@ -313,32 +315,32 @@ pub(crate) fn act_reflexes(global_dir: &Path) -> Vec<ActReflex> {
 /// The live `signal: refused` entry this project's seats hear, as (id, line with its slots unfilled).
 pub(crate) fn refused_steer(global_dir: &Path, project: Option<&str>) -> Option<(String, String)> {
     reflex_dirs(global_dir, project).iter().rev().find_map(|dir| {
-        load_reflex_dir(global_dir, dir)
+        load_reflex_dir(dir)
             .iter()
             .find(|e| matches!(e.trigger, Trigger::Refused) && in_scope(e, project))
             .map(|e| (e.id.clone(), e.line.clone()))
     })
 }
 
-/// Render live reflexes matching `prompt` and `arrival` under `<global>/reflexes/reflex-*.md`
-/// (and `<fleet>/<project>/reflexes/`), returning the budget-fitted block plus the delivered
-/// `(id, line)` pairs in delivery order.
+/// Render live reflexes matching `prompt` and `arrival` under `<global>/reflexes/reflex-*.md` (and `<fleet>/<project>/reflexes/`), returning the budget-fitted block plus the delivered `(id, line)` pairs in delivery order.
 pub(crate) fn reflex_lane_items_for_arrival(
     global_dir: &Path,
     project: Option<&str>,
     prompt: &str,
     arrival: Option<&str>,
     budget: usize,
+    heard: &BTreeSet<String>,
 ) -> Option<(String, Vec<(String, String)>)> {
     if budget == 0 || prompt.trim().is_empty() { return None; }
     let mut matched: Vec<(String, String)> = Vec::new();
     for dir in reflex_dirs(global_dir, project) {
-        let entries = load_reflex_dir(global_dir, &dir);
+        let entries = load_reflex_dir(&dir);
         for entry in entries.iter() {
             let arrival_ok = entry.arrivals.is_empty()
                 || arrival.is_none_or(|a| entry.arrivals.iter().any(|allowed| allowed.eq_ignore_ascii_case(a)));
             let Trigger::Prompt(regex) = &entry.trigger else { continue };
             if !in_scope(entry, project) || !arrival_ok || !regex.is_match(prompt) { continue; }
+            if heard.contains(&entry.id) { continue; }
             matched.push((entry.id.clone(), entry.line.clone()));
         }
     }
@@ -364,7 +366,7 @@ pub(crate) fn reflex_lane_for_arrival(
     arrival: Option<&str>,
     budget: usize,
 ) -> Option<String> {
-    reflex_lane_items_for_arrival(global_dir, project, prompt, arrival, budget).map(|(block, _)| block)
+    reflex_lane_items_for_arrival(global_dir, project, prompt, arrival, budget, &BTreeSet::new()).map(|(block, _)| block)
 }
 
 /// Render live reflexes matching `prompt` (unfiltered by arrival, for direct callers and tests).
@@ -526,10 +528,14 @@ pub(crate) fn ending_lane(
     };
     let arrival = arrival();
     if arrival == Arrival::Present {
-        return render(
-            format!("{POSTURE_TAG}PRESENT: the owner just wrote in this pane; answer them directly, and this turn ends normally."),
-            serde_json::json!(["present", null]),
-        );
+        return Ending {
+            block: join_within_budget(
+                &[format!("{POSTURE_TAG}PRESENT: the owner just wrote in this pane; answer them directly, and this turn ends normally.")],
+                budget,
+            ),
+            memo: None,
+            ..Ending::default()
+        };
     }
     // On Pending too, whose line first says to answer him if the words are his: "otherwise a headline" was read as the
     // rule of every later turn.
@@ -556,14 +562,16 @@ pub(crate) fn ending_lane(
         }
     };
     if arrival == Arrival::Pending {
-        // Most prompts he types arrive here. A context that heard the whole rule gets its short form; the next passive turn
-        // says the whole again.
         let known = crate::away_ending::has_explicit_directive_config(settings, mode) && matches!(heard(), Ok(Some(_)));
         let directive = if known { crate::away_ending::ending_short(settings, face.as_deref()) } else { directive };
-        return render(
-            format!("{POSTURE_TAG}pending: this prompt's source is recorded after this hook. If the owner wrote it, answer them and end normally; otherwise the passive ending: {directive}"),
-            serde_json::json!(["pending", null]),
-        );
+        return Ending {
+            block: join_within_budget(
+                &[format!("{POSTURE_TAG}pending: this prompt's source is recorded after this hook. If the owner wrote it, answer them and end normally; otherwise the passive ending: {directive}")],
+                budget,
+            ),
+            memo: None,
+            ..Ending::default()
+        };
     }
     let line = format!("{POSTURE_TAG}passive ending: {directive}");
     // What is remembered is what was said: a line cut to its room is one saying, and more room is another (fleet/299: a cut
@@ -572,10 +580,13 @@ pub(crate) fn ending_lane(
     let fp = fleetd_infra::crypto::sha256_hex(format!("{mode}\0{directive}{cut}").as_bytes())[..16].to_string();
     let memo = serde_json::json!(["passive", fp]);
     if matches!(heard(), Ok(Some(ref prior)) if *prior == memo) {
-        let short = is_quiet
-            .then(|| format!("{POSTURE_TAG}passive ending: {}", crate::away_ending::ending_short(settings, face.as_deref())))
-            .and_then(|line| join_within_budget(&[line], budget));
-        return Ending { memo: Some(memo), short, ..Ending::default() };
+        let short = if mode == "headline" {
+            SHORT_POSTURE.to_string()
+        } else {
+            format!("{POSTURE_TAG}passive: {}", crate::away_ending::ending_short(settings, face.as_deref()))
+        };
+        let short = join_within_budget(&[short], budget);
+        return Ending { block: short.clone(), memo: Some(memo), short, ..Ending::default() };
     }
     let past = crate::hooktext::over(&line, crate::hooktext::posture_line_chars(settings));
     let mut out = render(line, memo);
@@ -629,11 +640,8 @@ pub(crate) fn fill_clause(
     ))
 }
 
-/// Keep the directives among `notes` within `budget` bytes, whole notes only, in their order: the owner's posture
-/// and the state lane (the capacity board's start line). Every other note waits for a prompt the seat types. A
-/// directive that does not fit is counted in one closing line naming `key`, so a budget at its limit reads as a
-/// finding (bloat), never a silent drop.
-pub(crate) fn keep_directives_within(notes: &mut Vec<String>, budget: usize, key: &str) {
+/// Keep the directives among `notes` within `budget` bytes, whole notes only, in their order: the owner's posture and the state lane (the capacity board's start line).
+pub(crate) fn keep_directives_within(notes: &mut Vec<String>, budget: usize) -> usize {
     let mut ordered = std::mem::take(notes);
     ordered.retain(|n| n.starts_with(POSTURE_TAG) || n.starts_with(STATE_TAG));
     let mut used = 0usize;
@@ -647,9 +655,7 @@ pub(crate) fn keep_directives_within(notes: &mut Vec<String>, budget: usize, key
             held += 1;
         }
     }
-    if held > 0 {
-        notes.push(format!("[fleet] {held} note(s) held by {key} ({budget}B): at the limit is bloat"));
-    }
+    held
 }
 
 #[derive(Clone, Debug, Default)]
@@ -864,8 +870,10 @@ fn fold_owed(line: &str, owed: crate::facts::owed_by::OwedCounts) -> String {
 mod tests {
     use super::{
         ending_lane, join_within_budget, posture_lane, reflex_lane_items_for_arrival, state_lane, Arrival, Ending,
+        SHORT_POSTURE,
     };
     use std::collections::BTreeMap;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
@@ -879,11 +887,19 @@ mod tests {
         );
         let clipped = render(16, None);
         assert_eq!(clipped.block.as_deref(), Some("[fleet posture]"));
-        assert!(render(16, clipped.memo.clone()).block.is_none(), "the same cut line is said once, not on every notice");
+        let short = render(16, clipped.memo.clone());
+        assert_eq!(
+            short.block.as_deref(),
+            Some("[fleet posture]"),
+            "the same cut line is not said again, but the one short line is, within its room"
+        );
+        assert!(short.short.is_some(), "the short line rides behind the owner notice too");
         let heard = render(640, clipped.memo);
         assert!(heard.block.as_deref().is_some_and(|s| s.contains("passive ending: End a passive turn")));
         assert!(heard.memo.is_some(), "a complete directive must be remembered");
-        assert!(render(640, heard.memo).block.is_none(), "the full ending is said once");
+        let held = render(640, heard.memo);
+        assert_eq!(held.block.as_deref(), Some(SHORT_POSTURE), "the full ending is said once, then the one short line");
+        assert_eq!(held.short.as_deref(), Some(SHORT_POSTURE));
     }
 
     #[test]
@@ -896,7 +912,7 @@ mod tests {
             );
             let present = render(Arrival::Present);
             assert!(present.block.as_deref().is_some_and(|s| s.starts_with("[fleet posture] PRESENT:")), "{mode}");
-            assert_eq!(present.memo, Some(serde_json::json!(["present", null])), "{mode}");
+            assert_eq!(present.memo, None, "{mode}: the pair stands, so the rule already held is not overwritten");
             assert_eq!(render(Arrival::Passive), Ending::default(), "{mode} without a face adds no directive");
         }
     }
@@ -919,7 +935,7 @@ mod tests {
         write("a-short", "Short one.");
         write("b-long", &format!("Long {}", "x".repeat(200)));
         write("c-short", "Short two.");
-        let (block, items) = reflex_lane_items_for_arrival(&dir, None, "please check needle", None, 80)
+        let (block, items) = reflex_lane_items_for_arrival(&dir, None, "please check needle", None, 80, &BTreeSet::new())
             .expect("two short reflexes fit");
         let lines: Vec<String> = block.lines().map(str::to_owned).collect();
         assert_eq!(lines.len(), 2, "a shorter reflex after one that does not fit is still delivered: {block:?}");
@@ -929,7 +945,7 @@ mod tests {
         assert!(items.iter().all(|(_, text)| lines.contains(text)), "each item is a delivered line: {items:?}");
 
         // A lone reflex over the budget is delivered capped, as join_within_budget always did.
-        let (cut, cut_items) = reflex_lane_items_for_arrival(&dir, None, "please check needle", None, 12)
+        let (cut, cut_items) = reflex_lane_items_for_arrival(&dir, None, "please check needle", None, 12, &BTreeSet::new())
             .expect("the first line is capped, never dropped");
         let whole = items[0].1.clone();
         assert_eq!(Some(cut.clone()), join_within_budget(&[whole], 12));

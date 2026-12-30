@@ -138,6 +138,30 @@ pub fn for_global(global: &Path) -> PathBuf {
     for_global_in(global, &process_env)
 }
 
+/// A machine that is no node of fab and that an agent proposes the owner should open to the agents.
+pub struct Proposed { pub whose: String, pub address: String, pub names: Vec<String> }
+
+/// The `[[administered]]` rows of `<fab home>/nodes.toml`: `host`, `ssh_aliases`, `whose` ("your laptop") and
+/// `address`, where ssh's files lead each of the names. A row opens
+/// nothing and is no node (every reader of nodes takes `[[node]]` alone); it is what the Guards page offers him to press on.
+/// A row that names the hub, a node the machine it is read on or no plain host name is left out, and so is every row of a file that does not read.
+pub fn proposed_machines(fab_home: &Path) -> Vec<Proposed> {
+    // fail-open-allow: a proposal that does not read is not offered, and what the owner's own list holds is shown without it
+    let Some(doc) = std::fs::read_to_string(fab_home.join("nodes.toml")).ok().and_then(|t| toml::from_str::<toml::Table>(&t).ok()) else { return Vec::new() };
+    let text = |row: &toml::Value, key: &str| row.get(key).and_then(toml::Value::as_str).unwrap_or("").to_owned();
+    let names = |row: &toml::Value| -> Vec<String> {
+        let more = row.get("ssh_aliases").and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_str).map(str::to_owned);
+        [text(row, "host"), text(row, "tailnet_alias")].into_iter().chain(more).filter(|n| !n.is_empty()).collect()
+    };
+    let rows = |key: &str| doc.get(key).and_then(toml::Value::as_array).into_iter().flatten();
+    let taken: Vec<String> = doc.get("hub").into_iter().chain(rows("node")).flat_map(names).map(|n| n.to_ascii_lowercase()).collect();
+    let here = |n: &str| n.eq_ignore_ascii_case("localhost") || n.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback() || ip.is_unspecified());
+    let plain = |n: &str| (1..=64).contains(&n.len()) && !n.starts_with('-') && n.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    let whose = |row: &toml::Value| text(row, "whose").chars().filter(|c| !c.is_control()).take(40).collect();
+    rows("administered").map(|row| Proposed { whose: whose(row), address: text(row, "address"), names: names(row) })
+        .filter(|m| !m.names.is_empty() && m.names.iter().chain([&m.address]).all(|n| plain(n) && !here(n) && !taken.contains(&n.to_ascii_lowercase()))).collect()
+}
+
 /// This process's environment as a lookup: a value that is not UTF-8 is read lossily.
 pub fn process_env(key: &str) -> Option<String> {
     std::env::var_os(key).map(|v| v.to_string_lossy().into_owned())

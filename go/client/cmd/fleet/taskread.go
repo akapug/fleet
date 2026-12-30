@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/proto"
@@ -33,6 +35,10 @@ func taskWhole(verb string, args []string) bool {
 	if taskWrites(verb) {
 		return false
 	}
+	return taskJSON(args) || taskFilterCheck() != ""
+}
+
+func taskJSON(args []string) bool {
 	for _, arg := range args {
 		if arg == "--" {
 			break
@@ -41,7 +47,7 @@ func taskWhole(verb string, args []string) bool {
 			return true
 		}
 	}
-	return taskFilterCheck() != ""
+	return false
 }
 
 func taskDeadlineError(err error, timeout time.Duration, write bool) error {
@@ -106,7 +112,15 @@ func serveTaskRead(verb string) func(args []string, call routeCall) routeOutcome
 			return routeOutcome{miss: taskDeadlineError(err, timeout, taskWrites(verb))}
 		}
 		if !resp.OK {
-			fmt.Fprintf(os.Stderr, "fab task %s: %s\n", verb, resp.Text())
+			product, reason := "fab", resp.Text()
+			if resp.Error == "task_unavailable" && !taskJSON(args) {
+				// The fleet alias has already become fab by dispatch. Name the entry the user ran.
+				product = filepath.Base(os.Args[0])
+				if !taskTransientUnavailable(resp.Detail) {
+					reason += "; keep the task files intact and ask the operator to verify the task record before retrying"
+				}
+			}
+			fmt.Fprintf(os.Stderr, "%s task %s: %s\n", product, verb, reason)
 			return routeOutcome{served: true, exit: 2}
 		}
 		answer, err := proto.DecodeReadAnswer(resp.Data)
@@ -116,4 +130,11 @@ func serveTaskRead(verb string) func(args []string, call routeCall) routeOutcome
 		}
 		return routeOutcome{served: true, exit: answer.Print(os.Stdout, os.Stderr), answered: c.Answered()}
 	}
+}
+
+// taskTransientUnavailable distinguishes a startup fold warm or transient fold-lock wait from a corrupt or
+// unreadable task ledger, so callers are not falsely told to verify task files during a version rollover.
+func taskTransientUnavailable(detail string) bool {
+	return strings.Contains(detail, "being read in after a new version") ||
+		strings.Contains(detail, "fold lock busy")
 }

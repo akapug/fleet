@@ -1,8 +1,8 @@
 //! What fills a disk, measured, so the trash reap's alarm bar is the room the disk's own fill needs, not a percent.
 //!
 //! THE READING. Each trash-reap pass the gc loop runs appends one sample (when, available bytes, size) of the filesystem
-//! holding each trash root to `disk-fill.json` in the trash reap's record dir (`trash.manifest_dir`, beside its pass
-//! manifests; default `<global>/.state/trash-reap/`), keyed by the root, keeping the samples inside
+//! holding each trash root to `disk-fill.json` in the trash reap's record dir (`<global>/.state/trash-reap/`, beside its pass
+//! manifests), keyed by the root, keeping the samples inside
 //! [`FILL_WINDOW_H`] (at most [`FILL_MAX_SAMPLES`]). Over the kept span:
 //! - filled: the sum of every drop in available bytes between two samples in a row. A rise (something freed it) is not
 //!   subtracted: the reading is what the writers wrote, the rate the disk fills at when nothing is reaped.

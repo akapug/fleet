@@ -1,26 +1,8 @@
-//! Dispatcher and shared owner-door helpers for Batch 2 console pages (`plan`, `projects`, `quota`, `roster`, `seats`, `sensors`, `sessions`, `settings`, `signing`, `team`, `work`).
+//! Shared console page and owner-door helpers.
 
 use crate::backing::PageData;
 use crate::render::esc;
 use serde_json::{Map, Value};
-
-pub(crate) fn draw(page_key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> Option<String> {
-    match page_key {
-        "roster" | "team" | "seats" => Some(crate::pages_people_trace::draw(data, door, query)),
-        // The "Who can take it" tab reads its own source, so it stands when the task list does not.
-        "work" if data.state != "unknown" || data.facts.contains_key("plan") => Some(crate::work_page::draw(data, door, query, work_default)),
-        "capacity" if data.state != "unknown" => Some(crate::capacity_page::draw(data, door, query)),
-        // The list of changes to take out reads by itself, so tab Now draws it when the task list does not.
-        "work" => {
-            let list = if matches!(qv(query, "tab"), "" | "now") { crate::veto::draw_section(&data.facts, door) } else { String::new() };
-            Some(crate::look_supply::unread_page(page_key, "/work", &list, data, query))
-        }
-        "capacity" => Some(crate::look_supply::unread_page(page_key, "/capacity", "", data, query)),
-        "projects" => Some(crate::pages_ops_supply::draw(page_key, data, door, query)),
-        "settings" => Some(crate::pages_tail::draw(page_key, data, door, query)),
-        _ => None,
-    }
-}
 
 /// What a page says in the place of its write controls when the reader has no door: not signed in, or on another machine.
 pub(crate) const READS_ONLY: &str = "This page only reads until you sign in: press Sign in where a page shows it, or run <code>fleet door</code> on the computer fleet runs on.";
@@ -89,16 +71,7 @@ pub(crate) fn val_str(v: &Value) -> String {
     }
 }
 
-/// `rows` is every row the window reads: on a page that shows only the first of them, the count is the first, not the whole.
-pub(crate) fn row_window_first<'a, T>(rows: &'a [T], query: &Map<String, Value>, key: &str, path: &str, size: usize) -> (&'a [T], String) {
-    window(rows, query, key, path, size, "the first ")
-}
-
 pub(crate) fn row_window<'a, T>(rows: &'a [T], query: &Map<String, Value>, key: &str, path: &str, size: usize) -> (&'a [T], String) {
-    window(rows, query, key, path, size, "")
-}
-
-fn window<'a, T>(rows: &'a [T], query: &Map<String, Value>, key: &str, path: &str, size: usize, first: &str) -> (&'a [T], String) {
     if rows.len() <= size || size == 0 { return (rows, String::new()); }
     let last_p = (rows.len() - 1) / size;
     let page = qv(query, key).parse::<usize>().unwrap_or(0).min(last_p);
@@ -110,7 +83,7 @@ fn window<'a, T>(rows: &'a [T], query: &Map<String, Value>, key: &str, path: &st
         qs.push(format!("{}={n}", qenc(key)));
         Some(format!(r#"<a href="{}?{}">{lbl}</a>"#, esc(path), esc(&qs.join("&"))))
     }).collect();
-    (&rows[start..end], format!(r#"<p class="sub pager">Rows {}-{end} of {first}{}. {}</p>"#, start + 1, rows.len(), links.join(" | ")))
+    (&rows[start..end], format!(r#"<p class="sub pager">Rows {}-{end} of {}. {}</p>"#, start + 1, rows.len(), links.join(" | ")))
 }
 
 #[cfg(test)]

@@ -136,7 +136,7 @@ fn watch_wake_rechecks_holds_and_presence_before_the_no_dialog_send() {
 }
 
 #[test]
-fn an_ordinary_hold_read_takes_the_one_freeze_read_and_an_unknown_freeze_dir_holds() {
+fn an_ordinary_hold_read_takes_the_one_freeze_read() {
     let hold = |world: &World| {
         let _ = fs::remove_file(rest_path(&world.duty.global_dir, SEAT));
         let _ = fs::remove_file(world.duty.global_dir.join(".state/wall-door.json"));
@@ -145,12 +145,12 @@ fn an_ordinary_hold_read_takes_the_one_freeze_read_and_an_unknown_freeze_dir_hol
     };
     let control = World::new();
     assert_eq!(hold(&control), (None, None), "the control: no freeze, no rest, no wall holds nothing");
-    let blind = World::new();
-    fs::write(blind.duty.global_dir.join("settings.json"),
-              r#"{"bones.seathealth.wall_door":true,"seats.integrator_seat":"operator","proxy.freeze_record_dir":""}"#).unwrap();
-    let (why, token) = hold(&blind);
-    assert_eq!(token.as_deref(), Some("frozen"), "an unknown freeze directory holds the seat: {why:?}");
-    assert!(why.unwrap_or_default().contains("freeze directory is unknown"));
+    let frozen = World::new();
+    let fdir = frozen.duty.global_dir.join(".state").join(crate::lifecycle::FREEZE_RECORD_DIR);
+    fs::create_dir_all(&fdir).unwrap();
+    fs::write(fdir.join(format!("{SEAT}.json")), r#"{"until":4000000000}"#).unwrap();
+    let (why, token) = hold(&frozen);
+    assert_eq!(token.as_deref(), Some("frozen"), "a standing freeze record holds the seat: {why:?}");
 }
 
 
@@ -518,13 +518,10 @@ fn the_continue_after_a_wall_names_the_helpers_the_limit_ended() {
     assert_eq!(told.load(Ordering::SeqCst), 0, "login probe must not mark helpers told");
 }
 
-fn run_freeze_ask_case(freeze_dir: &str, entry_frozen: bool, deadman: &str) -> (usize, usize, bool, String, Vec<String>) {
+fn run_freeze_ask_case(entry_frozen: bool, deadman: &str) -> (usize, usize, bool, String, Vec<String>) {
     use crate::walldoor::{FreezerSeam, Seams, Sight, BY, ROLE};
     let world = World::new();
     let global = world.duty.global_dir.clone();
-    if freeze_dir != crate::lifecycle::FREEZE_RECORD_DIR {
-        fs::write(global.join("settings.json"), json!({"proxy.freeze_record_dir": freeze_dir}).to_string()).unwrap();
-    }
     let home = world.root.join("moved-home");
     fs::create_dir_all(&home).unwrap();
     fs::write(home.join(".claude.json"), json!({"oauthAccount": {"emailAddress": "now@example.com"}}).to_string()).unwrap();
@@ -532,7 +529,7 @@ fn run_freeze_ask_case(freeze_dir: &str, entry_frozen: bool, deadman: &str) -> (
     let rested = crate::wake::rest::mark(&global, SEAT, "walled", BY, ROLE, Some(NOW + 600.0), NOW - 60.0).unwrap();
     fs::write(global.join(".state/wall-door.json"), json!({SEAT: {"until": NOW + 130_000.0, "since": NOW - 500.0, "rest_at": rested.at, "resume_at": NOW + 300.0,
         "pooled": true, "stopped": false, "frozen": entry_frozen, "was_frozen": !entry_frozen, "hold": "freeze", "home": home, "account": "walled@example.com", "resumed": null, "released": null}}).to_string()).unwrap();
-    let freeze = global.join(".state").join(freeze_dir);
+    let freeze = global.join(".state").join(crate::lifecycle::FREEZE_RECORD_DIR);
     fs::create_dir_all(&freeze).unwrap();
     let record = freeze.join(format!("{SEAT}.json"));
     fs::write(&record, json!({"seat": SEAT, "frozen_at": NOW - 500.0, "until": NOW + 3000.0, "reason": "walled", "deadman": deadman}).to_string()).unwrap();
@@ -562,20 +559,21 @@ fn run_freeze_ask_case(freeze_dir: &str, entry_frozen: bool, deadman: &str) -> (
 #[test]
 fn the_door_thaws_its_own_freeze_to_ask_for_the_new_login_and_leaves_a_hands() {
     for (deadman, want_sent, want_told) in [("pid:1:wallfront", 1, 0), ("pid:1:by-hand", 0, 1)] {
-        let (sent, told, kept, entry, lines) = run_freeze_ask_case("freeze", true, deadman);
+        let (sent, told, kept, entry, lines) = run_freeze_ask_case(true, deadman);
         assert_eq!(sent, want_sent, "{deadman}: {lines:?} {entry}");
         assert_eq!(told, want_told, "{deadman}: {lines:?} {entry}");
         assert_eq!(kept, want_sent == 0, "{deadman}");
     }
 }
 
+// danger: refusal: a hand freeze is thawed by thaw_to_ask or a wallfront refreeze while entry.frozen is false leaves a moved seat stuck frozen.
 #[test]
 fn thaw_to_ask_reads_configured_freeze_dir_and_thaws_wallfront_refreeze_when_entry_frozen_is_false() {
-    // 1. Hand freeze in configured `proxy.freeze_record_dir` must stay untouched.
-    let (sent, told, kept, entry, lines) = run_freeze_ask_case("freeze-alt", true, "pid:1:by-hand");
-    assert_eq!((sent, told, kept), (0, 1, true), "hand freeze in custom freeze_record_dir must never be thawed: {lines:?} {entry}");
+    // 1. Hand freeze in .state/freeze must stay untouched.
+    let (sent, told, kept, entry, lines) = run_freeze_ask_case(true, "pid:1:by-hand");
+    assert_eq!((sent, told, kept), (0, 1, true), "hand freeze must never be thawed: {lines:?} {entry}");
 
     // 2. Wallfront refreeze on disk while wall-door.json has frozen=false must still be thawed for the proof turn.
-    let (sent, told, kept, entry, lines) = run_freeze_ask_case("freeze", false, "pid:2:wallfront");
+    let (sent, told, kept, entry, lines) = run_freeze_ask_case(false, "pid:2:wallfront");
     assert_eq!((sent, told, kept), (1, 0, false), "wallfront refreeze must be thawed even when entry.frozen is false: {lines:?} {entry}");
 }

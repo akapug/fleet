@@ -1,18 +1,3 @@
-// Ported by hand, line for line. The rung's decision is pure over what it reads, and each read is a fact:
-//   `git.calls`      the call's git commands as `_git.git_call` reads one: its physical directory, verb, the words after
-//                    it, whether `-h`/`--help` is among them, and the push words `_git.push_words` reads;
-//   `git.checked_out_ref`  the ref `<top>/.git/HEAD` names, for the checked-out ref `update-ref` must not move;
-//   `shared.top`     `_shared_top(at)`: the shared checkout a directory stands in, or null;
-//   `git.head`, `git.common_dir`  `_common_top(at)`: the checkout whose git directory a shallow fetch or pull would cut;
-//   `shared.followed`  the one shared checkout `fleet shared-ff` moves itself: there every form of a verb in
-//                    `shared_checkout.write_verbs` refuses, wherever a cd before it may have left the shell;
-//   `shared.opted_in` `opted_in(top)`: `work.shared_checkout_projects` names it;
-//   `claims.state`   `read_claims_strict(<chat>/.claims.json)` with the clock its rows expire against;
-//   `seat.of`, `seat.chat_name`, `env`  `caller_seat(call)`: `_seat.of(payload)`, then the launch's seat name;
-//   `path.realpath`  `os.path.realpath` for a pathspec this check resolves, and `workclaims.repo_token`'s one read.
-// The rule never runs git and never opens a file. NOT EXPRESSED: nothing; the rung refuses or abstains, with no
-// `caller.after`, no write and no consumed read.
-//
 // A MUTATING rung: `judge.py` treats its raise AND its own cannot_decide as a refusal, so a fact that cannot answer
 // refuses the call rather than allowing a tree write into a shared checkout. Every reader behind these facts is real (a
 // stub would refuse every `add`/`commit`/tree write in an opted-in repo live).
@@ -33,13 +18,12 @@ export const descriptor: RungDescriptor = {
     "setting:judge.rail_profile",
     "setting:shared_checkout.refuse_shallow",
     "setting:shared_checkout.clean_ff",
-    "setting:shared_checkout.clean_ff_branch",
-    "setting:shared_checkout.write_verbs",
     "git.calls",
     "git.head",
     "git.common_dir",
     "git.checked_out_ref",
     "git.clean_ff",
+    "git.remotes",
     "shared.top",
     "shared.followed",
     "shared.opted_in",
@@ -49,10 +33,18 @@ export const descriptor: RungDescriptor = {
     "seat.chat_name",
     "env",
     "path.realpath",
+    "path.stat",
   ],
 };
 
-/** `shared_checkout._clean`'s dry-run fullmatch: `-[A-Za-z]*n[A-Za-z]*`, anchored at both ends. */
+/** Default branch admitted by `shared_checkout.clean_ff` when the clone recorded no `<remote>/HEAD`. */
+const DEFAULT_CLEAN_FF_BRANCH = "main";
+/** Git verbs that write tracked files, the index or HEAD, refused in the checkout `fleet shared-ff` moves. */
+const WRITE_VERBS: readonly string[] = [
+  "stash", "checkout", "restore", "switch", "reset", "merge", "pull", "rebase",
+  "cherry-pick", "revert", "am", "clean", "apply", "rm", "mv", "commit",
+];
+/** `shared_checkout._CLEAN_DRY_RUN`: `-[A-Za-z]*n[A-Za-z]*`, anchored at both ends. */
 const _CLEAN_DRY_RUN = /^-[A-Za-z]*n[A-Za-z]*$(?![\s\S])/;
 /** `shared_checkout._CONFIG_READS`: `git config` flags that only read. */
 const CONFIG_READS: readonly string[] = [
@@ -60,7 +52,7 @@ const CONFIG_READS: readonly string[] = [
 ];
 /** `shared_checkout._CONFIG_VALUED`: options whose value is the next word. */
 const CONFIG_VALUED: readonly string[] = [
-  "--type", "--file", "-f", "--blob", "--default", "--comment", "--value",
+  "--type", "-t", "--file", "-f", "--blob", "--default", "--comment", "--value",
 ];
 /** `shared_checkout._CONFIG_SUBCOMMANDS`: Git 2.46's subcommand spellings. */
 const CONFIG_SUBCOMMANDS: readonly string[] = [
@@ -279,7 +271,7 @@ function treeWrites(verb: string, args: readonly string[]): boolean | null {
   }
 }
 
-/** Whether a call of one of `shared_checkout.write_verbs` writes tracked files, the index or HEAD: every form does but the
+/** Whether a call of one of `WRITE_VERBS` writes tracked files, the index or HEAD: every form does but the
  * ones that only look, named here. */
 function anyWrite(verb: string, args: readonly string[]): boolean {
   switch (verb) {
@@ -357,7 +349,7 @@ function ffShape(verb: string, rest: readonly Word[]): { readonly remote: string
 
 /** `shared_checkout._clean_ff`: this merge or pull is a fast-forward of the shared checkout's default branch, on that
  * branch, with `git status --porcelain` empty, from the remote the branch tracks (else origin). The default is the remote's
- * recorded HEAD, else `shared_checkout.clean_ff_branch`. */
+ * recorded HEAD, else `DEFAULT_CLEAN_FF_BRANCH`. */
 function cleanFf(host: Host, top: string, verb: string, rest: readonly Word[]): boolean {
   const shape = ffShape(verb, rest);
   if (shape === null || !host.fact("setting", "shared_checkout.clean_ff")) return false;
@@ -365,10 +357,7 @@ function cleanFf(host: Host, top: string, verb: string, rest: readonly Word[]): 
   if (ref === null || ref === "" || !ref.startsWith("refs/heads/")) return false;
   const state = host.fact("git.clean_ff", { top, remote: shape.remote, branch: ref.slice("refs/heads/".length) });
   if (!state.remote || shape.remote !== (state.tracks !== null && state.tracks !== "" ? state.tracks : "origin")) return false;
-  let fallback: Json = null;
-  if (state.head === null || state.head === "") fallback = host.fact("setting", "shared_checkout.clean_ff_branch");
-  const named = state.head !== null && state.head !== "" ? state.head : fallback;
-  const def = named === null || named === undefined || named === false ? "" : String(named);
+  const def = state.head !== null && state.head !== "" ? state.head : DEFAULT_CLEAN_FF_BRANCH;
   return def !== "" && ref === "refs/heads/" + def && (shape.branch === null || shape.branch === def) &&
     state.clean === true;
 }
@@ -401,37 +390,71 @@ function hooksSection(name: string): boolean {
 /** `shared_checkout._config_moves_hooks`: a `git config` would write `core.hooksPath`, edit the whole config, or remove or
  * rename the core section. `dynamic` is any word the shell may expand (a dynamic word or a glob). */
 function configMovesHooks(args: readonly Word[], dynamic: boolean): boolean {
-  const flags: string[] = [];
-  const positional: string[] = [];
-  let i = 0;
-  while (i < args.length) {
-    const lowered = args[i].text.toLowerCase();
-    if (CONFIG_VALUED.includes(lowered)) {
-      i += 2;
-      continue;
-    }
-    (lowered.startsWith("-") ? flags : positional).push(lowered);
-    i += 1;
-  }
-  const sub = positional.length > 0 && CONFIG_SUBCOMMANDS.includes(positional[0]) ? positional[0] : null;
-  const named = sub !== null ? positional.slice(1) : positional;
-  if (flags.some((f) => f === "--edit" || f === "-e") || sub === "edit") return true;
-  const section = flags.some((f) => f === "--remove-section" || f === "--rename-section") ||
-    sub === "remove-section" || sub === "rename-section";
+  const { edits, reads, section, writes, words } = configRead(args);
+  const named = words.map((w) => w.text.toLowerCase());
+  if (edits) return true;
   if (section && named.slice(0, 2).some((name) => hooksSection(name))) return true;
-  if (sub === "get" || sub === "list" || flags.some((f) => CONFIG_READS.includes(f))) return false;
+  if (reads) return false;
   if (dynamic) return true;
-  if (named.length === 0 || !hooksKey(named[0])) return false;
-  return sub === "set" || sub === "unset" || named.length > 1 ||
-    flags.some((f) => f.startsWith("--unset") || f.startsWith("--replace-all") || f.startsWith("--add"));
+  return named.length > 0 && hooksKey(named[0]) && writes;
+}
+
+/** The shared checkout whose one config a settled `git config` in a linked work folder of it would give other hooks, or null:
+ * another file, another git directory and a folder this command makes first are not it. */
+function hooksFromLane(host: Host, call: ReturnType<typeof gitCall>, sharedTop: (at: string) => string | null): string | null {
+  const { elsewhere, file } = configRead(call.rest);
+  if (call.at === null || !call.places.includes(call.at) || elsewhere || file !== null || !configMovesHooks(call.rest, false)) return null;
+  const common = commonTop(host, call.at);
+  const top = common === null ? null : sharedTop(common);
+  return top !== null && host.fact("path.stat", { path: call.at, follow: true }).exists ? top : null;
+}
+
+/** The words of one `git config`, in its old and its new spelling: what kind of call it is, its flags lowercased, the file it
+ * names, `elsewhere` when it writes no repository's shared one, and its other words (key and value, or section names). */
+function configRead(args: readonly Word[]): {
+  readonly edits: boolean; readonly reads: boolean; readonly section: boolean; readonly writes: boolean;
+  readonly elsewhere: boolean; readonly file: Word | null; readonly words: readonly Word[];
+} {
+  const flags: string[] = [];
+  const positional: Word[] = [];
+  let file: Word | null = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const w = args[i];
+    const lowered = w.text.toLowerCase();
+    if (CONFIG_VALUED.includes(lowered)) {
+      i += 1;
+      if ((lowered === "-f" || lowered === "--file") && i < args.length) file = args[i];
+    } else if (lowered.startsWith("-")) {
+      flags.push(lowered);
+      const attached = /^(?:--file=|-f)(.+)$/s.exec(w.text);
+      if (attached !== null) file = { ...w, text: attached[1] };
+    } else {
+      positional.push(w);
+    }
+  }
+  const first = positional.length > 0 ? positional[0].text.toLowerCase() : "";
+  const sub = CONFIG_SUBCOMMANDS.includes(first) ? first : null;
+  const words = sub !== null ? positional.slice(1) : positional;
+  return {
+    edits: sub === "edit" || flags.some((f) => f === "--edit" || f === "-e"),
+    reads: sub === "get" || sub === "list" || flags.some((f) => CONFIG_READS.includes(f)),
+    section: sub === "remove-section" || sub === "rename-section" ||
+      flags.some((f) => f === "--remove-section" || f === "--rename-section"),
+    writes: sub === "set" || sub === "unset" || words.length > 1 ||
+      flags.some((f) => f.startsWith("--unset") || f.startsWith("--replace-all") || f.startsWith("--add")),
+    elsewhere: flags.some((f) => f === "--global" || f === "--system" || f === "--worktree"),
+    file,
+    words,
+  };
 }
 
 /** `shared_checkout._config_misordered`: a `git config` whose key comes before a dash word, so git stops reading
  * options at the key and takes the dash word as the value. A dash word BEFORE the key is an option (fine); a dash
- * word AFTER the key is the misordered form that writes a line into the shared `.git/config`. */
+ * word AFTER the key is the misordered form that writes a line into the shared `.git/config`. Git 2.46's subcommand
+ * (`git config get --all KEY`) stands before its options and is no key. */
 function configMisordered(args: readonly Word[]): boolean {
   let seenKey = false;
-  let i = 0;
+  let i = args.length > 0 && CONFIG_SUBCOMMANDS.includes(args[0].text) ? 1 : 0;
   while (i < args.length) {
     const w = args[i];
     if (w.dynamic || w.glob) return false; // can't tell, don't refuse
@@ -581,9 +604,10 @@ export function judge(facts: Facts, host: Host): Verdict {
   };
   const room = handRoom(facts, host, sharedTop);
   if (room !== null && room.kind === "refuse") return room;
-  let unsure = false;
-  const named = host.fact("setting", "shared_checkout.write_verbs");
-  const verbs = Array.isArray(named) ? named.filter((v): v is string => typeof v === "string") : [];
+  const address = remoteAddress(facts, host, sharedTop);
+  if (address !== null && address.kind === "refuse") return address;
+  let unsure = address !== null;
+  const verbs = WRITE_VERBS;
   const judged = ["stash", "checkout", "restore", "switch", "reset", "merge", "pull", "rebase", "cherry-pick", "revert", "am", "clean", "config", "update-ref", "add", "commit", "fetch"];
   const calls = host.fact("git.calls", { verbs: [...judged, ...verbs.filter((v) => !judged.includes(v))] });
   if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
@@ -662,7 +686,7 @@ export function judge(facts: Facts, host: Host): Verdict {
         unsure = true;
         continue;
       }
-      const top = sharedTop(call.at);
+      const top = sharedTop(call.at) ?? hooksFromLane(host, call, sharedTop);
       if (top !== null) {
         return {
           kind: "refuse",
@@ -1098,6 +1122,96 @@ function handRoom(facts: Facts, host: Host, sharedTop: (at: string) => string | 
     }
   }
   return note;
+}
+
+/** A call that could change a remote's address. Read before any fact, as `WORKTREE_ADD` is. */
+const ADDRESS_WORDS = /\bremote\b|insteadof|\burl\./i;
+const REMOTE_EDITS: readonly string[] = ["add", "set-url", "rename", "remove", "rm"];
+
+/** What a call does to the addresses git pushes to: the remotes it changes by name, or `every` (an address rewrite reaches
+ * them all); `open`: a word the shell has yet to settle says which. `file`: the one config it names for that. */
+interface AddressEdit {
+  readonly names: readonly string[];
+  readonly every: boolean;
+  readonly open: boolean;
+  readonly file: Word | null;
+}
+
+/** `git remote add|set-url|rename|remove`; null for every form that moves no address. */
+function remoteEdit(rest: readonly Word[]): AddressEdit | null {
+  const words: Word[] = [];
+  for (let i = 0; i < rest.length; i += 1) {
+    const w = rest[i];
+    if (w.dynamic || !w.text.startsWith("-")) words.push(w);
+    else if (words[0]?.text === "add" && ["-t", "--track", "-m", "--master"].includes(w.text)) i += 1;
+  }
+  const [verb, name] = words;
+  if (verb === undefined || name === undefined || !(verb.dynamic || REMOTE_EDITS.includes(verb.text))) return null;
+  // git itself stops an `add` of a name that stands, so one the shell has yet to settle moves nothing.
+  if (verb.text === "add" && name.dynamic) return null;
+  const open = verb.dynamic || name.dynamic;
+  return { names: open ? [] : [name.text], every: false, open, file: null };
+}
+
+/** `git config` on `remote.NAME.url|pushurl`, `url.*.insteadOf|pushInsteadOf` or a section that holds one; null for a read, any
+ * other key, and a file that is no repository's shared one. */
+function configEdit(rest: readonly Word[]): AddressEdit | null {
+  const { edits, reads, section, writes, elsewhere, file, words } = configRead(rest);
+  if (edits || reads || !(section || writes) || elsewhere) return null;
+  const names: string[] = [];
+  let every = false;
+  let open = false;
+  for (const w of section ? words.slice(0, 2) : words.slice(0, 1)) {
+    const remote = (section ? /^remote\.(.+)$/is : /^remote\.(.+)\.(?:url|pushurl)$/is).exec(w.text);
+    if ((section ? /^url\./i : /^url\..*\.(push)?insteadof$/is).test(w.text)) every = true;
+    // An unsettled key is another's when its settled start says so (`branch.$b.remote`).
+    else if (w.dynamic) open = open || /^(remote|url)\./i.test(w.text) || !/^[\w-]+\./.test(w.text);
+    else if (remote !== null) names.push(remote[1]);
+  }
+  return names.length > 0 || every || open ? { names, every, open, file } : null;
+}
+
+function remoteAddress(facts: Facts, host: Host, sharedTop: (at: string) => string | null): Verdict | null {
+  if (facts.command === null || !ADDRESS_WORDS.test(facts.command)) return null;
+  const calls = host.fact("git.calls", { verbs: ["remote", "config"] });
+  if (!Array.isArray(calls)) throw new TypeError("git.calls is not a list of git commands");
+  let unsure = false;
+  for (const entry of calls) {
+    const call = gitCall(entry);
+    const asked = call.help ? null : call.verb === "remote" ? remoteEdit(call.rest) : configEdit(call.rest);
+    if (asked === null) continue;
+    for (const place of call.places) {
+      let at = place;
+      if (asked.file !== null) {
+        const own = asked.file.text.startsWith("/");
+        at = asked.file.dynamic || asked.file.glob || (!own && place === null) ? null
+          : host.fact("path.realpath", own ? asked.file.text : place + "/" + asked.file.text);
+      }
+      if (at === null) {
+        unsure = true;
+        continue;
+      }
+      const common = commonTop(host, at);
+      const top = common !== null && (asked.file === null || at === common + "/.git/config") ? sharedTop(common) : null;
+      if (top === null) continue;
+      const held = asked.names.length > 0 ? host.fact("git.remotes", top) : [];
+      // A folder that is not there is one this command makes first, or git stops: its parents do not say whose it is.
+      const there = host.fact("path.stat", { path: at, follow: true }).exists;
+      if (!there || !(asked.every || asked.names.some((name) => held?.includes(name)))) {
+        unsure = unsure || !there || asked.open || held === null;
+        continue;
+      }
+      return {
+        kind: "refuse",
+        reason:
+          "`git " + call.verb + "` would change a remote's address in " + top + "/.git/config, which every work folder of " + top +
+          " shares: the next push from any of them would go there (12-30: for nine minutes fleet's origin was another " +
+          "repository's address, one push away from private code in the wrong place). Work on another repository in ITS " +
+          "checkout: `fab work claim LANE --repo /path/of/that/repository`.",
+      };
+    }
+  }
+  return unsure ? { kind: "cannot_decide", why: "shared_checkout: a remote's address in a place or under a name the shell has yet to settle" } : null;
 }
 
 /** `git checkout` and `git switch` options that name the branch they make, and the detaching ones. */

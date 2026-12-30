@@ -1221,6 +1221,7 @@ mod hardening_tests {
     #[test]
     fn g2_word_counts_incremental_append_and_at_rest_zero_read() {
         use std::io::Write as _;
+        crate::facts::ownerwords::own_index_for_this_test();
         let dir = fresh_dir("g2-oa-fold");
         fs::create_dir_all(dir.join(".state")).unwrap();
         let record = dir.join(".state/owner-words.jsonl");

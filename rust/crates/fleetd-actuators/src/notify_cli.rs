@@ -368,9 +368,20 @@ fn record(global: &Path, row: &PushRow) -> bool {
 pub trait WebLeg: Send + Sync {
     /// Whether a device would be sent to now.
     fn ready(&self) -> bool;
-    /// Send the card(s) `card` names, or with no card the alarm `title`; Ok when a push service took it.
-    /// The push carries `id` and `kind`, which the device's worker answers "shown" by.
-    fn send(&self, card: Option<&str>, title: &str, id: &str, kind: &str) -> Result<(), String>;
+    /// Ok when a push service took it.
+    fn send(&self, message: &WebMessage) -> Result<(), String>;
+}
+
+/// One push by the web: the card(s) `card` names, or with no card the alarm `title` with its `body`, about `reference` as
+/// `source` names it. The device's worker answers "shown" by `id` and `kind`.
+pub struct WebMessage<'a> {
+    pub card: Option<&'a str>,
+    pub title: &'a str,
+    pub body: &'a str,
+    pub source: &'a str,
+    pub reference: Option<&'a str>,
+    pub id: &'a str,
+    pub kind: &'a str,
 }
 
 /// The bound Web Push leg of each fleet global: one for the resident's, so no caller of a push carries it.
@@ -597,7 +608,7 @@ impl Notifier<'_> {
         }
         if let Some(web) = web {
             let card = (row.source == CARD_SOURCE).then(|| row.reference.as_deref().unwrap_or(""));
-            let sent = web.send(card, title, &row.id, &row.kind);
+            let sent = web.send(&WebMessage { card, title, body, source: &row.source, reference: row.reference.as_deref(), id: &row.id, kind: &row.kind });
             let failed = sent.is_err();
             out.push(("webpush".to_string(), sent.is_ok(), sent.err().map(|e| chars_prefix(&e, 200)).unwrap_or_default()));
             // The web failed: the other rail now, not in a minute.
@@ -931,15 +942,21 @@ fn vault_topic(settings: &Settings, caps: Option<&BTreeSet<String>>, ctx: &Duty1
     }
     let global = ctx.global.clone();
     let state_root = ctx.state_root.clone();
-    let age_timeout_s = ctx.age_timeout_s;
-    let timeout = settings.vault_timeout();
+    let timeout = {
+        let mut env = BTreeMap::new();
+        fleetd_infra::scoped_env::apply(&global, &mut env);
+        env.get("FLEETD_TEST_NOTIFY_VAULT_TIMEOUT_S")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| settings.vault_timeout())
+    };
     let Some(slot) = VaultSlot::acquire((global.clone(), state_root.clone())) else {
         // VAULT_READ_BUSY: a read is already running for this estate; fall back to the environment without queueing.
         return (String::new(), "was not read (a topic read is already in progress)".to_string());
     };
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new().name("notify-vault-read".into()).spawn(move || {
-        let read = fleetd_infra::dutyio::fold("notify-vault-read", || match crate::secrets_cli::read_secret_with_timeout(&global, &state_root, REFERENCE, age_timeout_s) {
+        let read = fleetd_infra::dutyio::fold("notify-vault-read", || match crate::secrets_cli::read_secret(&global, &state_root, REFERENCE) {
             Ok(topic) => Read::Topic(topic),
             Err("secret_missing") => Read::Missing,
             Err(why) => Read::Refused(why),
@@ -1129,8 +1146,8 @@ mod tests {
         struct Web(Result<(), String>, Mutex<Vec<(Option<String>, String)>>);
         impl WebLeg for Web {
             fn ready(&self) -> bool { true }
-            fn send(&self, card: Option<&str>, title: &str, _id: &str, _kind: &str) -> Result<(), String> {
-                self.1.lock().unwrap().push((card.map(str::to_string), title.to_string()));
+            fn send(&self, m: &WebMessage) -> Result<(), String> {
+                self.1.lock().unwrap().push((m.card.map(str::to_string), m.title.to_string()));
                 self.0.clone()
             }
         }
@@ -1202,8 +1219,8 @@ mod tests {
         struct Web(Mutex<Vec<String>>, bool);
         impl WebLeg for Web {
             fn ready(&self) -> bool { true }
-            fn send(&self, _card: Option<&str>, _title: &str, id: &str, _kind: &str) -> Result<(), String> {
-                self.0.lock().unwrap().push(id.to_string());
+            fn send(&self, m: &WebMessage) -> Result<(), String> {
+                self.0.lock().unwrap().push(m.id.to_string());
                 if self.1 { Ok(()) } else { Err("answered 403".into()) }
             }
         }

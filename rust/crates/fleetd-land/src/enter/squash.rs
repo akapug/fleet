@@ -16,16 +16,19 @@ const SHAPE: &str = "a title line, an empty line, then a body";
 
 /// The words as they go on main: without the lines that credit a tool or name our own records.
 pub fn words(text: &str) -> Result<String, String> {
+    let text = uncredited(text);
+    let mut rows = text.lines();
+    match (rows.next(), rows.next(), rows.next()) {
+        (Some(title), Some(""), Some(body)) if !title.is_empty() && !body.is_empty() => Ok(text.clone()),
+        _ => Err(format!("its words are not {SHAPE}")),
+    }
+}
+
+pub fn uncredited(text: &str) -> String {
     let mut lines: Vec<&str> = text.lines().map(str::trim_end).filter(|l| !credit(l)).collect();
     // Where a credit stood between two empty lines, one is left.
     lines.dedup_by(|a, b| a.is_empty() && b.is_empty());
-    let text = lines.join("\n");
-    let text = text.trim_matches('\n');
-    let mut rows = text.lines();
-    match (rows.next(), rows.next(), rows.next()) {
-        (Some(title), Some(""), Some(body)) if !title.is_empty() && !body.is_empty() => Ok(text.to_string()),
-        _ => Err(format!("its words are not {SHAPE}")),
-    }
+    lines.join("\n").trim_matches('\n').to_owned()
 }
 
 fn credit(line: &str) -> bool {

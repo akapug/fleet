@@ -355,7 +355,7 @@ fn scan_session_lane_rows(ctx: &LiveFactContext, task: Option<&str>) -> Option<V
     if !base.is_dir() {
         return None;
     }
-    let max_age_s = ctx.settings.get("subagent_cap.live_max_age_s").and_then(Value::as_f64).unwrap_or(14_400.0);
+    let max_age_s = fleetd_seats::helperdoor::DEFAULT_LIVE_MAX_AGE_S;
     let tail_bytes = fleetd_seats::helperdoor::DEFAULT_TAIL_BYTES;
     let mut folders = vec![(base.clone(), String::new())];
     if let Ok(flows) = fs::read_dir(base.join("workflows")) {

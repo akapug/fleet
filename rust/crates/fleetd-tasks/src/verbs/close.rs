@@ -235,7 +235,7 @@ fn criterion_way_on(root: &std::path::Path, st: &Settings, row: &Row, by: &str) 
 }
 
 /// The SEEN a ready line leaves for the closer to fill. Run as printed it counts as no look (`liveseen::seen_lack`).
-const SEEN_BLANK: &str = "SEEN: I ran \"...\", it said \"...\"";
+pub(super) const SEEN_BLANK: &str = "SEEN: I ran \"...\", it said \"...\"";
 
 pub(super) fn citation_way_on(root: &std::path::Path, st: &Settings, row: &Row, by: &str, note: &str, sha: Option<&str>, why: &str) -> Option<String> {
     if why.contains(" is not on the trunk: ") {
@@ -608,7 +608,9 @@ fn seat_family(
 }
 
 pub(super) fn faults_the_note(why: &str) -> bool {
-    why.starts_with("a measured close ") || (why.starts_with("chat row ") && why.contains(" does not name "))
+    why.ends_with(super::selfclose::BEFORE_SEEN)
+        || why.starts_with("a measured close ")
+        || (why.starts_with("chat row ") && why.contains(" does not name "))
 }
 
 pub(super) fn is_who_refusal(why: &str) -> bool {
@@ -617,9 +619,10 @@ pub(super) fn is_who_refusal(why: &str) -> bool {
         || why.contains("is from the same model family as")
         || why.contains("so cross-family confirmation cannot be proved")
         || why.contains("names no registered project, so nobody may confirm it")
-        // Ways that are not the refused command again: somebody else's close, or a comment first.
+        // Ways that are not the refused command again: somebody else's close, a comment first, or the row's own end.
         || why.contains(" the project's lead closes it")
         || why.contains("no proved look (SEEN)")
+        || why.contains(super::selfclose::ABANDON_WAY)
 }
 
 /// Up to 3 eligible confirmers of `proj` (tier 1/2 members or experts of another model family, or the project lead), preferring awake seats (Listening/Working, not walled/resting), with fallback to eligible seats or the project lead when none reads as awake.
@@ -1220,7 +1223,7 @@ fn make_look_stamp(
 }
 
 /// Precompute cross-family look context for a comment on a closed `"ended, look owed"` row (outside writer lock).
-pub(super) fn look_check_for(t: &Tasks, row: &Row, by: &str) -> crate::close_proposal::LookCheck {
+pub(super) fn look_check_for(t: &Tasks, st: &Settings, row: &Row, by: &str) -> crate::close_proposal::LookCheck {
     let seat_aliases = fleetd_seats::record::current_names(t.root());
     let project = custodyserve::project_key(t.root(), tagged_project(row));
     let team = project
@@ -1250,7 +1253,8 @@ pub(super) fn look_check_for(t: &Tasks, row: &Row, by: &str) -> crate::close_pro
             (closer_fam.as_deref(), looker_family.as_deref()),
             (Some(cf), Some(lf)) if !fleetd_infra::seatfamily::same_eyes(cf, lf)
         );
-    crate::close_proposal::LookCheck { looker_family, other_family }
+    let test_counts = !crate::close_proposal::is_restricted_look(row, &crate::owner::owner_names(st));
+    crate::close_proposal::LookCheck { looker_family, other_family, test_counts }
 }
 
 /// The proved commits and every other commit the close's words cite: only the first is the proof, but money, a login or
@@ -1700,7 +1704,11 @@ pub(super) fn decide<'a>(
                                 .and_then(|tail| crate::resident::liveseen::seen_lack(row, tail))
                                 .or_else(|| crate::resident::liveseen::specific_seen_lack_since(row, seen_floor))
                                 .unwrap_or("a SEEN with what you typed and what came back, written since that version went live");
-                            return Err(format!("{} is not closed, missing: {lack}", s(row, "id")));
+                            return Err(format!(
+                                "{} is not closed, missing: {lack}. {}",
+                                s(row, "id"),
+                                ready_command(row, live_proof.shas.first().map(String::as_str), Some(SEEN_BLANK), None),
+                            ));
                         };
                         if let Some(tr) = tier {
                             sc["tier"] = json!(tr);

@@ -12,9 +12,6 @@ const currentFabClient = "bin/fabclient"
 
 var (
 	currentComputeDispatchFlags = []string{"--isolated-network", "--no-snapshot", "--snapshot", "--repo-id", "--patch"}
-	fabJobListFlags          = []string{"--submitted-by", "--before", "--json", "--tree", "--lane", "--compact"}
-	currentJobCancelFlags       = []string{"--reason"}
-	currentKillFlags            = []string{"--reason"}
 	currentAgreementFlags       = []string{"--repo-id"}
 	parityDispatchFlags      = []string{"--work-kind"}
 )
@@ -56,8 +53,6 @@ func fabClientBinary(tree string, args []string) (string, string) {
 
 func currentComputeFlagsMatch(verb string, flags []string) bool {
 	switch verb {
-	case "status":
-		return carriesAny(flags, []string{"--waits", "--pass-overs", "--window-min", "--until"})
 	case "test", "build", "run":
 		if carriesAny(flags, parityDispatchFlags) {
 			return true
@@ -69,19 +64,12 @@ func currentComputeFlagsMatch(verb string, flags []string) bool {
 		}
 		switch flags[0] {
 		case "list":
-			if slices.Contains(flags[1:], "--waiting") || slices.Contains(flags[1:], "--failed") {
-				return true
-			}
-			return carriesAny(flags[1:], fabJobListFlags)
+			return true
 		case "priority":
 			return true
 		case "log":
 			return carriesAny(flags[1:], logFollowFlags)
-		case "cancel":
-			return carriesAny(flags[1:], currentJobCancelFlags)
 		}
-	case "kill":
-		return carriesAny(flags, currentKillFlags)
 	case "log", "logs", "tail":
 		return followsLog(flags)
 	}

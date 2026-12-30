@@ -1,6 +1,8 @@
 
+use fleetd_infra::child::{self, Bounded};
 use std::cell::RefCell;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::ffi::OsStr;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -22,7 +24,7 @@ fn current_env() -> Option<EnvList> {
     EXTRA_ENV.with(|stack| stack.borrow().last().cloned())
 }
 
-/// Run `f` with `env` applied to every git subprocess spawned on this thread (before per-call overrides).
+/// Run `f` with `env` applied to ordinary land calls and helpers on this thread (before per-call overrides).
 pub fn with_env<T>(env: &Arc<[(String, String)]>, f: impl FnOnce() -> T) -> T {
     if env.is_empty() {
         return f();
@@ -53,24 +55,109 @@ pub(crate) const SELECTION_ENV: [&str; 8] = [
 
 /// A full object id, SHA-1 or SHA-256, lower-case hex.
 pub fn is_oid(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    fleetd_infra::crypto::is_full_sha(s)
 }
 
-fn command(dir: &Path, args: &[&str]) -> Command {
-    let mut cmd = Command::new("git");
-    cmd.args(fleetd_infra::child::QUIET_GIT)
-        .arg("-C")
-        .arg(dir)
-        .args(args);
-    for name in SELECTION_ENV {
-        cmd.env_remove(name);
-    }
-    if let Some(extra) = current_env() {
-        for (k, v) in extra.iter() {
-            cmd.env(k, v);
+/// Unlike ordinary land calls, a shared checkout keeps GIT_NAMESPACE.
+pub const SHARED_SCRUB: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+];
+
+/// Only ordinary land calls inherit the thread's repository pins.
+pub(super) enum Git<'a> {
+    Land,
+    DeadParts,
+    SharedCheckout,
+    FrontCheckout { index: Option<&'a Path>, network: bool },
+    RepoGate(&'a str),
+}
+
+impl Git<'_> {
+    fn command(&self, dir: &Path, args: &[impl AsRef<OsStr>]) -> Command {
+        let mut cmd = match self {
+            Self::RepoGate(exe) => Command::new(exe),
+            _ => {
+                let mut cmd = Command::new("git");
+                cmd.args(child::QUIET_GIT);
+                cmd
+            }
+        };
+        if matches!(self, Self::FrontCheckout { .. }) {
+            cmd.args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"]);
         }
+        cmd.arg("-C").arg(dir).args(args);
+        let unset: &[&str] = match self {
+            Self::SharedCheckout | Self::FrontCheckout { .. } => &SHARED_SCRUB,
+            Self::Land | Self::DeadParts | Self::RepoGate(_) => &SELECTION_ENV,
+        };
+        for name in unset {
+            cmd.env_remove(name);
+        }
+        match self {
+            Self::Land => {
+                if let Some(extra) = current_env() {
+                    for (k, v) in extra.iter() {
+                        cmd.env(k, v);
+                    }
+                }
+            }
+            Self::DeadParts => {
+                cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1");
+            }
+            Self::RepoGate(_) => {
+                cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_TERMINAL_PROMPT", "0");
+            }
+            Self::FrontCheckout { index, network } => {
+                cmd.env("GIT_TERMINAL_PROMPT", "0")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env_remove("GIT_CONFIG")
+                    .env_remove("GIT_CONFIG_COUNT")
+                    .env_remove("GIT_CONFIG_PARAMETERS");
+                if let Some(index) = index {
+                    cmd.env("GIT_INDEX_FILE", index);
+                }
+                if !network {
+                    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
+                }
+            }
+            Self::SharedCheckout => {
+                cmd.env("GIT_TERMINAL_PROMPT", "0");
+            }
+        }
+        cmd
     }
-    cmd
+
+    #[track_caller]
+    pub(super) fn capped(
+        &self,
+        dir: &Path,
+        args: &[impl AsRef<OsStr>],
+        bound: Duration,
+        cap: usize,
+        env: &[(&str, &str)],
+        input: Option<&[u8]>,
+    ) -> std::io::Result<Bounded> {
+        let mut cmd = self.command(dir, args);
+        cmd.envs(env.iter().copied());
+        child::capped(&mut cmd, input, bound, cap)
+    }
+}
+
+/// The front's shared checkout needs the user's configured transport helper only for network operations.
+#[track_caller]
+pub fn front_checkout(dir: &Path, args: &[&str], bound: Duration, cap: usize, index: Option<&Path>) -> std::io::Result<Bounded> {
+    let network = matches!(args.first().copied(), Some("ls-remote" | "fetch"));
+    Git::FrontCheckout { index, network }.capped(dir, args, bound, cap, &[], None)
 }
 
 /// One bounded call's answer: exit code (-1 when git did not run or ran past its bound), stdout and stderr.
@@ -111,13 +198,44 @@ pub fn said(code: i32, out: &str, err: &str, limit: usize) -> String {
 }
 
 pub fn py_strip(s: &str) -> &str {
-    s.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+    s.trim_matches(fleetd_infra::shell::is_py_space)
 }
 
 /// One git call in `dir`, ended at `bound`: the transport and worktree calls that cross a boundary, never a read the
 /// helpers answer. `env` adds variables for this call alone.
 pub fn run(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)]) -> Ran {
     run_input(dir, args, bound, env, None)
+}
+
+/// Only exit 1 proves non-ancestry. Preserve the caller's diagnostics on every other failure.
+fn ancestor_status<E>(code: i32, error: E) -> Result<bool, E> {
+    match code {
+        0 => Ok(true),
+        1 => Ok(false),
+        _ => Err(error),
+    }
+}
+
+/// A caller with a different Git view supplies its own runner, never the ordinary cache.
+pub fn ancestor_with<E>(anc: &str, tip: &str, run: impl FnOnce(&[&str]) -> (i32, E)) -> Result<bool, E> {
+    let (code, error) = run(&["merge-base", "--is-ancestor", anc, tip]);
+    ancestor_status(code, error)
+}
+
+/// Both shared checkout runners preserve GIT_NAMESPACE, which the ordinary cache does not key on.
+pub fn shared_ancestor_with<E>(root: &Path, anc: &str, tip: &str, run: impl FnOnce(&[&str]) -> (i32, E)) -> Result<bool, E> {
+    let probe = || ancestor_with(anc, tip, run);
+    if std::env::var_os("GIT_NAMESPACE").is_some() {
+        return probe();
+    }
+    fleetd_infra::revlist_cache::is_ancestor(root, anc, tip, probe)
+}
+
+pub(super) fn ancestor(dir: &Path, anc: &str, tip: &str, bound: Duration, env: &[(&str, &str)]) -> Result<bool, Ran> {
+    ancestor_with(anc, tip, |args| {
+        let ran = run(dir, args, bound, env);
+        (ran.code, ran)
+    })
 }
 
 /// `run` with `input` written to git's stdin (a commit message to `commit-tree -F -`), else stdin closed.
@@ -128,6 +246,12 @@ pub fn run_input(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)
 
 /// `run_input` with stdout as git wrote it, byte for byte (a blob a merge joins): (exit code, stdout, stderr).
 pub fn run_bytes(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)], input: Option<&[u8]>) -> (i32, Vec<u8>, String) {
+    let execute = || {
+        #[cfg(test)]
+        THREAD_LAND_GIT_EXECS.with(|c| c.set(c.get() + 1));
+        let result = Git::Land.capped(dir, args, bound, usize::MAX, env, input);
+        bounded_result(result, "git", bound)
+    };
     if input.is_none() && env.is_empty() && current_env().is_none() {
         let how = fleetd_tasks::git::How {
             raw: true,
@@ -143,15 +267,8 @@ pub fn run_bytes(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)
         if let ["merge-base", "--is-ancestor", anc, tip] = args {
             if is_oid(anc) && is_oid(tip) {
                 return match fleetd_infra::revlist_cache::is_ancestor(dir, anc, tip, || {
-                    #[cfg(test)]
-                    THREAD_LAND_GIT_EXECS.with(|c| c.set(c.get() + 1));
-                    let cmd = command(dir, args);
-                    let res = bounded(cmd, "git", bound, None);
-                    match res.0 {
-                        0 => Ok(true),
-                        1 => Ok(false),
-                        _ => Err(res),
-                    }
+                    let res = execute();
+                    ancestor_status(res.0, res)
                 }) {
                     Ok(true) => (0, Vec::new(), String::new()),
                     Ok(false) => (1, Vec::new(), String::new()),
@@ -160,15 +277,15 @@ pub fn run_bytes(dir: &Path, args: &[&str], bound: Duration, env: &[(&str, &str)
             }
         }
     }
-    #[cfg(test)]
-    THREAD_LAND_GIT_EXECS.with(|c| c.set(c.get() + 1));
-    let mut cmd = command(dir, args);
-    cmd.envs(env.iter().copied());
-    bounded(cmd, "git", bound, input)
+    execute()
 }
 
 pub fn bounded(mut cmd: Command, what: &str, bound: Duration, input: Option<&[u8]>) -> (i32, Vec<u8>, String) {
-    match fleetd_infra::child::bounded(&mut cmd, input, bound) {
+    bounded_result(child::bounded(&mut cmd, input, bound), what, bound)
+}
+
+fn bounded_result(result: std::io::Result<Bounded>, what: &str, bound: Duration) -> (i32, Vec<u8>, String) {
+    match result {
         Err(e) => (-1, Vec::new(), format!("{what} did not run: {e}")),
         Ok(got) if !got.finished() => {
             (-1, Vec::new(), format!("{what} ran past its bound of {} s and was stopped", bound.as_secs()))
@@ -211,7 +328,7 @@ struct Helper {
 
 impl Helper {
     fn start(dir: &Path, args: &[&str], env: &[(String, String)]) -> Result<Helper, String> {
-        let mut cmd = command(dir, args);
+        let mut cmd = Git::Land.command(dir, args);
         for (k, v) in env {
             cmd.env(k, v);
         }
@@ -383,7 +500,7 @@ impl Repo {
     }
 
     /// A commit and its message, read through the helper (also populates the immutable commit-header cache).
-    pub fn commit_and_message(&self, oid: &str) -> Result<(Commit, String), String> {
+    fn commit_and_message(&self, oid: &str) -> Result<(Commit, String), String> {
         if !is_oid(oid) {
             return Err(format!("{oid} is not an object id"));
         }
@@ -421,17 +538,32 @@ impl Repo {
         Ok((commit, message.to_owned()))
     }
 
+    /// Bind the limits once for a series of queries over this repository's warm commit headers.
+    pub fn walk(&self, max: usize, skew: i64) -> Walk<'_> {
+        Walk { repo: self, max, skew }
+    }
+}
+
+/// The limits apply to each question, not cumulatively across a push.
+pub struct Walk<'a> {
+    pub(super) repo: &'a Repo,
+    max: usize,
+    skew: i64,
+}
+
+impl Walk<'_> {
     /// Whether `ancestor` is `commit` or reachable from it (git merge-base --is-ancestor), walked newest first over
     /// the parents the helper reads. A commit older than `ancestor` by more than `skew` seconds ends that line: git's own
     /// date cut, for a history with no commit-graph. Past `max` commits the walk is unfinished and says so.
-    pub fn is_ancestor(&self, ancestor: &str, commit: &str, max: usize, skew: i64) -> Result<bool, String> {
+    pub fn ancestor(&self, ancestor: &str, commit: &str) -> Result<bool, String> {
+        let (max, skew) = (self.max, self.skew);
         if ancestor == commit {
             return Ok(true);
         }
-        let floor = self.commit(ancestor)?.time - skew;
+        let floor = self.repo.commit(ancestor)?.time - skew;
         let mut seen = HashSet::new();
         let mut queue = BinaryHeap::new();
-        let first = self.commit(commit)?;
+        let first = self.repo.commit(commit)?;
         queue.push((first.time, commit.to_owned(), first.parents));
         while let Some((_, _, parents)) = queue.pop() {
             if seen.len() >= max {
@@ -442,7 +574,7 @@ impl Repo {
                     return Ok(true);
                 }
                 if seen.insert(parent.clone()) {
-                    let p = self.commit(&parent)?;
+                    let p = self.repo.commit(&parent)?;
                     if p.time >= floor {
                         queue.push((p.time, parent, p.parents));
                     }
@@ -455,9 +587,10 @@ impl Repo {
     /// Every merge base of two commits (git merge-base --all): the common ancestors no other common ancestor descends
     /// from. Uses Git's paint-down-to-common priority walk so near-tip forks stop at the merge base instead of
     /// streaming the entire repository history three times.
-    pub fn merge_bases(&self, a: &str, b: &str, max: usize) -> Result<Vec<String>, String> {
+    pub fn merge_bases(&self, a: &str, b: &str) -> Result<Vec<String>, String> {
+        let max = self.max;
         if a == b {
-            let _ = self.commit(a)?;
+            let _ = self.repo.commit(a)?;
             return Ok(vec![a.to_owned()]);
         }
         const FLAG_A: u8 = 1;
@@ -465,8 +598,8 @@ impl Repo {
         const FLAG_STALE: u8 = 4;
         const FLAG_RESULT: u8 = 8;
 
-        let ca = self.commit(a)?;
-        let cb = self.commit(b)?;
+        let ca = self.repo.commit(a)?;
+        let cb = self.repo.commit(b)?;
 
         let mut flags: HashMap<String, u8> = HashMap::new();
         let mut heap: BinaryHeap<(i64, String)> = BinaryHeap::new();
@@ -503,7 +636,7 @@ impl Repo {
             } else {
                 f & (FLAG_A | FLAG_B | FLAG_STALE)
             };
-            let c = self.commit(&oid)?;
+            let c = self.repo.commit(&oid)?;
             for p in c.parents {
                 let cur = flags.get(&p).copied().unwrap_or(0);
                 if (cur & prop) == prop {
@@ -517,7 +650,7 @@ impl Repo {
                 }
                 let next = cur | prop;
                 flags.insert(p.clone(), next);
-                let pc = self.commit(&p)?;
+                let pc = self.repo.commit(&p)?;
                 if in_heap.insert(p.clone()) {
                     heap.push((pc.time, p.clone()));
                 }
@@ -537,6 +670,7 @@ impl Repo {
         bases.dedup();
         if bases.len() > 1 {
             // Criss-cross + skewed timestamp safety: remove any candidate reachable from another candidate.
+            let full = self.repo.walk(max, i64::MAX / 2);
             let mut redundant = vec![false; bases.len()];
             for i in 0..bases.len() {
                 if redundant[i] {
@@ -546,7 +680,7 @@ impl Repo {
                     if i == j || redundant[j] {
                         continue;
                     }
-                    if self.is_ancestor(&bases[i], &bases[j], max, i64::MAX / 2)? {
+                    if full.ancestor(&bases[i], &bases[j])? {
                         redundant[i] = true;
                         break;
                     }

@@ -25,7 +25,7 @@
 //! the exit code.
 
 use super::settings::DutyHostSettings;
-use crate::host::{self, Settings as _};
+use crate::host;
 use fleetd_infra::argv::asks_help;
 use fleetd_infra::duty::CliAnswer;
 use serde_json::{json, Map, Value};
@@ -43,12 +43,12 @@ pub const USAGE: &str = "usage: fleet watch [--to SEAT] [--stall S] [--dry-run] 
        fleet watch --pane HANDLE [--host NAME] [--to SEAT] [--stall S] [--dry-run]
 Runs COMMAND in this terminal as you typed it (its exit code is this verb's) and tells SEAT in chat when it ERRORS
 (exits non-zero), STALLS (prints nothing for 300s by default: once per quiet spell, at most 3
-a run) or FINISHES (exits 0). Each row names the log under watch.log_dir that holds the whole output, so SEAT can read
+a run) or FINISHES (exits 0). Each row names the log under <global>/watch that holds the whole output, so SEAT can read
 it live (tail -f); a row quotes at most 20 lines and 2000 bytes of it.
 --pane watches a pane you already have, read through the pane host (HANDLE: a tmux session name or an Orca terminal
 handle; --host, else FLEET_METAHARNESS, else seats.pane_host names the host): STALL when its screen has not moved for
 300s by default, ENDED when it goes away. A pane gives no exit code, so a pane share never says ERROR.
-SEAT defaults to watch.default_seat; --stall S overrides the stall seconds for this watch (0.5..=86400).
+Pass --to SEAT to name who is told; --stall S overrides the stall seconds for this watch (0.5..=86400).
 --dry-run says each row on stderr and sends none.";
 
 /// The kept client's environment word that names the pane host in effect ([`host::METAHARNESS_ENV`]).
@@ -123,9 +123,8 @@ fn parse(args: &[String]) -> Result<Ask, String> {
     }
 }
 
-/// The `watch.*` settings, read once.
+/// Built-in bounds for `fleet watch`.
 struct Knobs {
-    default_seat: String,
     stall_s: f64,
     poll_s: f64,
     post_lines: usize,
@@ -138,37 +137,23 @@ struct Knobs {
 
 /// Default seconds a watched command or pane may stay quiet before STALLS is posted.
 const STALL_S: f64 = 300.0;
+const POLL_S: f64 = 1.0;
 const STALL_MIN_S: f64 = 0.5;
 const STALL_MAX_S: f64 = 86_400.0;
 
 impl Knobs {
-    fn read(global: &Path) -> Result<Knobs, String> {
-        let s = DutyHostSettings { global, state_root: global };
-        let named = |key: &str, e: host::HostError| format!("fleet watch: setting {key} does not read: {e}");
-        let number = |key: &str| s.number(key).map_err(|e| named(key, e));
-        let text = |key: &str| s.text(key).map_err(|e| named(key, e));
-        Ok(Knobs {
-            default_seat: text("watch.default_seat")?.trim().to_owned(),
+    fn read(global: &Path) -> Knobs {
+        Knobs {
             stall_s: STALL_S,
-            poll_s: number("watch.poll_s")?,
+            poll_s: POLL_S,
             post_lines: POST_LINES,
             post_bytes_max: POST_BYTES_MAX,
             stall_posts_max: STALL_POSTS_MAX,
             pty: true,
-            log_dir: expand(&text("watch.log_dir")?, global),
+            log_dir: global.join("watch"),
             retention_days: RETENTION_DAYS,
-        })
+        }
     }
-}
-
-/// `{global}` the fleet global dir, a leading `~` the home, a relative path under the global dir.
-fn expand(raw: &str, global: &Path) -> PathBuf {
-    let text = raw.replace("{global}", &global.to_string_lossy());
-    let path = match (text.strip_prefix('~'), std::env::var_os("HOME")) {
-        (Some(rest), Some(home)) if rest.is_empty() || rest.starts_with('/') => PathBuf::from(format!("{}{rest}", home.to_string_lossy())),
-        _ => PathBuf::from(text),
-    };
-    if path.is_absolute() { path } else { global.join(path) }
 }
 
 /// A watch the words and the settings allow: what to run or read, and whom to tell.
@@ -180,15 +165,15 @@ struct Plan {
 
 fn plan(global: &Path, args: &[String]) -> Result<Plan, String> {
     let ask = parse(args)?;
-    let mut knobs = Knobs::read(global)?;
+    let mut knobs = Knobs::read(global);
     if let Some(word) = &ask.stall {
         let (lo, hi) = (STALL_MIN_S, STALL_MAX_S);
         knobs.stall_s = word.parse::<f64>().ok().filter(|s| s.is_finite() && (lo..=hi).contains(s)).ok_or_else(|| {
             format!("fleet watch: --stall takes seconds from {lo} to {hi}, not {word:?}; nothing ran")
         })?;
     }
-    let seat = ask.to.clone().or_else(|| Some(knobs.default_seat.clone()).filter(|s| !s.is_empty())).ok_or_else(|| {
-        "fleet watch: no seat to tell: pass --to SEAT or set watch.default_seat; nothing ran".to_owned()
+    let seat = ask.to.clone().ok_or_else(|| {
+        "fleet watch: no seat to tell: pass --to SEAT; nothing ran".to_owned()
     })?;
     Ok(Plan { ask, seat, knobs })
 }
@@ -581,7 +566,7 @@ fn watch_command(plan: &Plan, logs: &Logs, events: &Events, stops: &fleetd_infra
     rc
 }
 
-/// A pane: its screen read through the pane host each `watch.poll_s`; the latest screen is the log.
+/// A pane: its screen read through the pane host each [`POLL_S`]; the latest screen is the log.
 fn watch_pane(plan: &Plan, global: &Path, handle: &str, logs: &Logs, events: &Events, stops: &fleetd_infra::signals::CaughtStops) -> i32 {
     let knobs = &plan.knobs;
     let settings = DutyHostSettings { global, state_root: global };
@@ -656,7 +641,7 @@ mod tests {
 
     fn knobs(lines: usize, bytes: usize) -> Knobs {
         Knobs {
-            default_seat: String::new(), stall_s: 1.0, poll_s: 0.1, post_lines: lines, post_bytes_max: bytes, stall_posts_max: 1,
+            stall_s: 1.0, poll_s: 0.1, post_lines: lines, post_bytes_max: bytes, stall_posts_max: 1,
             pty: false, log_dir: PathBuf::new(), retention_days: 0.0,
         }
     }

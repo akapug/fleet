@@ -1,4 +1,4 @@
-//! `fleet elder <sha> [--repo PATH] [--apply] [--json]`: the session that authored a commit, from the elder note fleet's post-commit writer leaves under `work.commit_notes_ref`, and with --apply that session rewound to the commit as a NEW session (`cv rewind`).
+//! `fleet elder <sha> [--repo PATH] [--apply] [--json]`: the session that authored a commit, from the elder note fleet's post-commit writer leaves under `refs/notes/elder`, and with --apply that session rewound to the commit as a NEW session (`cv rewind`).
 //!
 //! Roots are settings, and an unbound ask refuses before Git, a transcript stat or cv: `history.repo_roots` (empty: the
 //! registered projects), `history.transcript_roots` (empty: the Claude config homes `door.hook_homes` names). A repository is
@@ -218,8 +218,8 @@ impl Elder {
         let resolved_out = got.out_text();
         let resolved = resolved_out.trim();
         if !(40..=64).contains(&resolved.len()) || !resolved.bytes().all(|b| b.is_ascii_hexdigit()) { return Err(no("git-failed", format!("commit resolved to invalid oid: {resolved}"))); }
-        let reference = format!("--ref={}", self.setting("work.commit_notes_ref").as_str().unwrap_or_default());
-        let got = self.git(&repo, &["notes", &reference, "show", "--end-of-options", resolved])?;
+        let reference = "--ref=elder";
+        let got = self.git(&repo, &["notes", reference, "show", "--end-of-options", resolved])?;
         let err = got.err_text();
         if got.code() != Some(0) {
             return Err(if err.contains("no note found") {
@@ -515,14 +515,13 @@ mod hardening_tests {
         }
         test_git(
             &repo,
-            &["notes", "--ref=refs/notes/test-elder", "add", "-m", &note.to_string(), &sha],
+            &["notes", "--ref=elder", "add", "-m", &note.to_string(), &sha],
         );
         std::fs::write(
             global.join("settings.json"),
             json!({
                 "history.repo_roots": [base.join("repos")],
                 "history.transcript_roots": [&cfg],
-                "work.commit_notes_ref": "refs/notes/test-elder",
             })
             .to_string(),
         )
@@ -549,7 +548,7 @@ mod hardening_tests {
         let spoof = json!({"session": "tag-spoofed", "transcript": &f.transcript}).to_string();
         test_git(
             &f.repo,
-            &["notes", "--ref=refs/notes/test-elder", "add", "-m", &spoof, &tag_oid],
+            &["notes", "--ref=elder", "add", "-m", &spoof, &tag_oid],
         );
         let got = Elder::new(&f.global)
             .open("deadbeef", f.repo.to_str().unwrap(), false)
@@ -623,7 +622,7 @@ mod hardening_tests {
         let note = json!({"session": "sess", "transcript": &projects}).to_string();
         test_git(
             &f.repo,
-            &["notes", "--ref=refs/notes/test-elder", "add", "-f", "-m", &note, &f.sha],
+            &["notes", "--ref=elder", "add", "-f", "-m", &note, &f.sha],
         );
         let cv_env = json!({
             "HOME": &f.cfg,
@@ -638,7 +637,6 @@ mod hardening_tests {
             json!({
                 "history.repo_roots": [f.repo.parent().unwrap()],
                 "history.transcript_roots": [&f.cfg],
-                "work.commit_notes_ref": "refs/notes/test-elder",
                 "history.cv_env": cv_env,
             })
             .to_string(),
@@ -673,7 +671,7 @@ mod hardening_tests {
             let note = json!({"session": bad, "transcript": &f.transcript}).to_string();
             test_git(
                 &f.repo,
-                &["notes", "--ref=refs/notes/test-elder", "add", "-f", "-m", &note, &f.sha],
+                &["notes", "--ref=elder", "add", "-f", "-m", &note, &f.sha],
             );
             let err = Elder::new(&f.global).open(&f.sha, repo, false).unwrap_err();
             assert_eq!(err.0, "note-invalid", "session {bad:?}: {err:?}");
@@ -683,7 +681,7 @@ mod hardening_tests {
         let note = json!({"session": "sess", "subagent": "-evil", "transcript": &evil_t}).to_string();
         test_git(
             &f.repo,
-            &["notes", "--ref=refs/notes/test-elder", "add", "-f", "-m", &note, &f.sha],
+            &["notes", "--ref=elder", "add", "-f", "-m", &note, &f.sha],
         );
         let err = Elder::new(&f.global).open(&f.sha, repo, false).unwrap_err();
         assert_eq!(err.0, "note-invalid", "subagent: {err:?}");
@@ -711,7 +709,6 @@ mod hardening_tests {
                 json!({
                     "history.repo_roots": [f.repo.parent().unwrap()],
                     "history.transcript_roots": [&f.cfg],
-                    "work.commit_notes_ref": "refs/notes/test-elder",
                     "history.cv_env": cv_env,
                 })
                 .to_string(),

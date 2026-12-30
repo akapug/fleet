@@ -519,7 +519,7 @@ fn argv(proc_root: &Path, pid: i64) -> Vec<String> {
 
 /// A tool shell: Claude Code's Bash tool runs each command under its shell snapshot, and the hub-cost hook wraps it in
 /// a `call_<hex>.sh` or `repl_<uuid>.sh` script.
-fn tool_shell(command: &str) -> bool {
+pub(crate) fn tool_shell(command: &str) -> bool {
     command.contains("/shell-snapshots/snapshot-") || command.contains("/hub-cost/scripts/") || crate::wake::waiters::wrapper_end(command).is_some()
 }
 
@@ -635,7 +635,7 @@ pub fn tool_process(proc_root: &Path, pid: i64) -> Option<(i64, String)> {
 
 /// The index just past a hook tool script in `command`: a hub-cost `call_`/`repl_` wrapper, else any
 /// `hub-cost/scripts/<name>.sh` (pi's `chatcmpl-tool-<id>.sh`): the command it runs begins there.
-fn script_end(command: &str) -> Option<usize> {
+pub(crate) fn script_end(command: &str) -> Option<usize> {
     crate::wake::waiters::wrapper_end(command).or_else(|| {
         let at = command.find("/hub-cost/scripts/")?;
         command[at..].find(".sh").map(|end| at + end + 3)

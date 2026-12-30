@@ -157,11 +157,13 @@ func slowReadFront(t *testing.T, root string, delay time.Duration, answerOnward 
 				continue
 			}
 			if i < answerOnward {
-				select {
-				case <-time.After(delay):
-				case <-stop:
-				}
-				conn.Close()
+				go func(c net.Conn) {
+					select {
+					case <-time.After(delay):
+					case <-stop:
+					}
+					c.Close()
+				}(conn)
 				continue
 			}
 			proto.WriteFrame(conn, map[string]any{"ok": true, "data": map[string]any{
@@ -247,6 +249,35 @@ func TestSlowReadIsAskedOnceMoreWithALongerDeadlineAndWriteIsNeverSentTwice(t *t
 	}
 	if row.WaitedMs == nil || *row.WaitedMs <= 0 {
 		t.Fatalf("ledger row must say how long the call waited (waited_ms): %q", raw)
+	}
+
+	stop, dials = slowReadFront(t, home, time.Minute, 1<<30)
+	out, stderr, code = runEntry(t, home, entryPath, []string{keyEnv}, "task", "list")
+	stop()
+	if code != 2 || !strings.Contains(stderr, "asked once more with a 10s deadline and still no answer") {
+		t.Fatalf("a read whose longer ask also fails must say so: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if strings.Contains(out, "fixture applied") {
+		t.Fatalf("read was answered by a front that sat on it: %q", out)
+	}
+	if n := dials(); n != 2 {
+		t.Fatalf("read took %d dials, want 2 (the first try and the one longer ask)", n)
+	}
+	raw, err = os.ReadFile(ledger)
+	if err != nil {
+		t.Fatalf("a read that got no answer must reach the ledger: %v", err)
+	}
+	lines = strings.Split(strings.TrimSpace(string(raw)), "\n")
+	var last struct {
+		WaitedMs *int64 `json:"waited_ms"`
+		Detail   string `json:"detail"`
+	}
+	if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+		t.Fatalf("ledger row must parse: %v %q", err, raw)
+	}
+	if last.WaitedMs == nil || *last.WaitedMs < 10_000 {
+		t.Fatalf("the ledger row must say how long the call REALLY waited, the first try's budget plus the one "+
+			"longer ask, not a mark spent before the retry: waited_ms=%v detail=%q", last.WaitedMs, last.Detail)
 	}
 }
 

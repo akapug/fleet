@@ -3,6 +3,12 @@
 
 #![forbid(unsafe_code)]
 
+// One test's own root: a home the test passes to the code under test explicitly, never through the
+// environment (rust/testsupport/home.rs); the way out checks/test-globals names for a test that
+// must not touch the process environment.
+#[cfg(test)]
+#[path = "../../../testsupport/home.rs"]
+pub(crate) mod home;
 // The one wait for an event (rust/testsupport/wait.rs).
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
@@ -65,7 +71,7 @@ use std::path::{Path, PathBuf};
 pub const DUTY: &str = "gc, health, housekeeping";
 
 /// The `cli.run` verbs this duty answers (their CLI ledger rows name duty 13).
-pub const VERBS: [&str; 16] = [
+pub const VERBS: &[&str] = &[
     "doctor",
     "gc",
     "incidents",
@@ -636,6 +642,8 @@ impl HousekeepingDuty {
                 let mut ctx = doctor_estate::EstateContext::new(&self.global, &self.state_root, &self.chat_dir, &settings);
                 ctx.sources_lines = self.sources.as_ref().map(|read| read());
                 let mut checks = doctor_estate::check_estate(&ctx, now_f);
+                let computer = doctor_estate::read_computer();
+                checks.push(doctor_estate::check_computer(&computer.computer()));
                 checks.push(doctor_estate::check_ptrace_names(&doctor_estate::ptrace_protected_units(&self.global), &ctx.units, ctx.install_kind()));
                 checks.push(doctor_estate::check_constitution(ctx.release_root.as_deref(), &self.global, now_f));
                 let estate = self.seat_estate();
@@ -725,7 +733,7 @@ impl Duty for HousekeepingDuty {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {

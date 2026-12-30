@@ -54,9 +54,15 @@ nav a.on,.experimental:has(a.on)>summary{background:var(--soft);color:var(--acce
 .tile:hover{border-color:var(--line2);background:var(--hover)}
 .lab{font-size:var(--t-sm);color:var(--mut)}.big{font-size:var(--t-xl);font-weight:600;line-height:1.15}.big small{font-size:var(--t-sm)}
 .tile .sub{overflow-wrap:anywhere}
+.tile>.top{display:flex;justify-content:space-between;align-items:baseline;gap:10px}
+.tile>.top b{min-width:0}
+.tile>.top>span,.tile .one{white-space:nowrap}
+.tile>.top>span{text-align:right}
 .tile.warn{border-color:var(--warn)}
 .pill{display:inline-block;font-size:var(--t-xs);font-weight:500;padding:0 7px;border:1px solid var(--line2);border-radius:99px;color:var(--mut);white-space:nowrap}
 .pill.ok{color:var(--ok);border-color:var(--ok)}.pill.warn{color:var(--warn);border-color:var(--warn)}.pill.bad{color:var(--bad);border-color:var(--bad)}
+/* A pill whose text is a sentence (the /drives SMART errors line) wraps instead of running off a phone. */
+.pill.wrap{white-space:normal;overflow-wrap:anywhere}
 .chips{display:flex;flex-wrap:wrap;gap:4px;margin-top:8px}.chips>a.pill.ok{color:var(--accent);border-color:var(--accent)}details{margin:14px 0}summary{cursor:pointer;font-weight:600}
 .nodes{display:grid;grid-template-columns:repeat(auto-fill,minmax(17rem,1fr));gap:10px}
 .nodes:has(table.cols){grid-template-columns:repeat(auto-fill,minmax(min(32rem,100%),1fr))}
@@ -105,7 +111,6 @@ main div.sheet.again h1{font-size:0}.sheet.again h1>*{font-size:var(--t-sm)}.she
 #device-windows{margin:0 0 16px;max-width:46rem}#device-windows summary{cursor:pointer;color:var(--accent)}.windows{overflow-wrap:anywhere}.windows button,#copy-door{margin:4px 8px 4px 0;padding:8px 12px;font:inherit;color:var(--accent);background:var(--card);border:1px solid;border-radius:8px;cursor:pointer}.windows button:disabled{opacity:.6}.windows p:empty{margin:0}
 #owner-device-sign-in,#ask-window,#use-window{padding:11px 20px;font:inherit;font-weight:600;color:var(--bg);background:var(--accent);border:0;border-radius:8px;cursor:pointer}
 main .me{margin:0 0 16px;font-size:var(--t-sm);color:var(--mut)}.me b{color:var(--fg)}
-#owner-sign-out{padding:6px 8px;font:inherit;color:var(--mut);background:none;border:0;text-decoration:underline;cursor:pointer}
 /* A picture in a message or waiting above a box; its height is held, so that nothing moves when it comes. */
 .pic{display:inline-block;vertical-align:top;width:11rem;height:8rem;margin:4px 0;padding:0;overflow:hidden;font:inherit;font-size:var(--t-sm);color:var(--mut);background:var(--elev);border:1px solid var(--line2);border-radius:8px;cursor:zoom-in}.pic img{display:block;width:100%;height:100%;object-fit:contain}.pic:has(img){font-size:0}.pic.open{width:auto;height:auto;max-width:100%;cursor:zoom-out}.pic:disabled{height:auto;cursor:default}.pic:disabled::after{content:" can no longer be shown"}
 .pics{display:flex;flex-wrap:wrap;gap:8px;padding:8px 12px 0}.pics span{display:flex;align-items:flex-start;gap:4px}.pics .pic{width:5rem;height:4rem;margin:0}
@@ -147,7 +152,7 @@ table.chain td.prose .id,table.chain td.prose .sub{display:block;white-space:nor
 .tabs .pill:hover{color:var(--fg);border-color:var(--line2)}
 .tabs .pill.ok{color:var(--fg);font-weight:650;border-color:var(--accent)}
 .tabs .pill:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
-@media (max-width:760px){.tabs{gap:0 2px}.tabs .pill{padding:7px 6px;font-size:var(--t-sm)}}
+@media (max-width:760px){.tabs{gap:0}.tabs .pill{padding:7px 5px;font-size:var(--t-sm)}}
 /* One screen's frame, on every page: the shell's line about the connection steps back, so the page starts higher. */
 body>.sub{margin:0 clamp(14px,2.2vw,40px) 16px;font-size:var(--t-xs)}body>.sub summary{font-weight:400}
 main{padding-top:10px}
@@ -160,7 +165,7 @@ main{padding-top:10px}
 @media (max-width:960px){main :is(a,button).pill:not([hidden]){display:inline-flex;align-items:center;min-height:24px}main summary{min-height:24px}}
 @media (max-width:760px){td[data-l]:empty{display:none!important}}
 .find input:not([type=hidden]){width:16rem;max-width:100%;padding:7px 10px;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px}
-table.cols.keys td:first-child{width:46%}
+table.cols.keys td:first-child{width:52%}
 @media (max-width:760px){.sheet{padding:10px 12px}table.cols.keys td:first-child{width:auto}}
 /* An unstyled field takes the console's colours. */
 :where(main) :where(input:not([type=checkbox]),select,textarea,button){max-width:100%;box-sizing:border-box;font:inherit;color:inherit;background:var(--elev);border:1px solid var(--line2);border-radius:6px;padding:6px 8px}

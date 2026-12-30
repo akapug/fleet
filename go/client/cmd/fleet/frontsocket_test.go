@@ -8,30 +8,6 @@ import (
 	"testing"
 )
 
-// danger: refusal: a truncated settings file must not strand routed clients when the front starts on its default socket.
-func TestFrontSocketMalformedSettingsUsesTable(t *testing.T) {
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("FAB_HOME", home)
-	t.Setenv("FLEET_HOME", home)
-	t.Setenv("MELD_HOME", "")
-	t.Setenv("FLEETD_SOCK", "")
-	global := filepath.Join(home, "_global")
-	if err := os.MkdirAll(global, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(global, "settings.json"), []byte(`{"front.socket_dir":"/ignored",`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	table := &routeTable{Services: map[string]routeService{
-		"fleetd": {Product: "fleet", Socket: "custom/front.sock"},
-	}}
-	got, err := table.frontSocket()
-	if want := filepath.Join(global, "custom/front.sock"); err != nil || got != want {
-		t.Fatalf("frontSocket with malformed settings = %q, %v; want %q", got, err, want)
-	}
-}
-
 // frontSocket is the one spelling of "the fleet service's socket this release's table names": the routed dispatch, the
 // `fab settings` front hand-off and the owner-page link all ask it. This pins the answer and each failure half, so a
 // caller that folded onto it cannot drift from the others.
@@ -53,30 +29,8 @@ func TestFrontSocketIsTheTablesFleetServiceUnderTheGlobalDir(t *testing.T) {
 		t.Fatalf("front socket %q, want %q", got, want)
 	}
 
-	if err := os.MkdirAll(global, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	sockDir := filepath.Join(home, "runtime-sock")
-	if err := os.WriteFile(filepath.Join(global, "settings.json"), []byte(`{"front.socket_dir":"`+sockDir+`"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	gotOverride, err := table.frontSocket()
-	if err != nil {
-		t.Fatalf("frontSocket with front.socket_dir: %v", err)
-	}
-	if want := filepath.Join(sockDir, "fleetd.sock"); gotOverride != want {
-		t.Fatalf("front socket override %q, want %q", gotOverride, want)
-	}
-	if err := os.WriteFile(filepath.Join(global, "settings.json"), []byte(`{"front.socket_dir":"rel/bad"}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := table.frontSocket(); err == nil {
-		t.Fatal("relative front.socket_dir must fail closed")
-	}
-	_ = os.Remove(filepath.Join(global, "settings.json"))
-
-	// FLEETD_SOCK overrides settings and default.
-	envSock := filepath.Join(sockDir, "fleetd-seat.sock")
+	// FLEETD_SOCK overrides default.
+	envSock := filepath.Join(home, "runtime-sock", "fleetd-seat.sock")
 	t.Setenv("FLEETD_SOCK", envSock)
 	if gotEnv, err := table.frontSocket(); err != nil || gotEnv != envSock {
 		t.Fatalf("frontSocket with FLEETD_SOCK = %q, %v; want %q", gotEnv, err, envSock)

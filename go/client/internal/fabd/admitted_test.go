@@ -1,6 +1,7 @@
 package fabd
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
@@ -11,7 +12,7 @@ import (
 func TestACallRefusedAsFullIsMadeAgain(t *testing.T) {
 	var waited []time.Duration
 	saved := fullSleep
-	fullSleep = func(d time.Duration) { waited = append(waited, d) }
+	fullSleep = func(_ context.Context, d time.Duration) error { waited = append(waited, d); return nil }
 	t.Cleanup(func() { fullSleep = saved })
 	pool := &Refused{Code: "BACKPRESSURE", Detail: "stream.max_connections"}
 	mine := &Refused{Code: "BACKPRESSURE", Detail: "stream.max_connections_per_principal: principal=p held=64 limit=64"}

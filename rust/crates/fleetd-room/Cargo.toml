@@ -1,0 +1,14 @@
+[package]
+name = "fleetd-room"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The rules of a shared room, decided once for every home. Pure: it also builds for wasm32-unknown-unknown."
+autotests = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true

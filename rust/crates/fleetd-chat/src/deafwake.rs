@@ -68,7 +68,7 @@ pub trait Seams {
     fn review_standing(&self, _row: &str, _busy_s: f64, _now: f64) -> Result<ReviewStanding, String> {
         Ok(ReviewStanding::default())
     }
-    /// Each seat's repository (canonical seat name -> the git common directory of its register `worktree`), the scope a review reroute picks inside (`chat.review_reroute_cross_project` off): a seat is of the review's project when it works in the repository under review.
+    /// Each seat's repository (canonical seat name -> the git common directory of its register `worktree`), the scope a review reroute picks inside the ask's project: a seat is of the review's project when it works in the repository under review.
     fn seat_repos(&self) -> Option<std::collections::BTreeMap<String, String>> {
         None
     }

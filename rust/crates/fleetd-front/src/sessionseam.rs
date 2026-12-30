@@ -43,14 +43,41 @@ pub fn seam(global: PathBuf, state_root: PathBuf, chat: Arc<ChatDuty>) -> (Sessi
     (SessionStartSeams(seam.clone()), seam)
 }
 
+/// The launch recipe is not authority. Apply the same home, confined key, seed
+/// and enrollment checks as an unsigned SessionStart, then require the exact
+/// seat being started. Keep no strong cycle through chat's seat readers.
+pub fn bind_starts(seats: &fleetd_seats::SeatsDuty, global: &Path, session: &SessionStartSeams) {
+    use fleetd_hooks::sessionstart::{Caller, KeySeat, Reading};
+    let weak = Arc::downgrade(&session.0);
+    let global = global.to_owned();
+    seats.bind_start_join(Arc::new(move |name, start, dir| {
+        let seam = SessionStartSeams(weak.upgrade().ok_or("chat unavailable")?);
+        let caller = Caller::read(&start.env, &Reading {
+            key_dir: Some(dir), fleet_home: global.parent(), seam: Some(&seam), authenticated: None,
+        });
+        let KeySeat::Enrolled(seat) = &caller.seat else { return Err("launch key not proven".into()) };
+        if seat.name != name || seam.0.by_name(name).as_ref() != Some(seat) {
+            return Err("launch key does not identify this seat".into());
+        }
+        let ask = JoinAsk {
+            pane_only: true,
+            ..caller.join_ask(&seam, (!start.cwd.is_empty()).then_some(start.cwd.as_str()))
+        };
+        seam.0.join(seat, &ask).map(|_| ())
+    }));
+}
+
 impl Duty for Seam {
     fn number(&self) -> u8 { self.chat.number() }
+    /// The chat duty itself: the console asks it for the shared rooms, and the trait's default would say there are none.
+    fn as_any(&self) -> Option<&dyn std::any::Any> { self.chat.as_any() }
     fn ops(&self) -> &[&'static str] { self.chat.ops() }
     fn verbs(&self) -> &[&'static str] { self.chat.verbs() }
     fn writes(&self, op: &str) -> Option<Writes> { self.chat.writes(op) }
     fn stop(&self) { self.chat.stop(); }
     fn serving(&self) { self.chat.serving(); }
     fn warm(&self) -> bool { self.chat.warm() }
+    fn wait_places(&self, call: &Call<'_>) -> usize { self.chat.wait_places(call) }
     fn settled(&self, token: &str, delivered: bool) { self.chat.settled(token, delivered); }
     /// What duty 9 reads of its caller's environment (whether a chat call is its seat's own run): the trait's empty default
     /// would hand it none, and every such call would read as unproven.
@@ -135,7 +162,7 @@ impl Seam {
     }
 
     fn request(ask: &JoinAsk) -> Request {
-        Request { runtime: ask.runtime.clone(), room: ask.room.clone(), room_source: ask.room_source.clone(), cwd: ask.cwd.clone() }
+        Request { pane_only: ask.pane_only, runtime: ask.runtime.clone(), room: ask.room.clone(), room_source: ask.room_source.clone(), cwd: ask.cwd.clone() }
     }
 
     fn answer(joined: nativejoin::Joined) -> Joined {
@@ -174,8 +201,12 @@ impl SessionStartSeam for Seam {
     fn pane_woken(&self, seat: &str) -> bool {
         fleetd_chat::roster::register_record(self.store(), seat).is_some_and(|record| {
             let harness = record.get("harness").and_then(Value::as_str).unwrap_or("");
-            fleetd_seats::recipe::hookless(harness, Some(&record))
+            fleetd_seats::recipe::fleet_wakes(harness, Some(&record))
         })
+    }
+
+    fn windowless(&self, seat: &str) -> bool {
+        fleetd_chat::roster::register_record(self.store(), seat).is_some_and(|record| fleetd_seats::recipe::headless(&record))
     }
 
     fn arm_names(&self, seat: &str) -> Vec<String> {
@@ -255,13 +286,32 @@ mod tests {
     /// bind lands in that store, through that opening, and the store then reads the identity native.
     #[test]
     fn the_native_bind_lands_in_the_store_the_front_holds_open() {
-        use fleetd_seats::identity::store::{shared, write, Context as IdContext, Driver, Enrolment, Sql};
+        use fleetd_seats::identity::store::shared;
 
         let root = std::env::temp_dir().join(format!("g5-front-bind-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let held = shared::at(&root).unwrap();
-        let public = fleetd_infra::crypto::hex_encode(&fleetd_infra::crypto::ed25519_public_key(b"fleet-front-native-bind-fixture!"));
+        let public = enrol(&held);
+        let chat = Arc::new(ChatDuty::new(&root.join("chat"), &root));
+        let seam = Seam { global: root.join("global"), state_root: root.clone(), held: OnceLock::new(), chat, resume_receipt_global: None };
+        let mut provenance = Map::new();
+        provenance.insert("public_key_hex".into(), Value::String(public.clone()));
+        let seat = EnrolledSeat { name: "seat-a".into(), provenance };
+        assert_eq!(seam.bind(&seat), Ok(()));
+        let native = |held: &shared::Shared| {
+            held.read(|s| s.identities()).unwrap().into_iter().find(|r| r[0].as_text() == Some(public.as_str())).unwrap()[9].as_int()
+        };
+        assert_eq!(native(&held), Some(1), "the store the front holds reads the identity native");
+        assert_eq!(seam.bind(&seat), Ok(()), "a second join binds nothing and is not refused");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn enrol(held: &fleetd_seats::identity::store::shared::Shared) -> String {
+        use fleetd_seats::identity::store::{write, Context as IdContext, Driver, Enrolment, Sql};
+        use fleetd_infra::crypto::{hex_encode, ed25519_public_key, dregg_seed_key, SDK_KEY_PATH};
+        let public = hex_encode(&ed25519_public_key(&dregg_seed_key(&[42; 64], SDK_KEY_PATH)));
         held.write(|s| {
             s.driver.execute_in_tx(&mut |tx| {
                 tx.execute("INSERT INTO teams VALUES (?)", &[Sql::Text("team".into())])?;
@@ -285,18 +335,196 @@ mod tests {
             })
         })
         .unwrap();
-        let chat = Arc::new(ChatDuty::new(&root.join("chat"), &root));
-        let seam = Seam { global: root.join("global"), state_root: root.clone(), held: OnceLock::new(), chat, resume_receipt_global: None };
-        let mut provenance = Map::new();
-        provenance.insert("public_key_hex".into(), Value::String(public.clone()));
-        let seat = EnrolledSeat { name: "seat-a".into(), provenance };
-        assert_eq!(seam.bind(&seat), Ok(()));
-        let native = |held: &shared::Shared| {
-            held.read(|s| s.identities()).unwrap().into_iter().find(|r| r[0].as_text() == Some(public.as_str())).unwrap()[9].as_int()
+        public
+    }
+
+    #[test]
+    fn a_fresh_start_joins_once_and_an_unread_ask_rings() {
+        use fleetd_infra::duty::{Roster, WORDS_OP};
+        use fleetd_seats::{host::{PaneHost, Pane, Start, Draft, HostError}, identity::store::shared, record, SeatsDuty};
+        use serde_json::json;
+        use std::{fs, os::unix::fs::OpenOptionsExt, sync::Mutex, time::{Instant, Duration}};
+        struct Toy(Mutex<Vec<String>>);
+        impl PaneHost for Toy {
+            fn name(&self) -> &str { "orca" }
+            fn present(&self) -> bool { true }
+            fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(vec![]) }
+            fn start(&self, _: &Start) -> Result<String, HostError> { Ok("term_1".into()) }
+            fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { Ok(String::new()) }
+            fn stop(&self, _: &str) -> Result<(), HostError> { panic!() }
+            fn draft(&self, _: &str) -> Option<Draft> { None }
+            fn send(&self, _: &str, _: &str, _: bool) -> Result<(), HostError> { panic!() }
+        }
+        impl Roster for Toy { fn known(&self, _: &str) -> Option<bool> { Some(false) } }
+        impl fleetd_chat::deafwake::Seams for Toy {
+            fn type_wake(&self, seat: &str, text: &str) -> fleetd_seats::duty::TypeAs {
+                assert_eq!(seat, "seat-a");
+                self.0.lock().unwrap().push(text.into());
+                fleetd_seats::duty::TypeAs::Sent("typed".into())
+            }
+            fn lead(&self, _: &str) -> Option<String> { None }
+            fn post(&self, _: &str, _: &str) -> Result<bool, String> { Ok(true) }
+        }
+        let user = std::env::temp_dir().join(format!("g5-roster-{}-{}", std::process::id(), fleetd_chat::store::now_ts()));
+        fs::create_dir(&user).unwrap();
+        let global = user.join(".fleet/_global");
+        let root = global.join("fleetd-front");
+        let chat_dir = root.join("chat");
+        for dir in [global.join("keys"), global.join("cultures/plain"), root.join("seats"), root.join("run"), chat_dir.join("dm"), user.join("proc"), user.join("wt")] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(global.join("cultures/plain/rules.md"), "# plain").unwrap();
+        fs::write(global.join("settings.json"), json!({"fleet.culture":"plain", "ram.work_tmp":"", "seats.key_dir":"keys"}).to_string()).unwrap();
+        fs::write(root.join("settings.json"), json!({"chat.reach_s":300, "custody.any_project_seats":["seat-a","bob"]}).to_string()).unwrap();
+        fs::write(root.join("domain.json"), r#"{"domain_id":"toy"}"#).unwrap();
+        let held = shared::at(&root).unwrap();
+        let public = enrol(&held);
+        let key = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(global.join("keys/seat-a.json")).unwrap();
+        serde_json::to_writer(key, &json!({"seed_hex":fleetd_infra::crypto::hex_encode(&[42;64]), "public_key_hex":public})).unwrap();
+        let config = global.join("seats/seat-a/devin-cli/config");
+        fs::create_dir_all(&config).unwrap();
+        let mut rec = json!({"v":2,"seat":"seat-a","harness":"vendor-cli","family":"vendor-devin-a","config_home":config,
+            "agent_cmd":format!("env XDG_CONFIG_HOME={} devin --config {}/config.json --permission-mode dangerous", config.display(), config.display()),
+            "pane_host":"orca","worktree":user.join("wt")});
+        let register = record::Register::new(root.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        record::put_map(&register, "seat-a", rec.as_object_mut().unwrap()).unwrap();
+        let mut seats = SeatsDuty::new(&global, &root, Some(chat_dir.clone()))
+            .with_runtime(user.join("proc"), Arc::new(|_| Default::default()), Arc::new(|| Ok(vec![])))
+            .with_pane_host(Arc::new(|_| Ok(Box::new(Toy(Mutex::default())))));
+        seats.timings.start_confirm_s = Some(0.0);
+        seats.timings.blocking_prompt_watch_s = Some(0.0);
+        let chat = Arc::new(ChatDuty::new(&chat_dir, &root));
+        let (session, _signed) = seam(global.clone(), root.clone(), chat.clone());
+        bind_starts(&seats, &global, &session);
+        let alarm = Toy(Mutex::default());
+        let start = |name: &str| {
+            let req = json!({"op":WORDS_OP,"words":["seat","start",name,"--no-first-turn"]});
+            let caller = json!({"name":"lead","capabilities":["seats.manage"]});
+            seats.call(&Call { op:WORDS_OP, request:req.as_object().unwrap(), caller:Some(&caller), roster:&alarm,
+                deadline:Instant::now()+Duration::from_secs(60) }).unwrap()
         };
-        assert_eq!(native(&held), Some(1), "the store the front holds reads the identity native");
-        assert_eq!(seam.bind(&seat), Ok(()), "a second join binds nothing and is not refused");
-        drop(held);
-        let _ = std::fs::remove_dir_all(&root);
+        assert!(session.0.roster().is_empty());
+        let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        record::archive_mark(&global, "seat-a", "retired", "lead", "owner", now()).unwrap();
+        assert_eq!(start("seat-a")["rc"], 1);
+        assert!(session.0.roster().is_empty());
+        record::archive_end(&global, "seat-a", "lead", "owner", None, now()).unwrap();
+        // A valid enrolled key at the wrong seat's path proves neither a join for
+        // that seat nor permission to join on the holder's behalf.
+        rec["seat"] = json!("seat-b");
+        record::put_map(&register, "seat-b", rec.as_object_mut().unwrap()).unwrap();
+        fs::copy(global.join("keys/seat-a.json"), global.join("keys/seat-b.json")).unwrap();
+        let wrong = start("seat-b");
+        assert_eq!(wrong["rc"], 0, "{wrong}");
+        assert!(wrong["lines"].to_string().contains("does not identify this seat"), "{wrong}");
+        assert!(session.0.roster().is_empty());
+        // The ask can be waiting before the pane exists. Joining must not count it as read.
+        let now = now();
+        chat.sweep_reach(now, &alarm).unwrap();
+        let mut row = fleetd_chat::types::ChatRow::new(fleetd_chat::store::now_ts(), "bob", "@seat-a [ACT] fresh-unread");
+        row.id = Some("ff2200000002".into());
+        row.to = Some(vec!["seat-a".into()]);
+        fleetd_chat::store::sign_row(&mut row, &[74;32]).unwrap();
+        chat.store().append_row("main", &row).unwrap();
+        let ans = start("seat-a");
+        assert_eq!(ans["rc"], 0, "{ans}");
+        let rows = session.0.roster();
+        assert_eq!(rows.len(), 1, "{ans}");
+        assert_eq!(rows["seat-a"]["sessions"].as_array().unwrap().len(), 1);
+        assert!(rows["seat-a"].get("last_seen").is_none(), "a pane start is not a presence beat");
+        for session in [None, rows["seat-a"]["session"].as_str()] {
+            let (cursor, fault) = fleetd_chat::cursor::checked(chat.store(), "main", "seat-a", session, false);
+            assert!(fault.is_none() && cursor.is_none(), "a pane start must not baseline pending mentions");
+        }
+        chat.sweep_reach(now + 400., &alarm).unwrap();
+        chat.sweep_reach(now + 500., &alarm).unwrap();
+        let typed = alarm.0.lock().unwrap();
+        assert_eq!(typed.len(), 1);
+        assert!(typed[0].contains("fresh-unread"));
+        drop(typed);
+        let again = start("seat-a");
+        assert_eq!(again["rc"], 0, "{again}");
+        assert!(!again["lines"].to_string().contains("chat join failed"), "{again}");
+        let repeated = session.0.roster();
+        assert_eq!(repeated.len(), 1);
+        assert_eq!(repeated["seat-a"]["sessions"], rows["seat-a"]["sessions"]);
+        fs::remove_dir_all(user).unwrap();
+    }
+
+    #[test]
+    fn a_recovered_opening_joins_through_the_real_seam_even_without_cwd() {
+        use fleetd_seats::{census::{Census, Kind, Row}, identity::store::shared, record, SeatsDuty};
+        use serde_json::json;
+        use std::{fs, os::unix::fs::OpenOptionsExt};
+
+        let user = std::env::temp_dir().join(format!("g5-opening-join-{}-{}", std::process::id(), fleetd_chat::store::now_ts()));
+        fs::create_dir(&user).unwrap();
+        let global = user.join(".fleet/_global");
+        let root = global.join("fleetd-front");
+        let chat_dir = root.join("chat");
+        let pid = 2444_i32;
+        for dir in [global.join("keys"), global.join("cultures/plain"), root.join("seats"), root.join("run"), chat_dir.join("dm"), user.join("proc").join(pid.to_string())] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(global.join("cultures/plain/rules.md"), "# plain").unwrap();
+        fs::write(global.join("settings.json"), json!({"fleet.culture":"plain", "ram.work_tmp":"", "seats.key_dir":"keys"}).to_string()).unwrap();
+        fs::write(root.join("settings.json"), json!({"chat.reach_s":300}).to_string()).unwrap();
+        fs::write(root.join("domain.json"), r#"{"domain_id":"toy"}"#).unwrap();
+        let held = shared::at(&root).unwrap();
+        let public = enrol(&held);
+        let key = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(global.join("keys/seat-a.json")).unwrap();
+        serde_json::to_writer(key, &json!({"seed_hex":fleetd_infra::crypto::hex_encode(&[42;64]), "public_key_hex":public})).unwrap();
+
+        let mut rec = json!({
+            "v": 2, "seat": "seat-a", "harness": "vendor-cli", "cli": "devin",
+            "family": "vendor-devin-a", "model": "devin-pro", "pane_host": "orca"
+        });
+        let register = record::Register::new(root.join("seats"), global.join("seats")).with_global_dir(global.clone());
+        record::put_map(&register, "seat-a", rec.as_object_mut().unwrap()).unwrap();
+
+        fs::write(user.join("proc").join(pid.to_string()).join("stat"), format!("{pid} (devin) S 1 {}70 0 0", "0 ".repeat(17))).unwrap();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let intent = json!({
+            "seat": "seat-a",
+            "args": ["seat-a", "--now"],
+            "how": "now",
+            "by": "lead",
+            "at": "2026-12-30T14:00:00Z",
+            "resident": {"pid": 2_147_480_000_i64, "born": 1},
+            "opening": {"at": now, "session": "sess-recovered", "before": [], "carried": false, "typed_turn": null, "release_commit": null}
+        });
+        fs::write(root.join("seats/seat-a.1.relaunch.pending"), intent.to_string()).unwrap();
+
+        let mut seats = SeatsDuty::new(&global, &root, Some(chat_dir.clone()))
+            .with_runtime(user.join("proc"), Arc::new(move |_| {
+                let mut c = Census::default();
+                c.rows.push(Row {
+                    pid, ppid: 1, starttime: 70, comm: "devin".into(), kind: Kind::Vendor, cli: "vendor",
+                    seat: Some("seat-a".into()), home: None, session: None, session_via: None, attribution: "env",
+                    family_env: None, session_shared: false, harness_pid: None, cwd: None,
+                    pane: Some("pane-new".into()), leader: Some(pid), parent_pid: None, headless: false, child: false,
+                });
+                c.by_seat.insert("seat-a".into(), vec![pid]);
+                c
+            }), Arc::new(|| Ok(vec![])));
+        seats.timings.blocking_prompt_watch_s = Some(0.0);
+        let chat = Arc::new(ChatDuty::new(&chat_dir, &root));
+        let (session, _signed) = seam(global.clone(), root.clone(), chat);
+        bind_starts(&seats, &global, &session);
+
+        let said = seats.lost_relaunches_as_kernel();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("its new window had opened (handle=pane-new, pid 2444)"), "{said:?}");
+        assert!(!said[0].contains("chat join failed"), "{said:?}");
+        let rows = session.0.roster();
+        assert_eq!(rows.len(), 1, "{said:?}");
+        let rt = rows["seat-a"]["runtime"].as_object().unwrap();
+        assert_eq!(rt.get("backend").and_then(Value::as_str), Some("vendor-cli"), "{rt:?}");
+        assert_eq!(rt.get("agent_harness").and_then(Value::as_str), Some("devin"), "{rt:?}");
+        assert_eq!(rt.get("family").and_then(Value::as_str), Some("vendor-devin-a"), "{rt:?}");
+        assert_eq!(rt.get("model").and_then(Value::as_str), Some("devin-pro"), "{rt:?}");
+        assert!(rows["seat-a"].get("cwd").is_none(), "{rows:?}");
+        assert!(rows["seat-a"].get("last_seen").is_none(), "a recovered pane join is not a presence beat");
+        fs::remove_dir_all(user).unwrap();
     }
 }

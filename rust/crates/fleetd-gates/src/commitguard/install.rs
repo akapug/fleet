@@ -57,16 +57,8 @@ fn product(global: &Path, fab_home: &Path, top: &Path) -> Result<(Product, Optio
     Ok((Product::fab(fab_home, Some(global), Catalog::shipped_fab()), project))
 }
 
-fn hardcode_repo_rung_file(global: &Path, fab_home: &Path, top: &Path) -> Result<String, String> {
-    let (fab, project) = product(global, fab_home, top)?;
-    let val = fab
-        .lookup("hardcode.repo_rung_file", project.as_deref())
-        .map(|(v, _)| json_of(&v))
-        .ok_or_else(|| "settings authority UNKNOWN for hardcode.repo_rung_file".to_owned())?;
-    val.as_str()
-        .map(|s| s.trim().to_owned())
-        .ok_or_else(|| "hardcode.repo_rung_file UNKNOWN".to_owned())
-}
+/// Repo-relative path where a repository declares its own hardcode rung.
+const HARDCODE_REPO_RUNG_FILE: &str = ".fleet/hardcode-rung.json";
 
 /// Read what the render bakes.
 pub fn baked(global: &Path, fab_home: &Path, repo: &Repo, top: &Path) -> Result<Baked, String> {
@@ -85,18 +77,20 @@ pub fn baked(global: &Path, fab_home: &Path, repo: &Repo, top: &Path) -> Result<
     fleetd_infra::regex::secret_patterns(&patterns)?;
     let admit = get("secret_guard.admit_file")?.as_str().ok_or("secret_guard.admit_file UNKNOWN")?.to_owned();
     const EDIT_CHECKS_TIMEOUT_S: u64 = 30;
+    /// Seconds the pre-push shared-history rung may spend fetching the destination tip; formerly `shared_history.catch_up_timeout_s`.
+    const SHARED_HISTORY_CATCH_UP_TIMEOUT_S: u64 = 60;
+    const COMMIT_NOTES_REF: &str = "elder";
     const COMMIT_NOTES_CARRY: &str = "clones";
     let freeze = get("pushhook.freeze_hooks_dir")?.as_bool().ok_or("pushhook.freeze_hooks_dir UNKNOWN")?;
-    let catch_up = get("shared_history.catch_up_timeout_s")?.as_u64().ok_or("shared_history.catch_up_timeout_s UNKNOWN")?;
+    let catch_up = SHARED_HISTORY_CATCH_UP_TIMEOUT_S;
     let edit_checks_timeout = EDIT_CHECKS_TIMEOUT_S;
     let private_name_min_len_in_code = get("private_names.min_len_in_code")?
         .as_u64()
         .and_then(|n| usize::try_from(n).ok())
         .ok_or("private_names.min_len_in_code UNKNOWN")?;
-    let text = |key: &str| get(key)?.as_str().map(str::to_owned).ok_or_else(|| format!("{key} UNKNOWN"));
     let notes = hooks::Notes {
         on: get("work.commit_notes")?.as_bool().ok_or("work.commit_notes UNKNOWN")?,
-        reference: text("work.commit_notes_ref")?,
+        reference: COMMIT_NOTES_REF.to_owned(),
         carry: COMMIT_NOTES_CARRY.to_owned(),
     };
     let land_mains = canonicalize_missing(&global.join("land").join("mains")).map_or_else(|_| String::new(), |p| p.to_string_lossy().into_owned());
@@ -938,7 +932,7 @@ fn rendered_rungs(text: &str) -> std::collections::BTreeSet<&str> {
             None if bounded.is_some() => (call, ""),
             None => return None,
         };
-        if !matches!(refusal, "" | "exit $?" | "fab_merge_refused $?") {
+        if !matches!(refusal, "" | "exit $?" | "fab_merge_refused $?" | "fab_history_refused $?") {
             return None;
         }
         match cmd.split_whitespace().next()? {
@@ -1092,12 +1086,12 @@ pub fn install_rail_paused(root: &Path, estate: &Path, global: &Path, fab_home: 
     if let Some(found) = super::rail_scope::carried(&repo, &super::rail_scope::REGISTRIES)?.first() {
         return Err(format!("this tree ships a settings registry ({found}), where the hardcode rung refuses, and it has no native check"));
     }
-    let repo_rung_file = hardcode_repo_rung_file(global, fab_home, &top)?;
+    let repo_rung_file = HARDCODE_REPO_RUNG_FILE;
     if !repo_rung_file.is_empty() {
-        let carried_rung = super::rail_scope::carried(&repo, &[repo_rung_file.as_str()])?;
-        if !carried_rung.is_empty() || std::fs::symlink_metadata(top.join(&repo_rung_file)).is_ok() {
+        let carried_rung = super::rail_scope::carried(&repo, &[repo_rung_file])?;
+        if !carried_rung.is_empty() || std::fs::symlink_metadata(top.join(repo_rung_file)).is_ok() {
             return Err(format!(
-                "this repository declares its own hardcode rung ({repo_rung_file}, from hardcode.repo_rung_file), which has no native check"
+                "this repository declares its own hardcode rung ({repo_rung_file}), which has no native check"
             ));
         }
     }

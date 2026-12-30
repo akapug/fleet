@@ -6,7 +6,9 @@ const LIST_USAGE: &str = "usage: fleet seat list [--all] [--json]";
 const LIST_HIDDEN_STATES: &[&str] = &["Gone", "Archived"];
 const CHAT_SEATS_USAGE: &str = "usage: fleet chat seats [--all] [--room R] [--json]";
 
-const WHERE_USAGE: &str = "usage: fleet seat where <seat> [--json]";
+const WHERE_USAGE: &str = "usage: fleet seat where <seat> [--json]\n\
+    Names the window and the folder of one agent, and whether that window lives.\n\
+    example: fleet seat where my-agent";
 
 /// `chat.roster_quiet_s`'s shipped default (settings/shipped_fleet.json): a seat whose chat presence beat is younger is
 /// seated, `fleet chat seats`'s QUIET_S.
@@ -158,7 +160,7 @@ pub(super) fn live_sets(global_dir: &Path) -> Option<LiveSetNames> {
 fn live_sets_at(global_dir: &Path, now_ns: i64) -> Option<LiveSetNames> {
     let live = global_dir.join(".state").join("resume-live-set");
     // fail-open-allow: inherited read of the kernel boot label; an unread label does not authorize or perform a write.
-    let boot = fleetd_infra::proc::host_boot_id().unwrap_or_default();
+    let boot = crate::waketick::host_boot_id().unwrap_or_default();
     let dir_stamp = live_dir_stamp_at(&live, now_ns);
     if let Some((ref stamp, true)) = dir_stamp {
         let cached = live_set_cache().lock().ok().and_then(|g| g.get(&live).cloned());
@@ -258,14 +260,18 @@ pub(super) fn seats_list_op(duty: &SeatsDuty, call: &Call<'_>) -> Result<Value, 
     }
 }
 
-const STATUS_USAGE: &str = "usage: fleet seat status [<seat>] [--json]";
+const STATUS_USAGE: &str = "usage: fleet seat status [<seat>] [--json]\n\
+    One line for each agent (or the one you name): its program, its state and why.\n\
+    example: fleet seat status my-agent";
 
 pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let (words, flags) = match parse(rest, &["--json"]) {
         Scan::Words(words, flags) if words.len() <= 1 => (words, flags),
         _ => return CliAnswer::refuse(2, STATUS_USAGE.into()),
     };
-    let views = match words.first() {
+    // A former name reads the seat it is now, as `seat state` and `helpers` do.
+    let want = words.first().map(|w| duty.current_name_of()(w).and_then(Result::ok).unwrap_or_else(|| w.clone()));
+    let views = match &want {
         Some(want) => match observations::view_one(duty, want) {
             Ok(Some(v)) => vec![v],
             Ok(None) => return CliAnswer::refuse(1, format!("fleet seat status: no seat named {want}")),
@@ -282,7 +288,7 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let harness = crate::harnessver::readings(&duty.global_dir);
     let mut rows: Vec<Value> = Vec::new();
     for v in &views {
-        if words.first().is_some_and(|w| *w != v.seat) { continue; }
+        if want.as_ref().is_some_and(|w| *w != v.seat) { continue; }
         let (rested, rest_error) = match crate::wake::read::rest_record(&duty.global_dir, &v.seat) {
             crate::wake::Reader::Read(r) => (Some(r), None),
             crate::wake::Reader::Absent => (None, None),
@@ -304,7 +310,7 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             "relaunch": crate::relaunchqueue::read(&duty.state_root.join("seats"), &v.seat).map(|q| crate::relaunchqueue::phrase(&q)),
             "pending_move": super::seatset::pending_phrase(&v.record)}));
     }
-    if let Some(want) = words.first() {
+    if let Some(want) = &want {
         if rows.is_empty() { return CliAnswer::refuse(1, format!("fleet seat status: no seat named {want}")); }
     }
     if flags.contains("--json") {
@@ -331,7 +337,7 @@ pub(super) fn seat_status(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// The words a person reads for `seat`'s state ([`crate::state::shown`]), with "Walled" beside one whose account is out (an open wall door entry) and that takes no turn.
+/// The words a person reads for `seat`'s state ([`crate::state::shown_with_reason`], so the verdict's own reason reads with it: a `Not listening` seat Fleet types into is idle, not deaf), with "Walled" beside one whose account is out (an open wall door entry) and that takes no turn.
 pub(super) fn said(duty: &SeatsDuty, seat: &str, state: &str, reason: &str) -> String {
     said_at(duty, seat, state, reason, UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64))
 }
@@ -344,11 +350,13 @@ pub(super) fn said_at(duty: &SeatsDuty, seat: &str, state: &str, reason: &str, n
     }
     let walled = state != crate::state::WORKING
         && crate::walldoor::Door::new(&duty.global_dir).held_shared().is_some_and(|held| crate::walldoor::Door::open_wall_in(&held, seat, now).is_some());
-    let word = crate::state::shown(state);
+    let word = crate::state::shown_with_reason(state, reason);
     if walled { format!("{word}, Walled") } else { word.to_owned() }
 }
 
-const BOARD_USAGE: &str = "usage: fleet seat board [--json]";
+const BOARD_USAGE: &str = "usage: fleet seat board [--json]\n\
+    Counts the agents by state; it names no agent.\n\
+    example: fleet seat board";
 
 pub(super) fn seat_board(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     let flags = match parse(rest, &["--json"]) {
@@ -689,4 +697,23 @@ pub(super) fn seat_names(global_dir: &Path, register: &Register, rest: &[String]
         format!("{:<9} {:<28} {:<12} {:<28} {}", r.class, r.seat, family, r.proposed.as_deref().unwrap_or("?"), r.detail.as_deref().unwrap_or(""))
     }).collect();
     CliAnswer::out(0, lines)
+}
+
+#[cfg(test)]
+mod help_of_where_status_and_board {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_where_status_and_board_says_what_each_answers() {
+        for (page, first, example) in [
+            (WHERE_USAGE, "usage: fleet seat where <seat> [--json]", "example: fleet seat where "),
+            (STATUS_USAGE, "usage: fleet seat status [<seat>] [--json]", "example: fleet seat status "),
+            (BOARD_USAGE, "usage: fleet seat board [--json]", "example: fleet seat board"),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
+    }
 }

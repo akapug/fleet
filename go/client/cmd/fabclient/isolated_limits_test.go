@@ -10,7 +10,7 @@ import (
 
 // danger: refusal: --isolated-limits is not served, so the refusal names what bounds a job instead, read from the
 // engine, not guessed. The help no longer offers it as a served flag (it rides the "Not served, and refused by name"
-// list in cmd/fabc/nodes.go), and the refusal says what does bound a job: dispatch.unasked_max_cores cores, the
+// list in cmd/fabc/nodes.go), and the refusal says what does bound a job: 16 cores when unnamed, the
 // node's job_memory_gb_max memory, and job.tasks_max task count (0: no bound). Nothing is submitted.
 func TestIsolatedLimitsRefusalNamesWhatBoundsAJob(t *testing.T) {
 	t.Setenv("FAB_HOME", t.TempDir())
@@ -43,7 +43,7 @@ func TestIsolatedLimitsRefusalNamesWhatBoundsAJob(t *testing.T) {
 	if got != 0 {
 		t.Fatalf("submits=%d, want 0: nothing was submitted", got)
 	}
-	for _, want := range []string{"not served", "dispatch.unasked_max_cores", "job_memory_gb_max", "job.tasks_max"} {
+	for _, want := range []string{"not served", "16 cores", "job_memory_gb_max", "job.tasks_max"} {
 		if !strings.Contains(stderr, want) {
 			t.Fatalf("refusal does not say %q: %q", want, stderr)
 		}

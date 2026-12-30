@@ -684,88 +684,24 @@ impl Default for BrowserWalkOpts {
     }
 }
 
-// split_words: a run of letters a line break cut in the middle.
+// split_words: a run of letters a line break cut in the middle, in text the browser draws (a closed fold's text still has
+// line boxes, at whatever width the closed fold has: the sign-in fold in every page's head read as 12 split words).
 // scroll_clip: .scroll wrappers hiding horizontal overflow (scrollWidth > clientWidth + 2).
 // out_of_box: visible cells/cards extending outside the viewport (rect.right > innerWidth + 2).
 // overlaps: visible sibling grid/table cells overlapping by > 2px in both axes.
-const CDP_EVAL_JS: &str = "(() => { const sw = document.documentElement ? document.documentElement.scrollWidth : 0; const iw = window.innerWidth || 0; const body = document.body ? document.body.innerText.trim().length : 0; const styled = !!document.querySelector('style') && getComputedStyle(document.body).fontFamily.length > 0; let split = 0; const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); let node; while ((node = walker.nextNode())) { const parent = node.parentElement; if (parent && (parent.closest('code') || parent.closest('pre'))) continue; const t = node.textContent || ''; if (!t.trim()) continue; const re = /\\p{L}{2,}/gu; let m; while ((m = re.exec(t))) { const r = document.createRange(); r.setStart(node, m.index); r.setEnd(node, re.lastIndex); const rects = r.getClientRects(); const tops = new Set(); for (const rc of rects) tops.add(Math.round(rc.top)); if (tops.size > 1) split += 1; } } let scroll_clip = 0; for (const el of document.querySelectorAll('.scroll')) { if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 2) scroll_clip += 1; } let out_of_box = 0; for (const el of document.querySelectorAll('main .ag-list>details>summary>span, main .ag-list>details, main .node, main .tile, main td, main th')) { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0 && !el.closest('.scroll') && r.right > iw + 2) out_of_box += 1; } let overlaps = 0; for (const row of document.querySelectorAll('main .ag-list>details>summary, main .agh')) { const kids = [...row.children].map(c => c.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0); for (let i = 0; i < kids.length; i++) { for (let j = i + 1; j < kids.length; j++) { const a = kids[i], b = kids[j]; const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left); const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top); if (ox > 2 && oy > 2) overlaps += 1; } } } return { scroll_width: sw, inner_width: iw, overflow: sw > iw + 1, body_len: body, styled, split_words: split, scroll_clip, out_of_box, overlaps }; })()";
+const CDP_EVAL_JS: &str = "(() => { const sw = document.documentElement ? document.documentElement.scrollWidth : 0; const iw = window.innerWidth || 0; const body = document.body ? document.body.innerText.trim().length : 0; const styled = !!document.querySelector('style') && getComputedStyle(document.body).fontFamily.length > 0; let split = 0; const walker = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT); let node; while ((node = walker.nextNode())) { const parent = node.parentElement; if (parent && (parent.closest('code') || parent.closest('pre') || !parent.checkVisibility())) continue; const t = node.textContent || ''; if (!t.trim()) continue; const re = /\\p{L}{2,}/gu; let m; while ((m = re.exec(t))) { const r = document.createRange(); r.setStart(node, m.index); r.setEnd(node, re.lastIndex); const rects = r.getClientRects(); const tops = new Set(); for (const rc of rects) tops.add(Math.round(rc.top)); if (tops.size > 1) split += 1; } } let scroll_clip = 0; for (const el of document.querySelectorAll('.scroll')) { if (el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 2) scroll_clip += 1; } let out_of_box = 0; for (const el of document.querySelectorAll('main .ag-list>details>summary>span, main .ag-list>details, main .node, main .tile, main td, main th')) { const r = el.getBoundingClientRect(); if (r.width > 0 && r.height > 0 && !el.closest('.scroll') && r.right > iw + 2) out_of_box += 1; } let overlaps = 0; for (const row of document.querySelectorAll('main .ag-list>details>summary, main .agh')) { const kids = [...row.children].map(c => c.getBoundingClientRect()).filter(r => r.width > 0 && r.height > 0); for (let i = 0; i < kids.length; i++) { for (let j = i + 1; j < kids.length; j++) { const a = kids[i], b = kids[j]; const ox = Math.min(a.right, b.right) - Math.max(a.left, b.left); const oy = Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top); if (ox > 2 && oy > 2) overlaps += 1; } } } return { scroll_width: sw, inner_width: iw, overflow: sw > iw + 1, body_len: body, styled, split_words: split, scroll_clip, out_of_box, overlaps }; })()";
 const MAX_WS_FRAME: usize = 8 << 20;
 static CDP_PROFILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-fn is_exec_file(p: &Path) -> bool {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(p).is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
-    }
-    #[cfg(not(unix))]
-    {
-        p.is_file()
-    }
-}
-
 fn find_browser_binary(browser_build: Option<&str>) -> Option<(PathBuf, String)> {
+    use fleetd_seats::optional_programs as programs;
     if let Ok(explicit) = std::env::var("FLEET_CONSOLE_BROWSER_BIN") {
         let p = PathBuf::from(explicit.trim());
-        if !p.as_os_str().is_empty() && is_exec_file(&p) {
+        if programs::is_executable(&p) {
             return Some((p, browser_build.unwrap_or("env").to_string()));
         }
     }
-    let rels = [
-        "chrome-linux/headless_shell",
-        "chrome-linux/chrome-headless-shell",
-        "chrome-headless-shell-linux64/chrome-headless-shell",
-        "chrome-linux/chrome",
-        "chrome-linux64/chrome",
-    ];
-    let pw_root = std::env::var_os("PLAYWRIGHT_BROWSERS_PATH")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(|h| PathBuf::from(h).join(".cache/ms-playwright")));
-    if let Some(root) = pw_root.filter(|p| p.is_dir()) {
-        if let Some(want) = browser_build.filter(|b| is_single_component(b)) {
-            let dir = root.join(want);
-            for rel in rels {
-                let cand = dir.join(rel);
-                if is_exec_file(&cand) {
-                    return Some((cand, want.to_string()));
-                }
-            }
-        }
-        if let Ok(rd) = std::fs::read_dir(&root) {
-            let mut dirs: Vec<(u64, String, PathBuf)> = rd
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().into_string().ok()?;
-                    let num = name.strip_prefix("chromium_headless_shell-")
-                        .or_else(|| name.strip_prefix("chromium-"))?
-                        .parse::<u64>()
-                        .ok()?;
-                    Some((num, name, e.path()))
-                })
-                .collect();
-            dirs.sort_by_key(|a| std::cmp::Reverse(a.0));
-            for (_, name, dir) in dirs {
-                for rel in rels {
-                    let cand = dir.join(rel);
-                    if is_exec_file(&cand) {
-                        return Some((cand, name));
-                    }
-                }
-            }
-        }
-    }
-    if let Ok(path_env) = std::env::var("PATH") {
-        for name in ["chromium-headless-shell", "chromium", "chromium-browser", "google-chrome"] {
-            for dir in std::env::split_paths(&path_env) {
-                let cand = dir.join(name);
-                if is_exec_file(&cand) {
-                    return Some((cand, browser_build.unwrap_or(name).to_string()));
-                }
-            }
-        }
-    }
-    None
+    programs::browser_binary(programs::browser_cache().as_deref(), std::env::var_os("PATH").as_deref(), browser_build.filter(|b| is_single_component(b)))
 }
 
 struct BrowserGuard {
@@ -2368,7 +2304,7 @@ mod hardening_tests {
         // width, which is what made an earlier fixture read 980 for an asked 390.
         let viewport = r#"<meta name="viewport" content="width=device-width,initial-scale=1">"#;
         let red_html = format!(r#"<!doctype html><html><head><meta charset="utf-8">{viewport}<style>body{{margin:0;font:16px sans-serif}}td{{width:8em;padding:0;border:0}}</style></head><body><table><tr><td style="overflow-wrap:anywhere">devindsflashinstancesdevindsflashinstancesdevin</td></tr></table></body></html>"#);
-        let green_html = format!(r#"<!doctype html><html><head><meta charset="utf-8">{viewport}<style>body{{margin:0;font:16px sans-serif}}</style></head><body><p>plain words here</p></body></html>"#);
+        let green_html = format!(r#"<!doctype html><html><head><meta charset="utf-8">{viewport}<style>body{{margin:0;font:16px sans-serif}}</style></head><body><p>plain words here</p><details><summary>more</summary><p style="width:2em;overflow-wrap:anywhere">foldedaway</p></details></body></html>"#);
 
         // Serve the two fixtures over HTTP (the walker navigates URLs, not data: pages).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

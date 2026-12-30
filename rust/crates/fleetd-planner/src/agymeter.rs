@@ -129,8 +129,11 @@ pub fn exec_bounded(argv: &[String], env: &[(String, String)], cwd: &Path, timeo
         None => Err(format!("{said} passed its {}s bound (autoswitch.agy_usage_timeout_s)", bound.as_secs_f64())),
         Some(st) if !st.success() => {
             let code = st.code().map_or_else(|| "on a signal".into(), |c| c.to_string());
-            let detail = [got.err_text(), got.out_text()]
+            // Orca's `--json` answers put the reason in `error.message`; the first line of such an answer is a bare brace.
+            let doc = serde_json::from_str::<Value>(&got.out_text()).unwrap_or_default();
+            let detail = doc["error"]["message"].as_str().map(str::to_owned)
                 .into_iter()
+                .chain([got.err_text(), got.out_text()])
                 .find_map(|s| {
                     s.lines()
                         .map(str::trim)
@@ -305,10 +308,11 @@ pub(crate) fn orca_list_with_doc(exec: &agy::ExecFn, orca_exe: &str, timeout_s: 
         return first;
     }
     let scoped_argv = [exe.to_owned(), "account".into(), "list".into(), "--agent".into(), "antigravity".into(), "--json".into()];
-    exec(&scoped_argv, &[], &cwd, timeout_s)
+    let scoped = exec(&scoped_argv, &[], &cwd, timeout_s)
         .and_then(|out| serde_json::from_str::<Value>(&out).map_err(|_| "orca account list --agent antigravity printed no JSON".to_owned()))
-        .and_then(|doc| parse_orca_list(&doc, configured, bucket).map(|listing| (doc, listing)))
-        .or(first)
+        .and_then(|doc| parse_orca_list(&doc, configured, bucket).map(|listing| (doc, listing)));
+    // Orca's full list leaves a provider it could not read out without a word; only the scoped one says why.
+    scoped.or_else(|second| first.map_err(|why| if why == second { why } else { format!("{why}; asked for them alone: {second}") }))
 }
 
 /// Run `orca account list --json` (falling back to `orca account list --agent antigravity --json` if needed) via `exec`.
@@ -565,7 +569,7 @@ pub(crate) fn reread_old_with_extras(
     let homes = agy::accounts(&s.words("autoswitch.agy_accounts"));
     let (binary, bucket) = (s.text("autoswitch.agy_binary"), s.text("autoswitch.agy_weekly_bucket"));
     let timeout = s.number("autoswitch.agy_usage_timeout_s").unwrap_or(60.0);
-    let reset_s = s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
+    let reset_s = AGY_SAME_ACCOUNT_RESET_S;
     let frac = AGY_SAME_ACCOUNT_FRACTION;
     let mut notes = BTreeMap::new();
     let mut extra_notes: BTreeMap<String, BTreeMap<String, RowNote>> =
@@ -936,6 +940,8 @@ fn kept_home(kept: Option<(&Value, f64)>, a: &OrcaAccount, home: &str, bucket: &
     })
 }
 
+/// Maximum difference in seconds between two agy accounts' bucket reset instants for them to be treated as one login.
+pub const AGY_SAME_ACCOUNT_RESET_S: f64 = 60.0;
 /// Maximum difference in weekly remaining fraction (0..1) between two agy accounts sharing bucket reset instants
 /// for them to be treated as one login.
 pub const AGY_SAME_ACCOUNT_FRACTION: f64 = 0.02;
@@ -1041,7 +1047,7 @@ fn record_account_names(s: &Settings, doc: &Value) -> Vec<String> {
 /// login. Accounts that did not read (and have no shared account_id) are groups of one.
 pub fn logins(s: &Settings, doc: &Value) -> Vec<Vec<String>> {
     let names = record_account_names(s, doc);
-    let reset_s = s.number("autoswitch.agy_same_account_reset_s").unwrap_or(60.0);
+    let reset_s = AGY_SAME_ACCOUNT_RESET_S;
     let frac = AGY_SAME_ACCOUNT_FRACTION;
     let rows: BTreeMap<&str, &Value> = doc["accounts"]
         .as_array()
@@ -1912,13 +1918,13 @@ pub struct Pass {
     seats: Option<crate::autoswitch::Bound>,
     /// Said once per start that agy is not installed.
     told_off: std::sync::atomic::AtomicBool,
-    /// Passes in a row in which a failed registered home read fell back to a kept reading inside its bound.
+    /// Passes in a row that missed: Orca's list refused, or a registered home's read fell back to a kept reading.
     missed: std::sync::atomic::AtomicU32,
-    /// Seconds until the next retry while a kept fallback reading is inside its bound (`f64::NAN` = full poll).
+    /// Seconds until the next retry after such a pass (`f64::NAN` = full poll).
     retry_s: std::sync::atomic::AtomicU64,
 }
 
-/// Base retry delay after a failed home read covered by a kept reading; doubles while still inside the bound.
+/// The first retry's delay after a pass that missed; doubles with every further miss.
 const MISSED_RETRY_S: f64 = 60.0;
 
 /// Both meter and switch obey explicit legacy, even if the configured Orca list was retained for later.
@@ -1946,6 +1952,13 @@ impl Pass {
             missed: Default::default(),
             retry_s: std::sync::atomic::AtomicU64::new(f64::NAN.to_bits()),
         }
+    }
+
+    /// A pass that missed asks again after a minute, then twice as long each time, never later than `within` seconds.
+    fn retry_sooner(&self, within: f64) {
+        let n = self.missed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let backoff = MISSED_RETRY_S * 2.0_f64.powi((n.saturating_sub(1)).min(10) as i32);
+        self.retry_s.store(backoff.min(within).to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
     fn clear_retry(&self) {
@@ -2016,9 +2029,7 @@ const AGY_USAGE_POLL_S: f64 = 900.0;
                     let (notes, extra_notes, min_fallback_rem) =
                         reread_old_with_extras(&*self.exec, &s, kept.as_ref().map(|k| (k, next)), &mut listing, &mut extras, now);
                     if let Some(rem) = min_fallback_rem {
-                        let n = self.missed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-                        let backoff = MISSED_RETRY_S * 2.0_f64.powi((n.saturating_sub(1)).min(10) as i32);
-                        self.retry_s.store(backoff.min(rem).to_bits(), std::sync::atomic::Ordering::Relaxed);
+                        self.retry_sooner(rem);
                     } else {
                         self.clear_retry();
                     }
@@ -2033,7 +2044,7 @@ const AGY_USAGE_POLL_S: f64 = 900.0;
                     return Ok(Vec::new());
                 }
                 Err(why) if force_orca => {
-                    self.clear_retry();
+                    self.retry_sooner(Self::AGY_USAGE_POLL_S);
                     return Err(why);
                 }
                 Ok(_) | Err(_) => {

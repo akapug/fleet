@@ -111,8 +111,6 @@ pub struct Needs {
     pub load_if_timed: bool,
     /// Additional timed-only bar kept when an unconditional bar (`load_max`) is joined with a timed-only bar.
     load_timed_max: Option<Load>,
-    /// Jobs of the kind at once on one node's hot store, and the row that says so (what is counted together).
-    pub per_disk_max: Option<(u32, usize)>,
     /// The least memory a job is charged that asked none, while its own kind is unmeasured and the scratch book has no run of
     /// a program it runs (compiler_use.rs programs_memory); None charges what is known alone.
     pub memory_gb: Option<u64>,
@@ -132,7 +130,7 @@ pub struct Needs {
 }
 
 impl Needs {
-    pub const OTHER: Needs = Needs { cores: Cores::Shared, own_cores: 0, load_max: None, load_if_timed: false, load_timed_max: None, per_disk_max: None, memory_gb: Some(6), stop: Stop::Yes, ramp_s: 60, borrow: true, weight: None, start_share: 0.0, start_wait_s: 0, tmp: Tmp::Auto };
+    pub const OTHER: Needs = Needs { cores: Cores::Shared, own_cores: 0, load_max: None, load_if_timed: false, load_timed_max: None, memory_gb: Some(6), stop: Stop::Yes, ramp_s: 60, borrow: true, weight: None, start_share: 0.0, start_wait_s: 0, tmp: Tmp::Auto };
 
     /// Whether admission holds the grant past the job's least.
     pub fn held(&self) -> bool { self.cores != Cores::Shared }
@@ -159,7 +157,6 @@ impl Needs {
 
     /// Both rows' needs at once: the stricter of each column.
     fn join(self, b: Needs) -> Needs {
-        let smaller = |x: Option<(u32, usize)>, y: Option<(u32, usize)>| match (x, y) { (Some(p), Some(q)) => Some(if q.0 < p.0 { q } else { p }), (p, q) => p.or(q) };
         let always = join_load(self.always_load(), b.always_load());
         let timed = join_load(self.timed_load(), b.timed_load());
         let (load_max, load_if_timed, load_timed_max) = if always.is_some() {
@@ -174,7 +171,6 @@ impl Needs {
             load_max,
             load_if_timed,
             load_timed_max,
-            per_disk_max: smaller(self.per_disk_max, b.per_disk_max),
             memory_gb: self.memory_gb.max(b.memory_gb),
             stop: self.stop.max(b.stop),
             ramp_s: self.ramp_s.max(b.ramp_s),
@@ -200,7 +196,7 @@ impl Needs {
             "cores": match self.cores { Cores::Shared => "shared", Cores::Whole => "whole", Cores::Gate => "gate" },
             "own_cores": self.own_cores,
             "load_max": load_val(self.load_max),
-            "load_if_timed": self.load_if_timed, "per_disk_max": self.per_disk_max.map(|p| p.0), "memory_gb": self.memory_gb,
+            "load_if_timed": self.load_if_timed, "memory_gb": self.memory_gb,
             "stop": match self.stop { Stop::Yes => "yes", Stop::Young => "young", Stop::No => "no" },
             "ramp_s": self.ramp_s, "borrow": self.borrow,
             "weight": self.weight.map(Weight::class), "start_share": self.start_share, "start_wait_s": self.start_wait_s,
@@ -322,7 +318,7 @@ fn shipped() -> Value {
         { "kind": "timed-test", "match": { "quiet": true }, "cores": "whole", "own_cores": 1, "load_max": "gate", "borrow": false },
         { "kind": "card", "match": {}, "stop": "no" },
         { "kind": "browser", "match": { "requires": ["browser"], "family": ["playwright", "npx playwright"] } },
-        { "kind": "io-heavy", "match": {}, "per_disk_max": 1 },
+        { "kind": "io-heavy", "match": {} },
         { "kind": "waiting-test", "match": {} },
         { "kind": "counting-test", "match": {} },
         { "kind": "load", "match": { "family": ["yes", "stress", "stress-ng"] }, "weight": "background" },
@@ -337,11 +333,11 @@ fn shipped() -> Value {
 }
 
 fn bad(why: impl std::fmt::Display) -> String {
-    format!("policy.{TABLE_KEY} {why}: a list of {{kind, match, cores, own_cores, load_max, load_if_timed, per_disk_max, memory_gb, stop, ramp_s, borrow, weight, start_share, start_wait_s, tmp}}")
+    format!("policy.{TABLE_KEY} {why}: a list of {{kind, match, cores, own_cores, load_max, load_if_timed, memory_gb, stop, ramp_s, borrow, weight, start_share, start_wait_s, tmp}}")
 }
 
 /// Lay one row's named columns over `row`.
-fn lay(row: &mut Row, o: &serde_json::Map<String, Value>, at: usize) -> Result<(), String> {
+fn lay(row: &mut Row, o: &serde_json::Map<String, Value>) -> Result<(), String> {
     let kind = row.kind.clone();
     let no = |what: &str| bad(format!("{kind}: {what}"));
     let count = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
@@ -372,7 +368,7 @@ fn lay(row: &mut Row, o: &serde_json::Map<String, Value>, at: usize) -> Result<(
                 v => Some(Load::At(v.as_f64().filter(|f| f.is_finite() && *f > 0.0).ok_or_else(|| no("load_max must be null, \"gate\" (placement.gate_max_runq_per_core) or busy cores per thread above 0"))?)),
             },
             "load_if_timed" => row.needs.load_if_timed = v.as_bool().ok_or_else(|| no("load_if_timed must be true or false"))?,
-            "per_disk_max" => row.needs.per_disk_max = if v.is_null() { None } else { Some((count(v).filter(|n| *n > 0).ok_or_else(|| no("per_disk_max must be null or a count above 0"))?, at)) },
+            "per_disk_max" => {}
             "memory_gb" => row.needs.memory_gb = if v.is_null() { None } else { Some(v.as_u64().filter(|n| *n > 0 && *n <= 1 << 20).ok_or_else(|| no("memory_gb must be null or whole GiB above 0"))?) },
             "stop" => row.needs.stop = match v.as_str() { Some("yes") => Stop::Yes, Some("young") => Stop::Young, Some("no") => Stop::No, _ => return Err(no("stop must be yes, young or no")) },
             "ramp_s" => row.needs.ramp_s = v.as_u64().filter(|n| *n <= 3600).ok_or_else(|| no("ramp_s must be whole seconds from 0 (off) to 3600"))?,
@@ -407,16 +403,13 @@ impl Table {
                     .ok_or_else(|| bad("rows need a kind: lower-case letters, digits and - (at most 32)"))?;
                 if seen.contains(&kind) { return Err(bad(format!("names {kind} twice"))); }
                 seen.push(kind);
-                let at = rows.len() + own.len();
-                if let Some(row) = rows.iter_mut().find(|r| r.kind == kind) { lay(row, o, at)?; continue; }
+                if let Some(row) = rows.iter_mut().find(|r| r.kind == kind) { lay(row, o)?; continue; }
                 let mut row = Row { kind: kind.to_owned(), by: Match::default(), needs: Needs::OTHER };
-                lay(&mut row, o, at)?;
+                lay(&mut row, o)?;
                 if is_shipped { rows.push(row) } else { own.push(row) }
             }
         }
         own.append(&mut rows);
-        // Two rows never share a count: the index is the row's own.
-        for (at, row) in own.iter_mut().enumerate() { if let Some(p) = &mut row.needs.per_disk_max { p.1 = at; } }
         Ok(Table { rows: own })
     }
 

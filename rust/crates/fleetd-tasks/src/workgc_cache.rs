@@ -1143,151 +1143,87 @@ pub(super) fn record_is_commits(
     cache.enforce_budget(kept_bytes);
 }
 
-pub(super) fn cached_on_trunk(
-    common: &Path,
-    trunk_oid: &str,
-    oid: &str,
-    kept_bytes: usize,
-) -> Option<bool> {
-    if oid == trunk_oid {
-        return Some(true);
-    }
-    if kept_bytes == 0 {
-        return None;
-    }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (common.to_path_buf(), trunk_oid.to_owned(), oid.to_owned());
-    let val = cache.on_trunk.get(&key).map(|(_, b)| *b)?;
-    let seq = cache.next_seq();
-    if let Some(e) = cache.on_trunk.get_mut(&key) {
-        e.0 = seq;
+type HeldMap<K> = HashMap<(PathBuf, K, String), (u64, bool)>;
+
+fn cached_in<K: Eq + std::hash::Hash>(map: &mut HeldMap<K>, seq: &mut u64, common: &Path, middle: K, oid: &str) -> Option<bool> {
+    let key = (common.to_path_buf(), middle, oid.to_owned());
+    let val = map.get(&key).map(|(_, b)| *b)?;
+    *seq = seq.wrapping_add(1);
+    if let Some(e) = map.get_mut(&key) {
+        e.0 = *seq;
     }
     Some(val)
 }
 
-pub(super) fn record_on_trunk(
-    common: &Path,
-    trunk_oid: &str,
-    results: &[(String, bool)],
-    kept_bytes: usize,
-) {
-    if kept_bytes == 0 || results.is_empty() {
-        return;
-    }
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let before = cache.on_trunk.len();
-    cache.on_trunk.retain(|(c, t, _), _| c.as_path() != common || t.as_str() == trunk_oid);
-    let pruned = cache.on_trunk.len() < before;
+fn record_in<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HeldMap<K>, ctr: (&mut u64, &mut usize, &mut u64), common: &Path, middle: K, mid_bytes: usize, results: &[(String, bool)],
+) -> bool {
+    let (seq, bytes, dirty) = ctr;
+    let before = map.len();
+    map.retain(|(c, m, _), _| c.as_path() != common || *m == middle);
+    let pruned = map.len() < before;
     for (oid, val) in results {
-        let seq = cache.next_seq();
-        let key = (common.to_path_buf(), trunk_oid.to_owned(), oid.clone());
-        let added = key.0.as_os_str().len() + key.1.len() + key.2.len() + 48;
-        if cache.on_trunk.insert(key, (seq, *val)).is_none() {
-            cache.approx_bytes += added;
+        *seq = seq.wrapping_add(1);
+        let key = (common.to_path_buf(), middle.clone(), oid.clone());
+        let added = common.as_os_str().len() + mid_bytes + oid.len() + 48;
+        if map.insert(key, (*seq, *val)).is_none() {
+            *bytes += added;
         }
-        cache.mark_dirty();
+        *dirty = dirty.wrapping_add(1).max(1);
     }
-    if pruned {
-        cache.recompute_bytes();
-    }
+    pruned
+}
+
+pub(super) fn cached_on_trunk(common: &Path, trunk_oid: &str, oid: &str, kept_bytes: usize) -> Option<bool> {
+    if oid == trunk_oid { return Some(true); }
+    if kept_bytes == 0 { return None; }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let WorkGcCache { on_trunk, seq, .. } = &mut *cache;
+    cached_in(on_trunk, seq, common, trunk_oid.to_owned(), oid)
+}
+
+pub(super) fn record_on_trunk(common: &Path, trunk_oid: &str, results: &[(String, bool)], kept_bytes: usize) {
+    if kept_bytes == 0 || results.is_empty() { return; }
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let WorkGcCache { on_trunk, seq, approx_bytes, dirty_seq, .. } = &mut *cache;
+    let pruned = record_in(on_trunk, (seq, approx_bytes, dirty_seq), common, trunk_oid.to_owned(), trunk_oid.len(), results);
+    if pruned { cache.recompute_bytes(); }
     cache.enforce_budget(kept_bytes);
 }
 
-pub(super) fn cached_remotes_held(
-    common: &Path,
-    remotes_fp: Option<u64>,
-    oid: &str,
-    kept_bytes: usize,
-) -> Option<bool> {
-    if kept_bytes == 0 {
-        return None;
-    }
+pub(super) fn cached_remotes_held(common: &Path, remotes_fp: Option<u64>, oid: &str, kept_bytes: usize) -> Option<bool> {
+    if kept_bytes == 0 { return None; }
     let fp = remotes_fp?;
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (common.to_path_buf(), fp, oid.to_owned());
-    let val = cache.remotes_held.get(&key).map(|(_, b)| *b)?;
-    let seq = cache.next_seq();
-    if let Some(e) = cache.remotes_held.get_mut(&key) {
-        e.0 = seq;
-    }
-    Some(val)
+    let WorkGcCache { remotes_held, seq, .. } = &mut *cache;
+    cached_in(remotes_held, seq, common, fp, oid)
 }
 
-pub(super) fn record_remotes_held(
-    common: &Path,
-    remotes_fp: Option<u64>,
-    results: &[(String, bool)],
-    kept_bytes: usize,
-) {
-    if kept_bytes == 0 || results.is_empty() {
-        return;
-    }
+pub(super) fn record_remotes_held(common: &Path, remotes_fp: Option<u64>, results: &[(String, bool)], kept_bytes: usize) {
+    if kept_bytes == 0 || results.is_empty() { return; }
     let Some(fp) = remotes_fp else { return };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let before = cache.remotes_held.len();
-    cache.remotes_held.retain(|(c, old_fp, _), _| c.as_path() != common || *old_fp == fp);
-    let pruned = cache.remotes_held.len() < before;
-    for (oid, val) in results {
-        let seq = cache.next_seq();
-        let key = (common.to_path_buf(), fp, oid.clone());
-        let added = key.0.as_os_str().len() + key.2.len() + 48;
-        if cache.remotes_held.insert(key, (seq, *val)).is_none() {
-            cache.approx_bytes += added;
-        }
-        cache.mark_dirty();
-    }
-    if pruned {
-        cache.recompute_bytes();
-    }
+    let WorkGcCache { remotes_held, seq, approx_bytes, dirty_seq, .. } = &mut *cache;
+    let pruned = record_in(remotes_held, (seq, approx_bytes, dirty_seq), common, fp, 0, results);
+    if pruned { cache.recompute_bytes(); }
     cache.enforce_budget(kept_bytes);
 }
 
-pub(super) fn cached_branches_held(
-    common: &Path,
-    branches_fp: Option<u64>,
-    oid: &str,
-    kept_bytes: usize,
-) -> Option<bool> {
-    if kept_bytes == 0 {
-        return None;
-    }
+pub(super) fn cached_branches_held(common: &Path, branches_fp: Option<u64>, oid: &str, kept_bytes: usize) -> Option<bool> {
+    if kept_bytes == 0 { return None; }
     let fp = branches_fp?;
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let key = (common.to_path_buf(), fp, oid.to_owned());
-    let val = cache.branches_held.get(&key).map(|(_, b)| *b)?;
-    let seq = cache.next_seq();
-    if let Some(e) = cache.branches_held.get_mut(&key) {
-        e.0 = seq;
-    }
-    Some(val)
+    let WorkGcCache { branches_held, seq, .. } = &mut *cache;
+    cached_in(branches_held, seq, common, fp, oid)
 }
 
-pub(super) fn record_branches_held(
-    common: &Path,
-    branches_fp: Option<u64>,
-    results: &[(String, bool)],
-    kept_bytes: usize,
-) {
-    if kept_bytes == 0 || results.is_empty() {
-        return;
-    }
+pub(super) fn record_branches_held(common: &Path, branches_fp: Option<u64>, results: &[(String, bool)], kept_bytes: usize) {
+    if kept_bytes == 0 || results.is_empty() { return; }
     let Some(fp) = branches_fp else { return };
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    let before = cache.branches_held.len();
-    cache.branches_held.retain(|(c, old_fp, _), _| c.as_path() != common || *old_fp == fp);
-    let pruned = cache.branches_held.len() < before;
-    for (oid, val) in results {
-        let seq = cache.next_seq();
-        let key = (common.to_path_buf(), fp, oid.clone());
-        let added = key.0.as_os_str().len() + key.2.len() + 48;
-        if cache.branches_held.insert(key, (seq, *val)).is_none() {
-            cache.approx_bytes += added;
-        }
-        cache.mark_dirty();
-    }
-    if pruned {
-        cache.recompute_bytes();
-    }
+    let WorkGcCache { branches_held, seq, approx_bytes, dirty_seq, .. } = &mut *cache;
+    let pruned = record_in(branches_held, (seq, approx_bytes, dirty_seq), common, fp, 0, results);
+    if pruned { cache.recompute_bytes(); }
     cache.enforce_budget(kept_bytes);
 }
 

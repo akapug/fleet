@@ -176,7 +176,6 @@ fn hm(t: f64) -> String {
 #[test]
 fn the_1217_readings_replay_without_flapping_or_restamping() {
     let seen = replay("1217");
-    let s = Settings::empty();
     let dwell = modes::MODE_MIN_DWELL_S;
     assert!(dwell > 0.0, "the dwell is a shipped default");
     for x in &seen {
@@ -205,8 +204,8 @@ fn the_1217_readings_replay_without_flapping_or_restamping() {
     }
     assert!(moves.len() <= 2, "the reading moved the mode {} times: {:?}", moves.len(),
             moves.iter().map(|x| format!("{} {}", hm(x.at), x.mode)).collect::<Vec<_>>());
-    // Lanes move in steps of at most capacity.lane_step_max, never to no number while the mode reads.
-    let step = s.number("capacity.lane_step_max").unwrap_or_default() as i64;
+    // Lanes move in steps of at most modes::LANE_STEP_MAX, never to no number while the mode reads.
+    let step = modes::LANE_STEP_MAX;
     for w in seen.windows(2) {
         if let (Some(a), Some(b)) = (w[0].lanes, w[1].lanes) {
             assert!((a - b).abs() <= step, "lanes {a} -> {b} at {}", hm(w[1].at));
@@ -238,8 +237,7 @@ fn the_1218_readings_step_the_lanes_on_a_steady_drain() {
     let last = samples.last().unwrap().at;
     let seen = replay_with("1218", "antigravity", START_1218, last,
                            &|root, now| readings(root, now, &resets, &samples, running_at(&head, now)));
-    let s = Settings::empty();
-    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, modes::MODE_MIN_DWELL_S);
+    let (step, dwell) = (modes::LANE_STEP_MAX, modes::MODE_MIN_DWELL_S);
     assert!(step > 0 && dwell > 0.0, "the step and dwell are shipped defaults");
     for x in &seen {
         eprintln!("{} {:<7} lanes {:?} window {:?} running {} {}| {}", hm(x.at), x.mode, x.lanes, x.window,
@@ -314,7 +312,7 @@ fn ledger_pool(root: &Path, now: f64, family: &str, word: &str, head: &Value, ro
 }
 
 /// `family`'s recorded readings replayed on the resident's grid, held to the step: the lanes move at most
-/// capacity.lane_step_max per pass and once per capacity.mode_min_dwell_s, except a `lane_jump`, which moves past the step
+/// `LANE_STEP_MAX` per pass and once per `MODE_MIN_DWELL_S`, except a `lane_jump`, which moves past the step
 /// only on the data gap it names (the room rose since the last row: a refill, a reset). -> (the passes, the most the lanes
 /// moved in one pass, each jump).
 fn family_replay(family: &str) -> (Vec<Seen>, i64, Vec<String>) {
@@ -322,8 +320,7 @@ fn family_replay(family: &str) -> (Vec<Seen>, i64, Vec<String>) {
     let observed = &head["observed"][family];
     let (start, last) = (rows[0]["at"].as_f64().unwrap(), rows.last().unwrap()["at"].as_f64().unwrap());
     let seen = replay_with(&format!("fam-{family}"), family, start, last, &|root, now| ledger_pool(root, now, family, &word, &head, &rows));
-    let s = Settings::empty();
-    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, modes::MODE_MIN_DWELL_S);
+    let (step, dwell) = (modes::LANE_STEP_MAX, modes::MODE_MIN_DWELL_S);
     assert!(step > 0 && dwell > 0.0, "the step and dwell are shipped defaults");
     for x in &seen {
         eprintln!("{} {:<7} lanes {:?} window {:?} {}| {}", hm(x.at), x.mode, x.lanes, x.window, if x.edge { "EDGE " } else { "" },
@@ -337,12 +334,12 @@ fn family_replay(family: &str) -> (Vec<Seen>, i64, Vec<String>) {
         let jump = w[1].row["events"].as_array().unwrap().iter().find(|e| e["kind"] == "lane_jump").and_then(|e| e["why"].as_str());
         match jump {
             Some(why) => {
-                assert!((a - b).abs() > step, "a lane_jump {a} -> {b} at {} that the step covers: {why}", hm(w[1].at));
+                assert!(b - a > step, "a lane_jump {a} -> {b} at {} must rise by more than {step}: {why}", hm(w[1].at));
                 assert!(why.contains("since the last row (a refill or a reset)"), "a lane_jump at {} named no data gap: {why}", hm(w[1].at));
                 jumps.push(format!("{} {a} -> {b}", hm(w[1].at)));
             }
             None => {
-                assert!((a - b).abs() <= step, "lanes {a} -> {b} at {}: past capacity.lane_step_max {step} with no data gap", hm(w[1].at));
+                assert!((a - b).abs() <= step, "lanes {a} -> {b} at {}: past LANE_STEP_MAX {step} with no data gap", hm(w[1].at));
                 if let Some(t) = moved.filter(|_| a != b) {
                     assert!(w[1].at - t >= dwell, "lanes moved at {} and again at {} ({a} -> {b}), inside the dwell", hm(t), hm(w[1].at));
                 }
@@ -444,8 +441,7 @@ fn waste_events(seen: &[Seen]) -> Vec<String> {
 #[test]
 fn the_room_a_near_refill_would_strand_steps_the_lanes_up() {
     let seen = team_replay("waste-near", "near", None, 0.0, json!({}));
-    let s = Settings::empty();
-    let (step, dwell) = (s.number("capacity.lane_step_max").unwrap_or_default() as i64, modes::MODE_MIN_DWELL_S);
+    let (step, dwell) = (modes::LANE_STEP_MAX, modes::MODE_MIN_DWELL_S);
     assert!(step > 0 && dwell > 0.0, "the step and dwell are shipped defaults");
     let first = &seen[0].row;
     let waste = first["waste"]["pct"].as_f64().unwrap_or_default();
@@ -457,12 +453,12 @@ fn the_room_a_near_refill_would_strand_steps_the_lanes_up() {
     assert!(top > 1 + step && lifted(&seen), "the stranded room moved no lane past the mode's own count: lanes {:?}, windows {:?}",
             seen.iter().map(|x| x.lanes).collect::<Vec<_>>(), seen.iter().map(|x| x.window).collect::<Vec<_>>());
     assert!(!waste_events(&seen).is_empty(), "no pass said why the lanes rose");
-    // Through the bounded step: at most capacity.lane_step_max per dwell, never a jump.
+    // Through the bounded step: at most LANE_STEP_MAX per dwell, never a jump.
     let mut moved: Option<f64> = None;
     for w in seen.windows(2) {
         let (Some(a), Some(b)) = (w[0].lanes, w[1].lanes) else { continue };
         assert!(b >= a, "lanes fell {a} -> {b} at {} on a reading that only strands room", hm(w[1].at));
-        assert!(b - a <= step, "lanes {a} -> {b} at {}: past capacity.lane_step_max {step}", hm(w[1].at));
+        assert!(b - a <= step, "lanes {a} -> {b} at {}: past LANE_STEP_MAX {step}", hm(w[1].at));
         if a != b {
             assert!(moved.is_none_or(|t| w[1].at - t >= dwell), "lanes moved inside the dwell at {}", hm(w[1].at));
             moved = Some(w[1].at);

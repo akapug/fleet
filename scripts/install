@@ -37,10 +37,6 @@ here=$(dirname -- "$0")
 home=$HOME
 os=$(uname -s)
 arch=$(uname -m)
-if [ "$service" = 1 ] && [ "$os" = 'Darwin' ]; then
-    printf 'install: --service writes Linux systemd user units, which are not available on macOS; run without --service and start fleetd in its own terminal; nothing was changed\n' >&2
-    exit 1
-fi
 runtime="$home/.fleet/_global/artifacts/fleet/runtime"
 profile_root_line='export FLEET_ARTIFACT_ROOT="$HOME/.fleet/_global/artifacts/fleet/runtime"'
 profile_path_line='export PATH="$FLEET_ARTIFACT_ROOT/live/entry-points:$FLEET_ARTIFACT_ROOT/live/bin:$PATH"'
@@ -94,6 +90,10 @@ if [ "$is_prebuilt" = 1 ]; then
                 target_sha256=$prebuilt_sha256
             fi
             ;;
+        MINGW*|MSYS*|CYGWIN*)
+            printf 'install: on Windows, run Fleet inside WSL2: run "wsl --install" in PowerShell as administrator, restart, then run this line in the Linux window; nothing was changed\n' >&2
+            exit 1
+            ;;
         *)
             printf 'install: this release is built for Linux (x86-64, aarch64) and macOS (arm64, x86-64), and this is %s %s; nothing was changed\n' "$os" "$arch" >&2
             exit 1
@@ -142,6 +142,11 @@ fi
 # Said at the first install only: an update is no time for it.
 have cv || [ -L "$runtime/live" ] || printf 'install: recommended, not found: cv, the session search agents use. Install it: %s\n' \
     "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/emberian/cv/releases/latest/download/clustervision-installer.sh | sh" >&2
+# Recommended, never required (docs/install.md, "macOS notes"): macOS has no `timeout`, and Fleet needs it to check the
+# sign-in of agy, codex, devin, grok or opencode. Said at the first install only, Darwin only.
+if [ "$os" = 'Darwin' ]; then
+    have timeout || [ -L "$runtime/live" ] || printf 'install: recommended, not found: timeout, which Fleet needs to check the sign-in of some agent programs. Install it: brew install coreutils, then put $(brew --prefix coreutils)/libexec/gnubin in your PATH\n' >&2
+fi
 
 if [ "$is_prebuilt" = 1 ]; then
     commit=$prebuilt_commit
@@ -270,18 +275,148 @@ mkdir -p "$home/.fleet/_global/fleetd-front" "$home/.fleet/_global/seats" "$home
 }
 chmod 700 "$home/.fleet/_global/fleetd-front" "$home/.fleet/_global/seats" 2>/dev/null || true
 
-# 4. Optional: two systemd user units when asked for.
-units="${XDG_CONFIG_HOME:-$home/.config}/systemd/user"
+# 4. Optional: the login service when asked for — two systemd user units on Linux, two LaunchAgents on macOS.
+if [ "$os" = 'Darwin' ]; then
+    units="$home/Library/LaunchAgents"
+else
+    units="${XDG_CONFIG_HOME:-$home/.config}/systemd/user"
+fi
+# No systemd here means no systemctl program at all, or systemctl itself answers that the kernel was not booted with
+# systemd as init: a container, or a Linux installed without systemd. A unit file and a systemctl line cannot work
+# there, so write no unit and leave Fleet to be started by hand. Windows with WSL is a Linux whose kernel release
+# names microsoft; its systemd is off unless /etc/wsl.conf says [boot] systemd=true, so there the words say what to
+# switch on. Any other systemctl failure (no user bus after su or ssh) leaves the units written. This is the only
+# place systemd is checked, and macOS never runs it.
+if [ "$service" = 1 ] && [ "$os" != 'Darwin' ]; then
+    no_systemd=0
+    systemd_said=''
+    if ! have systemctl; then
+        no_systemd=1
+    elif ! systemd_said=$(systemctl --user show-environment 2>&1); then
+        case "$systemd_said" in
+            *'not been booted with systemd'*) no_systemd=1 ;;
+        esac
+    fi
+    if [ "$no_systemd" = 1 ]; then
+        if uname -r 2>/dev/null | grep -qi microsoft; then
+            printf 'install: systemd is not running here: to start Fleet by itself, put [boot] and systemd=true into /etc/wsl.conf, run wsl --shutdown in Windows, then run this again\n'
+        else
+            printf 'install: systemd is not running here, so no service was written\n'
+        fi
+        service=0
+    fi
+fi
+# Never replace a service someone already runs; a second run leaves the first run's service files as they are. On
+# macOS the agents keep the units' names: the .service drops to the plist's file name.
 for unit in fleet-fleetd-current.service fleet-fabd.service; do
     case "$unit" in fleet-fabd.service) ;; *) server_unit=$unit ;; esac
-    # Never replace a service someone already runs; a second run leaves the first run's units as they are.
-    if [ "$service" = 1 ] && { [ -e "$units/$unit" ] || [ -L "$units/$unit" ]; }; then
-        printf 'install: %s/%s exists already; no service file was written\n' "$units" "$unit" >&2
+    service_file=$unit
+    [ "$os" = 'Darwin' ] && service_file=${unit%.service}.plist
+    if [ "$service" = 1 ] && { [ -e "$units/$service_file" ] || [ -L "$units/$service_file" ]; }; then
+        printf 'install: %s/%s exists already; no service file was written\n' "$units" "$service_file" >&2
         service=0
     fi
 done
-if [ "$service" = 1 ]; then
-    units="${XDG_CONFIG_HOME:-$home/.config}/systemd/user"
+if [ "$os" = 'Darwin' ]; then
+    if [ "$service" = 1 ]; then
+        agents=$units
+        mkdir -p "$agents"
+        # launchd expands nothing in a plist, so every path is written out whole; its PATH carries /opt/homebrew/bin
+        # besides what the Linux units carry, where a Mac keeps the programs brew installs.
+        plist_path="$live/entry-points:$live/bin:/opt/homebrew/bin:$PATH"
+        esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+        live_x=$(esc "$live"); home_x=$(esc "$home"); root_x=$(esc "$runtime")
+        path_x=$(esc "$plist_path"); state_x=$(esc "$home/.fab/fabd")
+        server_x=$(esc "${server_unit%.service}")
+        # KeepAlive SuccessfulExit=false is systemd's Restart=on-failure: a crash is started again (at most once per
+        # ThrottleInterval), a clean stop is not. RunAtLoad is the units' WantedBy=default.target. The fabd agent's
+        # guard stands in for the unit's ConditionPathExists: before `fab init-local` made the state root the shell
+        # exits cleanly, so launchd does not try it again until the next login. Its WorkingDirectory is the home,
+        # not the state root the unit names: launchd refuses a job whose directory is missing, and the guard's
+        # clean exit is what keeps the wait quiet.
+        cat >"$agents/fleet-fleetd-current.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>$server_x</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>$live_x/bin/fleetd</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>$live_x</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>FLEET_HOME</key>
+		<string>$home_x/.fleet</string>
+		<key>FLEET_ARTIFACT_ROOT</key>
+		<string>$root_x</string>
+		<key>PATH</key>
+		<string>$path_x</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>$home_x/.fleet/_global/fleetd-front/fleetd.log</string>
+	<key>StandardErrorPath</key>
+	<string>$home_x/.fleet/_global/fleetd-front/fleetd.err.log</string>
+</dict>
+</plist>
+EOF
+        cat >"$agents/fleet-fabd.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>fleet-fabd</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/bin/sh</string>
+		<string>-c</string>
+		<string>if [ -d "\$1" ]; then exec "\$2" --state-root "\$1" serve; fi</string>
+		<string>fleet-fabd</string>
+		<string>$state_x</string>
+		<string>$live_x/bin/fabd</string>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>$home_x</string>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>PATH</key>
+		<string>$path_x</string>
+	</dict>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<dict>
+		<key>SuccessfulExit</key>
+		<false/>
+	</dict>
+	<key>ThrottleInterval</key>
+	<integer>10</integer>
+	<key>StandardOutPath</key>
+	<string>$home_x/.fleet/_global/fleetd-front/fabd.log</string>
+	<key>StandardErrorPath</key>
+	<string>$home_x/.fleet/_global/fleetd-front/fabd.err.log</string>
+</dict>
+</plist>
+EOF
+        printf 'install: wrote %s and %s; they load at your next login, or now with: launchctl bootstrap gui/$(id -u) %s && launchctl bootstrap gui/$(id -u) %s\n' \
+            "$agents/fleet-fleetd-current.plist" "$agents/fleet-fabd.plist" \
+            "$agents/fleet-fleetd-current.plist" "$agents/fleet-fabd.plist"
+        printf 'install: `fab init-local` starts Fab the first time; its agent takes over at your next login\n'
+    fi
+elif [ "$service" = 1 ]; then
     mkdir -p "$units"
     # A systemd user service starts with a short PATH: without this one, the server would not find the agent programs
     # this shell finds, such as ~/.local/bin/claude. systemd reads % and backslash as its own marks.
@@ -343,9 +478,16 @@ runs_older() {
         *) [ "$already" = 0 ] && [ -n "$was" ] ;;   # it does not say: older when this run changed the release
     esac
 }
-# Whether the login service $1 runs process $2.
+# Whether the login service $1 runs process $2. On macOS the agents are launchd's: $1 names the unit,
+# and the agent's Label drops the .service.
 service_of() {
-    [ "$os" = Linux ] && have systemctl && [ "$(systemctl --user show -p MainPID --value "$1" 2>/dev/null)" = "$2" ]
+    if [ "$os" = Linux ]; then
+        have systemctl && [ "$(systemctl --user show -p MainPID --value "$1" 2>/dev/null)" = "$2" ]
+    elif [ "$os" = Darwin ]; then
+        have launchctl && have id && [ "$(launchctl print "gui/$(id -u)/${1%.service}" 2>/dev/null | sed -n 's/^[[:space:]]*pid = \([0-9][0-9]*\).*/\1/p')" = "$2" ]
+    else
+        return 1
+    fi
 }
 now=$(version_of "$rel")
 if [ "$already" = 1 ]; then
@@ -370,8 +512,13 @@ if have ps; then
             args=${line#*bin/fleetd}
             [ "$args" != "$line" ] || args=${line#fleetd}
             if service_of "$server_unit" "$pid"; then
-                restart="install:   the server: systemctl --user restart $server_unit
+                if [ "$os" = 'Darwin' ]; then
+                    restart="install:   the server: launchctl kickstart -k gui/\$(id -u)/${server_unit%.service}
 "
+                else
+                    restart="install:   the server: systemctl --user restart $server_unit
+"
+                fi
             else
                 restart="install:   the server (process $pid): press Ctrl-C in its terminal, then start it again there: fleetd$args
 "
@@ -385,8 +532,13 @@ if have ps; then
     pid=${line%% *}
     if [ -n "$pid" ] && runs_older "$pid" "${line#* }"; then
         if service_of fleet-fabd.service "$pid"; then
-            restart="${restart}install:   Fab, once its jobs have ended: systemctl --user restart fleet-fabd.service
+            if [ "$os" = 'Darwin' ]; then
+                restart="${restart}install:   Fab, once its jobs have ended: launchctl kickstart -k gui/\$(id -u)/fleet-fabd
 "
+            else
+                restart="${restart}install:   Fab, once its jobs have ended: systemctl --user restart fleet-fabd.service
+"
+            fi
         else
             restart="${restart}install:   Fab, once its jobs have ended: kill $pid (your next \`fab\` command starts it again)
 "

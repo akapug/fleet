@@ -3,7 +3,8 @@ use crate::argv::{self, task_usage, TASK_FLAGS};
 use crate::clock;
 use crate::duetruth;
 use crate::legacy;
-use crate::record::{closed, f, s, Record, Row};
+use crate::record::{closed, s, Record, Row};
+use crate::rowfold;
 use crate::text::repr;
 use crate::union::Rows;
 use crate::verbs::{flag, leg_flags, switch, tagged_project, Say};
@@ -191,46 +192,33 @@ pub(crate) fn command(record: &Record, mut say: Say, args: &[String], union: Opt
 
 /// Fold one row into the figures at `now` over a span ending now.
 fn count(row: &Row, now: f64, span: f64, owners: &[String], root: Option<&std::path::Path>, fig: &mut Figures) {
-    let native = !s(row, "state").is_empty();
-    let created = if native { f(row, "created") } else { legacy::filed(row) }.unwrap_or(0.0);
+    let facts = rowfold::facts(row);
+    let created = facts.created;
     // Opened: every row's filing falls in the span, open or ended — a row opened and ended inside the span was
     // opened in it.
     if now - created <= span {
         fig.opened += 1;
     }
-    if let Some(reopen_at) = row
-        .get("reopened_wrong_end")
-        .and_then(|r| r.get("at"))
-        .and_then(Value::as_f64)
-    {
+    if let Some(reopen_at) = facts.reopened_at {
         if now - reopen_at <= span {
             fig.ends_reopened += 1;
         }
     }
-    if closed(row) {
-        if crate::close_proposal::provisional_look_owed_at(row, now) {
-            if crate::close_proposal::look_event_ready(row) {
-                fig.ends_look_owed += 1;
-            } else {
-                fig.ends_waiting_for_event += 1;
-            }
+    if let Some(end) = facts.end {
+        match rowfold::look(row, now) {
+            Some(rowfold::Look::Ready) => fig.ends_look_owed += 1,
+            Some(rowfold::Look::WaitingForEvent) => fig.ends_waiting_for_event += 1,
+            None => {}
         }
         // Ended: the close instant, and who ended it. A native close carries `closed.by`; a routed one `closed_by`.
-        let at = if native { duetruth::closed_at(row) } else { legacy::ended(row) };
-        if let Some(at) = at.filter(|at| now - *at <= span) {
-            let _ = at;
+        if now - end.at <= span {
             fig.ended += 1;
-            let who = if native {
-                row.get("closed").and_then(|c| c.get("by")).and_then(Value::as_str).unwrap_or("").trim()
-            } else {
-                s(row, "closed_by").trim()
-            };
-            fig.ended_by(if who.is_empty() { "unknown" } else { who });
+            fig.ended_by(if end.by.is_empty() { "unknown" } else { end.by.as_str() });
             // Self-close: the native record's own marker, stamped when a seat closes its own row in one call.
-            if native && row.get("closed").and_then(|c| c.get("self_close")).is_some_and(|v| !v.is_null()) {
+            if end.self_close {
                 fig.self_closes += 1;
             }
-            if native && row.get("closed").and_then(|c| c.get("expert_confirm")).is_some_and(|v| !v.is_null()) {
+            if end.expert_close {
                 fig.expert_closes += 1;
             }
         }
@@ -238,15 +226,13 @@ fn count(row: &Row, now: f64, span: f64, owners: &[String], root: Option<&std::p
     }
     // Open now.
     fig.open += 1;
-    if crate::close_proposal::proposal_stands(row, now, root) {
-        if let Some(proposal) = row.get("close_proposal").and_then(Value::as_object) {
-            let at = proposal.get("at").and_then(Value::as_f64).unwrap_or(created);
-            if now - at <= span {
-                if crate::close_proposal::is_look_first_proposal(row, owners) {
-                    fig.closes_look_first += 1;
-                } else {
-                    fig.closes_waiting_on_lead += 1;
-                }
+    let stands = crate::close_proposal::proposal_stands(row, now, root);
+    if let Some((at, look_first)) = rowfold::standing_proposal(row, stands, owners, created) {
+        if now - at <= span {
+            if look_first {
+                fig.closes_look_first += 1;
+            } else {
+                fig.closes_waiting_on_lead += 1;
             }
         }
     }

@@ -53,7 +53,7 @@ struct LeakPolicy {
 }
 
 fn is_full_hex_sha(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    fleetd_infra::crypto::is_lower_hex(s, 40)
 }
 
 fn git_out(repo: &Path, args: &[&str]) -> Result<Vec<u8>, String> {

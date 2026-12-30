@@ -22,8 +22,7 @@ pub enum Takes {
 /// Every column of a row but its name, and what it takes. fabd's own reader judges the same (its test compares the two).
 pub const COLUMNS: &[(&str, Takes)] = &[
     ("match", Takes::Signs), ("cores", Takes::One(&["shared", "whole", "gate"])), ("own_cores", Takes::Count(0, u32::MAX as u64, false)),
-    ("load_max", Takes::Bar(&["gate"])), ("load_if_timed", Takes::Flag), ("per_disk_max", Takes::Count(1, u32::MAX as u64, true)),
-    ("memory_gb", Takes::Count(1, 1 << 20, true)), ("stop", Takes::One(&["yes", "young", "no"])), ("ramp_s", Takes::Count(0, 3600, false)),
+    ("load_max", Takes::Bar(&["gate"])), ("load_if_timed", Takes::Flag),    ("memory_gb", Takes::Count(1, 1 << 20, true)), ("stop", Takes::One(&["yes", "young", "no"])), ("ramp_s", Takes::Count(0, 3600, false)),
     ("borrow", Takes::Flag), ("weight", Takes::MaybeOne(&["normal", "background"])),
     ("start_share", Takes::Share), ("start_wait_s", Takes::Count(0, 86_400, false)), ("tmp", Takes::One(&["auto", "disk"])),
 ];
@@ -36,6 +35,7 @@ pub fn kind_ok(kind: &str) -> bool {
 }
 
 fn column_error(name: &str, v: &Value) -> Option<String> {
+    if name == "per_disk_max" { return None; }
     let Some((_, takes)) = COLUMNS.iter().find(|(n, _)| *n == name) else {
         return Some(format!("there is no column {name} ({})", COLUMNS.iter().map(|(n, _)| *n).collect::<Vec<_>>().join(", ")));
     };

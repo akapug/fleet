@@ -33,7 +33,7 @@ pub(crate) fn unknown_doc(name: &str, path: &Path, err: &ReadError) -> PageData 
 /// What it says where fab was never set up.
 const NO_ROOT: &str = "fab, which runs fleet's builds and jobs, is not set up on this computer, so its machines and jobs are not known";
 /// What it says where no machine has written its meter; Home's Nodes tile knows it by this.
-pub(crate) const NO_MACHINES_YET: &str = "no machines yet — the utilization meter writes this once seats run";
+pub(crate) const NO_MACHINES_YET: &str = "no machines yet — one appears here once an agent has run";
 fn missing_doc(name: &str, path: &Path, why: &str) -> PageData { PageData::unknown(SourceReport::unknown(name, path, true, why)) }
 fn unknown_fact(name: &str, path: &Path, err: &ReadError, key: &str) -> PageData { let mut d = unknown_doc(name, path, err); d.facts.insert(key.into(), Value::Null); d }
 fn ready_fact(name: &str, path: &Path, bytes: u64, key: &str, val: Value) -> PageData { PageData::ready(vec![SourceReport::ready(name, path, true, bytes)], Map::from_iter([(key.into(), val)])) }
@@ -222,6 +222,9 @@ fn read_burndown(store: &BackingStore, primary: PathBuf) -> PageData {
         Ok(Some((raw, bytes))) if !raw.is_empty() => {
             // The day file's own reader: a day counted again reads once, as its later row.
             let rows: Vec<Value> = fleetd_tasks::burndown::rows(&days).into_iter().map(Value::Object).collect();
+            if rows.is_empty() {
+                return ready_doc("burndown", &days, bytes, json!({"state": "empty", "hours": 72, "open_now": 0}));
+            }
             let series: Vec<Value> = rows.iter().map(|r| {
                 let t = r.get("total").unwrap_or(r);
                 json!({"day": sv(r, "day"), "open": t["open"].as_u64().unwrap_or(0), "opened": t["opened"].as_u64().unwrap_or(0), "closed": t["closed"].as_u64().unwrap_or(0), "projects": r.get("projects").and_then(Value::as_object).map(|p| p.keys().cloned().collect::<Vec<_>>())})
@@ -268,7 +271,7 @@ fn read_projects(store: &BackingStore, path: PathBuf) -> PageData {
     }
 }
 
-fn lane_worktrees_status(store: &BackingStore, path: &str) -> (Option<u64>, Option<&'static str>) {
+pub(crate) fn lane_worktrees_status(store: &BackingStore, path: &str) -> (Option<u64>, Option<&'static str>) {
     let trimmed = path.trim();
     if trimmed.is_empty() || !trimmed.starts_with('/') {
         return (None, Some("no checkout path"));
@@ -492,11 +495,17 @@ fn budget_for(free: Option<f64>, budget: Option<f64>) -> Value {
 fn live_node(n: &Value) -> Value {
     let free = f64_field(&n["free"], "cores");
     let keep = |from: &Value, keys: &[&str]| Value::Object(keys.iter().filter_map(|k| from.get(*k).filter(|v| !v.is_null()).map(|v| ((*k).to_owned(), v.clone()))).collect());
-    let mut row = keep(n, &["host", "state", "executor", "online_cpus", "probe_error", "roles", "holds", "held"]);
+    let mut row = keep(n, &[
+        "host", "state", "executor", "online_cpus", "probe_error", "roles", "holds", "held",
+        "power_bound", "gate_admission", "load_source", "off",
+    ]);
     row["budget_cores"] = budget_for(free, f64_field(n, "budget_cores"));
     row["free"] = json!({"cores": free});
     row["running"] = keep(&n["running"], &["jobs", "claimed_cores", "busy_cores", "busy_unread"]);
-    row["probe"] = keep(&n["probe"], &["load", "stale_s"]);
+    row["probe"] = keep(&n["probe"], &[
+        "load", "stale_s", "measured_idle_pct", "cpu_pressure_pct",
+        "io_pressure_pct", "memory_pressure_pct", "stalled",
+    ]);
     row
 }
 
@@ -582,6 +591,87 @@ fn run_capacity_argv(argv: &[String], timeout_s: f64) -> Result<Vec<u8>, String>
     }
 }
 
+/// The page asks fab for its bookings at most this often: the answer is large.
+const CARD_BOOKINGS_TTL: Duration = Duration::from_secs(300);
+/// The last answer and when it was asked for; one that did not read is held as long.
+pub(crate) type CardBookings = Mutex<Option<(std::time::Instant, Result<Arc<Value>, String>)>>;
+
+/// fab's bookings for the Machines page's trial lines, in one question (`node.holds`): those ended in the last 168
+/// hours, those in force and those for a later hour. Asked through the capacity call's own fab client.
+pub(crate) fn card_bookings(store: &BackingStore, held: &CardBookings) -> Result<Arc<Value>, String> {
+    if fab_off(store) { return Err(NO_FAB.into()); }
+    let mut held = held.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, answer)) = held.as_ref().filter(|(at, _)| at.elapsed() < CARD_BOOKINGS_TTL) { return answer.clone(); }
+    let (capacity, timeout_s) = capacity_call(store);
+    let argv: Vec<String> = capacity.first().into_iter().cloned().chain(["book", "list", "--ended", "--hours", "168", "--json"].map(str::to_owned)).collect();
+    let answer = match capacity.is_empty() {
+        true => Err("stack.fab.capacity_argv is empty, so no fab client to ask".to_owned()),
+        false => run_capacity_argv(&argv, timeout_s).map_err(|_| "the build runner did not answer".to_owned()).and_then(|out| {
+            serde_json::from_slice::<Value>(&out).ok().filter(|v| ["ended", "holds", "planned"].iter().all(|k| v[*k].is_array())).map(Arc::new)
+                .ok_or_else(|| "the build runner answered no list of bookings".to_owned())
+        }),
+    };
+    *held = Some((std::time::Instant::now(), answer.clone()));
+    answer
+}
+
+/// One card's trial time, and the start of the next one booked for it.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct CardTrial { pub(crate) today_s: i64, pub(crate) week_s: i64, pub(crate) next: Option<i64> }
+
+/// The cards a booking's purpose puts on trial: those its `cards=` words name, none for a booking that is no trial.
+/// Not a trial, by the purpose's words and nothing else: serving people (it begins `coding:` or `Genie`), the landing
+/// system's load test and the release walk.
+fn trial_cards(purpose: &str) -> Vec<&str> {
+    let said = purpose.split_whitespace().filter(|w| !w.starts_with("cards=")).collect::<Vec<_>>().join(" ").to_lowercase();
+    if ["coding:", "genie"].iter().any(|w| said.starts_with(w)) || ["load test", "release walk"].iter().any(|w| said.contains(w)) { return Vec::new(); }
+    // A name is drawn for a visitor too, so only what reads as a card's name is one: it carries a number, as no "none" does.
+    let named = |c: &&str| c.bytes().any(|b| b.is_ascii_digit()) && c.len() <= 32 && c.chars().all(|ch| ch.is_ascii_alphanumeric() || "-_.".contains(ch));
+    purpose.split_whitespace().filter_map(|w| w.strip_prefix("cards=")).flat_map(|list| list.split(',')).filter(named).collect()
+}
+
+/// Each (box, card)'s trial time since `midnight` and over the 168 hours before `now`: the whole of every hold, one still
+/// running up to `now`, two holds of one card at one time counted once.
+pub(crate) fn card_trials(reply: &Value, now: i64, midnight: i64) -> BTreeMap<(String, String), CardTrial> {
+    let week = now - 168 * 3600;
+    let mut spans: BTreeMap<(String, String), Vec<(i64, i64)>> = BTreeMap::new();
+    let mut out: BTreeMap<(String, String), CardTrial> = BTreeMap::new();
+    for list in ["ended", "holds", "planned"] {
+        for row in reply[list].as_array().into_iter().flatten() {
+            let book = &row["book"];
+            let (Some(node), Some(at)) = (row["node"].as_str().or_else(|| row["host"].as_str()), book["at"].as_i64()) else { continue };
+            for card in trial_cards(book["purpose"].as_str().unwrap_or_default()) {
+                let key = (node.to_owned(), card.to_owned());
+                if list == "planned" {
+                    if at > now { let next = &mut out.entry(key).or_default().next; *next = Some(next.map_or(at, |n| n.min(at))); }
+                    continue;
+                }
+                let end = if list == "holds" { Some(now) } else { row["ended_at"].as_i64() };
+                if let Some((from, to)) = end.map(|end| (at.max(week), end.min(now))).filter(|(from, to)| to > from) { spans.entry(key).or_default().push((from, to)); }
+            }
+        }
+    }
+    // One card booked under two names of one box ("rtx3090ti" beside "3090ti") is one card.
+    let short = |(node, card): &(String, String)| Some((node.clone(), card.strip_prefix("rtx")?.trim_start_matches('-').to_owned()));
+    let twice: Vec<_> = spans.keys().chain(out.keys()).filter_map(|k| short(k).filter(|s| spans.contains_key(s) || out.contains_key(s)).map(|s| (k.clone(), s))).collect();
+    for (long, short) in twice {
+        if let Some(more) = spans.remove(&long) { spans.entry(short.clone()).or_default().extend(more); }
+        if let Some(at) = out.remove(&long).and_then(|t| t.next) { let next = &mut out.entry(short).or_default().next; *next = Some(next.map_or(at, |n| n.min(at))); }
+    }
+    for (key, mut held) in spans {
+        held.sort_unstable();
+        let trial = out.entry(key).or_default();
+        let mut counted = week;
+        for (from, to) in held {
+            let from = from.max(counted);
+            trial.week_s += (to - from).max(0);
+            trial.today_s += (to - from.max(midnight)).max(0);
+            counted = counted.max(to);
+        }
+    }
+    out
+}
+
 pub(crate) fn read_compact(store: &BackingStore, settings: &crate::settings::ConsoleSettings, op: Option<&crate::live::LocalOp>) -> PageData {
     let (argv, timeout_s) = compact_call(store);
     let call = PathBuf::from(argv.join(" "));
@@ -593,7 +683,25 @@ pub(crate) fn read_compact(store: &BackingStore, settings: &crate::settings::Con
         Err(why) => PageData::unknown(SourceReport::unknown("fleet friction", &call, true, why)),
     };
     for (key, fact) in extra { data.facts.insert(key, fact); }
+    if let Some(md) = read_constitution_md(store) { data.facts.insert("constitution_md".into(), Value::String(md)); }
     data
+}
+
+/// Bounded read of live CONSTITUTION.md (release docs first, then repo checkout) for /rainbow-compact.
+fn read_constitution_md(store: &BackingStore) -> Option<String> {
+    let mut paths = Vec::new();
+    if let Some(live) = crate::console_follow::live_release_dir(&store.global_dir().join("artifacts/fleet")) {
+        paths.push(live.join("docs/fleet/CONSTITUTION.md"));
+    }
+    paths.push(store.root().join("docs/fleet/CONSTITUTION.md"));
+    for path in paths {
+        if let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(&path, 65_536, false) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                if !text.trim().is_empty() { return Some(text); }
+            }
+        }
+    }
+    None
 }
 
 /// The three counts of the Rainbow Compact the census carries no row for, each its own read with its
@@ -632,19 +740,18 @@ fn compact_extra(store: &BackingStore, settings: &crate::settings::ConsoleSettin
     vec![("repeat".to_owned(), repeat), ("wait".to_owned(), wait), ("dead".to_owned(), dead)]
 }
 
-/// The census argv the Rainbow Compact reader runs: `console.friction_argv` from the estate's
-/// settings, else the shipped default (`fleet friction --days 7 --json`), bounded at 30 s — the live
-/// census answers in under a second; the bound is for a cold ledger, never a hang.
+/// The census argv the Rainbow Compact and Guards readers run (`fleet friction --days 7 --json`,
+/// overridable in-process via `ConsoleSettings::friction_argv` for tests), bounded at 30 s — the
+/// live census answers in under a second; the bound is for a cold ledger, never a hang.
 pub(crate) fn compact_call(store: &BackingStore) -> (Vec<String>, f64) {
-    let settings_doc = opt_doc(store, &store.global_path("settings.json")).ok().flatten().map(|(s, _)| s).unwrap_or(Value::Null);
-    (argv_setting(&settings_doc, "console.friction_argv"), 30.0)
+    (store.settings().friction_argv.clone(), 30.0)
 }
 
 /// The census document and its size, or in plain words why there is none. The front answers its own `fleet` in process:
 /// a `fleet` child of the resident holds no seat key, and the verb refuses a caller without one. Any other argv is run,
 /// bounded in time and bytes. What the call itself said stays off the page: it can name a key's place.
 fn compact_census(argv: &[String], timeout_s: f64, op: Option<&crate::live::LocalOp>) -> Result<(Value, u64), String> {
-    let Some((bin, args)) = argv.split_first() else { return Err("the setting console.friction_argv is empty, so there is no census to ask".into()) };
+    let Some((bin, args)) = argv.split_first() else { return Err("the friction census argv is empty, so there is no census to ask".into()) };
     let out = match op.filter(|_| bin == "fleet") {
         Some(op) => {
             let reply = op(fleetd_infra::duty::WORDS_OP, Map::from_iter([("words".to_owned(), json!(args))]))
@@ -680,12 +787,37 @@ fn compact_census(argv: &[String], timeout_s: f64, op: Option<&crate::live::Loca
     Ok((doc, out.len() as u64))
 }
 
+pub(crate) type Census = Result<(Value, u64), String>;
+
+/// A held census older than this is waited for anew: a week's counts may lag a few looks, not an afternoon.
+const CENSUS_OLD_S: u64 = 3600;
+
+/// The census for one Guards draw. The verb reads the whole first hour of its seven days again on every call, so a
+/// draw takes the last answer and the next one is made beside it. A draw waits only where none is held, or the held
+/// one failed or is old.
+fn held_census(held: &crate::cache::Kept<Census>, fresh_s: f64, argv: &[String], timeout_s: f64, op: Option<&crate::live::LocalOp>) -> Census {
+    let read = || {
+        let (argv, op) = (argv.to_vec(), op.cloned());
+        move || compact_census(&argv, timeout_s, op.as_ref())
+    };
+    let now = std::time::Instant::now();
+    if let Some((census, age)) = held.read(fresh_s, Some(now), read()) {
+        if age < CENSUS_OLD_S && census.as_ref().is_ok_and(|(doc, _)| doc.get("unreadable").is_none()) { return census; }
+    }
+    let by = now + fleetd_infra::time::safe_duration_secs(timeout_s);
+    held.read(fresh_s, Some(by), read()).map_or_else(|| Err(format!("the census of refusals gave no answer in {timeout_s} seconds")), |(census, _)| census)
+}
+
 /// The Guards page's read: the same weekly census the Rainbow Compact reads, what `judge.guard_modes` holds, and the
 /// rules another setting already has off (`judge.rungs`, pieces/off.json).
-pub(crate) fn read_guards(store: &BackingStore, decisions: Option<&crate::decisions::DecisionStore>, op: Option<&crate::live::LocalOp>) -> PageData {
+pub(crate) fn read_guards(store: &BackingStore, decisions: Option<&crate::decisions::DecisionStore>, op: Option<&crate::live::LocalOp>, held: Option<(&crate::cache::Kept<Census>, f64)>) -> PageData {
     let (argv, timeout_s) = compact_call(store);
     let call = PathBuf::from(argv.join(" "));
-    let (mut doc, bytes) = match compact_census(&argv, timeout_s, op) {
+    let census = match held {
+        Some((held, fresh_s)) => held_census(held, fresh_s, &argv, timeout_s, op),
+        None => compact_census(&argv, timeout_s, op),
+    };
+    let (mut doc, bytes) = match census {
         Ok((census, bytes)) => {
             let why = census.get("unreadable").and_then(Value::as_str).map(|_| "the record of refusals does not read");
             let doc = match why {
@@ -705,9 +837,13 @@ pub(crate) fn read_guards(store: &BackingStore, decisions: Option<&crate::decisi
         .filter(|id| off.contains_key(id) || on.is_some_and(|on| !on.iter().any(|v| v.as_str() == Some(id.as_str()))))
         .collect();
     doc["turn"] = settings.get(crate::guards_page::TURN_KEY).cloned().unwrap_or(Value::Null);
+    doc["guest"] = settings.get(crate::guards_page::GUEST_KEY).cloned().unwrap_or(Value::Null);
+    doc["grant_scope"] = settings.get(crate::guards_page::GRANT_SCOPE_KEY).cloned().unwrap_or(Value::Null);
     let product = decisions.and_then(|d| crate::owner_writes::settings_product(d).ok());
     let end = |key| product.as_ref().and_then(|p| crate::guards_page::key_end(p, key));
-    doc["ends"] = json!({"modes": end(fleetd_infra::guardmodes::KEY), "turn": end(crate::guards_page::TURN_KEY)});
+    doc["ends"] = json!({"modes": end(fleetd_infra::guardmodes::KEY), "turn": end(crate::guards_page::TURN_KEY), "guest": end(crate::guards_page::GUEST_KEY), "machines": end(crate::guards_page::HOSTS_KEY), "grant_scope": end(crate::guards_page::GRANT_SCOPE_KEY), "trust": end(fleetd_seats::cliprompt::KEY)});
+    doc["trust"] = crate::guards_page::read_trust(product.as_ref());
+    doc["machines"] = Value::Array(crate::guards_page::read_machines(&store.global_dir(), settings.get(crate::guards_page::HOSTS_KEY)));
     doc["outward"] = decisions.map_or_else(|| Value::from("this door has no card record"), |d| crate::outward::read(d).map_or_else(Value::from, Value::from));
     doc["store_edits"] = Value::Array(crate::guards_page::read_store_edits(&store.global_dir()));
     doc["modes"] = settings.get(fleetd_infra::guardmodes::KEY).cloned().unwrap_or_else(|| json!({}));
@@ -747,12 +883,21 @@ fn parse_drive_pct(v: &Value) -> u64 {
         .filter(|x| x.is_finite() && *x >= 0.0).map_or(0, |f| f.round() as u64)
 }
 
-/// The vitals pass reads the disks: the fleet-vitals-collect timer (`vitals.timer_every`), or `fleet vitals collect`.
-pub(crate) const NO_DISKS_READ: &str = "No computer's disks have been read yet. The timer fleet-vitals-collect reads them every two minutes once it is installed; to read them now, run: fleet vitals collect";
+/// The vitals pass reads the disks: the fleet-vitals-collect timer (120s), or `fleet vitals collect`.
+pub(crate) const NO_DISKS_READ: &str = "No computer's disks have been read yet. Fleet reads them every two minutes once that is installed; to read them now, run: fleet vitals collect";
 
 fn read_drives(store: &BackingStore, primary: PathBuf) -> PageData {
     doc_or(store, "vitals", primary, |p| {
-        let Some(cpath) = store.user_cache_fleet().map(|d| d.join("vitals.json")) else { return missing_doc("vitals", p, NO_DISKS_READ); };
+        let pack_vitals = crate::node_history::dir(store.settings()).join("vitals.json");
+        let cpath = match store.user_cache_fleet().map(|d| d.join("vitals.json")) {
+            Some(fp) if fp.exists() => fp,
+            Some(_) if pack_vitals.exists() => pack_vitals.clone(),
+            Some(fp) => fp,
+            None if pack_vitals.exists() => pack_vitals.clone(),
+            None => return missing_doc("vitals", p, NO_DISKS_READ),
+        };
+        let (dmap, cleaners, cloud_drives) = read_drive_extras(store, &pack_vitals);
+        let home = store.user_home();
         match read_json_document(&cpath, store.limits().max_json_document_bytes) {
             Ok((doc, bytes)) if doc.get("boxes").is_some() => ready_doc("vitals", &cpath, bytes, doc),
             Ok((doc, bytes)) => {
@@ -765,12 +910,43 @@ fn read_drives(store: &BackingStore, primary: PathBuf) -> PageData {
                     let host = sv(n, "host");
                     if host.is_empty() { continue; }
                     named.insert(host.to_owned());
+                    let m_info = dmap.get("machines").and_then(|m| m.get(host));
+                    let m_drives = m_info.and_then(|m| m.get("drives")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
                     let mut disks: Vec<(String, Value)> = n["disks"].as_array().into_iter().flatten().filter_map(|dk| {
                         let mount = sv(dk, "mount");
-                        (!DRIVES_SKIP_PREFIXES.iter().any(|pref| mount.starts_with(pref))).then(|| (mount.to_owned(), json!({"mount": mount, "source": sv(dk, "source"), "fs_type": sv2(dk, "fs_type", "fstype"), "used_pct": dk.get("used_pct").map_or(0, parse_drive_pct), "excluded": dk["excluded"].as_bool().unwrap_or(false), "note": sv(dk, "note")})))
+                        if DRIVES_SKIP_PREFIXES.iter().any(|pref| mount.starts_with(pref)) { return None; }
+                        let matched = m_drives.iter().find(|md| mount_matches(sv(md, "mount"), mount));
+                        let ro = dk["ro"].as_bool().unwrap_or(false) || sv(dk, "opts").split(',').any(|o| o == "ro");
+                        Some((mount.to_owned(), json!({
+                            "mount": mount, "source": sv(dk, "source"), "fs_type": sv2(dk, "fs_type", "fstype"),
+                            "used_pct": dk.get("used_pct").map_or(0, parse_drive_pct), "excluded": dk["excluded"].as_bool().unwrap_or(false),
+                            "note": sv(dk, "note"), "ro": ro,
+                            "drive_role": matched.map_or("", |md| sv(md, "role")), "fence": matched.map_or("", |md| sv(md, "fence")),
+                        })))
                     }).collect();
                     disks.sort_by(|a, b| (a.0 != "/", &a.0).cmp(&(b.0 != "/", &b.0)));
-                    boxes.push(json!({"host": host, "drives": n["drives"], "drives_read": n["drives_read"], "drives_said": n["drives_said"], "disks": disks.into_iter().map(|(_, v)| v).collect::<Vec<_>>(), "gpu_cards": n.get("gpu_cards").cloned().unwrap_or_else(|| json!([])), "card_booking": n.get("card_booking").cloned().unwrap_or(Value::Null), "gpu": n.get("gpu").cloned().unwrap_or(Value::Null)}));
+                    let mut contents: Vec<Value> = Vec::new();
+                    for md in m_drives {
+                        for c in md["contents"].as_array().into_iter().flatten() {
+                            let cls = sv(c, "class");
+                            let chk = cleaners.get(&(host.to_owned(), cls.to_owned()));
+                            contents.push(json!({
+                                "mount": sv(md, "mount"), "class": cls, "gb": c.get("gb").cloned().unwrap_or(Value::Null),
+                                "owner": sv(c, "owner"), "copy": sv(c, "copy"),
+                                "cleaner": chk.and_then(|r| r.get("cleaner")).and_then(Value::as_str).unwrap_or_else(|| sv(c, "cleaner")),
+                                "status": chk.and_then(|r| r.get("status")).and_then(Value::as_str).unwrap_or(""),
+                            }));
+                        }
+                    }
+                    let hw = home.as_deref().and_then(|h| read_hw_vitals_host(h, host));
+                    boxes.push(json!({
+                        "host": host, "drives": n["drives"], "drives_read": n["drives_read"], "drives_said": n["drives_said"],
+                        "disks": disks.into_iter().map(|(_, v)| v).collect::<Vec<_>>(),
+                        "gpu_cards": n.get("gpu_cards").cloned().unwrap_or_else(|| json!([])),
+                        "card_booking": n.get("card_booking").cloned().unwrap_or(Value::Null),
+                        "gpu": n.get("gpu").cloned().unwrap_or(Value::Null),
+                        "hw": hw, "map_note": m_info.map_or("", |m| sv(m, "note")), "contents": contents,
+                    }));
                 }
                 // Boxes only the vitals.devices TOML names: what it says they hold, until a pass reads them.
                 for b in doc["declared"].as_array().into_iter().flatten() { boxes.push(json!({"host": sv(b, "host"), "drives_said": b["drives_said"], "disks": []})); }
@@ -778,12 +954,165 @@ fn read_drives(store: &BackingStore, primary: PathBuf) -> PageData {
                 for host in doc["fab_nodes"].as_array().into_iter().flatten().map(|r| sv(r, "host")).filter(|h| !h.is_empty() && !named.contains(*h)) {
                     if seen_unread.insert(host.to_owned()) { unread_fab.push(Value::String(host.to_owned())); }
                 }
-                ready_doc("vitals", &cpath, bytes, json!({"generated": generated, "age_s": age.map_or(Value::Null, |a| json!(a as i64)), "stale": age.map_or(Value::Null, |a| Value::Bool(a > stale_after_s as f64)), "stale_after_s": stale_after_s, "unread_fab": unread_fab, "devices_error": doc["devices_error"], "boxes": boxes}))
+                let clouds = if !cloud_drives.is_empty() { cloud_drives } else { doc["cloud_drives"].as_array().cloned().unwrap_or_default() };
+                ready_doc("vitals", &cpath, bytes, json!({
+                    "generated": generated, "age_s": age.map_or(Value::Null, |a| json!(a as i64)),
+                    "stale": age.map_or(Value::Null, |a| Value::Bool(a > stale_after_s as f64)), "stale_after_s": stale_after_s,
+                    "unread_fab": unread_fab, "devices_error": doc["devices_error"], "boxes": boxes,
+                    "links": dmap.get("links").cloned().unwrap_or_else(|| json!([])),
+                    "cloud_drives": clouds,
+                }))
             }
             Err(ReadError::NotFound) => missing_doc("vitals", &cpath, NO_DISKS_READ),
             Err(e) => unknown_doc("vitals", &cpath, &e),
         }
     })
+}
+
+fn mount_matches(pattern: &str, mount: &str) -> bool {
+    if pattern.is_empty() { return false; }
+    if pattern == mount { return true; }
+    if let Some(tail) = pattern.strip_prefix("*/") { return mount.ends_with(&format!("/{tail}")); }
+    false
+}
+
+/// Bounded per-host SMART wear, NVMe thermal throttling, ATA/media errors, and ECC summary from ~/.local/state/hw-vitals/<host>.json.
+fn read_hw_vitals_host(home: &Path, host: &str) -> Option<Value> {
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) || host.contains("..") { return None; }
+    let path = home.join(".local/state/hw-vitals").join(format!("{host}.json"));
+    let (bytes, false) = fleetd_infra::fs::read_no_follow(&path, 262_144, false).ok()? else { return None };
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    let mut wear: Vec<Value> = doc["wear"].as_object().into_iter().flatten().map(|(_, v)| json!({
+        "dev": sv(v, "dev"), "model": sv(v, "model"), "used": v.get("used").cloned().unwrap_or(Value::Null),
+        "days": v.get("days").cloned().unwrap_or(Value::Null), "gb_day": v.get("gb_day").cloned().unwrap_or(Value::Null), "text": sv(v, "text"),
+    })).collect();
+    wear.sort_by(|a, b| sv(a, "dev").cmp(sv(b, "dev")));
+    let mut errors: Vec<String> = Vec::new();
+    for key in ["ata", "media"] {
+        for (k, v) in doc[key].as_object().into_iter().flatten() {
+            if v.as_u64().is_some_and(|n| n > 0) { errors.push(format!("{k}={v}")); }
+        }
+    }
+    Some(json!({
+        "wear": wear,
+        "nvme_slowed": doc.pointer("/nvme_slowed/summary").and_then(Value::as_str).unwrap_or(""),
+        "nvme_warned": doc.pointer("/nvme_slowed/warned").and_then(Value::as_str).unwrap_or(""),
+        "ecc": doc.pointer("/ecc/summary").and_then(Value::as_str).unwrap_or(""),
+        "errors": errors,
+    }))
+}
+
+/// Read drive-map.toml (sibling of vitals.devices setting, or in node_history_dir), drive-map-check report, and cloud drives.
+fn read_drive_extras(store: &BackingStore, pack_vitals: &Path) -> (Value, BTreeMap<(String, String), Value>, Vec<Value>) {
+    let mut candidates = Vec::new();
+    if let Ok(Some((sdoc, _))) = opt_doc(store, &store.global_path("settings.json")) {
+        if let Some(dev) = sdoc.get("vitals.devices").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
+            if let Some(parent) = Path::new(dev.trim()).parent() { candidates.push(parent.join("drive-map.toml")); }
+        }
+    }
+    candidates.push(crate::node_history::dir(store.settings()).join("drive-map.toml"));
+    let dmap = candidates.into_iter().find_map(|p| {
+        let (bytes, false) = fleetd_infra::fs::read_no_follow(&p, 524_288, false).ok()? else { return None };
+        Some(parse_drive_map_toml(&String::from_utf8_lossy(&bytes)))
+    }).unwrap_or_else(|| json!({"machines": {}, "links": []}));
+
+    let mut cleaners = BTreeMap::new();
+    if let Some(home) = store.user_home() {
+        let rpath = home.join(".local/state/drive-map-check/report.json");
+        if let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(&rpath, 524_288, false) {
+            if let Ok(rep) = serde_json::from_slice::<Value>(&bytes) {
+                for r in rep["rows"].as_array().into_iter().flatten() {
+                    let (host, cls) = (sv(r, "host"), sv(r, "class"));
+                    if !host.is_empty() && !cls.is_empty() { cleaners.insert((host.to_owned(), cls.to_owned()), r.clone()); }
+                }
+            }
+        }
+    }
+    let mut clouds = Vec::new();
+    if let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(pack_vitals, 2 * 1024 * 1024, false) {
+        if let Ok(pv) = serde_json::from_slice::<Value>(&bytes) {
+            clouds = pv["cloud_drives"].as_array().cloned().unwrap_or_default();
+        }
+    }
+    if clouds.is_empty() {
+        let gpath = crate::node_history::dir(store.settings()).join("cloud-gdrive_.json");
+        if let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(&gpath, 65_536, false) {
+            if let Ok(g) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(ab) = g.get("about").and_then(Value::as_object) {
+                    clouds.push(json!({"remote": "gdrive:", "read": sv(&g, "read"), "total": ab.get("total"), "used": ab.get("used"), "free": ab.get("free")}));
+                }
+            }
+        }
+    }
+    (dmap, cleaners, clouds)
+}
+
+/// Compact line-oriented parser for the `[[machine]]`, `[[machine.drive]]`, `[[machine.drive.contents]]`, and `[[link]]`
+/// tables of drive-map.toml (avoids modifying Cargo.lock).
+fn parse_drive_map_toml(src: &str) -> Value {
+    fn unquote(raw: &str) -> Value {
+        let s = raw.trim();
+        if let Some(rest) = s.strip_prefix('"') {
+            let (mut out, mut esc) = (String::new(), false);
+            for ch in rest.chars() {
+                if esc { out.push(ch); esc = false; }
+                else if ch == '\\' { esc = true; }
+                else if ch == '"' { return Value::String(out); }
+                else { out.push(ch); }
+            }
+            return Value::String(out);
+        }
+        let body = s.split('#').next().unwrap_or("").trim();
+        if let Ok(n) = body.parse::<i64>() { return json!(n); }
+        if let Ok(f) = body.parse::<f64>() { return json!(f); }
+        Value::String(body.to_owned())
+    }
+    let (mut machines, mut links) = (Map::new(), Vec::<Value>::new());
+    let (mut cur_host, mut sec) = (String::new(), "");
+    for raw in src.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        if line.starts_with('[') {
+            sec = match line.split('#').next().unwrap_or("").trim() {
+                "[[machine]]" => { cur_host.clear(); "machine" }
+                "[[machine.drive]]" => {
+                    if let Some(m) = machines.get_mut(&cur_host) { m["drives"].as_array_mut().map(|a| a.push(json!({"contents": []}))); }
+                    "drive"
+                }
+                "[[machine.drive.contents]]" => {
+                    if let Some(d) = machines.get_mut(&cur_host).and_then(|m| m["drives"].as_array_mut()).and_then(|a| a.last_mut()) {
+                        d["contents"].as_array_mut().map(|a| a.push(json!({})));
+                    }
+                    "contents"
+                }
+                "[[link]]" => { links.push(json!({})); "link" }
+                _ => "",
+            };
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let (k, val) = (k.trim(), unquote(v));
+        match sec {
+            "machine" if k == "host" => {
+                cur_host = val.as_str().unwrap_or("").to_owned();
+                if !cur_host.is_empty() { machines.entry(cur_host.clone()).or_insert_with(|| json!({"drives": []})); }
+            }
+            "machine" if matches!(k, "label" | "note" | "agents") => {
+                if let Some(m) = machines.get_mut(&cur_host) { m[k] = val; }
+            }
+            "drive" if matches!(k, "mount" | "device" | "role" | "fence") => {
+                if let Some(d) = machines.get_mut(&cur_host).and_then(|m| m["drives"].as_array_mut()).and_then(|a| a.last_mut()) { d[k] = val; }
+            }
+            "contents" if matches!(k, "class" | "gb" | "owner" | "copy" | "cleaner" | "goes_to") => {
+                if let Some(c) = machines.get_mut(&cur_host).and_then(|m| m["drives"].as_array_mut()).and_then(|a| a.last_mut()).and_then(|d| d["contents"].as_array_mut()).and_then(|a| a.last_mut()) { c[k] = val; }
+            }
+            "link" if matches!(k, "a" | "b" | "speed" | "role" | "measured") => {
+                if let Some(l) = links.last_mut() { l[if k == "role" { "link_role" } else { k }] = val; }
+            }
+            _ => {}
+        }
+    }
+    json!({"machines": machines, "links": links})
 }
 
 fn read_settings(store: &BackingStore, primary: PathBuf) -> PageData {
@@ -794,111 +1123,6 @@ fn read_settings(store: &BackingStore, primary: PathBuf) -> PageData {
             Err(e) => unknown_doc("settings fold", &path, &e),
         }
     })
-}
-
-/// The optional parts a person may already have elsewhere, each as the part itself decides it. A row says only "off",
-/// "Fleet's own", the other thing's plain name or "not read": never a value, which may be private. The names `name`,
-/// `state` and `label` keep the table standing for a reader who is not signed in.
-fn optional_parts(value: impl Fn(&str) -> Option<Value>, env: impl Fn(&str) -> Option<String>, on_path: impl Fn(&str) -> bool, asked: Option<&Value>) -> Vec<Value> {
-    let text = |key: &str| value(key).and_then(|v| v.as_str().map(|s| s.trim().to_owned()));
-    let flag = |key: &str| value(key).and_then(|v| v.as_bool());
-    // fleetd-seats/src/host.rs:813 builds the host this names; fleetd-bones/src/panehost.rs:8 reads empty as Orca.
-    let panes = text("seats.pane_host").and_then(|word| match word.split('@').next().unwrap_or_default() {
-        "" | "orca" => Some("Orca"),
-        "tmux" => Some("tmux"),
-        "herdr" => Some("herdr"),
-        "headless" => Some("off"),
-        _ => None,
-    });
-    // `notify.phone` stands above both legs (fleetd_infra::parts). fleetd-console/src/push.rs:336 sends only on
-    // `console.push_enabled` true; fleetd-actuators/src/notify_cli.rs:458 sends nothing at all while
-    // alive.notifications is off.
-    let notify = value("alive.notifications").is_none_or(|v| v == Value::Bool(true));
-    // fleetd-actuators/src/notify_cli.rs:435,449: the first topic word set, unless it is the opt-out word, which quiets
-    // the web leg too (:463).
-    // The two names are its TOPIC_ENVS; this crate does not link that one.
-    let topic = ["FLEET_NTFY_TOPIC", "MELD_NTFY_TOPIC"].iter().find_map(|name| env(name).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()));
-    let opted_out = topic.as_deref() == Some("off");
-    let chosen = text(fleetd_infra::parts::PHONE);
-    let reaches = notify && !opted_out;
-    let ntfy = reaches && topic.is_some() && fleetd_infra::parts::phone_ntfy(chosen.as_deref());
-    let phone = flag("console.push_enabled").map(|push| {
-        match (reaches && push && fleetd_infra::parts::phone_web(chosen.as_deref()), ntfy) {
-            (true, true) => "Fleet's own and ntfy",
-            (true, false) => "Fleet's own",
-            (false, true) => "ntfy",
-            (false, false) => "off",
-        }
-    });
-    // The other two one-switch parts (fleetd_infra::parts).
-    let proxy = Some(match text(fleetd_infra::parts::PROXY).as_deref() {
-        Some("theirs") => "yours",
-        Some("none") => "off",
-        _ => "Fleet's own",
-    });
-    let release = Some(if fleetd_infra::parts::watch_releases(text(fleetd_infra::parts::RELEASE).as_deref()) { "Fleet's own" } else { "off" });
-    // fleetd-housekeeping/src/upgrades.rs: a program is installed by fleet only when a row or a site word says auto.
-    let by_itself = ["upgrades.site", "upgrades.dependencies"].iter().filter_map(|key| value(key)).any(|rows| {
-        rows.as_array().is_some_and(|rows| rows.iter().filter_map(Value::as_str).filter_map(|row| row.split_once('=')).any(|(_, word)| {
-            word.trim() == "auto" || serde_json::from_str::<Value>(word).is_ok_and(|row| row.get("mode").and_then(Value::as_str) == Some("auto"))
-        }))
-    });
-    let upgrades = Some(if release == Some("off") { "off" } else if by_itself { "Fleet's own" } else { "you, when told" });
-    // fleetd-console/src/chat.rs:1397-1412: "none" is off, the named server is used, anything else is the browser's
-    // own speech, which runs only with console.voice_browser_speech (else the call takes and shows typed words).
-    // chat.rs:1934: a server with no URL answers 503 and the call falls back to the browser.
-    let voice = |key: &str, server: &str, url: &str| text(key).map(|mode| match mode.as_str() {
-        "none" => "off",
-        word if word == server && text(url).is_some_and(|u| !u.is_empty()) => "your server",
-        _ if flag("console.voice_browser_speech") == Some(true) => "your browser",
-        _ => "off",
-    });
-    // fleetd-console/src/voice_front.rs:164: on when the URL is not empty.
-    let front = text("console.voice_front_url").map(|url| if url.is_empty() { "off" } else { "your server" });
-    // The one rule (fleetd_infra::cv): only the bare "cv" is looked for here, a named program is shown as the person's.
-    let cv = text("sessions.cv_exe").map(|exe| {
-        let found = |program: &str| if program != "cv" || on_path("cv") { Ok(program == "cv") } else { Err(fleetd_infra::cv::CV_CLAUSE.to_owned()) };
-        match fleetd_infra::cv::with_cv(&exe, found) {
-            Err(_) => "off",
-            Ok(Ok(true)) => "cv",
-            Ok(_) => "your command",
-        }
-    });
-    // fleetd-hooks/src/editcheck.rs: AUTO_COMMAND "auto" is the shipped toolchain pick, not a command of the site's.
-    let check = text("edit_check.command").map(|command| match command.as_str() { "" => "off", "auto" => "Fleet's own", _ => "your command" });
-    // fleetd-console/src/seat_walk.rs:131: the command's first word names the tool; an empty list names none.
-    let assistant = value("assistant.command").and_then(|v| v.as_array().map(|words| if words.is_empty() { "off" } else { "your command" }));
-    // fleetd-planner/src/settings.rs `meter_off`; fleetd-bones/src/settings.rs `fab_off`; fleetd-seats/src/start/env.rs `carry_off`.
-    let meters = text("usage.meters").map(|word| match word.as_str() { "none" => "off", "orca" => "Orca", _ => "Fleet's own" });
-    let fab = text("forge.fab_cli").map(|name| if name.is_empty() { "off" } else { "fab" });
-    let carry = text("carry.plugin_dir").map(|dir| match dir.as_str() { "none" => "off", "" => "Fleet's own", _ => "your plugin" });
-    // fleetd-console/src/listen.rs:49: a blank address binds none.
-    let tailnet = text("console.tailnet_bind").map(|bind| if bind.is_empty() { "off" } else { "Tailscale" });
-    // The regular pass asks the program (fleetd-front residentpasses.rs); this page only reads what it kept.
-    let (computer, computer_why) = fleetd_infra::computer_use::said(&text(fleetd_infra::computer_use::KEY).unwrap_or_default(), asked);
-    let mut parts: Vec<Value> = [
-        ("Terminal windows", panes, "Seats run with no window to watch", "seats.pane_host"),
-        ("Phone messages", phone, "Cards wait on the console", fleetd_infra::parts::PHONE),
-        ("Model proxy", proxy, "Fleet starts and watches no proxy", fleetd_infra::parts::PROXY),
-        ("Release watch", release, "Fleet asks for no new release, its own included", fleetd_infra::parts::RELEASE),
-        ("New versions of the programs", upgrades, "Nobody installs them, and nobody is told", "upgrades.site"),
-        ("Voice input", voice("console.voice_stt", "parakeet", "console.voice_stt_url"), "A call takes typed words", "console.voice_stt"),
-        ("Voice output", voice("console.voice_tts", "kokoro", "console.voice_kokoro_url"), "A call shows replies as text", "console.voice_tts"),
-        ("Fast voice answers", front, "No quick model answers first", "console.voice_front_url"),
-        ("Session search (cv)", cv, "No search of past sessions", "sessions.cv_exe"),
-        ("Check after each edit", check, "Nothing checks an edit by itself", "edit_check.command"),
-        ("Assistant tool", assistant, "No tool is suggested to seats", "assistant.command"),
-        ("AI usage meters", meters, "No plan's use is read, and Capacity stays empty", "usage.meters"),
-        ("Builds on other machines (fab)", fab, "Machines says not set up", "forge.fab_cli"),
-        ("Compaction plugin", carry, "Agents compact the way their own program does", "carry.plugin_dir"),
-        ("Private network", tailnet, "The console answers this computer only", "console.tailnet_bind"),
-    ]
-    .into_iter()
-    .map(|(name, now, means, key)| json!({"name": name, "state": now.unwrap_or("not read"), "label": means, "key": key}))
-    .collect();
-    let means = computer_why.unwrap_or_else(|| "No agent works a screen or a browser through Fleet".to_owned());
-    parts.push(json!({"name": "Computer use", "state": computer.unwrap_or_else(|| "not read".to_owned()), "label": means, "key": fleetd_infra::computer_use::KEY}));
-    parts
 }
 
 /// The Switches page: each switch and the review rate as the settings hold them, an unset one at the catalog's own default.
@@ -912,9 +1136,7 @@ fn read_actuators(store: &BackingStore) -> PageData {
             let product = SettingsDuty::new_at(&store.global_dir(), store.root()).fold().get("fleet").cloned();
             let shipped = || product.as_ref().and_then(|p| p.lookup(RATE, None)).map(|(v, _)| val::to_serde(&v));
             let (rate, source) = match settings.get(RATE) { Some(v) => (v.clone(), "set"), None => (shipped().unwrap_or(Value::Null), "the default") };
-            let value = |key: &str| settings.get(key).cloned().or_else(|| product.as_ref().and_then(|p| p.lookup(key, None)).map(|(v, _)| val::to_serde(&v)));
-            let parts = optional_parts(value, |name| std::env::var(name).ok(), |name| fleetd_seats::recipe::which_on_path(name).is_some(), fleetd_infra::computer_use::record(&store.global_dir()).as_ref());
-            ready_doc("actuators", &path, bytes, json!({"parts": parts, "toggles": toggle_rows(&settings, product.as_ref(), &TOGGLES), "sampling": {"rate_pct": rate, "key": RATE, "source": source}}))
+            ready_doc("actuators", &path, bytes, json!({"toggles": toggle_rows(&settings, product.as_ref(), &TOGGLES), "sampling": {"rate_pct": rate, "key": RATE, "source": source}}))
         }
         Err(e) => unknown_doc("actuators", &path, &e),
     }
@@ -959,14 +1181,8 @@ fn this_machine_node(doc: &Value) -> Option<&Value> {
     rows.iter().copied().find(|n| sv(n, "host").to_ascii_lowercase().split('.').next() == Some(me.as_str()))
 }
 
-fn mask_identity(email: &str) -> String {
-    match email.split_once('@') {
-        Some((local, domain)) if !local.is_empty() && !domain.is_empty() => {
-            let first = local.chars().next().unwrap_or('?');
-            format!("{first}\u{2026}@{domain}")
-        }
-        _ => email.to_owned(),
-    }
+pub(crate) fn mask_identity(email: &str) -> String {
+    crate::owner_reads::masked_label(email, |local, domain| !local.is_empty() && !domain.is_empty())
 }
 
 use fleetd_infra::time::now_epoch as now_unix_f64;
@@ -1174,6 +1390,12 @@ fn read_quota_pools(store: &BackingStore, now: f64, sources: &mut Vec<SourceRepo
     ("ok", None, pools, age_s)
 }
 
+/// crate::plan_value's rows. A forecast that does not read gives none: the pools above already say why.
+fn read_plan_value(store: &BackingStore, rows: &[Value], now: f64) -> Value {
+    let forecast = opt_doc(store, &store.global_path(".state/even-pace.json")).ok().flatten().map_or(Value::Null, |(doc, _)| doc); // fail-open-allow: said by the pools
+    crate::plan_value::value(&forecast, rows, &fleetd_infra::statusline_readings(&store.global_dir()), now)
+}
+
 fn read_quota_declared(store: &BackingStore, now: f64) -> Value {
     let path = store.global_path(".state/burn-declarations.json");
     match opt_doc(store, &path) {
@@ -1294,6 +1516,7 @@ fn read_quota(store: &BackingStore, path: PathBuf) -> PageData {
             if let Some(age) = age_s { out.insert("age_s".into(), json!(age)); }
             out.insert("pools".into(), Value::Array(pools));
             if let Some(inv) = reset_inv { out.insert("reset_inventory".into(), inv); }
+            out.insert("plan_value".into(), read_plan_value(store, &rows, now));
             out.insert("accounts".into(), json!({"state": "ok", "rows": rows, "monthly": monthly}));
             out.insert("declared".into(), read_quota_declared(store, now));
             out.insert("precompute".into(), read_quota_precompute(store));
@@ -1331,11 +1554,11 @@ fn seat_cwd(v: &Value) -> &str {
 }
 
 /// The transcript size behind a seat record's config_home + session, if readable: the same
-/// config_home/projects walk find_transcript does. Feeds the /sessions Size cell (the walk receipt
+/// config_home/projects walk session_transcript does. Feeds the /sessions Size cell (the walk receipt
 /// found "?" on every row because seats/*.json and harness-sessions/*.json carry no size fields).
 fn transcript_size(store: &BackingStore, rec: &Value, session: &str) -> Option<u64> {
     // A packed file's size on disk is not the session's.
-    let path = find_transcript(store, rec, session).filter(|p| !fleetd_infra::transcript::is_packed(p))?;
+    let path = session_transcript(store, rec, session).filter(|p| !fleetd_infra::transcript::is_packed(p))?;
     let meta = fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_file() { Some(meta.len()) } else { None }
 }
@@ -1423,26 +1646,25 @@ fn read_sessions(store: &BackingStore, primary: PathBuf) -> PageData {
     data
 }
 
-fn is_hex40(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
+use crate::veto::is_hex40;
 
 fn expert_commit_drift(v: &Value) -> Option<u64> {
     if let Some(n) = v.get("drift").and_then(Value::as_u64) {
         return Some(n);
     }
-    let (repo_raw, base_raw) = match (sv(v, "repo").trim(), sv(v, "built_at_commit").trim()) {
-        (r, b) if !r.is_empty() && is_hex40(b) => (r, b),
-        _ => (sv(v, "drift_repo").trim(), sv(v, "drift_tip").trim()),
+    let repo_raw = sv(v, "repo").trim();
+    let base = sv(v, "built_at_commit").trim().to_ascii_lowercase();
+    let (repo_raw, base) = if !repo_raw.is_empty() && is_hex40(&base) {
+        (repo_raw, base)
+    } else {
+        let tip = sv(v, "drift_tip").trim().to_ascii_lowercase();
+        if !is_hex40(&tip) { return None; }
+        (sv(v, "drift_repo").trim(), tip)
     };
-    if repo_raw.is_empty() || !is_hex40(base_raw) {
-        return None;
-    }
     let repo = Path::new(repo_raw);
     if !repo.is_absolute() || !repo.is_dir() {
         return None;
     }
-    let base = base_raw.to_ascii_lowercase();
     let head = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(repo, "HEAD")?;
     if head == base {
         return Some(0);
@@ -1674,7 +1896,6 @@ pub(crate) fn read_features(store: &BackingStore) -> PageData {
 }
 
 const CONFIG_DISABLED_SUFFIX: &str = ".disabled";
-const CONFIG_DEFAULT_SKILL_HOMES: &[&str] = &["~/.claude/skills", "~/.claude-homes/*/skills"];
 const CONFIG_DEFAULT_HOOK_HOMES: &[&str] = &[
     "{fleet_home}/fleet-claude-home", "{fleet_home}/homes/*", "{fleet_home}/_global/seats/*/claude",
     "{fleet_home}/_global/seats/*/instances/*/claude",
@@ -1749,8 +1970,8 @@ fn read_configs(store: &BackingStore, primary: PathBuf) -> PageData {
         let (fleet_home, uh_str) = (user_home.as_ref().map(|h| h.join(".fleet")), user_home.as_ref().map(|u| u.to_string_lossy().into_owned()));
         let (mut bad, mut src, mut rows) = (Vec::new(), None::<PathBuf>, Vec::<SkillRow>::new());
         let mut skill_candidates: Vec<(String, PathBuf)> = vec![("skills-hub".into(), store.global_path("skills-hub")), ("skills".into(), store.global_path("skills"))];
-        for pat in config_setting_words(settings.as_ref(), "console.skill_homes", CONFIG_DEFAULT_SKILL_HOMES) {
-            if let Some(spelled) = config_expand_pattern(&pat, fleet_home.as_deref(), user_home.as_deref()) {
+        for pat in &store.settings().skill_homes {
+            if let Some(spelled) = config_expand_pattern(pat, fleet_home.as_deref(), user_home.as_deref()) {
                 skill_candidates.extend(config_expand_glob(&spelled, lim.max_directory_records).into_iter().map(|found| (config_tilde_label(&found, uh_str.as_deref()), found)));
             }
         }
@@ -1811,15 +2032,9 @@ fn read_configs(store: &BackingStore, primary: PathBuf) -> PageData {
     })
 }
 
-fn find_transcript(store: &BackingStore, rec: &Value, session: &str) -> Option<PathBuf> {
-    if let Some(dirs) = rec.get("config_home").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(Path::new).filter(|p| p.is_absolute()).and_then(|home| fs::read_dir(home.join("projects")).ok()) {
-        let mut best: Option<(u64, PathBuf)> = None;
-        for d in dirs.take(store.limits().max_directory_records).flatten() {
-            let Some((cand, meta)) = fleetd_infra::transcript::in_folder(&d.path(), session) else { continue };
-            let mt = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
-            if best.as_ref().is_none_or(|(b, bp)| mt > *b || (mt == *b && cand < *bp)) { best = Some((mt, cand)); }
-        }
-        if let Some((_, p)) = best { return Some(p); }
+fn session_transcript(store: &BackingStore, rec: &Value, session: &str) -> Option<PathBuf> {
+    if let Some(home) = rec.get("config_home").and_then(Value::as_str).map(str::trim).map(Path::new).filter(|p| p.is_absolute()) {
+        if let Ok(Some(path)) = crate::sensors::find_transcript(home, session, Some(store.limits().max_directory_records)) { return Some(path); }
     }
     let home = store.user_cache_fleet().and_then(|c| c.parent()?.parent().map(Path::to_path_buf))?;
     let agy = home.join(".gemini/antigravity-cli/brain").join(session).join(".system_generated/logs/transcript.jsonl");
@@ -1860,7 +2075,7 @@ fn read_models(store: &BackingStore, primary: PathBuf) -> PageData {
                 let setting = |key: &str| {
                     doc.as_object().and_then(|doc| fleetd_infra::settings_until::view_key_with_until(doc, key, now).0)
                 };
-                let roles = setting("models.roles").unwrap_or_else(|| json!(["serving", "trial", "comparison", "longtail", "off", "dropped"]));
+                let roles = json!(["serving", "trial", "comparison", "longtail", "off", "dropped"]);
                 let assigns = parse_json_setting(setting("models.assign")).unwrap_or_else(|| json!({}));
                 let props = parse_json_setting(setting("models.proposals")).unwrap_or_else(|| json!([]));
                 let tree = parse_json_setting(setting("models.review_tree")).unwrap_or_else(|| json!(["council", "wait-for-reset"]));
@@ -1871,11 +2086,52 @@ fn read_models(store: &BackingStore, primary: PathBuf) -> PageData {
                     let status = if !sv(&r, "status").is_empty() { sv(&r, "status") } else if score.is_null() { "unscored" } else { "scored" };
                     json!({"name": sv(&r, "axis"), "model": sv(&r, "subject"), "score": score, "status": status})
                 }).collect();
-                ready_doc("models", &path, bytes, json!({"roles": roles, "assignments": assigns, "proposals": props, "review_tree": tree, "evals": {"campaigns": camps}}))
+                let (local_serving, local_speed) = read_local_models(store);
+                ready_doc("models", &path, bytes, json!({
+                    "roles": roles, "assignments": assigns, "proposals": props, "review_tree": tree,
+                    "evals": {"campaigns": camps}, "local_serving": local_serving, "local_speed": local_speed,
+                }))
             }
             Err(e) => unknown_doc("models", &path, &e),
         }
     })
+}
+
+/// Active local GPU cards / inference serving workloads (from pack-vitals/vitals.json) and local-speed.json.
+fn read_local_models(store: &BackingStore) -> (Value, Value) {
+    let dir = crate::node_history::dir(store.settings());
+    let mut serving = Value::Null;
+    for path in [dir.join("vitals.json"), store.user_cache_fleet().map_or_else(PathBuf::new, |d| d.join("vitals.json"))] {
+        if path.as_os_str().is_empty() { continue; }
+        if let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(&path, 2 * 1024 * 1024, false) {
+            if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+                let mut hosts = Vec::new();
+                for n in doc["nodes"].as_array().into_iter().flatten() {
+                    let cards = n["gpu_cards"].as_array().cloned().unwrap_or_default();
+                    let wls: Vec<Value> = n["workloads"].as_array().into_iter().flatten().filter(|w| {
+                        let (k, nm) = (sv(w, "kind"), sv(w, "name"));
+                        k == "inference-service" || ["serve", "llama", "vllm", "sglang", "ollama"].iter().any(|p| nm.contains(p))
+                    }).cloned().collect();
+                    if !cards.is_empty() || !wls.is_empty() {
+                        hosts.push(json!({"host": sv(n, "host"), "gpu_cards": cards, "workloads": wls}));
+                    }
+                }
+                serving = json!({"generated": sv(&doc, "generated"), "hosts": hosts});
+                break;
+            }
+        }
+    }
+    let mut speed = Value::Null;
+    if let Ok((bytes, false)) = fleetd_infra::fs::read_no_follow(&dir.join("local-speed.json"), 262_144, false) {
+        if let Ok(doc) = serde_json::from_slice::<Value>(&bytes) {
+            let rows: Vec<Value> = doc.as_object().into_iter().flatten().filter_map(|(name, v)| {
+                let la = v.get("last_active")?;
+                Some(json!({"model": name, "prefill": la.get("prefill"), "decode": la.get("decode"), "at": la.get("at")}))
+            }).collect();
+            speed = Value::Array(rows);
+        }
+    }
+    (serving, speed)
 }
 
 fn trunk_repo_name<'a>(root: &'a str, stem: &'a str) -> &'a str {
@@ -1894,39 +2150,6 @@ fn land_at(v: &Value) -> Option<i64> {
         .or_else(|| fleetd_infra::time::UtcTimestamp::parse_iso_utc(v.as_str()?).map(|t| t.unix_parts().0))
 }
 
-fn landed_fab_home(store: &BackingStore) -> PathBuf {
-    let global = store.global_dir();
-    let fleet_home = match global.file_name().and_then(std::ffi::OsStr::to_str) {
-        Some("_global") => global.parent().map(Path::to_path_buf).unwrap_or_else(|| global.clone()),
-        _ => global.clone(),
-    };
-    let is_default_fleet = std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .is_some_and(|h| fleetd_infra::fabhome::same(&fleet_home, &PathBuf::from(h).join(fleetd_infra::fabhome::FLEET_ROOT)));
-    if is_default_fleet {
-        return fleetd_infra::fabhome::beside(&fleet_home);
-    }
-    if fleet_home.file_name().and_then(std::ffi::OsStr::to_str) == Some(fleetd_infra::fabhome::FLEET_ROOT) {
-        if let Some(parent) = fleet_home.parent() {
-            let sibling_fab = parent.join(fleetd_infra::fabhome::FAB_ROOT);
-            if fs::symlink_metadata(sibling_fab.join("_global").join("push-verdict.key")).is_ok() {
-                return sibling_fab;
-            }
-        }
-    }
-    fleet_home
-}
-
-/// When the newest land receipt under any of these checkouts was written: past it, no change has one. None: no
-/// receipt is there to date it by.
-fn newest_receipt<'a>(roots: impl Iterator<Item = &'a str>) -> Option<i64> {
-    let commons: BTreeSet<PathBuf> = roots.collect::<BTreeSet<_>>().into_iter().filter_map(resolve_landed_common_dir).collect();
-    commons.iter().flat_map(|c| fs::read_dir(c.join("fleet-push-verdicts")).into_iter().flatten().flatten())
-        .filter(|f| f.path().extension().is_some_and(|x| x == "json"))
-        .filter_map(|f| f.metadata().ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|at| at.as_secs() as i64).max()
-}
-
 fn resolve_landed_common_dir(root: &str) -> Option<PathBuf> {
     if root.is_empty() {
         return None;
@@ -1936,39 +2159,6 @@ fn resolve_landed_common_dir(root: &str) -> Option<PathBuf> {
         return None;
     }
     fleetd_infra::revlist_cache::gitdirs_no_spawn(path).map(|(_, common)| common)
-}
-
-fn landed_notary_labels(store: &BackingStore, roots_and_shas: &[(&str, &str)]) -> Vec<&'static str> {
-    let mut labels = vec!["UNKNOWN"; roots_and_shas.len()];
-    if roots_and_shas.is_empty() {
-        return labels;
-    }
-    let fab_home = landed_fab_home(store);
-    let key = fleetd_infra::notary_receipt::secret(&fab_home);
-    let mut root_common: BTreeMap<&str, Option<PathBuf>> = BTreeMap::new();
-    let mut by_common: BTreeMap<PathBuf, Vec<(usize, &str)>> = BTreeMap::new();
-    for (idx, &(root, sha)) in roots_and_shas.iter().enumerate() {
-        if !fleetd_infra::notary_receipt::is_sha(sha) {
-            continue;
-        }
-        let common = root_common.entry(root).or_insert_with(|| resolve_landed_common_dir(root));
-        if let Some(dir) = common.as_ref() {
-            by_common.entry(dir.clone()).or_default().push((idx, sha));
-        }
-    }
-    for (common, items) in by_common {
-        let shas: Vec<&str> = items.iter().map(|(_, sha)| *sha).collect();
-        let reads = fleetd_infra::notary_receipt::read_batch(&common, &shas, key.as_deref());
-        for ((idx, _), read) in items.into_iter().zip(reads) {
-            labels[idx] = match read.state {
-                "unaltered" => "unaltered",
-                "altered" => "ALTERED",
-                "absent" => "no record",
-                _ => "UNKNOWN",
-            };
-        }
-    }
-    labels
 }
 
 #[derive(Clone)]
@@ -2167,8 +2357,8 @@ fn record_stopped(store: &BackingStore, ledger: &LandLedger) -> Option<String> {
         .filter(|(_, (at, roots))| roots.iter().filter_map(|r| moved(r)).max().is_some_and(|m| m - at > RECORD_STOPPED_AFTER_S))
         .map(|(repo, (at, _))| (*repo, *at))
         .max_by_key(|(_, at)| *at)?;
-    let zone = EstateSettings::read(store).ok().and_then(|s| s.get("away.ending_tz").and_then(Value::as_str).map(str::to_owned));
-    let zone = fleetd_infra::time::Zone::load(Path::new("/usr/share/zoneinfo"), zone.as_deref().unwrap_or("America/Los_Angeles")).unwrap_or_else(|_| fleetd_infra::time::Zone::utc());
+    let _ = store;
+    let zone = fleetd_infra::time::Zone::load(Path::new("/usr/share/zoneinfo"), "America/Los_Angeles").unwrap_or_else(|_| fleetd_infra::time::Zone::utc());
     let stamp = fleetd_infra::time::UtcTimestamp::from_unix_parts(at, 0)?.format_utc_seconds();
     Some(format!("this record stopped at {} ({repo})", crate::decisions::owner_when(&stamp, &zone, now)))
 }
@@ -2339,9 +2529,6 @@ fn land_checkout(store: &BackingStore, e: &LandEntry) -> String {
     store.global_path(&format!("land/{}", e.land_project)).display().to_string()
 }
 
-/// Whether a notary label tells the reader anything about its change.
-pub(crate) fn says_something(label: &str) -> bool { !matches!(label, "" | "UNKNOWN" | "no record") }
-
 fn read_landed(store: &BackingStore, primary: PathBuf) -> PageData {
     use fleetd_infra::time::UtcTimestamp;
     let LandRead { mut entries, sources, stopped, .. } = match land_entries(store, Some(&primary)) {
@@ -2350,31 +2537,21 @@ fn read_landed(store: &BackingStore, primary: PathBuf) -> PageData {
     };
     entries.sort_by(|a, b| (a.at, &a.sha, &a.repo).cmp(&(b.at, &b.sha, &b.repo)));
     let cap = store.limits().lands_shown.min(store.limits().max_log_rows);
-    let roots: BTreeSet<String> = entries.iter().map(|e| e.root.clone()).collect();
     entries.drain(..entries.len().saturating_sub(cap));
-    // Only the displayed heads need receipts. Legacy-only homes already carry their labels.
-    let held: Vec<_> = entries.iter().filter(|e| e.legacy.is_none()).map(|e| (land_checkout(store, e), e.sha.as_str())).collect();
-    let refs: Vec<_> = held.iter().map(|(root, sha)| (root.as_str(), *sha)).collect();
-    let mut verdicts = landed_notary_labels(store, &refs).into_iter();
-    // Each land's own words, one git read per checkout.
+    // Each land's own words, one git read per checkout; a legacy row already carries them.
     let mut by_common: BTreeMap<PathBuf, Vec<&str>> = BTreeMap::new();
-    for (root, sha) in &refs {
-        if let Some(common) = resolve_landed_common_dir(root) { by_common.entry(common).or_default().push(sha); }
+    for e in entries.iter().filter(|e| e.legacy.is_none()) {
+        if let Some(common) = resolve_landed_common_dir(&land_checkout(store, e)) { by_common.entry(common).or_default().push(e.sha.as_str()); }
     }
     let subjects: BTreeMap<String, String> = by_common.iter().flat_map(|(common, shas)| commit_subjects(common, shas)).collect();
-    drop(refs);
-    drop(held);
+    drop(by_common);
     let rows: Vec<Value> = entries.into_iter().map(|e| {
         if let Some(row) = e.legacy { return row; }
         let ts = e.at.and_then(|at| UtcTimestamp::from_unix_parts(at, 0)).map(UtcTimestamp::format_utc_seconds);
         let lane = if e.undone { format!("{} (undone)", e.lane) } else { e.lane };
-        json!({"ts": ts, "subject": subjects.get(&e.sha), "sha": e.sha, "project": e.repo, "repo": e.repo, "land_project": e.land_project, "lane": lane, "author": e.author, "undone": e.undone, "notary": verdicts.next()})
+        json!({"ts": ts, "subject": subjects.get(&e.sha), "sha": e.sha, "project": e.repo, "repo": e.repo, "land_project": e.land_project, "lane": lane, "author": e.author, "undone": e.undone})
     }).collect();
-    let silent = !rows.iter().any(|r| says_something(sv(r, "notary")));
     let mut facts = Map::from_iter([("rows".into(), Value::Array(rows))]);
-    if silent {
-        facts.insert("receipts_until".into(), json!(newest_receipt(roots.iter().map(String::as_str))));
-    }
     if let Some(stopped) = stopped {
         facts.insert("stopped".into(), Value::from(stopped));
     }
@@ -2634,6 +2811,20 @@ pub(crate) fn newest_land_by_repo(store: &BackingStore) -> Result<BTreeMap<Strin
     })
 }
 
+/// The newest change that landed in one project and was not taken out again: when, and what it is called. It is the one
+/// of `repo`, else of the project's own name, as [`newest_land_by_repo`] is asked. None: none landed, or the ledgers did not read.
+pub(crate) fn last_land(store: &BackingStore, project: &str, repo: &str) -> Option<(i64, String)> {
+    let now = now_unix_f64() as i64;
+    let read = land_entries(store, Some(&store.global_path("lands.jsonl"))).ok()?;
+    let newest = |repo: &str| read.entries.iter()
+        .filter(|e| !repo.is_empty() && e.repo == repo && !e.undone && e.at.is_some_and(|at| (0..=now).contains(&at)))
+        .max_by_key(|e| e.at);
+    let land = newest(repo).or_else(|| newest(project))?;
+    let own = land.legacy.as_ref().map(|row| sv2(row, "subject", "title").to_owned()).filter(|s| !s.is_empty());
+    let subject = own.or_else(|| commit_subjects(&resolve_landed_common_dir(&land_checkout(store, land))?, &[&land.sha]).pop().map(|(_, s)| s));
+    Some((land.at?, subject.map_or_else(|| land.lane.clone(), |s| crate::veto::plain_subject(&s))))
+}
+
 /// What the change of each commit is called, in the Landed table's own words, without the `fix(x):` head and the task
 /// number. None: that commit is not here to read.
 pub(crate) fn titles(repo: &Path, shas: &[&str]) -> Vec<Option<String>> {
@@ -2641,17 +2832,7 @@ pub(crate) fn titles(repo: &Path, shas: &[&str]) -> Vec<Option<String>> {
     shas.iter().map(|sha| said.get(*sha).map(|s| crate::veto::plain_subject(s))).collect()
 }
 
-/// How many commits' subjects are kept.
-const SUBJECT_CACHE_MAX: usize = 4096;
-/// (common dir, sha) -> what that commit is called. A commit never changes, so an entry never goes stale.
-type SubjectCache = BTreeMap<(PathBuf, String), String>;
-static SUBJECT_CACHE: OnceLock<Mutex<SubjectCache>> = OnceLock::new();
-
-fn subject_cache() -> &'static Mutex<SubjectCache> {
-    SUBJECT_CACHE.get_or_init(|| {
-        Mutex::new(SubjectCache::new())
-    })
-}
+use crate::veto::{subject_cache, Subject::Resolved};
 
 /// Each commit's own subject line, in one git read of those not yet kept; a land or a bare merge ("land lane/x", "Merge remote-tracking branch
 /// ..."), which names no change, is said by the newest change of the side it brought in. A commit this checkout does not
@@ -2659,8 +2840,9 @@ fn subject_cache() -> &'static Mutex<SubjectCache> {
 fn commit_subjects(common: &Path, shas: &[&str]) -> Vec<(String, String)> {
     let shas: Vec<&str> = shas.iter().copied().filter(|sha| fleetd_infra::notary_receipt::is_sha(sha)).collect();
     let mut held: BTreeMap<&str, String> = BTreeMap::new();
-    if let Ok(cache) = subject_cache().lock() {
-        held.extend(shas.iter().filter_map(|&sha| Some((sha, cache.get(&(common.to_path_buf(), sha.to_owned()))?.clone()))));
+    {
+        let mut cache = subject_cache();
+        held.extend(shas.iter().filter_map(|&sha| Some((sha, cache.get(Resolved, common, sha)??))));
     }
     held.extend(read_subjects(common, &shas.iter().copied().filter(|sha| !held.contains_key(sha)).collect::<Vec<_>>()));
     shas.iter().filter_map(|&sha| Some((sha.to_owned(), held.get(sha)?.clone()))).collect()
@@ -2698,156 +2880,9 @@ fn read_subjects<'a>(common: &Path, shas: &[&'a str]) -> Vec<(&'a str, String)> 
             }
             whole |= parents.len() < 2;
         }
-        if whole {
-            if let Ok(mut cache) = subject_cache().lock() {
-                while cache.len() >= SUBJECT_CACHE_MAX { cache.pop_first(); }
-                cache.insert((common.to_path_buf(), sha.to_owned()), said.to_owned());
-            }
-        }
+        if whole { subject_cache().insert(Resolved, common, sha, Some(said.to_owned())); }
         Some((sha, said.to_owned()))
     }).collect()
-}
-
-/// Whether the listed lands show that receipts have stopped: at least one has none, and no other could be read.
-fn rows_hold_no_receipt(doc: &Value) -> bool {
-    let states = || doc["rows"].as_array().into_iter().flatten().filter_map(|r| r["state"].as_str());
-    states().any(|s| s == "absent") && states().all(|s| matches!(s, "absent" | "unreadable"))
-}
-
-pub(crate) fn signing_lands(store: &BackingStore) -> Value {
-    use fleetd_infra::time::UtcTimestamp;
-    let dir = store.global_path(".state/trunk-lands");
-    // The SAME land ledger `/landed` reads (two surfaces of one fact): trunk-lands files, the pushed-head runs and the
-    // legacy export, deduped by SHA. No `legacy` path here — the signing page reads the live ledger, not a fallback export.
-    let LandRead { mut entries, sources, .. } = match land_entries(store, None) {
-        Ok(read) => read,
-        Err(report) => {
-            // A read error names it; the ledger could not be read, so there is nothing to answer from.
-            return json!({"state": "unreadable", "why": report.why.unwrap_or_else(|| "the land ledger could not be read".into())});
-        }
-    };
-    if entries.is_empty() {
-        return json!({"state": "no record", "why": "the push hook keeps no land folder here yet"});
-    }
-    // Oldest-first, then cap to the newest `lands_shown` (the draw shows the newest; `recent` says which keep a receipt).
-    entries.sort_by(|a, b| (a.at, &a.sha, &a.repo).cmp(&(b.at, &b.sha, &b.repo)));
-    let cap = store.limits().lands_shown.min(store.limits().max_log_rows);
-    let capped = entries.len() > cap;
-    // The roots of the whole ledger: the newest lands may name no checkout at all.
-    let roots: BTreeSet<String> = entries.iter().map(|e| e.root.clone()).collect();
-    entries.drain(..entries.len().saturating_sub(cap));
-    let bytes: u64 = sources.iter().map(|s| s.bytes_read).sum();
-    let mut rows: Vec<Value> = Vec::with_capacity(entries.len());
-    let fab_home = landed_fab_home(store);
-    let key = fleetd_infra::notary_receipt::secret(&fab_home);
-    let mut root_common: BTreeMap<&str, Option<PathBuf>> = BTreeMap::new();
-    let mut entry_has_common: Vec<bool> = vec![false; entries.len()];
-    let mut by_common: BTreeMap<PathBuf, Vec<(usize, &str)>> = BTreeMap::new();
-    let checkouts: Vec<String> = entries.iter().map(|e| land_checkout(store, e)).collect();
-    for (idx, e) in entries.iter().enumerate() {
-        if e.sha.is_empty() {
-            continue;
-        }
-        let common = root_common
-            .entry(checkouts[idx].as_str())
-            .or_insert_with(|| resolve_landed_common_dir(&checkouts[idx]));
-        if let Some(dir) = common.as_ref() {
-            entry_has_common[idx] = true;
-            by_common.entry(dir.clone()).or_default().push((idx, e.sha.as_str()));
-        }
-    }
-    let mut batch_reads: Vec<Option<fleetd_infra::notary_receipt::Read>> = (0..entries.len()).map(|_| None).collect();
-    let mut subjects: BTreeMap<String, String> = BTreeMap::new();
-    for (common, items) in by_common {
-        let shas: Vec<&str> = items.iter().map(|(_, sha)| *sha).collect();
-        subjects.extend(commit_subjects(&common, &shas));
-        #[cfg(test)]
-        SIGNING_LANDS_BATCH_CALLS.with(|c| c.set(c.get() + 1));
-        let reads = fleetd_infra::notary_receipt::read_batch(&common, &shas, key.as_deref());
-        for ((idx, _), read) in items.into_iter().zip(reads) {
-            batch_reads[idx] = Some(read);
-        }
-    }
-    for (idx, e) in entries.iter().enumerate() {
-        let subject = subjects.get(e.sha.as_str()).map_or(e.lane.as_str(), String::as_str);
-        let ts = e.at.and_then(|at| UtcTimestamp::from_unix_parts(at, 0)).map(UtcTimestamp::format_utc_seconds);
-        let mut row = json!({"sha": e.sha, "at": e.at.map(|at| at as f64), "ts": ts, "subject": subject, "state": "unchecked", "why": ""});
-        if !e.sha.is_empty() {
-            if !entry_has_common[idx] {
-                // The land names a checkout that is not here (a root from another host, or a removed repo):
-                // the receipt folder lives beside it, so nothing can be read.
-                row["state"] = json!("unreadable");
-                row["why"] = json!("the land names a checkout that is not on this host");
-                rows.push(row);
-                continue;
-            }
-            match batch_reads[idx].take() {
-                Some(read) => {
-                    row["state"] = json!(read.state);
-                    row["why"] = json!(read.reason);
-                    if read.state == "unaltered" {
-                        let counts = |field: &str| read.record.as_ref().and_then(|rec| rec.get(field)).and_then(|v| match v {
-                            fleetd_infra::pyjson::PyJson::Array(items) => Some(items.len()),
-                            _ => None,
-                        });
-                        let verdict = read.record.as_ref().and_then(|rec| rec.get("verdict")).and_then(|v| match v {
-                            fleetd_infra::pyjson::PyJson::Str(s) => Some(s.clone()),
-                            _ => None,
-                        });
-                        row["verdict"] = json!(verdict.unwrap_or_default());
-                        row["ran"] = json!(counts("ran"));
-                        row["selected"] = json!(counts("modules"));
-                        row["reds"] = json!(counts("reds"));
-                        if let Some(at) = read.record.as_ref().and_then(|rec| rec.get("at")) {
-                            let at = match at {
-                                fleetd_infra::pyjson::PyJson::Int(s) => s.parse::<f64>().ok(),
-                                fleetd_infra::pyjson::PyJson::Float(f) => Some(*f),
-                                _ => None,
-                            };
-                            if let Some(at) = at {
-                                row["at"] = json!(at);
-                            }
-                        }
-                    }
-                }
-                // A non-SHA land has no receipt to read; the notary reader's own state names that.
-                None => {
-                    row["state"] = json!("unchecked");
-                    row["why"] = json!("the land is not named by a receipt SHA");
-                }
-            }
-        } else {
-            row["why"] = json!("the land names no SHA");
-        }
-        rows.push(row);
-    }
-    rows.reverse();
-    let oldest = rows.iter().filter_map(|r| r["at"].as_f64()).fold(None::<f64>, |best: Option<f64>, at| Some(at.min(best.unwrap_or(at))));
-    let recent: Vec<Value> = rows.iter().take(10).map(|r| json!({
-        "sha": r["sha"], "ts": r["ts"],
-        "receipt": match r["state"].as_str().unwrap_or("") {
-            "unaltered" => "unaltered", "altered" => "altered", "absent" => "no record",
-            "unreadable" => "unreadable", _ => "not recorded yet",
-        },
-    })).collect();
-    let mut doc = json!({"state": "ok", "repo": "", "folder": dir.display().to_string(), "capped": capped, "rows": rows, "recent": recent});
-    // The day's count is Home's own, never the length of the list cut above.
-    if let Ok(summary) = land_summary(store) {
-        doc["day"] = json!(summary.day);
-        doc["partial"] = json!(summary.stopped.is_some());
-    }
-    if rows_hold_no_receipt(&doc) {
-        doc["receipts_until"] = json!(newest_receipt(roots.iter().map(String::as_str)));
-    }
-    if let Some(oldest) = oldest {
-        doc["oldest"] = json!(oldest);
-    } else {
-        doc["oldest"] = Value::Null;
-    }
-    if bytes > 0 {
-        doc["bytes_read"] = json!(bytes);
-    }
-    doc
 }
 
 fn parse_json_setting(val: Option<Value>) -> Option<Value> { match val { Some(Value::String(s)) => serde_json::from_str(&s).ok(), other => other } }
@@ -2868,107 +2903,9 @@ fn newest_release_file(releases_dir: &Path, filename: &str) -> Option<PathBuf> {
 }
 
 #[cfg(test)]
-thread_local! {
-    static SIGNING_LANDS_BATCH_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-mod part13q_signing_lands_tests {
+mod land_ledger_tests {
     use super::*;
     use crate::backing::ReadLimits;
-    use fleetd_infra::crypto::{hmac_sha256_hex, sha256_hex};
-    use fleetd_infra::pyjson::{self, PyJson};
-    use std::os::unix::fs::PermissionsExt;
-    use std::process::Command;
-
-    #[test]
-    fn signing_lands_groups_by_common_dir_into_one_read_batch_call() {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("fleet-signing-batch-{}-{nanos}", std::process::id()));
-        let _ = fs::remove_dir_all(&root);
-        let repo = root.join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "-C"])
-                .arg(&repo)
-                .args(args)
-                .output()
-                .expect("git");
-            assert!(out.status.success(), "git {:?} failed", args);
-            String::from_utf8_lossy(&out.stdout).trim().to_owned()
-        };
-        git(&["init", "-q"]);
-        fs::write(repo.join("base.txt"), "base\n").unwrap();
-        git(&["add", "base.txt"]);
-        git(&["commit", "-q", "-m", "base"]);
-        let mut prev_sha = git(&["rev-parse", "HEAD"]);
-        let mut prev_tree = git(&["rev-parse", "HEAD^{tree}"]);
-
-        let key = b"0123456789abcdef0123456789abcdef";
-        let estate = root.join("estate");
-        let global = estate.join("_global");
-        fs::create_dir_all(global.join(".state/trunk-lands")).unwrap();
-        let key_path = global.join("push-verdict.key");
-        fs::write(&key_path, key).unwrap();
-        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
-
-        let verdicts = repo.join(".git/fleet-push-verdicts");
-        fs::create_dir_all(&verdicts).unwrap();
-        let mut lands = Vec::new();
-        for i in 0..8 {
-            let fname = format!("f{i}.txt");
-            fs::write(repo.join(&fname), format!("v{i}\n")).unwrap();
-            git(&["add", &fname]);
-            git(&["commit", "-q", "-m", &format!("c{i}")]);
-            let sha = git(&["rev-parse", "HEAD"]);
-            let tree = git(&["rev-parse", "HEAD^{tree}"]);
-            let at = 1_794_306_000 + i * 10;
-            let mut pairs = vec![
-                ("v".to_owned(), PyJson::int(1)),
-                ("remote".into(), PyJson::str("origin")),
-                ("ref".into(), PyJson::str("refs/heads/main")),
-                ("base".into(), PyJson::str(&prev_sha)),
-                ("head".into(), PyJson::str(&sha)),
-                ("base_tree".into(), PyJson::str(&prev_tree)),
-                ("tree".into(), PyJson::str(&tree)),
-                ("verdict".into(), PyJson::str("PASS")),
-                ("reds".into(), PyJson::Array(Vec::new())),
-                ("modules".into(), PyJson::Array(vec![PyJson::str("m1")])),
-                ("ran".into(), PyJson::Array(vec![PyJson::str("m1")])),
-                ("at".into(), PyJson::int(at)),
-            ];
-            let digest = sha256_hex(pyjson::dumps_canon(&PyJson::Object(pairs.clone())).as_bytes());
-            pairs.push(("mac".into(), PyJson::str(&hmac_sha256_hex(key, digest.as_bytes()))));
-            fs::write(verdicts.join(format!("{sha}.json")), pyjson::dumps_spaced_utf8(&PyJson::Object(pairs))).unwrap();
-            lands.push(json!({"sha": sha, "at": at, "subject": format!("c{i}")}));
-            prev_sha = sha;
-            prev_tree = tree;
-        }
-        fs::write(
-            global.join(".state/trunk-lands/demo.json"),
-            json!({"v": 1, "root": repo.to_str().unwrap(), "lands": lands}).to_string(),
-        )
-        .unwrap();
-
-        let store = BackingStore::new(estate.clone(), ReadLimits::from_settings(&crate::settings::ConsoleSettings::default())).with_global_root(global);
-        let b0 = SIGNING_LANDS_BATCH_CALLS.with(std::cell::Cell::get);
-        let doc = signing_lands(&store);
-        let b1 = SIGNING_LANDS_BATCH_CALLS.with(std::cell::Cell::get);
-        assert_eq!(doc["state"].as_str(), Some("ok"), "{doc}");
-        let rows = doc["rows"].as_array().expect("rows");
-        assert_eq!(rows.len(), 8);
-        assert!(rows.iter().all(|r| r["state"].as_str() == Some("unaltered")), "{rows:?}");
-        assert_eq!(
-            b1 - b0,
-            1,
-            "8 lands in one repo must issue 1 batched read_batch call, not 8"
-        );
-        let _ = fs::remove_dir_all(&root);
-    }
 
     /// "Merge remote-tracking branch ..." names no change: the line says the newest one the merge brought in.
     #[test]
@@ -3063,5 +3000,34 @@ mod part13q_signing_lands_tests {
         assert_eq!(updated_entries.entries.len(), 2101);
 
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod card_trial_tests {
+    use super::*;
+
+    #[test]
+    fn a_card_s_trial_time_is_the_whole_of_its_holds() {
+        let (midnight, now, h) = (1_000_000, 1_000_000 + 10 * 3600, 3600);
+        let row = |at: i64, ended: i64, purpose: &str| json!({"node": "a", "ended_at": ended, "book": {"at": at, "purpose": purpose}});
+        let reply = json!({
+            "ended": [
+                row(midnight - 2 * h, midnight + h, "cards=c1,c2 one"),
+                row(midnight, midnight + h, "cards=c1 at the same time"),
+                row(midnight, now, "cards=c1 coding: serving"),
+                row(midnight, now, "cards=c1 the landing system's load test"),
+                row(midnight, now, "cards=none two"),
+                row(midnight - h, midnight, "cards=rtxc1 the same card by its long name, jobs on Genies own server"),
+            ],
+            "holds": [{"host": "a", "book": {"at": now - 2 * h, "purpose": "cards=c1 running"}}],
+            "planned": [{"host": "a", "book": {"at": now + 2 * h, "purpose": "cards=c3 later"}}, {"host": "a", "book": {"at": now + h, "purpose": "cards=rtxc3 sooner, by the long name"}}],
+        });
+        let got = card_trials(&reply, now, midnight);
+        let of = |card: &str| &got[&("a".to_owned(), card.to_owned())];
+        assert_eq!(of("c1"), &CardTrial { today_s: 3 * h, week_s: 5 * h, next: None }); // rtxc1's hour lies inside the first hold
+        assert_eq!(of("c2"), &CardTrial { today_s: h, week_s: 3 * h, next: None });
+        assert_eq!(of("c3"), &CardTrial { today_s: 0, week_s: 0, next: Some(now + h) });
+        assert_eq!(got.len(), 3);
     }
 }

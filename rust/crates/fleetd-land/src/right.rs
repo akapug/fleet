@@ -12,6 +12,7 @@
 use crate::kinds::Readers;
 use fleetd_infra::child::{bounded, QUIET_GIT};
 use fleetd_infra::routeread::common_gitdir;
+use fleetd_infra::same_address::{self, SameAddress};
 use fleetd_seats::record::{current_names, valid_name, Register};
 use fleetd_store::registry_publish::visibility;
 use fleetd_store::registry_read::{to_json, Registry};
@@ -38,6 +39,43 @@ fn teams_of(registry: &Registry, settings: &Product, global: &Path, seat: &str) 
         teams.extend(of(now));
     }
     teams
+}
+
+/// Who may ask for the pull requests of a project without being on its team.
+const ASKERS: &str = "land.request_askers";
+
+const TEAMS: &str = "land.teams";
+
+/// The words of `key` that stand in the project `project`'s OWN value, as a list of names. What does not read names
+/// nobody, and neither do words of the host: not alone, and not where the project's own are an addition over them, since
+/// then a name the host already holds is the host's and not the project's. None: nothing of the project's stands there.
+fn own_words(key: &str, project: &str, facts: &Facts) -> Option<Vec<String>> {
+    let fab = Product::fab(facts.fab_home, Some(facts.global), Catalog::shipped_fab_arc());
+    if fab.lookup_strict(key, Some(project)).is_err() {
+        return None;
+    }
+    let (said, from) = fab.lookup(key, Some(project))?;
+    if !from.starts_with("project ") {
+        return None;
+    }
+    let said = val::as_list(&said)?;
+    let held: Vec<String> = if from.contains(" over ") {
+        fab.lookup(key, None).and_then(|(host, _)| val::as_list(&host).map(|l| l.iter().filter_map(|w| w.as_str().map(str::to_owned)).collect())).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some(said.iter().filter_map(|w| w.as_str()).filter(|name| !held.iter().any(|h| h == name)).map(str::to_owned).collect())
+}
+
+/// Whether the project's own [ASKERS] names exactly this caller.
+fn asks_in(project: &str, name: &str, facts: &Facts) -> bool {
+    !name.is_empty() && own_words(ASKERS, project, facts).is_some_and(|names| names.iter().any(|n| n == name))
+}
+
+/// The whole teams the project `key` itself names in its own [TEAMS]: the teams whose every agent counts for `key`. It does
+/// not pass on — what `key` names brings the teams THAT it names not. Empty when the project names nobody.
+fn teams_named_by(key: &str, facts: &Facts) -> Vec<String> {
+    own_words(TEAMS, key, facts).unwrap_or_default()
 }
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -80,6 +118,7 @@ pub struct Facts<'a> {
     pub anon_probe: Option<&'a dyn Fn(&str) -> AnonProbe>,
     /// The setting seats.native_family: the family of a seat on Claude Code's own login whose record leaves it out.
     pub native: &'a dyn Fn() -> Option<String>,
+    pub handed_land: Option<&'a dyn Fn(&str, &str, &Path) -> Option<String>>,
     /// Seconds since 1970.
     pub now: f64,
 }
@@ -93,12 +132,17 @@ pub struct Entry {
     pub remote: String,
     pub branch: String,
     pub url: String,
+    /// The open handed-off task row (`task/N`) that granted [To::Land] when the caller is not on the project's team.
+    pub handed_row: Option<String>,
 }
 
 /// What the key is asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum To {
     Land,
+    /// What the project's own land.request_askers gives a key that may not land: to ask for a pull request at a commit it names,
+    /// and to take out what it brought in so. Whoever grants it holds the caller to that; [To::Land] is not in it.
+    Asks,
     /// Whoever the project lets read it: with [Readers::Team] only who may land.
     Read(Readers),
     /// The owner (`identity.add`, no seat) taking out a landing in any registered project.
@@ -129,26 +173,43 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     // fail-open-allow: rows that do not read name nobody, and then two folders stay two claims
     let rows = settings.lookup("land.next.projects", None).and_then(|(v, _)| val::as_list(&v).map(|l| l.iter().filter_map(|w| Some(w.as_str()?.split_once('=')?.0.trim().to_owned())).collect()));
     let claim = one_claim(claims, &rows.unwrap_or_default()).map_err(|names| no(format!("{} projects claim it ({}). Next: fleet projects forget the wrong ones", names.len(), names.join(", "))))?;
-    // The key's own checkout is its own only while the list gives this repository to no other folder.
+    // The key's own checkout is its own only while the list gives this repository to no other folder. A setting names no checkout.
     let elsewhere = own.is_some();
-    let is_own = own.filter(|root| repository(root).as_ref() == Some(&common) && claim.as_ref().is_none_or(|(_, p)| p == root));
+    let is_own = own.filter(|root| to != To::Asks && repository(root).as_ref() == Some(&common) && claim.as_ref().is_none_or(|(_, p)| p == root));
     let owner_undo = to == To::OwnerUndo;
     if is_own.is_none() && !who.teams && !owner_undo {
         return Err(no("this key was issued for its own repository only. Next: hand the change to a seat of that project".into()));
     }
     let own_one = is_own.is_some();
-    let (project, root) = match (is_own, claim) {
-        (Some(root), claim) => (claim.and_then(|(keys, _)| keys.into_iter().next()), root),
+    let (project, root, handed_row) = match (is_own, claim) {
+        (Some(root), claim) => (claim.and_then(|(keys, _)| keys.into_iter().next()), root, None),
         (None, None) => return Err(no("no registered project has it. Next: fleet projects add CHECKOUT --apply".into())),
         (None, Some((keys, root))) => {
             // A list or a team that does not read names nobody.
             let reads = to == To::Read(Readers::Fleet) || owner_undo;
-            let member = teams_of(&registry, &settings, facts.global, who.name);
             // Every name of the claim must name the seat: a name one writes for oneself lets into nothing.
-            if let Some(key) = keys.iter().find(|key| !reads && !member.contains(*key)) {
-                return Err(no(format!("the team of {key} does not name {}. Next: fleet team {key} shows who leads it and the line that adds the seat, or hand its sha to that lead", who.name)));
+            if let Some(key) = keys.iter().find(|key| to == To::Asks && !asks_in(key, who.name, facts)) {
+                return Err(no(format!("{ASKERS} of {key} does not name {}. Next: the lead of {key} names it there: fab settings set {ASKERS} NAMES --project {key} --because TEXT", who.name)));
             }
-            (keys.into_iter().next(), root)
+            let member = teams_of(&registry, &settings, facts.global, who.name);
+            let mut handed_row = None;
+            if let Some(key) = keys.iter().find(|key| {
+                // The project's own [TEAMS] names whole teams: an agent of one of them counts for it without a grant of
+                // its own. Never for [To::Asks], which stays with [ASKERS] alone.
+                if reads || to == To::Asks || member.contains(*key) || teams_named_by(key, facts).iter().any(|team| member.contains(team)) {
+                    return false;
+                }
+                if to == To::Land {
+                    if let Some(row) = facts.handed_land.and_then(|check| check(who.name, key, top)) {
+                        handed_row = Some(row);
+                        return false;
+                    }
+                }
+                true
+            }) {
+                return Err(no(format!("the team of {key} does not name {}. Next: fleet team {key} shows who leads it and the line that adds the seat, or hand its sha to that lead, or, for a whole team, the lead of {key} names it once: fab settings set {TEAMS} PROJECT --project {key} --because TEXT", who.name)));
+            }
+            (keys.into_iter().next(), root, handed_row)
         }
     };
     // Both folders are proven, the key's own checkout too: a seat can write its own .git to point into another repository.
@@ -218,7 +279,7 @@ pub fn may(to: To, who: &Caller, folder: &Path, facts: &Facts) -> Result<Entry, 
     let url = url.to_owned();
     // Asked in a folder below, the change is still the whole lane's, and git fetches only from its top.
     let lane = top.to_path_buf();
-    Ok(Entry { project, root, lane, remote, branch, url })
+    Ok(Entry { project, root, lane, remote, branch, url, handed_row })
 }
 
 /// May this seat have its project's first test add the project at the build machines (`fleet projects onboard`)? Only a
@@ -248,7 +309,40 @@ pub fn checkout(project: &str, facts: &Facts) -> Result<PathBuf, String> {
 pub fn checkout_at(global: &Path, fab_home: &Path, project: &str) -> Result<PathBuf, String> {
     let registry = Registry::new(&global.join("registry.json"), &fab_home.join("_global/registry-authored.json"))?;
     let projects = to_json(&registry.fold().map_err(|e| e.0)?.projects);
+    checkout_in(&projects, project)
+}
+
+fn checkout_in(projects: &serde_json::Value, project: &str) -> Result<PathBuf, String> {
     projects[project]["path"].as_str().map(PathBuf::from).ok_or_else(|| format!("the project list names no checkout of {project}. Next: fleet projects"))
+}
+
+/// All names of this repository before one_claim selects the door, from one registry snapshot; then every other name whose
+/// folder reads as no repository now (moved, gone): of those nobody can say that they are not this one.
+pub fn repository_names(global: &Path, fab_home: &Path, project: &str) -> Result<(Vec<String>, Vec<String>), String> {
+    let registry = Registry::new(&global.join("registry.json"), &fab_home.join("_global/registry-authored.json"))?;
+    let projects = to_json(&registry.fold().map_err(|e| e.0)?.projects);
+    let root = checkout_in(&projects, project)?;
+    let common = repository(&root).ok_or_else(|| format!("the repository of {project} does not read"))?;
+    let names: Vec<_> = claims_in(&projects, &common)?.into_iter().map(|(key, _)| key).collect();
+    if !names.iter().any(|name| name == project) {
+        return Err(format!("the checkout of {project} changed while looking up its names"));
+    }
+    let read = |rec: &serde_json::Value| rec["path"].as_str().is_some_and(|p| repository(Path::new(p)).is_some());
+    let unread = projects.as_object().into_iter().flatten().filter(|(key, rec)| !names.contains(key) && !read(rec)).map(|(key, _)| key.clone()).collect();
+    Ok((names, unread))
+}
+
+/// The setting of a project (fab's) that says who puts changes on its main: `land` or `keep`.
+pub const MAIN: &str = "land.main";
+
+/// The registered checkouts whose main people keep, as far as that reads. For a rule before a command, which refuses nothing on
+/// a guess; what moves main itself asks more strictly (fleetd-gates kept_main.rs).
+pub fn kept_checkouts(global: &Path, fab_home: &Path) -> Vec<PathBuf> {
+    let registry = Registry::new(&global.join("registry.json"), &fab_home.join("_global/registry-authored.json"));
+    let Some(projects) = registry.ok().and_then(|r| Some(to_json(&r.fold().ok()?.projects))) else { return Vec::new() };
+    let settings = Product::fab(fab_home, Some(global), Catalog::shipped_fab_arc());
+    let kept = |name: &str| settings.lookup_strict(MAIN, Some(name)).is_ok_and(|v| v == "keep");
+    projects.as_object().into_iter().flatten().filter(|(name, _)| kept(name)).filter_map(|(_, rec)| rec["path"].as_str().map(PathBuf::from)).collect()
 }
 
 /// The model family a seat reads with, from the record the front keeps of it: Claude for a Claude model, whoever bills it.
@@ -266,11 +360,29 @@ pub fn family_of(seat: &str, facts: &Facts) -> Option<String> {
     fleetd_infra::seatfamily::reading_family(seat, record.as_object()?).map(str::to_owned).or_else(native)
 }
 
-pub const USAGE: &str = "usage: fleet land may [FOLDER]\nMay this seat put a change of FOLDER (here, when none is named) onto that repository's main, and where it would go. Reads only.";
+pub const USAGE: &str = "usage: fleet land may [FOLDER]\nMay this seat put a change of FOLDER (here, when none is named) onto that repository's main, and where it would go. Reads only. A caller that only the project's setting land.request_askers names hears that it may ask for pull requests and nothing else.";
 
 /// fleet land may [FOLDER]: the answer in one line; a refusal says the next step.
-pub fn say(who: &Caller, folder: &Path, facts: &Facts) -> Result<Vec<String>, String> {
-    let e = may_enter(who, folder, facts)?;
+/// `kept`: whether people keep main of the project ([MAIN]), where the door refuses whatever would move it.
+pub fn say(who: &Caller, folder: &Path, facts: &Facts, kept: &dyn Fn(&str) -> Result<bool, String>) -> Result<Vec<String>, String> {
+    let (e, asks) = match may_enter(who, folder, facts) {
+        Ok(e) => (e, false),
+        Err(no) => (may(To::Asks, who, folder, facts).map_err(|_| no)?, true),
+    };
+    if let Some(project) = e.project.as_deref() {
+        if kept(project)? {
+            let does = if asks {
+                format!("{} can have no pull request landed there and take out nothing", who.name)
+            } else {
+                format!("fleet land enter, from {}, hands the lane over as a branch with the text of a request, and a person merges it", e.lane.display())
+            };
+            return Ok(vec![format!("{} (the setting {MAIN} of {project} is keep): {does}", crate::words::KEPT)]);
+        }
+    }
+    if asks {
+        let project = e.project.as_deref().unwrap_or_default();
+        return Ok(vec![format!("{} may ask for pull requests of {project} at a named commit (fleet land enter COMMIT --request N), take out what it brought in so (fleet land undo COMMIT -- WHY), and nothing else", who.name)]);
+    }
     let project = e.project.as_deref().unwrap_or("its own checkout");
     Ok(vec![format!("{} may land {} in {project} ({}): {} {} at {}", who.name, e.lane.display(), e.root.display(), e.remote, e.branch, e.url)])
 }
@@ -283,6 +395,10 @@ fn repository(checkout: &Path) -> Option<PathBuf> {
 /// Every registered checkout of exactly this repository, teamed or not. A folder above or below one is no claim.
 fn claims(registry: &Registry, common: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let projects = to_json(&registry.fold().map_err(|e| e.0)?.projects);
+    claims_in(&projects, common)
+}
+
+fn claims_in(projects: &serde_json::Value, common: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let projects = projects.as_object().ok_or("the project registry holds no projects")?;
     let at = |rec: &serde_json::Value| rec["path"].as_str().and_then(|p| canonicalize(p).ok());
     let here = projects.iter().filter_map(|(key, rec)| Some((key.clone(), at(rec)?)));
@@ -516,8 +632,16 @@ fn reach(url: &str, facts: &Facts, settings: &Product) -> Reach {
     let file = file.map(|name| facts.fab_home.join("_global/.state").join(name));
     let doc = file.and_then(|f| visibility::read(&f).ok().flatten()).map(|(_, doc)| doc).filter(|doc| doc["version"] == 1);
     let repos = doc.as_ref().and_then(|doc| doc["repos"].as_object());
-    let rows: Vec<_> = repos.into_iter().flatten().filter(|(k, _)| k.eq_ignore_ascii_case(&slug)).map(|(_, row)| row).collect();
-    if named("judge.public_repos", &slug) || rows.iter().any(|r| r["visibility"] == "public") {
+    let rows_of = |name: &str| repos.into_iter().flatten().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, row)| row).collect::<Vec<_>>();
+    // A renamed repository is public when any of its names is; its new name has no answer of its own yet.
+    let words: Vec<String> = set(same_address::SETTING).as_ref().and_then(val::as_list).into_iter().flatten().filter_map(|w| w.as_str().map(str::to_owned)).collect();
+    let others = SameAddress::of(&words).other_github_names(&slug);
+    let public = |name: &str| named("judge.public_repos", name) || rows_of(name).iter().any(|r| r["visibility"] == "public");
+    let mut rows = rows_of(&slug);
+    if rows.is_empty() {
+        rows = others.iter().flat_map(|o| rows_of(o)).collect();
+    }
+    if public(&slug) || others.iter().any(|o| public(o)) {
         Reach::Public
     } else if !rows.is_empty() && rows.iter().all(|r| visibility::fresh_private(r, facts.now, ttl)) {
         Reach::Inside

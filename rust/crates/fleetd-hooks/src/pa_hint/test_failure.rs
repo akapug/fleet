@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use fleetd_infra::shell;
+use fleetd_infra::time::instant_now;
 use serde_json::{Map, Value};
 
 use super::red;
@@ -81,7 +82,7 @@ pub(crate) fn note(
     };
     let by = Cell::new(None);
     let owner = |job: &str| {
-        let until = by.get().unwrap_or_else(|| Instant::now() + OWNER_BUDGET);
+        let until = by.get().unwrap_or_else(|| instant_now() + OWNER_BUDGET);
         by.set(Some(until));
         super::whose_red::owner(config, caller, payload, job, until)
     };
@@ -256,8 +257,8 @@ impl Run<'_> {
             }
             return None;
         }
-        let by = Instant::now() + LOG_BUDGET;
-        let logs = || self.jobs.iter().map_while(|job| (Instant::now() < by).then(|| job_log(&results().join(job), LOG_TAIL_BYTES / self.jobs.len() as u64, by).map(|log| (job, log)))).flatten().map(|(job, (log, at))| (red::read(&log), log, job, at));
+        let by = instant_now() + LOG_BUDGET;
+        let logs = || self.jobs.iter().map_while(|job| (instant_now() < by).then(|| job_log(&results().join(job), LOG_TAIL_BYTES / self.jobs.len() as u64, by).map(|log| (job, log)))).flatten().map(|(job, (log, at))| (red::read(&log), log, job, at));
         // Of several jobs, the one whose failure the output names; else the first that is red.
         let mut red_logs: Vec<_> = logs().filter(|(r, log, ..)| !r.names.is_empty() && (proved || window(log).any(|l| Runner::JobLog.failed(l)))).collect();
         let at = red_logs.iter().position(|(r, ..)| r.names.iter().any(|n| shown.iter().any(|s| red::same(n, s)))).unwrap_or(0);
@@ -302,16 +303,22 @@ impl Run<'_> {
                 red = red::Red { message: red::Printed::default(), ..told };
             }
         }
+        // A vitest message the reader did not read as one test's own: the text holds it, so never say "no message".
+        let holds = !red.has_message() && seen.iter().any(red::Reds::holds_message);
         // The message is nowhere: the command's own filter cut it, in the job too. The whole text is one run away.
-        let cut = (!known && !red.has_message()).then(|| self.cut(from_log, read.as_ref().is_some_and(|r| r.seat))).flatten();
-        let ask = debugger.filter(|_| cut.is_none() && !red.valued() && !red::orders(&red.test)).and_then(|d| Some(format!("  values: {d} debug --test {}", selector(&seen, &red.test)?)));
-        if ask.is_none() && cut.is_none() && (again || red.message.is_empty() && (known || red.place.is_none())) {
+        let cut = (!known && !red.has_message() && !holds).then(|| self.cut(from_log, read.as_ref().is_some_and(|r| r.seat))).flatten();
+        let ask = debugger.filter(|_| cut.is_none() && !holds && !red.valued() && !red::orders(&red.test)).and_then(|d| Some(format!("  values: {d} debug --test {}", selector(&seen, &red.test)?)));
+        if ask.is_none() && cut.is_none() && !holds && (again || red.message.is_empty() && (known || red.place.is_none())) {
             return None;
         }
         let place = red.place.filter(|p| !red::orders(p)).map(|p| format!(" at {p}")).unwrap_or_default();
         let mut lines = vec![head(&red.test, &place, count)];
         lines.extend(also(&red.test, names));
         lines.extend(self.printed(&red.message, of.as_deref(), ended, from_log && at == 0));
+        if holds {
+            let whole = of.as_deref().map_or("this command's own output".to_owned(), |job| format!("fab job log {job}"));
+            lines.push(format!("  the job's log holds a message: {whole}"));
+        }
         lines.extend(cut.into_iter().chain(ask));
         Some(Told { test: red.test, lines })
     }
@@ -373,16 +380,10 @@ fn quoted(test: &str) -> Option<String> {
 // none to read.
 fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<(String, SystemTime)> {
     // fail-open-allow: the note is advice; a log that cannot be read is the same as a job run elsewhere
-    let logs = std::fs::read_dir(dir).ok()?.filter_map(|e| {
-        let e = e.ok()?;
-        let name = e.file_name();
-        let named = name.to_str().is_some_and(|n| n.starts_with("att_") && n.ends_with(".log"));
-        let meta = e.metadata().ok().filter(|m| named && m.is_file())?;
-        Some((meta.modified().ok()?, meta.len(), e.path()))
-    });
-    let (written, len, path) = logs.max()?;
+    let (written, path) = fleetd_infra::joblog::newest_attempt(dir)?;
     // fail-open-allow: as above
-    let mut file = std::fs::File::open(path).ok()?;
+    let mut file = fleetd_infra::joblog::open(&path).ok()??;
+    let len = file.len();
     let mut text = Vec::new();
     let start = len.saturating_sub(tail);
     if start > 0 {
@@ -392,16 +393,16 @@ fn job_log(dir: &Path, tail: u64, by: Instant) -> Option<(String, SystemTime)> {
     }
     let mut piece = vec![0; LOG_PIECE_BYTES];
     let mut rest = file.take(tail);
-    let piece_by = Instant::now() + LOG_PIECE_BUDGET;
+    let piece_by = instant_now() + LOG_PIECE_BUDGET;
     loop {
-        if Instant::now() > by {
+        if instant_now() > by {
             return None;
         }
         match rest.read(&mut piece).ok()? {
             0 => return Some((red::plain(&String::from_utf8_lossy(&text)), written)),
             n => text.extend_from_slice(&piece[..n]),
         }
-        if Instant::now() > piece_by {
+        if instant_now() > piece_by {
             return None;
         }
     }

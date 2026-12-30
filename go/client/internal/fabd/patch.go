@@ -50,6 +50,11 @@ func Patched(repo, ref string, patch []byte) (tip, tree, base string, err error)
 		return "", "", "", fmt.Errorf("fab: the --patch is empty; give a diff made against %s, or drop --patch to run"+
 			" that commit", base)
 	}
+	if len(patch) > 0 && patch[len(patch)-1] != '\n' {
+		if i := bytes.LastIndexByte(patch, '\n'); i >= 0 && (patch[i+1] == ' ' || patch[i+1] == '+' || patch[i+1] == '-') {
+			patch = append(patch, '\n')
+		}
+	}
 	scratch, err := os.MkdirTemp("", "fabc-")
 	if err != nil {
 		return "", "", "", err
@@ -65,7 +70,10 @@ func Patched(repo, ref string, patch []byte) (tip, tree, base string, err error)
 	}
 	_, err = git(repo, true, env, "apply", "--cached", "-p1", path)
 	if err != nil && strings.Contains(err.Error(), "corrupt patch") {
-		if _, again := git(repo, true, env, "apply", "--cached", "--recount", "-p1", path); again == nil {
+		_, recount := git(repo, true, env, "apply", "--cached", "--recount", "-p1", path)
+		if recount != nil {
+			err = recount
+		} else {
 			fmt.Fprintln(os.Stderr, "fab: the --patch's hunk line counts were wrong; applied by its lines (git apply --recount)")
 			err = nil
 		}

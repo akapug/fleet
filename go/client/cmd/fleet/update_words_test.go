@@ -86,3 +86,28 @@ func TestUpdateHelpNamesFleetUpgradeOnlyWhereItStands(t *testing.T) {
 		t.Errorf("help names the follower beside the command that stands:\n%s", page)
 	}
 }
+
+func TestAJobVerbTypedWithoutJobIsNamedWhole(t *testing.T) {
+	if words := os.Getenv("JOB_WORDS"); words != "" {
+		f := strings.Fields(words)
+		diagnose(&routeTable{Routes: map[string]string{"fab job": "new", "fab test": "new", "fleet seat list": "new"}}, t.TempDir(), f[0], f[1:])
+		return
+	}
+	for words, want := range map[string]string{
+		"fab cancel job_0a1b":        "type `fab job cancel job_0a1b`",
+		"fab state job_0a1b":         "type `fab job state job_0a1b`",
+		"fab artifacts job_0a1b":     "type `fab job artifacts job_0a1b`",
+		"fab cancel --help":          "type `fab job --help`",
+		"fab submit --help":          "type `fab test --help`",
+		"fab submit -- cargo build":  "type `fab test -- cargo build`",
+		"fab nosuchverbatall --help": "unknown command \"nosuchverbatall\"",
+		"fleet cancel job_0a1b":      "type `fab job cancel job_0a1b`",
+	} {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestAJobVerbTypedWithoutJobIsNamedWhole$")
+		cmd.Env = append(os.Environ(), "JOB_WORDS="+words)
+		out, _ := cmd.CombinedOutput()
+		if cmd.ProcessState.ExitCode() != 3 || !strings.Contains(string(out), want) || !strings.Contains(string(out), "Nothing changed") {
+			t.Errorf("%s: want %s in %s", words, want, out)
+		}
+	}
+}

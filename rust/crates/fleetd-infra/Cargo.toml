@@ -7,6 +7,9 @@ description = "Shared Fleet primitives without daemon or policy dependencies."
 # Integration tests link into one suite binary (tests/suite.rs).
 autotests = false
 
+[lints]
+workspace = true
+
 [features]
 # Opt-in only from integration-test dev dependencies, not a default runtime API.
 test-support = []
@@ -17,22 +20,22 @@ text-compiled-in = []
 blake3 = { version = "=1.8.5", default-features = false, features = ["pure"] }
 ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "fast"] }
 # rc: unified here once for every crate (fleetd-tasks serializes Arc/Rc); prevents serde hash splits on `-p` builds.
-serde = { version = "1", features = ["derive", "rc"] }
+serde.workspace = true
 # float_roundtrip: an exact float parse, so a record read and rewritten keeps every float it does not own to the bit
 # (measured on duty 8's custody book: 2,543 of 20,000 wall-clock ends drifted one read and write without it; tooth
 # fleetd-tasks tests/custody.rs a_wall_clock_end_reads_back_to_the_bit). Here once: features unify for every crate.
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
+serde_json.workspace = true
 sha2 = { version = "=0.10.9", features = ["compress"] }
-# SHAKE256, under the notary's SLH-DSA verification (slhdsa.rs) and its fingerprints.
+# SHAKE256, wrapped in crypto.rs for the notary's SLH-DSA verification and fingerprints.
 sha3 = { version = "=0.10.9", default-features = false }
-base64ct = { version = "=1.8.3", features = ["alloc"] }
+base64ct.workspace = true
 # The one regex engine: settings-held patterns (the outbound secret guard, the round pack's owner markers) compile
 # here, never in a duty crate. regex-lite: no dependencies, no unsafe, Python's ASCII dialect minus lookaround.
-regex-lite = { version = "=0.1.9" }
-toml = "=0.8.23"
-# A cold session transcript's zstd bytes (transcript.rs). Pure Rust: the `zstd` program is on no unit's PATH, and the C
+regex-lite.workspace = true
+toml.workspace = true
+# A cold session transcript and a closed job log, as zstd (transcript.rs, joblog.rs). Pure Rust: the `zstd` program is on no unit's PATH, and the C
 # binding would build for every platform. Its `hash` feature is off: a cleaner's streamed frame carries no checksum.
-ruzstd = { version = "=0.8.3", default-features = false, features = ["std"] }
+ruzstd.workspace = true
 # Transitive feature unification (same invariant as serde/rc and self dev-dep test-support): rustls in
 # fleetd-console/fleetd-front enables zeroize's default (`alloc`); unifying it here keeps every `-p <crate>` build on
 # the same metadata hash as `--workspace` without adding new vendored crates.

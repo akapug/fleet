@@ -453,34 +453,24 @@ func (c *Client) Path() string { return c.path }
 // IsNative reports whether this client connected to the explicit native endpoint.
 func (c *Client) IsNative() bool { return c.native }
 
-// IsNativeZeroSideEffectRefusal reports whether a native-endpoint ok:false
+// IsNativeZeroSideEffectResponse reports whether a native-endpoint ok:false
 // response is a typed zero-side-effect refusal proving no hook rung executed
 // (`op_not_native`, or `hook_unavailable` with detail `not_moved:...`).
 // Only these responses may safely retry once on the primary socket (preserving
 // the caller's own FD and SO_PEERCRED); all other post-connect errors remain terminal.
-func IsNativeZeroSideEffectRefusal(errCode, detail string) bool {
-	return IsNativeZeroSideEffectResponse(proto.Response{Error: errCode, Detail: detail})
-}
-
-// IsNativeZeroSideEffectResponse is IsNativeZeroSideEffectRefusal on a Response.
 func IsNativeZeroSideEffectResponse(resp proto.Response) bool {
 	return resp.Error == "op_not_native" ||
 		(resp.Error == "hook_unavailable" && strings.HasPrefix(resp.Detail, "not_moved:"))
 }
 
-// IsFrontUnready reports whether a native-endpoint ok:false answer is the
-// Rust front's word that its Python front cannot take this call's deferral
+// IsFrontUnreadyResponse reports whether a native-endpoint ok:false answer is
+// the Rust front's word that its Python front cannot take this call's deferral
 // yet (`hook_unavailable` with detail `front_unready:<why>`: down, starting,
 // stopping or warming; rust/crates/fleetd-hooks/src/policy.rs settle_unready).
 // Like a not_moved refusal it proves no rung's effect committed, so the same
 // request may be asked of the native socket again; the Rust front re-reads the
 // Python front's phase on each ask and hands the call back (not_moved) once
 // that front can take it.
-func IsFrontUnready(errCode, detail string) bool {
-	return IsFrontUnreadyResponse(proto.Response{Error: errCode, Detail: detail})
-}
-
-// IsFrontUnreadyResponse is IsFrontUnready on a Response.
 func IsFrontUnreadyResponse(resp proto.Response) bool {
 	return resp.Error == "hook_unavailable" && strings.HasPrefix(resp.Detail, "front_unready:")
 }
@@ -490,32 +480,25 @@ func IsFrontUnreadyResponse(resp proto.Response) bool {
 // the Python front's generation, has fallen behind it, or does not hold the
 // caller's key (a seat enrolled since its last reload reads as unknown there).
 // None of them is a verdict on the caller, so none is the answer.
-var nativeUndecidedIdentity = map[string]bool{
-	"identity_snapshot_unconfirmed": true,
-	"identity_snapshot_stale":       true,
-	"authentication_required":       true,
-}
-
-// IsNativeDeferral reports whether a native-endpoint ok:false answer to a
-// routed read decided nothing, so the read belongs to the Python front: a
-// zero-side-effect refusal, or a refusal that names the caller's identity as
-// undecided. Each is answered before any handler runs (a routed write family's
-// commit-time recheck included), so asking again can double no write.
-func IsNativeDeferral(errCode, detail string) bool {
-	return nativeUndecidedIdentity[errCode] || IsNativeZeroSideEffectRefusal(errCode, detail)
-}
-
-// IsNativeDeferralResponse is IsNativeDeferral on a Response.
-func IsNativeDeferralResponse(resp proto.Response) bool {
+func nativeUndecidedIdentity(resp proto.Response) bool {
 	return resp.Error == "identity_snapshot_unconfirmed" ||
 		resp.Error == "identity_snapshot_stale" ||
-		resp.Error == "authentication_required" ||
-		IsNativeZeroSideEffectResponse(resp)
+		resp.Error == "authentication_required"
+}
+
+// IsNativeDeferralResponse reports whether a native-endpoint ok:false answer
+// to a routed read decided nothing, so the read belongs to the Python front: a
+// zero-side-effect refusal, or a refusal that names the caller's identity as
+// undecided (nativeUndecidedIdentity). Each is answered before any handler runs
+// (a routed write family's commit-time recheck included), so asking again can
+// double no write.
+func IsNativeDeferralResponse(resp proto.Response) bool {
+	return nativeUndecidedIdentity(resp) || IsNativeZeroSideEffectResponse(resp)
 }
 
 // CallOrDefer is Call (CallPaged when out is set) for a client DialKeyForOp
 // returned, with the native front's deferral honored: when the native front
-// answers a refusal IsNativeDeferral names, the same request is asked ONCE of
+// answers a refusal IsNativeDeferralResponse names, the same request is asked ONCE of
 // primarySock with the same key, inside what is left of timeout, and that
 // answer is the answer. The native front answers only what it can decide; an
 // unreadable key or an unplaced seat is Python's to decide, never a refusal of

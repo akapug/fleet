@@ -52,7 +52,12 @@ pub enum Fire {
 
 pub(crate) struct WallHandoffs<A> {
     key: Option<Vec<Episode>>,
-    done: BTreeSet<String>,
+    /// Seats walked under the current key: a budget split resumes without walking a seat twice, and a seat
+    /// whose walk was not read is never retried while other seats wait.
+    tried: BTreeSet<String>,
+    /// A seat walked at an episode with a read answer (`items` present, every item acted or proposed):
+    /// the episode it was walked at, kept across keys only while that exact episode still stands.
+    done: BTreeMap<String, Episode>,
     action: A,
 }
 
@@ -63,22 +68,25 @@ where
     pub(crate) fn new(action: A) -> WallHandoffs<A> {
         WallHandoffs {
             key: None,
-            done: BTreeSet::new(),
+            tried: BTreeSet::new(),
+            done: BTreeMap::new(),
             action,
         }
     }
 
-    /// One fire: `wall_handoff` for each seat the key names that the done set has not seen.
+    /// One fire: `wall_handoff` for each seat the key names that `done` has not seen at this exact episode and `tried` has not walked under this key.
     pub(crate) fn fire(&mut self, key: &[Episode], over_budget: &dyn Fn() -> bool) -> Fire {
         let key = key.to_vec();
         if self.key.as_ref() != Some(&key) {
             self.key = Some(key.clone());
-            self.done.clear();
+            self.tried.clear();
+            self.done
+                .retain(|seat, episode| key.iter().any(|e| e.seat == *seat && e == episode));
         }
         let mut pass = Pass::default();
         let mut ran = 0usize;
         for episode in &key {
-            if self.done.contains(&episode.seat) {
+            if self.done.get(&episode.seat) == Some(episode) || self.tried.contains(&episode.seat) {
                 continue;
             }
             if ran > 0 && over_budget() {
@@ -88,8 +96,18 @@ where
                     key.len()
                 ));
             }
-            (self.action)(&mut pass, &episode.seat);
-            self.done.insert(episode.seat.clone());
+            let got = (self.action)(&mut pass, &episode.seat);
+            self.tried.insert(episode.seat.clone());
+            // A walk that only parks (no `items`), a failed or UNKNOWN answer, or a row with no eligible
+            // target is never done: the seat is walked again at the next change. An empty `items` counts.
+            if let Some(items) = got["items"].as_array() {
+                if items
+                    .iter()
+                    .all(|item| matches!(item["state"].as_str(), Some("acted") | Some("proposed")))
+                {
+                    self.done.insert(episode.seat.clone(), episode.clone());
+                }
+            }
             ran += 1;
         }
         Fire::Done
@@ -483,6 +501,29 @@ fn a_repark_under_the_same_episode_id_is_a_new_handoff_key() {
         ["parked-a", "parked-a"],
         "the repark handed off again"
     );
+}
+
+#[test]
+fn draft_17398_only_the_changed_wall_and_the_unread_walk_are_walked_again() {
+    let handed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let handed2 = handed.clone();
+    let mut handoffs = WallHandoffs::new(move |_pass: &mut Pass, seat: &str| {
+        handed2.lock().unwrap().push(seat.to_owned());
+        match seat {
+            "read" | "moves" => json!({"state": "ok", "items": []}),
+            "no-target" => json!({"state": "ok", "items": [{"state": "UNKNOWN"}]}),
+            "park-only" => json!({"state": "acted"}),
+            _ => json!({"state": "UNKNOWN", "why": "source seat unread"}),
+        }
+    });
+    let walls = |at: f64| {
+        let seats = [("moves", at), ("no-target", 1.0), ("park-only", 1.0), ("read", 1.0), ("unread", 1.0)];
+        wall_episodes(&wall_state(&seats.map(|(seat, at)| (seat, "e", "parked", at))), 0.0).expect("walls stand")
+    };
+    assert!(matches!(handoffs.fire(&walls(1.0), &|| false), Fire::Done));
+    handed.lock().unwrap().clear();
+    assert!(matches!(handoffs.fire(&walls(2.0), &|| false), Fire::Done));
+    assert_eq!(handed.lock().unwrap().as_slice(), ["moves", "no-target", "park-only", "unread"]);
 }
 }
 

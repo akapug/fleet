@@ -42,8 +42,25 @@ impl JobEngine {
     /// whole for others (its own booking keeps it from nothing). By the node's state: the same pin on a free node is a wait to ring for.
     pub(crate) fn its_box_is_kept(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> bool {
         let Some(host) = job.pin_host.as_deref().filter(|_| self.pin_hard(job.strict, &job.extra)) else { return false };
+        let g = self.config.fleet_global_dir();
         crate::node_drain::plain(snap, host, now).is_some_and(|h| h.expires_ms.is_some_and(|e| e / 1000 < crate::node_drain::NO_END_S))
-            || snap.bookings.holding(host, now).any(|b| b.is_whole() && !super::job_draws_booking(b, job))
+            || snap.bookings.holding(host, now).any(|b| b.is_whole() && !super::job_draws_booking_in(g, b, job))
+    }
+
+    /// Whether only the job's own exclusions keep it waiting: a box it names is up, takes its work and could run it, and no
+    /// box it left open does (down, held or booked whole; one merely full is open). "local" is every ask's default and
+    /// keeps nobody's wait. The queued row says this and the stack door reads it there.
+    pub(crate) fn kept_by_its_exclusions(&self, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> bool {
+        if job.exclude_hosts.iter().all(|h| h == "local") { return false; }
+        let anywhere = JobRecord { exclude_hosts: Vec::new(), ..job.clone() };
+        let who = (job.submitted_by.as_str(), job.extra.get(super::BOOKING_KEY).and_then(Value::as_str));
+        let land = job.land_priority || self.job_class(job) != "bulk";
+        let (mut shut_out, mut open) = (false, false);
+        for node in self.exclusion_options(snap, &anywhere) {
+            if self.node_unusable(snap, node, who, crate::node_drain::canary_of(job), land, job.min_cores, now).is_some() { continue; }
+            if !job.exclude_hosts.contains(&node.host) { open = true; } else if node.host != "local" { shut_out = true; }
+        }
+        shut_out && !open
     }
 
     /// "; waits for its box: ..." for a job hard-pinned to a node that is off on purpose (`node_power::off_on_purpose`) and

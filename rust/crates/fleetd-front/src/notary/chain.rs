@@ -1,7 +1,7 @@
 //! The record's check: a notary log's hash chain, its signed heads and its witness's countersignatures, judged the way the notary core judges them, kept across appends and rotations.
 //!
 //! A status proves the byte targets captured at open, under one total ledger-read budget. A cached prefix can be
-//! reused for an unchanged file, when the in-process writer (`fleetd_infra::notary_chain`) proves an unbroken
+//! reused for an unchanged file, when the in-process writer (`fleetd_hooks::notary_chain`) proves an unbroken
 //! append-only generation on that exact inode with zero intervening external writes, or after hashing that prefix
 //! again on the same descriptor as the suffix. A tail match is not proof. An audit starts from byte zero, without
 //! the status budget or writer proof, and never reads beyond its targets.
@@ -13,7 +13,7 @@
 
 use fleetd_infra::crypto::{base64_decode, hex_decode_lower, hex_encode, Sha256Run};
 use fleetd_infra::pyjson::{self, PyJson};
-use fleetd_infra::slhdsa::{self, Param};
+use fleetd_hooks::slhdsa::{self, Param};
 use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, Metadata};
@@ -847,7 +847,7 @@ impl Checker {
         }
         let done = fed.done;
         if self.use_writer_proof && done == fed.stamp.len() {
-            if let Some(gen) = fleetd_infra::notary_chain::prove_append_only(&fed.stamp, fed.writer_gen, &tail_now) {
+            if let Some(gen) = fleetd_hooks::notary_chain::prove_append_only(&fed.stamp, fed.writer_gen, &tail_now) {
                 // Re-check file identity and closed-segment stamps, and confirm the current tail
                 // stamp is still inside the exact same unbroken in-process append generation.
                 match target.stability()? {
@@ -856,7 +856,7 @@ impl Checker {
                         return Ok(report);
                     }
                     Stability::TailGrew(after)
-                        if fleetd_infra::notary_chain::prove_append_only(&fed.stamp, Some(gen), &after) == Some(gen) =>
+                        if fleetd_hooks::notary_chain::prove_append_only(&fed.stamp, Some(gen), &after) == Some(gen) =>
                     {
                         self.fed[last].writer_gen = Some(gen);
                         return Ok(report);
@@ -925,7 +925,7 @@ impl Checker {
         if !recut && self.use_writer_proof {
             for (i, old) in self.fed.iter().enumerate() {
                 if !same_stamp(&old.stamp, &target.files[i].stamp) && old.done == old.stamp.len() {
-                    proven_gens[i] = fleetd_infra::notary_chain::prove_append_only(
+                    proven_gens[i] = fleetd_hooks::notary_chain::prove_append_only(
                         &old.stamp,
                         old.writer_gen,
                         &target.files[i].stamp,
@@ -976,7 +976,7 @@ impl Checker {
             let old = self.fed.get(i);
             if old.is_some_and(|f| f.closed == closed && same_stamp(&f.stamp, &stamp)) {
                 if self.use_writer_proof && self.fed[i].writer_gen.is_none() {
-                    self.fed[i].writer_gen = fleetd_infra::notary_chain::current_append_gen(&stamp);
+                    self.fed[i].writer_gen = fleetd_hooks::notary_chain::current_append_gen(&stamp);
                 }
                 continue;
             }
@@ -990,7 +990,7 @@ impl Checker {
                 Ok(())
             })?;
             let writer_gen = if self.use_writer_proof {
-                proven_gens[i].or_else(|| fleetd_infra::notary_chain::current_append_gen(&stamp))
+                proven_gens[i].or_else(|| fleetd_hooks::notary_chain::current_append_gen(&stamp))
             } else {
                 None
             };

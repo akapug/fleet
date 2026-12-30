@@ -38,12 +38,8 @@ const DAY_S: f64 = 86_400.0;
 
 fn valid_timestamp(v: f64) -> bool { v.is_finite() && v > 0.0 }
 
-fn is_hex_str(s: &str, min_len: usize, max_len: usize) -> bool {
-    (min_len..=max_len).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-pub(crate) fn is_sha40(s: &str) -> bool { is_hex_str(s, 40, 40) }
-pub(crate) fn is_sha64(s: &str) -> bool { is_hex_str(s, 64, 64) }
+pub(crate) fn is_sha40(s: &str) -> bool { fleetd_infra::crypto::is_lower_hex(s, 40) }
+pub(crate) fn is_sha64(s: &str) -> bool { fleetd_infra::crypto::is_lower_hex(s, 64) }
 
 fn flag_f64(args: &[String], name: &str, default: f64) -> f64 {
     args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).and_then(|s| s.parse::<f64>().ok()).unwrap_or(default)

@@ -1,9 +1,11 @@
 package main
+
 import (
 	"os"
 	"testing"
 	"time"
 )
+
 func TestTaskCommentStdinSendsTheTextWhole(t *testing.T) {
 	home := t.TempDir()
 	socket, captured, stop := fakeFleetdAuth(t, home)

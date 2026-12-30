@@ -346,12 +346,17 @@ pub(crate) fn carried_forward_cut(
 
 pub(crate) fn cursor_write_allowed(store: &ChatStore, room: &str, seat: &str, session: Option<&str>, beacon: bool, next: &Value) -> bool {
     let (Some(old), None) = cursor::checked(store, room, seat, session, beacon) else { return true };
-    let (old_pos, new_pos) = (cursor::position(&old), cursor::position(next));
+    can_advance(store, room, &old, next)
+}
+
+/// The same guard when the caller has already read both images under the room lock.
+pub(crate) fn can_advance(store: &ChatStore, room: &str, old: &Value, next: &Value) -> bool {
+    let (old_pos, new_pos) = (cursor::position(old), cursor::position(next));
     if let Some(st) = fs::symlink_metadata(store.room_path(room)).ok().filter(|st| st.file_type().is_file()) {
         let live = (Some(st.dev()), Some(st.ino()));
         // A park gives way to a place that was read, and to the reset that ends it: held to its offset, it stood for ever.
-        if cursor::behind(old_pos, new_pos) && (!cursor::parked(&old) || cursor::parked(next)) && (old_pos.0, old_pos.1) == live
-            && st.size() >= old_pos.2.unwrap_or(0) && !cursor::replaced_in_place(&st, &old)
+        if cursor::behind(old_pos, new_pos) && (!cursor::parked(old) || cursor::parked(next)) && (old_pos.0, old_pos.1) == live
+            && st.size() >= old_pos.2.unwrap_or(0) && !cursor::replaced_in_place(&st, old)
         {
             return false;
         }
@@ -583,14 +588,14 @@ impl Plan {
 }
 
 /// A room's row as a cursor is placed by it.
-struct Said {
+pub(crate) struct Said {
     ts: String,
     start: u64,
-    end: u64,
-    key: String,
+    pub(crate) end: u64,
+    pub(crate) key: String,
 }
 
-fn said_rows(body: &[u8]) -> Vec<Said> {
+pub(crate) fn said_rows(body: &[u8]) -> Vec<Said> {
     let mut said = Vec::new();
     let mut start = 0usize;
     while start < body.len() {
@@ -631,9 +636,9 @@ pub(crate) fn place_since(store: &ChatStore, room: &str, seat: &str, since: &str
     Ok(())
 }
 
-/// The stamp of the oldest row still told after a restart: `chat.reach_max_age_s` before `now` ("" with no limit).
+/// The stamp of the oldest row still told after a restart: `store.reach_max_age_s` before `now` ("" with no limit).
 pub(crate) fn reach_since(store: &ChatStore, now: u64) -> String {
-    let reach = store.settings().int("chat.reach_max_age_s").max(0) as u64;
+    let reach = store.reach_max_age_s.max(0) as u64;
     if reach == 0 { String::new() } else { crate::store::format_unix_ts(now.saturating_sub(reach)) }
 }
 
@@ -1173,10 +1178,8 @@ pub(crate) fn rowhome_rooms_of(store: &ChatStore, reference: &str) -> BTreeMap<S
     found
 }
 
-fn rested_seats(store: &ChatStore, settings: &Settings, now: f64) -> BTreeSet<String> {
-    use fleetd_seats::lifecycle::{rest_dir_at, REST_DIR_KEY};
-    let setting = settings.foreign(REST_DIR_KEY);
-    let dir = rest_dir_at(store.settings_root(), setting.as_ref().and_then(Value::as_str));
+fn rested_seats(store: &ChatStore, _settings: &Settings, now: f64) -> BTreeSet<String> {
+    let dir = fleetd_seats::lifecycle::rest_dir(store.settings_root());
     let Ok(rd) = fs::read_dir(&dir) else {
         return BTreeSet::new();
     };
@@ -1195,13 +1198,8 @@ fn rested_seats(store: &ChatStore, settings: &Settings, now: f64) -> BTreeSet<St
     out
 }
 
-fn frozen_seats(store: &ChatStore, settings: &Settings) -> BTreeSet<String> {
-    let dir_name = settings
-        .foreign("proxy.freeze_record_dir")
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| fleetd_seats::facts::FREEZE_RECORD_DIR.to_owned());
-    let dir = store.fleet_global().join(".state").join(dir_name);
+fn frozen_seats(store: &ChatStore, _settings: &Settings) -> BTreeSet<String> {
+    let dir = store.fleet_global().join(".state").join(fleetd_seats::facts::FREEZE_RECORD_DIR);
     let Ok(rd) = fs::read_dir(&dir) else {
         return BTreeSet::new();
     };
@@ -1813,7 +1811,7 @@ fn cut_room(
 
 pub fn after_post(store: &ChatStore, room: &str) -> bool {
     let settings = store.settings();
-    let cap = settings.usize("chat.room_size_cap_bytes") as u64;
+    let cap = store.room_size_cap_bytes;
     if cap == 0 {
         return false;
     }
@@ -1896,8 +1894,7 @@ fn drain_queue() {
 }
 
 pub fn queue(store: &ChatStore, room: &str) {
-    let settings = store.settings();
-    let cap = settings.usize("chat.room_size_cap_bytes") as u64;
+    let cap = store.room_size_cap_bytes;
     if cap == 0 {
         return;
     }

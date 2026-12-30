@@ -1,6 +1,6 @@
 //! THE GRAMMAR IS THE SHARED ONE. Every line of the message is judged, at column zero, by fleetd-infra attribution.rs
 //! (`authoring_lines`), the reading the push-side authorship rung (rail_push.rs) and the seat-attribution shell rung share,
-//! over the owner's `judge.attribution_marks` and `judge.attribution_models`. A line demoted to the body by prose after it
+//! over `judge.attribution_marks` and `judge.attribution_models`. A line demoted to the body by prose after it
 //! is judged like a trailer (the bytes reach GitHub either way); an indented line, or prose about the rule, is not.
 
 use std::io::Write;

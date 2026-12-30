@@ -16,8 +16,9 @@ const nodesUsage = "usage: fab nodes [--json] [--client-root DIR]: each node as 
 	" volumes its inventory declares, the ones --volume NAME asks for.\n"
 
 func cmdOldForm(verb string, argv []string) int {
+	argv = expandEquals(argv, "--client-root", "--project", "--key", "--generation", "--reason")
 	var head []string
-	for _, name := range []string{"--client-root", "--project", "--key", "--generation"} {
+	for _, name := range []string{"--client-root", "--project", "--key", "--generation", "--reason"} {
 		value, found, rest, err := take(argv, name)
 		if err != nil {
 			return die(err.Error())
@@ -28,7 +29,7 @@ func cmdOldForm(verb string, argv []string) int {
 		}
 	}
 	_, argv = flag(argv, "--json")
-	if len(argv) == 2 {
+	if len(argv) == 2 && !strings.HasPrefix(argv[0], "-") && !strings.HasPrefix(argv[1], "-") {
 		argv = argv[1:]
 	}
 	line := append(append([]string{verb}, argv...), head...)
@@ -133,7 +134,7 @@ func renderNodes(nodes []any) string {
 			last = strings.Join(roles, ",")
 		}
 		fmt.Fprintf(&b, nodesRow, fabd.PyStr(row["node"]), upWord, fabd.OrDash(row, "threads"), fabd.OrDash(row, "load"),
-			fabd.GBWord(row, "mem_free_mb"), fabd.GBWord(row, "disk_free_mb"), fabd.HotWord(row), fabd.GBWord(row, "scratch_free_mb"),
+			fabd.MemoryGBWord(row), fabd.GBWord(row, "disk_free_mb"), fabd.HotWord(row), fabd.GBWord(row, "scratch_free_mb"),
 			fabd.PyStr(row["jobs"]), fabd.HoldWord(row), serveWords(row), last)
 		if lent, _ := row["lent"].(map[string]any); lent != nil {
 			fmt.Fprintf(&b, "  %s lent, for %s; %s\n", fabd.PyStr(row["node"]), strings.Join(strWords(lent["projects"]), ", "), fabd.Str(lent["end"]))

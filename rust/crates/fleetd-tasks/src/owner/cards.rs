@@ -1,8 +1,10 @@
 
+use super::readback::{self, Card, Later, Read};
 use super::{pop_valued, say_line, sorted_rows, tail, Chat, OwnerNotifier, Queues, DECIDE_USAGE, INBOX_POINTER, NO_PUSH};
 use crate::ledger::Row;
 use crate::text::repr;
 use crate::verbs::Say;
+use fleetd_infra::owner_wait::NOT_READ_BACK_KEY;
 use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{
     card_rev, claimed, close_tail, filed_by_owner, objects, options, or, parse_body, pushed, py, pyrepr, s, sub, truthy,
@@ -27,14 +29,15 @@ fn card_done<T>(say: Say, res: Result<T, Refused>, ok: impl FnOnce(&mut Say, T))
     }
 }
 
-pub(crate) fn command(
+pub(crate) fn command<'a>(
     q: &mut Queues,
     chat: &dyn Chat,
-    notifier: Option<&dyn OwnerNotifier>,
+    notifier: Option<&'a dyn OwnerNotifier>,
     args: &[String],
     seat: Option<&str>,
     body: Option<&str>,
     asker_is: &Asker,
+    later: &mut Option<Later<'a>>,
 ) -> Say {
     let mut say = Say::default();
     let Some((verb, rest)) = args.split_first() else {
@@ -95,26 +98,39 @@ pub(crate) fn command(
             if !judged.enters() {
                 return refused(say, &fleetd_infra::owner_wait::card_refusal("fleet decide", &card, &judged));
             }
-            match q.cards.file_decision(&title, &context, options, &asker, refs, source, &answers) {
-                Err(why) => refused(say, &why),
-                Ok(row) => {
-                    if let Some(line) = &beside {
-                        say.err(line);
+            let view = readback::view(&title, &answers, &context, &options);
+            let file = move |q: &mut Queues, read: Read| {
+                match read {
+                    Read::Remark(what) => say.err(&format!("fleet decide: {what}")),
+                    Read::Unread(why) => {
+                        say.err(&format!("fleet decide: the card was not read back ({why}); it is filed all the same, marked {NOT_READ_BACK_KEY}"));
+                        answers.insert(NOT_READ_BACK_KEY.to_owned(), serde_json::Value::from(why));
                     }
-                    if let Some(note) = fleetd_infra::owner_wait::card_note("fleet decide", &judged) {
-                        say.err(&note);
-                    }
-                    say.out(&format!(
-                        "decision {} filed for the owner: {} ({}) — verdict will DM {}",
-                        s(&row, "id"),
-                        s(&row, "title"),
-                        labels(&row),
-                        s(&row, "asker")
-                    ));
-                    say_if_unreachable(notifier, &mut say);
-                    say
+                    Read::Off | Read::Said => {}
                 }
-            }
+                match q.cards.file_decision(&title, &context, options, &asker, refs, source, &answers) {
+                    Err(why) => refused(say, &why),
+                    Ok(row) => {
+                        if let Some(line) = &beside {
+                            say.err(line);
+                        }
+                        if let Some(note) = fleetd_infra::owner_wait::card_note("fleet decide", &judged) {
+                            say.err(&note);
+                        }
+                        say.out(&format!(
+                            "decision {} filed for the owner: {} ({}) — verdict will DM {}",
+                            s(&row, "id"),
+                            s(&row, "title"),
+                            labels(&row),
+                            s(&row, "asker")
+                        ));
+                        say_if_unreachable(notifier, &mut say);
+                        say
+                    }
+                }
+            };
+            *later = Some((Card { view, needs: String::new() }, Box::new(file)));
+            Say::default()
         }
         "list" => {
             if let Err(why) = q.cards.book.read() {

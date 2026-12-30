@@ -289,7 +289,7 @@ impl Ctx {
 
     /// Run again at the next whole `every` of the wall clock, no nearer than half of one, resolved after this run
     /// finishes so the body's own runtime never phase-shifts the deadline. Ticks of one period then come due
-    /// together, so the one walk of the process table a pass holds (`seats.census_ttl_s`) answers them all.
+    /// together, so the one walk of the process table a pass holds (30 s census TTL) answers them all.
     pub fn wake_on(&mut self, every: Duration) {
         self.wake = Some(Wake::On(every));
     }
@@ -1475,6 +1475,20 @@ impl Clock {
                 }
                 continue;
             }
+            // A job already in flight on a worker thread holds its body mutex; coalesce non-deadline triggers
+            // before calling `job_wants` so a `file:` wake never blocks `bones-clock` waiting on the worker.
+            if self.in_flight.contains_key(&job) {
+                if trigger != "deadline" {
+                    let replace = self
+                        .pending_worker
+                        .get(&job)
+                        .is_none_or(|prev| prev.starts_with("file:") && !trigger.starts_with("file:"));
+                    if replace {
+                        self.pending_worker.insert(job, trigger);
+                    }
+                }
+                continue;
+            }
             if trigger.starts_with("file:")
                 && !self.looked.contains(&job)
                 && self.inbox.get(&job).is_none_or(Vec::is_empty)
@@ -1493,12 +1507,6 @@ impl Clock {
                 continue;
             }
             if self.should_offload(&job) {
-                if self.in_flight.contains_key(&job) {
-                    if trigger != "deadline" {
-                        self.pending_worker.entry(job).or_insert(trigger);
-                    }
-                    continue;
-                }
                 if hold(&self.shared.bodies).contains_key(&job) {
                     // goal/12: the start pass runs at most `bones.start_pass_workers` worker threads at once; a
                     // held run that finds every slot busy waits in `deferred_workers` for the next `WorkerDone`

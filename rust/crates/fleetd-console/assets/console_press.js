@@ -94,13 +94,14 @@ export async function send(form, by) {
     if (body.new && body.apply) history.replaceState(null, "", "/seats?seat=" + encodeURIComponent(seat = body.new));
     await window.refresh?.();
   }
-  say(id, said, bad, {seat, more});
-  // An agent he started reads Starting until its first sign, so the page is read again until then and keeps the answer. A
-  // form he has opened meanwhile is left alone.
-  for (let n = 0; n < 30 && !bad && seat && document.querySelector('[data-starting="' + CSS.escape(seat) + '"]'); n++) {
-    await new Promise(r => setTimeout(r, 5000));
+  // An agent he started is followed until its new program is up, and the answer then says so. A form he has opened
+  // meanwhile is left alone.
+  const mark = kind => seat && /^(resume|relaunch)$/.test(body.action) ? document.querySelector('[data-' + kind + '="' + CSS.escape(seat) + '"]') : null;
+  say(id, bad ? said : mark("done")?.dataset.said || said, bad, {seat, more});
+  for (let n = 0; !bad && mark("starting"); n++) {
+    await new Promise(r => setTimeout(r, n < 24 ? 5000 : 30000));
     if (document.hidden || document.querySelector("form.ask") || document.activeElement?.matches("input,textarea,select")) continue;
     await window.refresh?.();
-    say(id, said, bad, {seat, more, still: true});
+    say(id, mark("done")?.dataset.said || said, bad, {seat, more, still: true});
   }
 }

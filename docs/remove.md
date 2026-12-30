@@ -1,8 +1,8 @@
 # Stop or remove Fleet
 
-**Just stopping?** Wait for jobs to finish and stop your seats first. Press Ctrl-C in the `fleetd` terminal. If you started the services from `--service`, run `systemctl --user stop fleet-fleetd-current.service fleet-fabd.service` instead. Even with services enabled, `fab init-local` can leave a separate Fab server running until your next login. Use `ps -ax -o pid,command` to find `fabd --state-root` with your `~/.fab/fabd` path and `serve`. Stop only that process with `kill PID`, replacing `PID` with its number. A later `fab` command starts it again.
+**Just stopping?** Wait for jobs to finish and stop your seats first. Press Ctrl-C in the `fleetd` terminal. If you started the services from `--service`, run `systemctl --user stop fleet-fleetd-current.service fleet-fabd.service` instead — on a Mac, `launchctl bootout gui/$(id -u)/fleet-fleetd-current` and the same for `fleet-fabd`. Even with services enabled, `fab init-local` can leave a separate Fab server running until your next login. Use `ps -ax -o pid,command` to find `fabd --state-root` with your `~/.fab/fabd` path and `serve`. Stop only that process with `kill PID`, replacing `PID` with its number. A later `fab` command starts it again.
 
-**Installed with `--service`?** Remove the two services before you delete Fleet's folders. Otherwise they stay behind and try to start a program that is gone. These lines stop them, turn off their start at login and delete their files, with any change you made through `systemctl --user edit`:
+**Installed with `--service`?** Remove the two services before you delete Fleet's folders. Otherwise they stay behind and try to start a program that is gone. On Linux these lines stop them, turn off their start at login and delete their files, with any change you made through `systemctl --user edit`:
 
 ```sh
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -10,6 +10,15 @@ systemctl --user disable --now fleet-fleetd-current.service fleet-fabd.service
 rm -f "$units/fleet-fleetd-current.service" "$units/fleet-fabd.service"
 rm -rf "$units/fleet-fleetd-current.service.d" "$units/fleet-fabd.service.d"
 systemctl --user daemon-reload
+```
+
+On a Mac the same flag wrote two LaunchAgents instead; these lines boot them out of your login domain if they are loaded and delete their files:
+
+```sh
+agents="$HOME/Library/LaunchAgents"
+launchctl bootout "gui/$(id -u)/fleet-fleetd-current" 2>/dev/null
+launchctl bootout "gui/$(id -u)/fleet-fabd" 2>/dev/null
+rm -f "$agents/fleet-fleetd-current.plist" "$agents/fleet-fabd.plist"
 ```
 
 **Agents or projects in use?** Then Fleet has also written outside its own folders. `fleet claude-changes` lists these places, says which are there now (`not looked for` where the place holds a `*` or a name of yours), and also lists what Fleet changed in your Claude Code folders. Run it while the server still runs. "That program" is agy for `~/.gemini`, Codex for `~/.codex`, Grok for `~/.grok`, and Devin, Cursor, OpenCode or Grok for `~/.claude`. While such an agent runs, Fleet looks every 15 minutes and puts a missing one back. A `skills` link that points nowhere counts as none. A name after "to stop it" is a setting: turn it off with `fleet settings set NAME false --because "WHY"`:
@@ -63,13 +72,25 @@ for cache in "$HOME/.cache/fleet" "$HOME/Library/Caches/fleet" "${XDG_CACHE_HOME
 done
 ```
 
-**Did you arm the guard with `fab work install-guard`?** Its hooks stay in the project, and without Fleet they refuse every commit and push. In each such project's main folder, take them out. Hooks of your own that the guard kept come back. If you have since written another hook of the same name, that one stays and the kept one keeps its `.fab-user` name:
+**Did you arm the guard with `fab work install-guard`?** Its hooks stay in the project, and without Fleet they refuse every commit and push. Run these lines in each project's main folder. They move Fleet's hooks into the folder they print and put your original hooks back. If you wrote another hook of the same name, it stays and the original keeps its `.fab-user` name. A `.replaced` file is your own edited copy of a guard hook; these lines leave it alone.
 
 ```sh
-( cd .git/hooks && chmod u+w . &&
-  { grep -l '^# fab work managed hook:' * || true; } | xargs rm -f &&
-  for f in *.fab-user; do [ ! -e "$f" ] || mv -n "$f" "${f%.fab-user}"; done ) &&
+( CDPATH='' cd .git/hooks || exit 1
+  chmod u+w . || exit 1
+  saved=$(mktemp -d ./fleet-hooks.XXXXXX) || exit 1
+  printf 'Keeping guard hooks in %s/%s\n' "$PWD" "$saved"
+  for hook in pre-commit pre-merge-commit commit-msg pre-push post-commit; do
+    [ ! -L "$hook" ] || continue
+    if [ -f "$hook" ] && head -n 8 "$hook" | grep -q '^# fab work managed hook:'; then
+      mv "$hook" "$saved/" || exit 1
+    fi
+    if [ ! -e "$hook" ] && [ -f "$hook.fab-user" ]; then
+      mv -n "$hook.fab-user" "$hook" || exit 1
+    fi
+  done ) &&
 git config --unset fab.guard.profile
 ```
 
-If the project keeps its own hooks in a folder Git tracks (`core.hooksPath`), the guard lies in `.git/fab-hooks` instead: delete that folder, and take the line that runs it out of your own hooks. If `git config merge.jsonl-keyed.driver` names a `fleetd`, unset it too.
+If the project keeps its hooks in a folder Git tracks (`core.hooksPath`), check for `.git/fab-hooks` too. If it exists, remove the lines in your tracked hooks that call it, then move the whole folder into a new, empty folder outside the project. Look through it for your own hooks, including `.fab-user` and `.replaced` files, and keep anything you need.
+
+If `git config merge.jsonl-keyed.driver` names a `fleetd`, unset it too.

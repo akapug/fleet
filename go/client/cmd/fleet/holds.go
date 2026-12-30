@@ -22,6 +22,7 @@ type holdClause struct {
 	field    string
 	in       []string
 	hasIn    bool
+	runs     [][]string
 	nonblank bool
 }
 
@@ -52,6 +53,16 @@ func readClause(raw json.RawMessage) (holdClause, error) {
 				return holdClause{}, fmt.Errorf("clause %s: in: %v", c.field, err)
 			}
 			c.hasIn = true
+			tests++
+		case "runs":
+			if err := json.Unmarshal(value, &c.runs); err != nil || len(c.runs) == 0 {
+				return holdClause{}, fmt.Errorf("clause %s: runs is not a list of commands", c.field)
+			}
+			for _, words := range c.runs {
+				if len(words) == 0 {
+					return holdClause{}, fmt.Errorf("clause %s: runs names an empty command", c.field)
+				}
+			}
 			tests++
 		case "nonblank":
 			if err := json.Unmarshal(value, &c.nonblank); err != nil || !c.nonblank {
@@ -128,6 +139,10 @@ func holdMatches(h hold, event string, payload map[string]any) bool {
 			if !found {
 				return false
 			}
+		} else if c.runs != nil {
+			if !runsAny(text, c.runs, runsDepth) {
+				return false
+			}
 		} else if strings.TrimFunc(text, pythonSpace) == "" {
 			return false
 		}
@@ -170,6 +185,9 @@ func heldOnMiss(sockPath, event string, payload []byte) (*hold, string, bool) {
 	var doc struct {
 		Format string            `json:"format"`
 		Holds  []json.RawMessage `json:"holds"`
+		// More are the holds with a test a client before this one does not know. In "holds" one such clause makes that
+		// client block every subagent's call, so fleetd writes them where it does not look.
+		More []json.RawMessage `json:"more_holds"`
 	}
 	if err := json.Unmarshal(raw, &doc); err != nil || doc.Format != holdsFormat {
 		why := fmt.Sprintf("format %q, not %q", doc.Format, holdsFormat)
@@ -193,9 +211,23 @@ func heldOnMiss(sockPath, event string, payload []byte) (*hold, string, bool) {
 			return &h, "", false
 		}
 	}
+	// A hold under "more_holds" this client can't read is said and blocks nothing.
+	var newer []string
+	for _, raw := range doc.More {
+		h, err := readHold(raw)
+		if err != nil {
+			newer = append(newer, err.Error())
+		} else if holdMatches(h, event, call) {
+			return &h, "", false
+		}
+	}
 	if len(unread) > 0 {
 		return nil, fmt.Sprintf("%d always-hold denial(s) in %s won't read and were not applied: %s; %s", len(unread), where,
 			strings.Join(unread, "; "), missSays(true)), true
+	}
+	if len(newer) > 0 {
+		return nil, fmt.Sprintf("%d newer always-hold denial(s) in %s won't read and were not applied: %s; %s", len(newer), where,
+			strings.Join(newer, "; "), missSays(false)), false
 	}
 	return nil, "", false
 }

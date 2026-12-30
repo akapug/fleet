@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // leakPrefilters compiles whole-file multiline prefilters so patterns absent from a file skip per-line regex calls.
@@ -34,33 +35,82 @@ func scanLeakContent(f, shown, pathWhere string, b []byte, l LeakSettings, prefi
 	if words, picture := pictureWords(b); picture {
 		b = words
 	}
-	hits := leakHitsCore(f, pathWhere, nil, f, l, l.Patterns, names, nameParts)
+	return scanLeakContentWithState(f, shown, pathWhere, b, b, l, prefilters, names, nameParts)
+}
+
+// needsBlockState reports whether scanning body for file f can depend on multiline blockState (HOSTNAME/.local in a
+// code extension where a HOSTNAME pattern is active).
+func needsBlockState(f string, body []byte, l LeakSettings, prefilters []*regexp.Regexp) bool {
+	if !isLocalPropertyExt(strings.ToLower(filepath.Ext(f))) {
+		return false
+	}
+	for i, p := range l.Patterns {
+		if p.Class != "HOSTNAME" {
+			continue
+		}
+		if i >= len(prefilters) || prefilters[i] == nil || prefilters[i].Match(body) {
+			return true
+		}
+	}
+	return false
+}
+
+// scanLeakContentWithState scans scan's non-empty lines (at their 1-based line numbers) while advancing multiline
+// blockState from line 1 of full (falling back to scan when full is nil). Prefilters run only against scan so
+// untouched lines in full are never flagged and never trigger regex work.
+func scanLeakContentWithState(f, shown, pathWhere string, scan, full []byte, l LeakSettings, prefilters []*regexp.Regexp, names []string, nameParts [][]string) []leakHit {
+	hits := leakHitsCore(f, pathWhere, nil, f, l, l.Patterns, names, nameParts, blockState{})
 	var active []Pattern
 	for i, p := range l.Patterns {
-		if i >= len(prefilters) || prefilters[i] == nil || prefilters[i].Match(b) {
+		if mayMatch(p.lits, string(scan)) && (i >= len(prefilters) || prefilters[i] == nil || prefilters[i].Match(scan)) {
 			active = append(active, p)
 		}
 	}
 	if len(active) == 0 && len(names) == 0 {
 		return hits
 	}
-	rem := string(b)
-	for lineNo := 1; ; lineNo++ {
-		line, rest, hasNL := strings.Cut(rem, "\n")
-		where := ""
-		loc := func() string {
-			if where == "" {
-				where = fmt.Sprintf("%s:%d", shown, lineNo)
-			}
-			return where
+	ext := strings.ToLower(filepath.Ext(f))
+	trackBlocks := isLocalPropertyExt(ext) && slices.ContainsFunc(active, func(p Pattern) bool { return p.Class == "HOSTNAME" })
+	var fullRem string
+	if trackBlocks {
+		if full == nil {
+			full = scan
+		} else if words, picture := pictureWords(full); picture {
+			full = words
 		}
-		if lh := leakHitsCore(f, "", loc, line, l, active, names, nameParts); len(lh) > 0 {
-			hits = append(hits, lh...)
+		fullRem = string(full)
+	}
+	scanRem := string(scan)
+	fullMore := trackBlocks
+	var st blockState
+	for lineNo := 1; ; lineNo++ {
+		line, rest, hasNL := strings.Cut(scanRem, "\n")
+		fullLine := line
+		if fullMore {
+			fullLine, fullRem, fullMore = strings.Cut(fullRem, "\n")
+		}
+		if line != "" {
+			where := ""
+			loc := func() string {
+				if where == "" {
+					where = fmt.Sprintf("%s:%d", shown, lineNo)
+				}
+				return where
+			}
+			if lh := leakHitsCore(f, "", loc, line, l, active, names, nameParts, st); len(lh) > 0 {
+				for i := range lh {
+					lh[i].line = lineNo
+				}
+				hits = append(hits, lh...)
+			}
+		}
+		if trackBlocks {
+			st, _ = scanCodePrefix(ext, st, fullLine)
 		}
 		if !hasNL {
 			break
 		}
-		rem = rest
+		scanRem = rest
 	}
 	return hits
 }
@@ -113,6 +163,7 @@ type LeakAllow struct {
 type leakHit struct {
 	Finding
 	path, token string
+	line        int
 }
 
 func splitNameParts(names []string) [][]string {
@@ -126,7 +177,7 @@ func splitNameParts(names []string) [][]string {
 	return parts
 }
 
-func leakHitsCore(path, where string, locFn func() string, line string, l LeakSettings, patterns []Pattern, names []string, nameParts [][]string) []leakHit {
+func leakHitsCore(path, where string, locFn func() string, line string, l LeakSettings, patterns []Pattern, names []string, nameParts [][]string, st blockState) []leakHit {
 	var out []leakHit
 	loc := func() string {
 		if locFn != nil {
@@ -135,6 +186,9 @@ func leakHitsCore(path, where string, locFn func() string, line string, l LeakSe
 		return where
 	}
 	for _, p := range patterns {
+		if !mayMatch(p.lits, line) {
+			continue
+		}
 		for _, m := range p.re.FindAllStringSubmatchIndex(line, -1) {
 			start, end := m[0], m[1]
 			if len(m) > 2 {
@@ -145,6 +199,9 @@ func leakHitsCore(path, where string, locFn func() string, line string, l LeakSe
 			}
 			tok := line[start:end]
 			if synthetic(tok, l.Synthetic[p.Class]) {
+				continue
+			}
+			if p.Class == "HOSTNAME" && line != path && localProperty(path, line, start, end, st) {
 				continue
 			}
 			// A SYSTEMD TEMPLATE UNIT NAME is not an address and not a leak: a name of the form name@"instance"suffix
@@ -163,17 +220,16 @@ func leakHitsCore(path, where string, locFn func() string, line string, l LeakSe
 			if contains(l.Quiet, p.Class) {
 				say = fmt.Sprintf("%s, id %s", p.Name, leakID(tok, l))
 			}
-			out = append(out, leakHit{Finding{p.Class, loc(), say + ": write the synthetic form, or admit it in " + l.AllowFile + " with why"}, path, tok})
+			out = append(out, leakHit{Finding: Finding{p.Class, loc(), say + ": write the synthetic form, or admit it in " + l.AllowFile + " with why"}, path: path, token: tok})
 		}
 	}
 	for _, sp := range nameSpansWith(line, names, nameParts) {
 		tok := names[sp.entry-1]
-		out = append(out, leakHit{Finding{"PRIVATE_NAME", loc(), fmt.Sprintf("names private-name entry %d (id %s): write a generic word (the hub, a build node, a seat), or admit the id in %s with why", sp.entry, leakID(tok, l), l.AllowFile)}, path, tok})
+		out = append(out, leakHit{Finding: Finding{"PRIVATE_NAME", loc(), fmt.Sprintf("names private-name entry %d (id %s): write a generic word (the hub, a build node, a seat), or admit the id in %s with why", sp.entry, leakID(tok, l), l.AllowFile)}, path: path, token: tok})
 	}
 	return out
 }
 
-// synthetic reports whether a token is a fixture's invention: an exact entry, an entry "*x" the token ends with, or "x*" it begins with.
 // systemdUnit reports whether tok is a systemd template unit name: `<name>@<instance><suffix>` where the suffix is one
 // of the unit types systemd defines. The EMAIL pattern matches such a name because `.service` (or `.socket`, and the
 // rest) reads as a TLD; this says what the suffix means, which a regex without lookahead cannot.
@@ -202,15 +258,640 @@ func systemdUnit(tok string) bool {
 	return false
 }
 
+// synthetic reports whether a token is a fixture's invention: an exact entry, or a glob entry whose "*" stands for any
+// run of characters ("*@*.test" is every address under a .test domain, "noreply@*" every noreply sender). The walk is
+// the export rules' own globMatch, so a "*" in the middle of an entry now stands too; the old hand-rolled test took a
+// star only at one end, which is why "*@*.test" rang on every address under a reserved test TLD. Both sides are folded
+// to lower case, as before.
 func synthetic(tok string, list []string) bool {
 	low := strings.ToLower(tok)
 	for _, s := range list {
-		s = strings.ToLower(s)
-		if low == s || (strings.HasPrefix(s, "*") && strings.HasSuffix(low, s[1:])) || (strings.HasSuffix(s, "*") && strings.HasPrefix(low, s[:len(s)-1])) {
+		if globMatch(strings.ToLower(s), low) {
 			return true
 		}
 	}
 	return false
+}
+
+// globMatch is mod.rs:361-384: "*" matches any run of characters, slashes too, and "?" one byte. The
+// two-pointer walk holding the last star's position is the port's own; trailing stars swallow the rest. It
+// stands here because the leak check's synthetic list and the export rules both read a glob, and this file
+// is one a public copy builds alone (export/manifest.json), so the matcher must ship with the leak check
+// (public_scan_test.go builds the public copy and fails on a name it does not hold).
+func globMatch(pat, text string) bool {
+	var p, t int
+	starP, starT := -1, 0
+	for t < len(text) {
+		if p < len(pat) && (pat[p] == '?' || pat[p] == text[t]) {
+			p++
+			t++
+		} else if p < len(pat) && pat[p] == '*' {
+			starP, starT = p, t
+			p++
+		} else if starP >= 0 {
+			p = starP + 1
+			starT++
+			t = starT
+		} else {
+			return false
+		}
+	}
+	for p < len(pat) && pat[p] == '*' {
+		p++
+	}
+	return p == len(pat)
+}
+
+// Only an unquoted local property in an expression, never another host suffix, never inside a multiline string or
+// comment block, never inside an open string or comment on the line, and never bare JSX prose: a comment or prose
+// text is not code, so a private-use name it holds is a machine's name and rings as before. A line whose trimmed start
+// is "*" stands inside a block comment even when scanned in isolation.
+func localProperty(path, line string, start, end int, st blockState) bool {
+	if !strings.HasSuffix(line[start:end], ".local") {
+		return false
+	}
+	ext := strings.ToLower(filepath.Ext(path))
+	if !isLocalPropertyExt(ext) {
+		return false
+	}
+	before := line[:start]
+	if strings.HasPrefix(strings.TrimSpace(before), "*") {
+		return false
+	}
+	if _, inQuoteOrComment := scanCodePrefix(ext, st, before); inQuoteOrComment {
+		return false
+	}
+	if ext == ".tsx" && (strings.ContainsAny(before, "\"'`") || inJSXText(before) || isProseParen(line, start)) {
+		return false
+	}
+	return start > 0 && strings.ContainsRune("([{.", rune(line[start-1])) || end < len(line) && strings.ContainsRune("(.[)", rune(line[end]))
+}
+
+func isLocalPropertyExt(ext string) bool {
+	switch ext {
+	case ".ts", ".tsx", ".js", ".py", ".rs", ".go":
+		return true
+	}
+	return false
+}
+
+type blockKind uint8
+
+const (
+	blockNone blockKind = iota
+	blockComment
+	blockBacktick
+	blockPyTripleDbl
+	blockPyTripleSgl
+	blockRustRawStr
+	blockRustStr // "...": in Rust an ordinary string runs on over line ends
+	blockContDbl // "..." continued across a newline with a trailing backslash
+	blockContSgl // '...' continued across a newline with a trailing backslash
+)
+
+type blockState struct {
+	kind   blockKind
+	hashes int
+	tmpl   []int // the open braces inside each open ${ of a JS template, the innermost last
+}
+
+func (s blockState) inBlock() bool { return s.kind != blockNone }
+
+// scanCodePrefix walks s starting from st, tracking multiline comments/strings (/* ... */, backtick raw/template
+// literals, Python triple-quoted strings, Rust strings of both kinds) and single-line quotes/comments (while keeping Rust
+// lifetimes like 'a / 'static and char literals like '"' out of open-quote state). The returned blockState carries
+// only multiline constructs into subsequent lines; inQuoteOrComment reports whether the end of s sits inside any open
+// string, raw/template literal, or comment, or may do so.
+func scanCodePrefix(ext string, st blockState, s string) (blockState, bool) {
+	st.tmpl = slices.Clone(st.tmpl)
+	s = strings.TrimSuffix(s, "\r") // a CRLF file's line still ends in its backslash
+	either := false                 // a "/>" stood here that can be a tag's end or a regex's start
+	var quote byte
+	if st.kind == blockContDbl {
+		st.kind, quote = blockNone, '"'
+	} else if st.kind == blockContSgl {
+		st.kind, quote = blockNone, '\''
+	}
+	for i := 0; i < len(s); {
+		switch st.kind {
+		case blockComment:
+			if ext == ".rs" && i+1 < len(s) && s[i] == '/' && s[i+1] == '*' {
+				st.hashes++
+				i += 2
+			} else if i+1 < len(s) && s[i] == '*' && s[i+1] == '/' {
+				if ext == ".rs" && st.hashes > 1 {
+					st.hashes--
+				} else {
+					st.kind, st.hashes = blockNone, 0
+				}
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		case blockBacktick:
+			if ext != ".go" && s[i] == '\\' {
+				i += 2
+			} else if ext != ".go" && s[i] == '$' && i+1 < len(s) && s[i+1] == '{' {
+				st.kind, st.tmpl = blockNone, append(st.tmpl, 0)
+				i += 2
+			} else if s[i] == '`' {
+				st.kind, st.hashes = blockNone, 0
+				i++
+			} else {
+				i++
+			}
+			continue
+		case blockPyTripleDbl:
+			if s[i] == '\\' {
+				i += 2
+			} else if i+2 < len(s) && s[i] == '"' && s[i+1] == '"' && s[i+2] == '"' {
+				st.kind, st.hashes = blockNone, 0
+				i += 3
+			} else {
+				i++
+			}
+			continue
+		case blockPyTripleSgl:
+			if s[i] == '\\' {
+				i += 2
+			} else if i+2 < len(s) && s[i] == '\'' && s[i+1] == '\'' && s[i+2] == '\'' {
+				st.kind, st.hashes = blockNone, 0
+				i += 3
+			} else {
+				i++
+			}
+			continue
+		case blockRustStr:
+			if s[i] == '\\' {
+				i += 2
+			} else {
+				if s[i] == '"' {
+					st.kind, st.hashes = blockNone, 0
+				}
+				i++
+			}
+			continue
+		case blockRustRawStr:
+			if s[i] == '"' && hasRawHashes(s, i+1, st.hashes) {
+				i += 1 + st.hashes
+				st.kind, st.hashes = blockNone, 0
+			} else {
+				i++
+			}
+			continue
+		}
+
+		if quote != 0 {
+			if s[i] == '\\' {
+				if i+1 == len(s) && ext != ".go" {
+					if quote == '"' {
+						st.kind = blockContDbl
+					} else {
+						st.kind = blockContSgl
+					}
+					return st, true
+				}
+				i += 2
+			} else if s[i] == quote {
+				quote = 0
+				i++
+			} else {
+				i++
+			}
+			continue
+		}
+
+		c := s[i]
+		if ext == ".py" {
+			if c == '#' {
+				return st, true
+			}
+			if i+2 < len(s) && c == '"' && s[i+1] == '"' && s[i+2] == '"' {
+				st = blockState{kind: blockPyTripleDbl}
+				i += 3
+				continue
+			}
+			if i+2 < len(s) && c == '\'' && s[i+1] == '\'' && s[i+2] == '\'' {
+				st = blockState{kind: blockPyTripleSgl}
+				i += 3
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+			}
+			i++
+			continue
+		}
+
+		if c == '/' && i+1 < len(s) {
+			if s[i+1] == '/' {
+				return st, true
+			}
+			if s[i+1] == '*' {
+				st.kind, st.hashes = blockComment, 1
+				i += 2
+				continue
+			}
+		}
+		if ext == ".rs" {
+			if c == 'r' {
+				if hashes, nextI, ok := rustRawStringOpen(s, i); ok {
+					st = blockState{kind: blockRustRawStr, hashes: hashes}
+					i = nextI
+					continue
+				}
+			}
+			if c == '\'' {
+				if nextI, ok := rustCharLiteralEnd(s, i); ok {
+					i = nextI
+					continue
+				}
+				i++
+				continue
+			}
+			if c == '"' {
+				st = blockState{kind: blockRustStr}
+			}
+			i++
+			continue
+		}
+		if ext != ".go" {
+			if c == '/' {
+				end, unclear := jsRegexEnd(s, i, ext)
+				either = either || unclear
+				if end > 0 {
+					i = end
+					continue
+				}
+			}
+			if n := len(st.tmpl); n > 0 && c == '{' {
+				st.tmpl[n-1]++
+			} else if n > 0 && c == '}' {
+				if st.tmpl[n-1] == 0 {
+					st.kind, st.tmpl = blockBacktick, st.tmpl[:n-1]
+				} else {
+					st.tmpl[n-1]--
+				}
+			}
+			if st.inBlock() {
+				i++
+				continue
+			}
+		}
+		if c == '`' {
+			st.kind = blockBacktick
+			i++
+			continue
+		}
+		if c == '"' || c == '\'' {
+			quote = c
+		}
+		i++
+	}
+	return st, either || st.inBlock() || quote != 0
+}
+
+// jsRegexEnd is where the JS regex literal that opens at s[i] ends, or 0 when the slash there divides or closes a
+// JSX tag. Skipping text that is no regex loses the quote or comment in it and excuses the name behind. Where "/>" can
+// be either (its tag may have opened on an earlier line, and React stands in .js too) it says so, and nothing behind
+// it is excused.
+func jsRegexEnd(s string, i int, ext string) (end int, either bool) {
+	before := strings.TrimRight(s[:i], " \t")
+	preKW := jsRegexPreKeyword(before)
+	if before != "" && !strings.ContainsRune("(,=:[!&|?{};>", rune(before[len(before)-1])) && !preKW {
+		return 0, false
+	}
+	if ext != ".ts" && i+1 < len(s) && s[i+1] == '>' {
+		if inOpenJSXTag(before) {
+			return 0, false // <A b={c}/>, <Fade in />, <List<T> />
+		}
+		if before == "" || preKW || strings.HasSuffix(before, "}") || strings.HasSuffix(before, ">") && !strings.HasSuffix(before, "=>") {
+			return 0, true
+		}
+	}
+	if strings.HasSuffix(before, "!") {
+		if value := strings.TrimRight(before, "! \t"); value != "" && !jsRegexPreKeyword(value) {
+			if last := value[len(value)-1]; isJSIdent(last) || strings.IndexByte(")]}", last) >= 0 {
+				return 0, false // TypeScript's non-null "total! / n"
+			}
+		}
+	}
+	class := false
+	for j := i + 1; j < len(s); j++ {
+		switch {
+		case s[j] == '\\':
+			j++
+		case s[j] == '[':
+			class = true
+		case s[j] == ']':
+			class = false
+		case s[j] == '/' && !class:
+			return j + 1, false
+		}
+	}
+	return 0, false
+}
+
+func jsRegexPreKeyword(before string) bool {
+	i := len(before)
+	for i > 0 && isJSIdent(before[i-1]) {
+		i--
+	}
+	if strings.HasSuffix(strings.TrimRight(before[:i], " \t"), ".") {
+		return false // a property: "o.in / n", "o. in / n"
+	}
+	switch before[i:] {
+	case "return", "case", "throw", "yield", "await", "typeof", "void", "delete", "in", "of", "new", "else", "do":
+		return true
+	}
+	return false
+}
+
+// inOpenJSXTag reports whether before ends inside an unclosed JSX opening tag at attribute level
+// (not inside a prop's {...} expression or a generic <...> type argument).
+func inOpenJSXTag(before string) bool {
+	var quote byte
+	inComment := false
+	inTag := false
+	braceDepth := 0
+	angleDepth := 0
+	for i := 0; i < len(before); {
+		if inComment {
+			if i+1 < len(before) && before[i] == '*' && before[i+1] == '/' {
+				inComment = false
+				i += 2
+				continue
+			}
+			i++
+			continue
+		}
+		if quote != 0 {
+			if before[i] == '\\' {
+				i += 2
+			} else if before[i] == quote {
+				quote = 0
+				i++
+			} else {
+				i++
+			}
+			continue
+		}
+		c := before[i]
+		if c == '/' && i+1 < len(before) {
+			if before[i+1] == '/' {
+				return false
+			}
+			if before[i+1] == '*' {
+				inComment = true
+				i += 2
+				continue
+			}
+		}
+		if c == '"' || c == '\'' || c == '`' {
+			quote = c
+			i++
+			continue
+		}
+		if inTag {
+			switch c {
+			case '{':
+				braceDepth++
+			case '}':
+				if braceDepth > 0 {
+					braceDepth--
+				}
+			case '<':
+				if braceDepth == 0 {
+					angleDepth++
+				}
+			case '>':
+				if braceDepth == 0 {
+					if angleDepth > 0 {
+						angleDepth--
+					} else {
+						inTag = false
+					}
+				}
+			case ';':
+				if braceDepth == 0 {
+					inTag, angleDepth = false, 0
+				}
+			}
+			i++
+			continue
+		}
+		if c == '<' && i+1 < len(before) && before[i+1] != '/' && before[i+1] != '>' && isJSXOpenStart(before, i) {
+			inTag = true
+			braceDepth = 0
+			angleDepth = 0
+		}
+		i++
+	}
+	return inTag && braceDepth == 0 && angleDepth == 0
+}
+
+// isJSIdent is whether b is part of a name: also of a private one (#in), and of one with letters outside ASCII.
+func isJSIdent(b byte) bool {
+	return isASCIIIdent(b) || b == '$' || b == '#' || b >= utf8.RuneSelf
+}
+
+func isASCIIIdent(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func hasRawHashes(s string, from, n int) bool {
+	if from+n > len(s) {
+		return false
+	}
+	for k := 0; k < n; k++ {
+		if s[from+k] != '#' {
+			return false
+		}
+	}
+	return true
+}
+
+func rustRawStringOpen(s string, i int) (hashes, nextI int, ok bool) {
+	if i > 0 && isASCIIIdent(s[i-1]) {
+		if !((s[i-1] == 'b' || s[i-1] == 'c') && (i == 1 || !isASCIIIdent(s[i-2]))) {
+			return 0, 0, false
+		}
+	}
+	j := i + 1
+	for j < len(s) && s[j] == '#' {
+		j++
+	}
+	if j < len(s) && s[j] == '"' {
+		return j - (i + 1), j + 1, true
+	}
+	return 0, 0, false
+}
+
+func rustCharLiteralEnd(s string, i int) (int, bool) {
+	if i+1 >= len(s) {
+		return 0, false
+	}
+	if s[i+1] == '\\' {
+		if i+2 >= len(s) {
+			return 0, false
+		}
+		limit := min(len(s), i+16)
+		for j := i + 3; j < limit; j++ {
+			if s[j] == '\'' {
+				return j + 1, true
+			}
+		}
+		return 0, false
+	}
+	if s[i+1] == '\'' {
+		return 0, false
+	}
+	_, size := utf8.DecodeRuneInString(s[i+1:])
+	if i+1+size < len(s) && s[i+1+size] == '\'' {
+		return i + 1 + size + 1, true
+	}
+	return 0, false
+}
+
+// inJSXText reports whether the end of before sits inside JSX element text (after a JSX opening tag's '>' and
+// outside any '{...}' expression), ignoring strings and comments outside JSX text.
+func inJSXText(before string) bool {
+	var quote byte
+	inComment := false
+	inTag := false
+	tagBraceDepth := 0
+	var textFrames []int
+	for i := 0; i < len(before); {
+		if inComment {
+			if i+1 < len(before) && before[i] == '*' && before[i+1] == '/' {
+				inComment = false
+				i += 2
+			} else {
+				i++
+			}
+			continue
+		}
+		if quote != 0 {
+			if before[i] == '\\' {
+				i += 2
+			} else if before[i] == quote {
+				quote = 0
+				i++
+			} else {
+				i++
+			}
+			continue
+		}
+		c := before[i]
+		inText := !inTag && len(textFrames) > 0 && textFrames[len(textFrames)-1] == 0
+		if !inText {
+			if c == '/' && i+1 < len(before) {
+				if before[i+1] == '/' {
+					return false
+				}
+				if before[i+1] == '*' {
+					inComment = true
+					i += 2
+					continue
+				}
+			}
+			if c == '"' || c == '\'' || c == '`' {
+				quote = c
+				i++
+				continue
+			}
+		}
+		if inTag {
+			switch c {
+			case '{':
+				tagBraceDepth++
+			case '}':
+				if tagBraceDepth > 0 {
+					tagBraceDepth--
+				}
+			case ',':
+				if tagBraceDepth == 0 {
+					inTag = false
+				}
+			case '>':
+				if tagBraceDepth == 0 {
+					selfClose := i > 0 && before[i-1] == '/'
+					inTag = false
+					if !selfClose {
+						textFrames = append(textFrames, 0)
+					}
+				}
+			}
+			i++
+			continue
+		}
+		if c == '<' && i+1 < len(before) {
+			if before[i+1] == '/' {
+				if closeAt := strings.IndexByte(before[i+2:], '>'); closeAt >= 0 {
+					if len(textFrames) > 0 && textFrames[len(textFrames)-1] == 0 {
+						textFrames = textFrames[:len(textFrames)-1]
+					}
+					i = i + 2 + closeAt + 1
+					continue
+				}
+				return false
+			}
+			if isJSXOpenStart(before, i) {
+				inTag = true
+				tagBraceDepth = 0
+				i++
+				continue
+			}
+		}
+		if len(textFrames) > 0 {
+			switch c {
+			case '{':
+				textFrames[len(textFrames)-1]++
+			case '}':
+				if textFrames[len(textFrames)-1] > 0 {
+					textFrames[len(textFrames)-1]--
+				}
+			}
+		}
+		i++
+	}
+	return !inTag && len(textFrames) > 0 && textFrames[len(textFrames)-1] == 0
+}
+
+func isJSXOpenStart(s string, i int) bool {
+	if i > 0 {
+		prev := s[i-1]
+		if isASCIIIdent(prev) || prev == '$' || prev == ')' || prev == ']' {
+			return false
+		}
+	}
+	next := s[i+1]
+	return next == '>' || (next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') || next == '_'
+}
+
+func isProseParen(line string, start int) bool {
+	if start == 0 || (line[start-1] != '(' && line[start-1] != '[') {
+		return false
+	}
+	before := line[:start-1]
+	trimmed := strings.TrimRight(before, " \t")
+	if len(trimmed) == len(before) || len(trimmed) == 0 {
+		return false
+	}
+	wordStart := len(trimmed)
+	for wordStart > 0 && isASCIIIdent(trimmed[wordStart-1]) {
+		wordStart--
+	}
+	if wordStart == len(trimmed) {
+		return false
+	}
+	switch trimmed[wordStart:] {
+	case "if", "while", "for", "switch", "return", "yield", "await", "throw", "typeof", "delete", "void",
+		"in", "of", "case", "else", "new", "export", "default", "from", "import", "extends", "instanceof":
+		return false
+	}
+	return true
 }
 
 var folderCodes = map[string]bool{"HOSTNAME": true, "EMAIL": true, "HOST_PATH": true, "TAILNET": true, "PRIVATE_NAME": true}

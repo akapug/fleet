@@ -1,6 +1,6 @@
 # More machines for builds and tests
 
-Any Linux machine you can sign in to with `ssh` can run this project's builds and tests: a spare computer, a friend's, or one you rent by the hour. One command brings it in and one takes it out. You need Fleet installed and [Fab set up](install.md) on your own machine; on the other one Fab keeps all its files in one folder and takes it away again at the end.
+Any Linux machine you can sign in to with `ssh` can run this project's builds and tests: a spare computer, a friend's, or one you rent by the hour. One command brings it in and one takes it out. [Which of your computers can do what](which-computer.md) helps you choose. You need Fleet installed and [Fab set up](install.md) on your own machine; on the other one Fab keeps all its files in one folder and takes it away again at the end.
 
 **A fresh machine usually needs one or two commands from its own administrator first.** One installs `bubblewrap`. Some systems also need one that allows the sandbox jobs run in; that one ends with the machine's next restart and must then be given again. Section 2 has both, and says what the second one opens.
 
@@ -12,6 +12,8 @@ ssh me@203.0.113.7
 
 If that asks whether you trust the machine, answer it now. A password is fine; so is `me@ADDRESS:PORT`, or a name from your ssh config. Fab goes straight to the address, so a login that hops through a third machine will not do.
 
+**It is at a friend's, or behind another router?** Then nothing answers at its address from where you are. Put your computer and that one on one Tailscale network, as [the console page](other-computers.md#read-the-console-from-your-laptop) says in its first lines, and give the address `tailscale ip -4` prints there. If a login does not get through, `fab node add` says why and names the way on.
+
 ## 2. Bring it in
 
 In your project's folder:
@@ -20,9 +22,9 @@ In your project's folder:
 fab node add rented --ssh me@203.0.113.7 --project app --hours 4
 ```
 
-`rented` is any name you like, `app` is the project it may work for (`fleet projects list` names yours). It takes under a minute. `--idle 30` lets it go once nothing has run there for 30 minutes; with neither `--hours` nor `--idle` it stays until you take it out.
+`rented` is any name you like, `app` is the project it may work for (`fleet projects list` names yours). It takes about a minute. `--idle 30` lets it go once nothing has run there for 30 minutes; with neither `--hours` nor `--idle` it stays until you take it out.
 
-First the machine is only looked at: 8 GB of memory, 10 GB of free disk, a few common programs, and the right to make a sandbox for the jobs. If something is missing, nothing is changed there, and the answer says what to run on that machine as its administrator. On a fresh Ubuntu that is:
+First the machine is only looked at, and you read what it is good for and which settings follow ([how it judges](which-computer.md)). It is set up when you answer `y`, or at once with `--yes`. It needs 8 GB of memory, 10 GB of free disk, a few common programs, and the right to make a sandbox for the jobs. If something is missing, nothing is changed there, and the answer says what to run on that machine as its administrator. On a fresh Ubuntu that is:
 
 ```text
 sudo apt-get install -y bubblewrap
@@ -55,7 +57,7 @@ fab nodes
 fab node remove rented
 ```
 
-It takes no new job, the running ones have 30 minutes to finish (`--now` does not wait) and are then moved to another machine, and everything of Fab's goes: its folder, its processes, its line in `authorized_keys`. The command looks afterwards and lists what it removed. The same happens by itself at the end of its hours. A machine that gives no answer for an hour is dropped, and `fab node status rented` then says what may still be on it.
+It takes no new job, the running ones have 30 minutes to finish (`--now` does not wait) and are then moved to another machine, and everything of Fab's goes: its folder, its processes, its line in `authorized_keys`, and on a build machine [its swap setting](which-computer.md#how-long-the-drive-lasts). The command looks afterwards and lists what it removed. The same happens by itself at the end of its hours. A machine that gives no answer for an hour is dropped, and `fab node status rented` then says what may still be on it.
 
 Take it out before you give a rented machine back or delete it. Fab does not know who rents it to you: it never orders one, and never ends the rent.
 
@@ -83,4 +85,6 @@ Use `programs` for a program name, `rw` for a path the job must read and write, 
 
 ## Give one job a small computer of its own
 
-A browser, `bwrap`, `unshare` or a package installer does not work inside a job's sandbox: they need namespaces or root, and the sandbox gives neither. `fab test --require probe=own-kernel -- npx playwright test` runs the command in a small virtual machine instead: the same files, folder and user, its own Linux kernel, and it ends with the job. The machine takes its processors and memory from what the job was given. It needs an x86-64 Linux with `/dev/kvm` that your account can open, and no root. Install it once on each machine that should run such jobs, one machine alone included, from a [copy of the source](https://github.com/akapug/fleet), as the downloaded release does not hold this script: `scripts/own-kernel/build install /tmp/own-kernel-build` (it downloads about 350 MB of sources and needs Git, curl, `zstd`, a C compiler and Rust with the target `x86_64-unknown-linux-musl`). To be root in there, for a package installer, start it yourself: `fab test --require probe=own-kernel -- own-kernel -r -- apt-get install -y ./my.deb`; what root writes to the system folders is gone when the machine ends. The job's own folder is the real one. A program in the machine uses the network of the job, even from a network namespace it makes itself; with `own-kernel -n -- CMD` it has none, and the networks it makes are its own. This is for a program that needs its own sandbox. It is no wall against a hostile job: the machine wraps the job's command, and the job around it could open `/dev/kvm` itself. A job that did not ask for a machine cannot open it.
+A browser, `bwrap`, `unshare` or a package installer may not work inside a job's default sandbox: they need namespaces of their own or root. `fab test --require probe=own-kernel -- npx playwright test` runs the command in a small virtual machine instead: the same files, folder and user, its own Linux kernel, and it ends with the job. It gets as many processors as the job may use. Its memory follows the job's limits or, where there are none, half of what the computer has free, less a little that stays outside. It needs an x86-64 Linux with `/dev/kvm` that your account can open, and no root. Installed it before 0.1.12? Install it again: the earlier program opened what a command listened on to the whole computer and its networks. Install it once on each machine that should run such jobs, one machine alone included, from a [copy of the source](https://github.com/akapug/fleet), as the downloaded release does not hold this script: `scripts/own-kernel/build install /tmp/own-kernel-build` (it downloads about 350 MB of sources and needs Git, curl, `zstd`, a C compiler and Rust with the target `x86_64-unknown-linux-musl`). To be root in there, for a package installer, start it yourself: `fab test --require probe=own-kernel -- own-kernel -r -- apt-get install -y ./my.deb`; what root writes to the system folders is gone when the machine ends. A command that calls `own-kernel` later on, inside Fab's machine, has its own kernel already: it runs in place and says so. Where it asks for root (`-r`) or no network (`-n`) that the outer machine does not give, it ends at once and says what to write; start such a job with `own-kernel` as its first word. The job's own folder is the real one. A program in the machine calls out over the network of the job, even from a network namespace it makes itself, and what it listens on stays in the machine: no program outside it, no other job and no other computer reaches it, and over UDP it hears only those it has sent to; with `own-kernel -n -- CMD` it has none, and the networks it makes are its own. This is for a program that needs its own sandbox. It is no wall against a hostile job: the machine wraps the job's command, and the job around it could open `/dev/kvm` itself. On another computer the default sandbox hides `/dev/kvm` from a job that has no use for it by its command or by what it asked for. This does not hold for jobs on the computer Fleet runs on.
+
+A Playwright test needs no small machine. `fab test --require browser=chromium_headless_shell-1217 -- npx playwright test` places the job on a computer where that build of the browser is installed; the number is the one in Playwright's "Executable doesn't exist" path. The job uses the installed build and installs nothing: take `playwright install` out of the command and leave `PLAYWRIGHT_BROWSERS_PATH` unset.

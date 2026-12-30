@@ -288,7 +288,7 @@ fn validate_windows(data: &Value) -> Result<(), String> {
 pub(crate) fn weekly_used(data: &Value, now: f64) -> Option<f64> {
     validate_windows(data).ok()?;
     let row = json!({"windows": windows_of(&codex_gauges(data), now)});
-    num(fleetd_infra::codexreset::weekly_window(&row)?.get("used_percent"))
+    num(crate::codexreset::weekly_window(&row)?.get("used_percent"))
 }
 
 /// One pooled budget row re-read from a fresh `wham/usage` answer: the same fields `probe` derives,
@@ -1327,7 +1327,7 @@ impl Budget {
                "gauges": [], "binding_gauge": null, "reset_credits": reset_credits})
     }
 
-    fn probe(&self, _s: &Settings, acct: &CensusRow, now: f64, ceiling: f64) -> Value {
+    fn probe(&self, s: &Settings, acct: &CensusRow, now: f64, ceiling: f64) -> Value {
         if acct.unread {
             return Self::unknown_row(acct, "unreadable-file",
                 format!("pooled file {} could not be read or parsed, so the account it holds is UNKNOWN; this census is NOT a complete one", acct.file), None, None);
@@ -1335,7 +1335,7 @@ impl Budget {
         let Some(token) = acct.access_token.as_deref().filter(|t| !t.is_empty()) else {
             return Self::unknown_row(acct, "no-credentials", "pooled record carries no access token".into(), None, None);
         };
-        let data = match (self.fetch)(crate::codexautoreset::USAGE_URL, token, acct.account_id.as_deref(), PROBE_TIMEOUT_S) {
+        let data = match (self.fetch)(&s.text("codexbudget.usage_url"), token, acct.account_id.as_deref(), PROBE_TIMEOUT_S) {
             FetchReply::HttpError(401 | 403) => return Self::unknown_row(acct, "needs_reauth",
                 "pooled access token rejected; the proxy refreshes its own copy, codex refreshes the home's; re-pool with `fleet codex pool <name>`".into(), None, None),
             FetchReply::HttpError(code) => return Self::unknown_row(acct, &format!("http_{code}"), format!("usage endpoint answered http_{code}"), None, None),
@@ -1386,7 +1386,7 @@ impl Budget {
     }
 
     fn pane_logins(&self, s: &Settings, rows: &[Value], now: f64, ceiling: f64, policies: &Result<(), String>) -> Vec<Value> {
-        let readings = orcaread::account_readings(orcaread::load(&self.root, s).as_ref(), s, now);
+        let readings = orcaread::account_readings(orcaread::load(&self.root, s).as_ref(), &[], s, now);
         let pooled: BTreeSet<String> = rows.iter().filter_map(|r| non_empty_str(r.get("email"))).map(|e| measured_key(&e)).collect();
         let mut out = Vec::new();
         for (key, reading) in readings {
@@ -1540,8 +1540,8 @@ impl Budget {
 // -- dedicated background worker off the Bones clock -------------------------------------------------
 
 fn pass_period_s(s: &Settings) -> f64 {
-    let base = s.number("proxywatch.interval_s").unwrap_or(900.0);
-    let (mut period, unit) = (safe_duration_secs(base, 900.0, 10.0, MAX_WORKER_DELAY_S).as_secs_f64(), "fleet-proxywatch");
+    let base = crate::settings::PROXYWATCH_INTERVAL_S;
+    let (mut period, unit) = (safe_duration_secs(base, base, 10.0, MAX_WORKER_DELAY_S).as_secs_f64(), "fleet-proxywatch");
     for w in s.words("timerhealth.cadence") {
         if let Some((stem, span)) = w.split_once('=') {
             if stem.trim().strip_suffix(".timer").unwrap_or(stem.trim()) == unit {
@@ -1562,8 +1562,10 @@ fn pass_period_s(s: &Settings) -> f64 {
 }
 
 fn initial_delay(root: &Path, now: f64) -> Duration {
+    const FIRST_DELAY_S: f64 = 30.0;
     let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
-    let first_s = safe_duration_secs(s.number("proxywatch.first_delay_s").unwrap_or(30.0), 30.0, 1.0, MAX_WORKER_DELAY_S).as_secs_f64();
+    let dark_s = crate::settings::proxywatch_dark_every_s(root);
+    let first_s = safe_duration_secs(dark_s.min(FIRST_DELAY_S), FIRST_DELAY_S, 1.0, MAX_WORKER_DELAY_S).as_secs_f64();
     let period_s = pass_period_s(&s);
     let prior_ts = match read_no_follow(&root.join(".state").join(BUDGET_NAME), RECORD_MAX_BYTES, false) {
         Ok((bytes, _)) => decode::<Value>(&bytes).ok().and_then(|d| num(d.get("ts"))),
@@ -1712,11 +1714,6 @@ mod tests {
 
     #[test]
     fn worker_delays_bound_huge_and_non_finite_floats_without_panicking() {
-        let mut doc = Map::new();
-        doc.insert("proxywatch.interval_s".into(), json!(1e308));
-        let period = pass_period_s(&Settings::from_doc(doc));
-        assert!(period.is_finite() && (10.0..=86_400.0).contains(&period), "unbounded period={period}");
-
         let mut cadence_doc = Map::new();
         cadence_doc.insert("burn.pass_unit".into(), json!("fleet-proxywatch"));
         cadence_doc.insert("timerhealth.cadence".into(), json!(["fleet-proxywatch=1e300h"]));
@@ -1726,9 +1723,10 @@ mod tests {
         let root = test_dir("huge-delay");
         std::fs::write(
             root.join("settings.json"),
-            r#"{"proxywatch.interval_s": 1e308, "proxywatch.first_delay_s": 1e308}"#,
+            r#"{"timerhealth.cadence": ["fleet-proxywatch=1e300h"]}"#,
         )
         .unwrap();
+        let _dark = fleetd_infra::scoped_env::scope_path_env(&root, &[], &[("FLEETD_TEST_PROXYWATCH_DARK_EVERY_S", "1e308")]);
         let bounds = Duration::from_secs(1)..=Duration::from_secs(86_400);
         assert!(bounds.contains(&initial_delay(&root, 1_796_870_000.0)));
         assert!(bounds.contains(&initial_delay(&root, f64::NAN)));

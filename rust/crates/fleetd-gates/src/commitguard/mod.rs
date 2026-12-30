@@ -81,6 +81,8 @@ pub fn cli(args: &[String], estate: &Path, global: &Path, custody_root: impl FnO
         &mut std::io::stdin().lock(), &mut stdout.lock(), &mut stderr.lock())
 }
 
+/// The working-directory entry the tests drive; the live door is `cli` through dispatch.
+#[doc(hidden)]
 pub fn run(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     run_in(&git::Repo::at("."), args, estate, global, &mut std::io::stdin().lock(), out, err)
 }
@@ -88,6 +90,16 @@ pub fn run(args: &[String], estate: &Path, global: &Path, out: &mut dyn Write, e
 /// `run` judging `repo` (its root and its environment overlay) instead of the working directory and the process's.
 pub fn run_in(repo: &git::Repo, args: &[String], estate: &Path, global: &Path, stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     dispatch(repo, args, Roots { estate, global }, || Ok(global.to_path_buf()), stdin, out, err)
+}
+
+/// A session that runs on through a rename still declares its old name: every rung reads the name its seat has now.
+fn seat_as_now(repo: &mut git::Repo, global: &Path) {
+    let front = provenance::records_dir(repo, global).parent().map(Path::to_path_buf).unwrap_or_default();
+    for key in ["FLEET_CHAT_NAME", "FAB_CHAT_NAME", "MELD_CHAT_NAME"] {
+        let Some(said) = repo.var(key) else { continue };
+        let now = fleetd_chat::current_seat_name(global, &front, said.clone());
+        if now != said { repo.env.push((key.to_owned(), now)); }
+    }
 }
 
 /// A guarded repository is put on the installer's record by its own hooks, at a commit and at a push: a clone armed before
@@ -101,7 +113,8 @@ fn record_guarded(repo: &git::Repo, estate: &Path) {
 }
 
 fn dispatch(repo: &git::Repo, args: &[String], Roots { estate, global }: Roots<'_>, custody_root: impl FnOnce() -> Result<PathBuf, String>, stdin: &mut dyn Read, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
-    let repo = repo.clone();
+    let mut repo = repo.clone();
+    seat_as_now(&mut repo, global);
     let rest = args.get(1..).unwrap_or(&[]);
     if matches!(args.first().map(String::as_str), Some("identity" | "shared-history")) {
         record_guarded(&repo, estate);

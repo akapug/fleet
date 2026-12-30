@@ -55,6 +55,31 @@ fn window_comes_up(env: &Env) {
     census.by_seat.insert("me".into(), vec![NEW_PID]);
 }
 
+// danger: refusal: a recovered window never enrolled and its unread asks stayed silent.
+#[test]
+fn firstline_recovered_opening_joins_once_with_its_own_session() {
+    let (env, _) = cut_while_opening("opening-join");
+    let keys = env.root.join("_global/keys");
+    fs::create_dir_all(&keys).unwrap();
+    fs::write(keys.join("me.json"), "{}").unwrap();
+    let joined = Arc::new(Mutex::new(Vec::new()));
+    let seen = joined.clone();
+    env.duty.bind_start_join(Arc::new(move |seat, start, dir| {
+        assert_eq!(seat, "me");
+        assert_eq!(dir, keys);
+        assert!(start.minted.is_none());
+        seen.lock().unwrap().push(start.session.clone());
+        Ok(())
+    }));
+    look(&env);
+    assert!(joined.lock().unwrap().is_empty());
+    window_comes_up(&env);
+    let said = look(&env);
+    look(&env);
+    assert_eq!(*joined.lock().unwrap(), vec![Some(SID.to_owned())], "{said:?}");
+    assert_eq!(starts(&env), 0);
+}
+
 // danger: refusal: after a prove-first restart the old window's waiter suppresses the new window's boot line.
 #[test]
 fn recovered_opening_only_its_own_waiter_covers_the_turn() {

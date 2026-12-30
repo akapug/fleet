@@ -19,8 +19,12 @@ impl Doors {
     /// None where nothing lands by the door, or its log does not read.
     pub(crate) fn of(&self, repo: &Path) -> Option<BTreeMap<(String, String), Door>> {
         let url = fleetd_infra::routeread::project_identity(repo);
-        let path = fleetd_land::lands::log_of(&self.folder, &url)?;
-        fleetd_land::heads::with_lifecycle(&path, false, held_of).map_err(|e| eprintln!("unhanded lanes: {}", e.0)).ok()
+        // Where people keep main a lane that is up as a branch waits for them, and its author is asked for nothing more.
+        let people: BTreeMap<_, _> = fleetd_gates::land::handed_tips(&self.folder, repo).into_iter().map(|lane| (lane, Door::Waits)).collect();
+        let Some(path) = fleetd_land::lands::log_of(&self.folder, &url) else { return (!people.is_empty()).then_some(people) };
+        let mut held = fleetd_land::heads::with_lifecycle(&path, false, held_of).map_err(|e| eprintln!("unhanded lanes: {}", e.0)).ok()?;
+        held.extend(people);
+        Some(held)
     }
 }
 

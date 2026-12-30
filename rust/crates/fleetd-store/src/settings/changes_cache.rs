@@ -838,7 +838,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("settings.json"),
-            serde_json::json!({"console.chat_rooms_shown": 17}).to_string(),
+            serde_json::json!({"stack.look_s": 17}).to_string(),
         )
         .unwrap();
 
@@ -850,9 +850,9 @@ mod tests {
                 let ts = format!("2026-12-01T10:{:02}:{:02}Z", (i / 60) % 60, i % 60);
                 append_row(&mut f, &ts, &format!("other.key.{i}"), i, i + 1, &pad);
             }
-            append_row(&mut f, "2026-12-01T12:00:00Z", "console.chat_rooms_shown", 10, 17, "trial temporary override");
-            append_row(&mut f, "2026-12-01T12:01:00Z", "console.chat_rooms_shown", 17, 10, "back to 10");
-            append_row(&mut f, "2026-12-01T12:02:00Z", "console.chat_rooms_shown", 10, 17, "trial temporary override again");
+            append_row(&mut f, "2026-12-01T12:00:00Z", "stack.look_s", 10, 17, "trial temporary override");
+            append_row(&mut f, "2026-12-01T12:01:00Z", "stack.look_s", 17, 10, "back to 10");
+            append_row(&mut f, "2026-12-01T12:02:00Z", "stack.look_s", 10, 17, "trial temporary override again");
         }
         let file_len = std::fs::metadata(&ledger).unwrap().len();
         assert!(file_len > 3_000_000, "fixture must exceed 3 MiB (got {file_len})");
@@ -861,17 +861,17 @@ mod tests {
         let now = 1_798_000_000.0;
 
         let cold_stale = product.stale_lines(None, now);
-        let cold_hist = product.history_lines(Some("console.chat_rooms_shown"), None);
-        let cold_swings = swings::returns(&product, "console.chat_rooms_shown");
-        assert!(cold_stale.iter().any(|l| l.contains("console.chat_rooms_shown")), "{cold_stale:?}");
+        let cold_hist = product.history_lines(Some("stack.look_s"), None);
+        let cold_swings = swings::returns(&product, "stack.look_s");
+        assert!(cold_stale.iter().any(|l| l.contains("stack.look_s")), "{cold_stale:?}");
         assert_eq!(cold_hist.len(), 4, "{cold_hist:?}");
         assert_eq!(cold_swings.len(), 2, "{cold_swings:?}");
 
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..4 {
             assert_eq!(product.stale_lines(None, now), cold_stale);
-            assert_eq!(product.history_lines(Some("console.chat_rooms_shown"), None), cold_hist);
-            assert_eq!(swings::returns(&product, "console.chat_rooms_shown").len(), 2);
+            assert_eq!(product.history_lines(Some("stack.look_s"), None), cold_hist);
+            assert_eq!(swings::returns(&product, "stack.look_s").len(), 2);
         }
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert!(
@@ -881,20 +881,20 @@ mod tests {
 
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&ledger).unwrap();
-            append_row(&mut f, "2026-12-01T12:03:00Z", "console.chat_rooms_shown", 17, 10, "permanent setting");
+            append_row(&mut f, "2026-12-01T12:03:00Z", "stack.look_s", 17, 10, "permanent setting");
         }
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
-        let after_hist = product.history_lines(Some("console.chat_rooms_shown"), None);
-        let after_swings = swings::returns(&product, "console.chat_rooms_shown");
+        let after_hist = product.history_lines(Some("stack.look_s"), None);
+        let after_swings = swings::returns(&product, "stack.look_s");
         let after_stale = product.stale_lines(None, now);
         let inc_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
         assert_eq!(after_hist.len(), 5, "{after_hist:?}");
         assert_eq!(after_swings.len(), 3, "{after_swings:?}");
-        assert!(!after_stale.iter().any(|l| l.contains("console.chat_rooms_shown")), "{after_stale:?}");
+        assert!(!after_stale.iter().any(|l| l.contains("stack.look_s")), "{after_stale:?}");
         assert!(inc_rchar < 64 * 1024, "incremental append read {inc_rchar} B (must be < 64 KiB)");
 
         std::fs::write(&ledger, "").unwrap();
-        let after_trunc = product.history_lines(Some("console.chat_rooms_shown"), None);
+        let after_trunc = product.history_lines(Some("stack.look_s"), None);
         assert_eq!(after_trunc.len(), 1, "truncated ledger must show 0 rows: {after_trunc:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -906,7 +906,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("g5-changes-cache-6mb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("settings.json"), serde_json::json!({"console.chat_rooms_shown": 17}).to_string()).unwrap();
+        std::fs::write(dir.join("settings.json"), serde_json::json!({"stack.look_s": 17}).to_string()).unwrap();
 
         let ledger = dir.join("settings-changes.jsonl");
         let big_a = format!("a-{}", "x".repeat(900));
@@ -929,7 +929,7 @@ mod tests {
                 ("2026-12-01T12:04:00Z", serde_json::json!(1), serde_json::json!(true)),
             ] {
                 let row = serde_json::json!({
-                    "ts": ts, "product": "fleet", "op": "set", "key": "console.chat_rooms_shown",
+                    "ts": ts, "product": "fleet", "op": "set", "key": "stack.look_s",
                     "change": [old_v, new_v], "who": "tester", "why": "py_eq check",
                 });
                 writeln!(f, "{row}").unwrap();
@@ -939,15 +939,15 @@ mod tests {
         assert!(file_len > 6_000_000, "fixture must exceed 6 MiB (got {file_len})");
 
         let product = Product::fleet(&dir, None, Catalog::shipped_fleet());
-        let cold_swings = swings::returns(&product, "console.chat_rooms_shown");
+        let cold_swings = swings::returns(&product, "stack.look_s");
         // 5 -> 6 (no), 6 -> 5.0 (return #1: Int 5 == Float 5.0), {a:1,b:2} -> {b:2,a:1} (non-change py_eq),
         // true -> 1 (no: Bool != Int), 1 -> true (return #2: Bool true held).
         assert_eq!(cold_swings.len(), 2, "expected 2 py_eq returns: {cold_swings:?}");
 
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..3 {
-            assert_eq!(swings::returns(&product, "console.chat_rooms_shown").len(), 2);
-            assert_eq!(product.history_lines(Some("console.chat_rooms_shown"), None).len(), 6);
+            assert_eq!(swings::returns(&product, "stack.look_s").len(), 2);
+            assert_eq!(product.history_lines(Some("stack.look_s"), None).len(), 6);
         }
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
         assert!(
@@ -963,7 +963,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("g5-changes-cache-10mb-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("settings.json"), serde_json::json!({"console.chat_rooms_shown": 17}).to_string()).unwrap();
+        std::fs::write(dir.join("settings.json"), serde_json::json!({"stack.look_s": 17}).to_string()).unwrap();
 
         let ledger = dir.join("settings-changes.jsonl");
         let pad = "p".repeat(1600);
@@ -989,7 +989,7 @@ mod tests {
                 ("2026-12-25T12:01:00Z", 6, 5),
             ] {
                 let row = serde_json::json!({
-                    "ts": ts, "product": "fleet", "op": "set", "key": "console.chat_rooms_shown",
+                    "ts": ts, "product": "fleet", "op": "set", "key": "stack.look_s",
                     "change": [old_v, new_v], "who": "tester", "why": "toggle",
                 });
                 writeln!(f, "{row}").unwrap();
@@ -999,17 +999,17 @@ mod tests {
         assert!(file_len > 13_500_000, "fixture must exceed 13.5 MB (got {file_len})");
 
         let product = Product::fleet(&dir, None, Catalog::shipped_fleet());
-        assert_eq!(swings::returns(&product, "console.chat_rooms_shown").len(), 1);
-        assert_eq!(swings::changes_of(&ledger, "fleet", "console.chat_rooms_shown", None).len(), 2);
+        assert_eq!(swings::returns(&product, "stack.look_s").len(), 1);
+        assert_eq!(swings::changes_of(&ledger, "fleet", "stack.look_s", None).len(), 2);
         let hist_text = product.history_lines(Some("land.next.projects"), Some(1));
         assert!(hist_text.iter().any(|l| l.contains("proj-0:")), "{hist_text:?}");
-        let hist_json = product.history_lines_json(Some("console.chat_rooms_shown"), Some(1));
+        let hist_json = product.history_lines_json(Some("stack.look_s"), Some(1));
         assert!(hist_json.join("\n").contains("\"change\":[6,5]"), "{hist_json:?}");
 
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..4 {
-            assert_eq!(swings::returns(&product, "console.chat_rooms_shown").len(), 1);
-            assert_eq!(swings::changes_of(&ledger, "fleet", "console.chat_rooms_shown", None).len(), 2);
+            assert_eq!(swings::returns(&product, "stack.look_s").len(), 1);
+            assert_eq!(swings::changes_of(&ledger, "fleet", "stack.look_s", None).len(), 2);
             assert_eq!(product.history_lines(Some("land.next.projects"), Some(2)).len(), 3);
         }
         let warm_rchar = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);

@@ -14,7 +14,7 @@ use fleetd_store::store_model::{
 };
 #[cfg(test)]
 use fleetd_store::store_model::StoreRoot;
-use fleetd_store::store_resolve::{capture_probes, link_gates, rank_multi, Census, Lane, JIT_TYPES};
+use fleetd_store::store_resolve::{capture_probes, link_gates, Census, Lane, JIT_TYPES, RANK_MULTI};
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -105,10 +105,9 @@ impl StoreSnap {
         }).collect();
         let generic = Generic::new(&host_generic_words(&cfg.global));
         let census = Census::load(&cfg.global);
-        let rm = rank_multi(&cfg.global);
         let cap = REPLAY_CAP;
         let lane = Lane::new(&entries, None, &generic, now);
-        Some(Self { entries, state_root: cfg.global.clone(), by_key, digests, generic, census, rank_multi: rm, cap, now, lane })
+        Some(Self { entries, state_root: cfg.global.clone(), by_key, digests, generic, census, rank_multi: RANK_MULTI, cap, now, lane })
     }
 
     fn entry_by_ident(&self, ident: &str) -> Option<(usize, &StoreEntry)> { self.by_key.get(ident).map(|&i| (i, &self.entries[i])) }
@@ -727,21 +726,20 @@ fn store_env(root: &Path) -> Vec<(String, String)> {
     ]
 }
 
-fn is_sha256_hex(s: &str) -> bool { s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
-
 fn store_verb(cfg: &Cfg, argv: &[String], binding: &Map<String, Value>) -> Value {
-    store_verb_with_timeout(cfg, argv, binding, Duration::from_secs(30))
+    store_verb_with_timeout(cfg, "fleet", argv, binding, Duration::from_secs(30))
 }
 
 fn store_verb_with_timeout(
     cfg: &Cfg,
+    cli: &str,
     argv: &[String],
     binding: &Map<String, Value>,
     timeout: Duration,
 ) -> Value {
     const STORE_VERB_MAX_BYTES: usize = 4 << 20;
     let root = binding.get("root").and_then(Value::as_str).map(PathBuf::from).unwrap_or_else(|| cfg.global.clone());
-    let mut cmd = Command::new(cfg.str("calibrate.fleet_cli", "fleet"));
+    let mut cmd = Command::new(cli);
     cmd.arg("store").args(argv).env_clear().envs(store_env(&root)).current_dir(&root);
     let output = match fleetd_infra::child::capped(&mut cmd, None, timeout, STORE_VERB_MAX_BYTES) {
         Ok(o) => o,
@@ -770,7 +768,7 @@ fn store_verb_with_timeout(
     if !matches!(st, "applied" | "not_applied" | "undone" | "changed" | "refused") {
         return json!({ "status": "UNKNOWN", "error": "ValueError: unknown mutation envelope status" });
     }
-    if matches!(st, "applied" | "undone") && !result.get("digest").and_then(Value::as_str).is_some_and(is_sha256_hex) {
+    if matches!(st, "applied" | "undone") && !result.get("digest").and_then(Value::as_str).is_some_and(|d| fleetd_infra::crypto::is_lower_hex(d, 64)) {
         return json!({ "status": "UNKNOWN", "error": "ValueError: mutation envelope lacks artifact digest" });
     }
     result
@@ -798,7 +796,7 @@ fn make_binding(cfg: &Cfg, proposal: &Value, snap: &StoreSnap, op: &str) -> Resu
     if !matches!(e.entry_type.as_str(), "prior" | "heuristic" | "lexicon" | "reference") || !e.path.is_absolute() {
         return Err("canonical typed, physical entry identity is required".into());
     }
-    let digest = snap.digests.get(idx).and_then(Option::as_deref).filter(|d| is_sha256_hex(d)).ok_or("canonical artifact snapshot is required")?;
+    let digest = snap.digests.get(idx).and_then(Option::as_deref).filter(|d| fleetd_infra::crypto::is_lower_hex(d, 64)).ok_or("canonical artifact snapshot is required")?;
     let root = std::fs::canonicalize(&cfg.global).unwrap_or_else(|_| cfg.global.clone());
     let path = std::fs::canonicalize(&e.path).unwrap_or_else(|_| e.path.clone());
     let mut m = Map::new();
@@ -1242,15 +1240,10 @@ mod store_verb_timeout_tests {
         let stub = dir.join("stall-fleet.sh");
         std::fs::write(&stub, "#!/bin/sh\nexec sleep 60\n").unwrap();
         std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(
-            dir.join("settings.json"),
-            json!({ "calibrate.fleet_cli": stub.to_string_lossy() }).to_string(),
-        )
-        .unwrap();
         let cfg = Cfg::new(dir.clone());
         let mut binding = Map::new();
         binding.insert("root".into(), json!(dir.to_string_lossy()));
-        let res = store_verb_with_timeout(&cfg, &["keywords".into()], &binding, Duration::from_millis(250));
+        let res = store_verb_with_timeout(&cfg, &stub.to_string_lossy(), &["keywords".into()], &binding, Duration::from_millis(250));
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(res.get("status").and_then(Value::as_str), Some("UNKNOWN"));
         assert!(

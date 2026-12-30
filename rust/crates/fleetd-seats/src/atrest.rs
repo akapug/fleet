@@ -191,9 +191,20 @@ fn latch_turns_with<'a>(duty: Arc<SeatsDuty>, walk: impl Fn(&SeatsDuty) -> crate
     }
 }
 
-/// One Escape into the seat's live pane through the recut's box gate (module doc). Ok(true) once its turn reads ended
-/// inside the bound, Ok(false) when it did not, Err when no key was typed.
-fn interrupt(duty: &SeatsDuty, record: &Map<String, Value>, session: &str, door: &mut Door<'_>) -> Result<bool, String> {
+pub fn free_hung_turn(duty: &SeatsDuty, record: &Map<String, Value>, door: &mut Door<'_>) -> Result<bool, String> {
+    let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("its record names no session")?;
+    // A lost reply can follow dispatch. Spend the incident without claiming its turn ended.
+    interrupt(duty, record, session, door).map(|result| matches!(result, Interrupt::Ended))
+}
+
+enum Interrupt {
+    Ended,
+    TimedOut,
+    Unconfirmed(HostError),
+}
+
+/// One Escape into the seat's live pane through the box gate. Only a refusal BEFORE dispatch is Err.
+fn interrupt(duty: &SeatsDuty, record: &Map<String, Value>, session: &str, door: &mut Door<'_>) -> Result<Interrupt, String> {
     let host = door.host.ok_or("no pane host is bound here")?;
     let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()).ok_or("no live pane is its")?;
     let pane = host.list(Some(5.0)).map_err(|e| format!("its pane host did not answer ({e})"))?
@@ -206,12 +217,14 @@ fn interrupt(duty: &SeatsDuty, record: &Map<String, Value>, session: &str, door:
         Gate::Refuse { why } => return Err(format!("no key was typed: {why}")),
         Gate::Person { why } => return Err(format!("no key was typed: a person is in the pane ({why})")),
     }
-    host.send(handle, ESCAPE, false).map_err(|e| format!("the pane host refused the Escape ({e})"))?;
+    if let Err(e) = host.send(handle, ESCAPE, false) {
+        return Ok(Interrupt::Unconfirmed(e));
+    }
     let deadline = (door.clock.now)() + door.bound.1.max(0.0);
     loop {
         match session_turn(duty, session, crate::record::now_epoch(), record).0 {
-            Some("IDLE" | "ERRORED") => return Ok(true),
-            _ if (door.clock.now)() >= deadline => return Ok(false),
+            Some("IDLE" | "ERRORED") => return Ok(Interrupt::Ended),
+            _ if (door.clock.now)() >= deadline => return Ok(Interrupt::TimedOut),
             _ => (door.clock.sleep)(LOOK_S),
         }
     }
@@ -231,7 +244,11 @@ pub fn at_rest(duty: &SeatsDuty, seat: &str, interrupt_ok: bool, door: &mut Door
     let (name, quiet_s, label) = (door.bound.0.to_owned(), door.bound.1, door.label);
     let at = crate::wake::rest::quiet(
         seat, record.get("harness").and_then(Value::as_str), &duty.relaunch_at_once(seat, Some(&record)), label, turn.0, interrupt_ok, quiet_s,
-        || interrupt(duty, &record, &turn.1, door), || duty.freeze_at_rest(seat, label),
+        || match interrupt(duty, &record, &turn.1, door)? {
+            Interrupt::Ended => Ok(true),
+            Interrupt::TimedOut => Ok(false),
+            Interrupt::Unconfirmed(e) => Err(format!("the pane host refused the Escape ({e})")),
+        }, || duty.freeze_at_rest(seat, label),
     );
     json!({"outcome": at.outcome, "sentence": at.sentence, "notes": at.notes, "bound": name})
 }

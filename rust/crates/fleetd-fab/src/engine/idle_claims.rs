@@ -26,8 +26,8 @@ impl JobEngine {
     }
 
     /// What of `held`, the cores promised to a running job, admission counts: the most it used in any reading of its busy
-    /// window plus placement.learned_claim_margin_cores, at least one core. All of it for p0 and land work, a gate, a timed or
-    /// exact ask, a size somebody set, and a job whose use is not read whole.
+    /// window plus the learned margin (LEARNED_CLAIM_MARGIN_CORES), at least one core. All of it for p0 and land work, a
+    /// gate, a timed or exact ask, a size somebody set, and a job whose use is not read whole.
     pub(super) fn floor_in_use(&self, snap: &StoreSnapshot, job: &JobRecord, held: u32, policy: &GrantReleasePolicy) -> u32 {
         if held <= 1 || job.state != JobState::Running || job.priority == "p0" || job.land_priority || Self::declared_gate(policy, &job.extra) { return held; }
         if self.elastic_least(self.kind_needs(snap, job), job, policy).is_none() { return held; }
@@ -39,7 +39,7 @@ impl JobEngine {
         // The readings kept reach back one busy window; a hole in them, or a window not full yet, says nothing.
         let read = grant_release::node_readings(read);
         if read.first().is_none_or(|first| last.when_s - first.when_s < AFTER_S.min(policy.busy_window_s) as f64) { return held; }
-        let margin = self.live_setting(snap, super::LEARNED_CLAIM_MARGIN_CORES).and_then(Value::as_u64).unwrap_or(super::DEFAULT_LEARNED_CLAIM_MARGIN_CORES) as f64;
+        let margin = super::LEARNED_CLAIM_MARGIN_CORES as f64;
         grant_release::peak_rate(read).map_or(held, |peak| held.min((peak + margin).ceil().max(1.0) as u32))
     }
 }

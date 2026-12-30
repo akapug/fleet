@@ -6,7 +6,7 @@ use crate::delivery;
 use crate::names::{canonical, clip, recipient_matches, seat_label};
 use crate::pending::{ack_acts, is_ask, recipients, record, Act, ASK_CLOSE};
 use crate::post;
-use crate::render::{ack_ids, launder, py_repr, truthy, Row};
+use crate::render::{ack_ids, launder, py_repr, truthy, Row, ID_SHOWN};
 use crate::roster;
 use crate::settings::Settings;
 use crate::store::{dm_room, is_machine, now_ts, sign_row, slug, ChatStore, DM_PREFIX};
@@ -186,9 +186,7 @@ pub fn mine_names(store: &ChatStore, seat: &str) -> Vec<String> {
     out
 }
 
-fn hexrun(v: &str, lo: usize, hi: usize) -> bool {
-    (lo..=hi).contains(&v.len()) && v.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
+use fleetd_infra::crypto::is_lower_hex_range as hexrun;
 
 fn shape_ok(field: &str, v: &str) -> bool {
     match field {
@@ -277,6 +275,11 @@ fn number(t: &str) -> Option<String> {
     let inner = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(t);
     (!inner.is_empty() && inner.len() <= 7 && inner.bytes().all(|b| b.is_ascii_digit()) && (inner.len() != t.len() || t == inner))
         .then(|| inner.to_string())
+}
+
+/// Whether a word could stand for a message id: 4 signs or more of hex, the shape a read prints.
+fn id_shaped(t: &str) -> bool {
+    t.len() >= 4 && t.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 struct Skip { tid: String, kind: &'static str, label: String, private_dm: bool }
@@ -539,9 +542,7 @@ fn tasks_named(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// A done's proof as both ends read it: `words` is what the record holds, `said` says what each one is, `tasks` is the
-/// tasks it names, `read` whether every one could be read, and `note` the words sent with the done.
-struct Proof { words: String, said: String, tasks: BTreeSet<String>, read: bool, note: String }
+struct Proof { words: String, said: String, tasks: BTreeSet<String>, read: bool, note: String, reply_to_asker: bool }
 
 /// The sentence the asker is sent and the one who acks is answered with.
 fn close_sentence(seat: &str, ask: &Row, proof: &Proof) -> String {
@@ -575,6 +576,9 @@ fn tell_asker(store: &ChatStore, seat: &str, room: &str, ask: &Row, proof: &Proo
         row.id = Some(new_id.clone());
         row.origin = Some("fleetd".into());
         row.extra.insert("closes".into(), json!({"ask": aid, "by": seat, "room": room, "evidence": words}));
+        if proof.reply_to_asker {
+            row.extra.insert("ambient".into(), json!(true));
+        }
         row.to = Some(vec![asker.to_lowercase()]);
         if room.starts_with(DM_PREFIX) {
             row.extra.insert("dm".into(), json!(asker));
@@ -691,7 +695,13 @@ impl Acker<'_> {
                     if let (Some(m), Some(parent)) = (row.as_ref(), row.as_ref().and_then(Self::reply_parent)) {
                         for (_, ask) in asks {
                             let aid = short_id(&row_id(ask));
-                            if parent != row_id(ask) && !names_row(m, &aid) {
+                            let answers = |ask_id: &str| {
+                                parent == ask_id
+                                    || (parent.len() >= ID_SHOWN
+                                        && parent.len() <= ask_id.len()
+                                        && ask_id.starts_with(&parent))
+                            };
+                            if !answers(&row_id(ask)) && !names_row(m, &aid) {
                                 return Err(format!(
                                     "--reply {reply} answers {parent}, not {aid}: reply to {parent}, or ack {aid} with a row naming {aid}"
                                 ));
@@ -720,8 +730,8 @@ impl Acker<'_> {
         let relay = args.first().is_some_and(|a| a.starts_with("rel-"));
         let (args, evidence) = match evidence_flags(args) {
             Ok(got) => got,
-            Err(e) if relay => return err_ans(format!("fleet chat: {e} — nothing was updated"), Some(RELAY_USAGE), 2),
-            Err(e) => return err_ans(format!("fleet chat: {e} — nothing was acked"), Some(USAGE), 2),
+            Err(e) if relay => return err_ans(format!("fleet chat: {e} — nothing was updated"), None, 2),
+            Err(e) => return err_ans(format!("fleet chat: {e} — nothing was acked"), None, 2),
         };
         if relay {
             return render_relay_directive(&owner_record_path(self.store, self.settings), &args, &evidence, seat, None);
@@ -769,7 +779,22 @@ impl Acker<'_> {
         let (mut rooms, mut skipped): (Vec<(String, Vec<Row>)>, Vec<Skip>) = (Vec::new(), Vec::new());
         let for_move = crate::look::ForAfterMove::of(self.store, self.settings, seat);
         for got in crate::locate::locate_rows_for_ack(self.store, tids, "ack", seat, &gate) {
-            let (rid, room) = got?;
+            let (rid, room) = match got {
+                Err(why) => {
+                    // Only the plain no-match ("no message matches id 'word'") is read as a word that is
+                    // no id: a lane that could not be read refuses with its own repair-and-retry warning,
+                    // which stands as it is.
+                    let word = tids.iter().find(|t| why.starts_with(&format!("no message matches id {}", py_repr(&json!(*t)))));
+                    return Err(match word {
+                        Some(w) if !id_shaped(w) => format!(
+                            "{} is no id (fleet chat read shows ids) — the state words are done and blocked",
+                            py_repr(&json!(w))
+                        ),
+                        _ => why,
+                    });
+                }
+                Ok(pair) => pair,
+            };
             let Some(m) = self.row_of(&rid, &room) else {
                 return Err(format!("no message matches id {} (fleet chat read)", py_repr(&json!(rid))));
             };
@@ -823,7 +848,7 @@ impl Acker<'_> {
         }
         let act_asks: Vec<(String, Row)> = if matches!(state, "done" | "blocked") {
             rooms.iter().flat_map(|(room, rows)| rows.iter().map(move |m| (room.clone(), m.clone())))
-                .filter(|(_, m)| address::declared_act(rstr_or(m, "text", "")) && !is_machine(rstr_or(m, "from", "")) && is_ask(m, &asked))
+                .filter(|(_, m)| address::declared_act(fleetd_infra::chat_lead::heard(m).unwrap_or_default()) && !is_machine(rstr_or(m, "from", "")) && is_ask(m, &asked))
                 .collect()
         } else { Vec::new() };
         let asks: Vec<(String, Row)> = if state == "done" { act_asks.clone() } else { Vec::new() };
@@ -831,7 +856,7 @@ impl Acker<'_> {
         if !asks.is_empty() && evidence.is_empty() {
             let aid = row_id(&asks[0].1);
             return Err(format!(
-                "{} is an [ACT] ask from @{}, and a done on it says what was done: fleet chat ack {aid} done --reply ROWID (your row that answers it) | --sha SHA | --task ID; if it is not done: fleet chat ack {aid} blocked --note WHY",
+                "{} is an [ACT] ask from @{}, and a done on it says what was done: it needs --reply ROWID (your row that answers it), --sha SHA or --task task/N — fleet chat ack {aid} done --reply ROWID|--sha SHA|--task task/N; if it is not done: fleet chat ack {aid} blocked --note WHY",
                 short_id(&aid), launder(rstr_or(&asks[0].1, "from", "?"))
             ));
         }
@@ -846,20 +871,20 @@ impl Acker<'_> {
             evidence
         } else { Vec::new() };
         // Read before any room lock: git and the task record answer outside it.
-        let proof = (!asks.is_empty()).then(|| Proof { note: said, ..self.proof(&evidence, &mine, record) });
+        let asker_of = |ask: &Row| rstr_or(ask, "from", "").to_string();
+        let proof = (!asks.is_empty()).then(|| {
+            let asker = asker_of(&asks[0].1);
+            Proof { note: said, ..self.proof(&evidence, &mine, record, &asker) }
+        });
         let delegated = delivery::delegate_marked(self.settings, self.store, session);
         let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
         let (mut out, mut told) = (Vec::new(), Vec::new());
         for (room, targets) in rooms {
             let lock = self.store.room_lock(&room).map_err(|e| format!("the ack in #{room} was not recorded (the room stayed locked: {e}); nothing in that room was acked, retry"))?;
             let ids: Vec<String> = targets.iter().map(row_id).collect();
-            let ((acts, _), legacy_acks) = (
-                ack_acts(self.store, &room),
-                crate::span_index::legacy_ack_rows_for_ids_fast(self.store, &room, &ids)
-                    .unwrap_or_default(),
-            );
+            let (acts, _) = ack_acts(self.store, &room);
             let mut latest: BTreeMap<String, Row> = BTreeMap::new();
-            for x in legacy_acks.iter().chain(acts.iter()) {
+            for x in &acts {
                 let from = rstr_or(x, "from", "");
                 if mine.iter().any(|n| recipient_matches(from, n)) {
                     for a in ack_ids(x) { latest.insert(a, x.clone()); }
@@ -913,11 +938,10 @@ impl Acker<'_> {
         Ok((out, skipped, told))
     }
 
-    /// What each evidence pair is, read once for the call: a commit by its subject, a task by its title and state, a
-    /// reply by its first words.
-    fn proof(&self, ev: &[(String, String)], mine: &[String], rows: Option<&crate::whose::RowReader>) -> Proof {
+    /// What each evidence pair is, read once for the call: a commit by its subject, a task by its title and state, a reply by its first words.
+    fn proof(&self, ev: &[(String, String)], mine: &[String], rows: Option<&crate::whose::RowReader>, asker: &str) -> Proof {
         let quoted = |s: &str| format!("\"{}\"", clip(&crate::names::one_line(s), 80));
-        let (mut said, mut tasks, mut read) = (Vec::new(), BTreeSet::new(), true);
+        let (mut said, mut tasks, mut read, mut reply_to_asker) = (Vec::new(), BTreeSet::new(), true, false);
         for (_, field) in EVIDENCE {
             let Some(v) = ev_get(ev, field) else { continue };
             said.push(match field {
@@ -954,10 +978,11 @@ impl Acker<'_> {
                     let seat_hint = mine.first().map(String::as_str).unwrap_or("");
                     let row = crate::locate::locate_rows_for_seat(self.store, &[v.to_string()], "ack", seat_hint)
                         .into_iter().next().and_then(Result::ok)
-                        .and_then(|(rid, room)| self.row_of(&rid, &room));
+                        .and_then(|(rid, room)| self.row_of(&rid, &room).map(|row| (row, room)));
                     match row {
-                        Some(row) => {
+                        Some((row, room)) => {
                             tasks.extend(tasks_named(rstr_or(&row, "text", "")));
+                            reply_to_asker = self.reply_addressed_to(&row, asker, &room);
                             format!("reply {v} {}", quoted(&row_words(&row)))
                         }
                         None => {
@@ -968,7 +993,23 @@ impl Acker<'_> {
                 }
             });
         }
-        Proof { words: evidence_words(ev), said: said.join(", "), tasks, read, note: String::new() }
+        Proof { words: evidence_words(ev), said: said.join(", "), tasks, read, note: String::new(), reply_to_asker }
+    }
+
+    fn reply_addressed_to(&self, row: &Row, asker: &str, room: &str) -> bool {
+        let asker = canonical(asker);
+        let Some(asker) = asker else { return false };
+        if recipient_matches(rstr_or(row, "from", ""), &asker) {
+            return true;
+        }
+        // Match unread delivery: a name inside a code example never reaches the asker.
+        if !crate::needs_act::mentions_any(fleetd_infra::chat_lead::heard(row).unwrap_or_default(), std::slice::from_ref(&asker)) {
+            return false;
+        }
+        // A mention only counts when the asker can read the room: a DM lane must belong to the asker
+        // (own_dm_lanes + dm_lane_allowed_for), a public room always reads.
+        let lanes = crate::readop::own_dm_lanes(self.store, &asker);
+        crate::readop::dm_lane_allowed_for(self.store, &lanes, room)
     }
 
     /// Validate evidence pairs (`reply`, `sha`, `task`) against the same shape and authorship checks as `chat.ack`.
@@ -978,7 +1019,7 @@ impl Acker<'_> {
     }
 
     /// Settle an addressed row as `done` on an additive reaction (`chat.react`), reusing `chat.ack`'s
-    /// addressee check, `chat.ack_done_needs_evidence` guard, `record`, and `tell_asker`.
+    /// addressee check, done-evidence guard, `record`, and `tell_asker`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn ack_on_react(
         &self,
@@ -1035,7 +1076,7 @@ impl Acker<'_> {
         for n in deliverable::seat_names(seat, &sc) {
             if !n.is_empty() && !asked.contains(&n) { asked.push(n); }
         }
-        let is_evidenced_act = address::declared_act(rstr_or(target, "text", ""))
+        let is_evidenced_act = address::declared_act(fleetd_infra::chat_lead::heard(target).unwrap_or_default())
             && !is_machine(rstr_or(target, "from", ""))
             && (dm_lane_implied || is_ask(target, &asked));
         let aid = row_id(target);
@@ -1058,13 +1099,9 @@ impl Acker<'_> {
         let delegated = delivery::delegate_marked(self.settings, self.store, session);
         let stamp: Option<String> = session.filter(|s| !s.is_empty() && !delegated).map(|s| short_id(&slug(s)));
         let lock = self.store.room_lock(room).map_err(|e| format!("the ack in #{room} was not recorded (room lock: {e})"))?;
-        let ((acts, _), legacy_acks) = (
-            ack_acts(self.store, room),
-            crate::span_index::legacy_ack_rows_for_ids_fast(self.store, room, std::slice::from_ref(&aid))
-                .unwrap_or_default(),
-        );
+        let (acts, _) = ack_acts(self.store, room);
         let mut latest: Option<Row> = None;
-        for x in legacy_acks.iter().chain(acts.iter()) {
+        for x in &acts {
             let from = rstr_or(x, "from", "");
             if mine.iter().any(|n| recipient_matches(from, n)) && ack_ids(x).iter().any(|a| a == &aid) {
                 latest = Some(x.clone());
@@ -1091,7 +1128,8 @@ impl Acker<'_> {
         }
         drop(lock);
         let warn = if is_evidenced_act {
-            let proof = self.proof(evidence, &mine, rows);
+            let asker = rstr_or(target, "from", "").to_string();
+            let proof = self.proof(evidence, &mine, rows, &asker);
             match tell_asker(self.store, seat, room, target, &proof, wake) {
                 Ok(told) => told.filter(|_| !already),
                 Err(warn) => Some(warn),

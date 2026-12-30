@@ -182,14 +182,7 @@ fn names(global: &Path, release_root: Option<&Path>) -> Vec<(String, PathBuf, &'
 }
 
 fn installed_root(global: &Path) -> Option<PathBuf> {
-    let dir = products::read_file_shared(&global.join("settings.json"))
-        .0
-        .and_then(|d| {
-            let s = py_str(d.get("culture.installed_dir"))?.trim().to_string();
-            (!s.is_empty() && s != "." && s != ".." && !s.contains(['/', '\\'])).then_some(s)
-        })
-        .unwrap_or_else(|| "cultures".to_string());
-    Some(global.join(dir))
+    Some(global.join("cultures"))
 }
 
 fn read_manifest(dir: &Path) -> (Option<PyJson>, Option<String>) {
@@ -558,7 +551,7 @@ fn rel_path(path: &Path, root: &Path) -> String {
         .into_owned()
 }
 
-fn check_culture(global: &Path, directory: &Path, release_root: Option<&Path>) -> Census {
+fn check_culture(directory: &Path) -> Census {
     let mut census = Census::default();
     let directory = directory.to_path_buf();
     let root = directory
@@ -590,8 +583,6 @@ fn check_culture(global: &Path, directory: &Path, release_root: Option<&Path>) -
             error: Some(format!("a culture names itself and what it carries in {MANIFEST}; this one has none")),
         });
     }
-    let _ = global;
-    let _ = release_root;
     census
 }
 
@@ -663,7 +654,7 @@ fn use_argv(global: &Path, name: &str, release_root: Option<&Path>) -> Result<Ve
     let Some(dir) = culture_dir(global, name, release_root) else {
         return Err(format!("fleet culture use: no culture '{name}' (fleet culture list names them)"));
     };
-    let census = check_culture(global, &dir, release_root);
+    let census = check_culture(&dir);
     if census.exit_code() != 0 {
         let mut note = format!("fleet culture use: {name} does not pass its check; the selection is unchanged");
         for line in render(&census, false).into_iter().skip(1) {
@@ -726,10 +717,10 @@ pub fn serve(
                 PathBuf::from(cwd.unwrap_or(".")).join(name)
             };
             if supplied.is_dir() {
-                check_culture(global, &supplied, release_root)
+                check_culture(&supplied)
             } else {
                 match culture_dir(global, name, release_root) {
-                    Some(dir) => check_culture(global, &dir, release_root),
+                    Some(dir) => check_culture(&dir),
                     None => {
                         return answer(
                             Vec::new(),
@@ -899,10 +890,6 @@ fn style_serve(global: &Path, release_root: Option<&Path>, rest: &[String]) -> V
 /// Byte cap on SessionStart hook `fleet reflex` output in exported culture plugins.
 const PLUGIN_HOOK_BYTES: usize = 4_000;
 
-fn plugin_hook_bytes(_global: &Path) -> usize {
-    PLUGIN_HOOK_BYTES
-}
-
 /// Export the selected (or named) culture as a multi-harness plugin folder (`fleet culture export --plugin DIR`),
 /// bounding the SessionStart hook's `fleet reflex` output at `culture.plugin_hook_bytes`.
 // writes: the folder the command names; asked fleet culture export --plugin
@@ -918,7 +905,7 @@ fn export_plugin(
             .to_owned(),
         None => selected(global),
     };
-    let hook_bytes = plugin_hook_bytes(global);
+    let hook_bytes = PLUGIN_HOOK_BYTES;
     let src_dir = release_root
         .map(|r| r.join("culture").join(&name))
         .filter(|p| p.is_dir())
@@ -992,7 +979,7 @@ fn merge_installed(census: &mut Census, installed: &Path) {
         if census.cultures.contains(&fname.to_string()) {
             continue;
         }
-        let got = check_culture(installed, &path, None);
+        let got = check_culture(&path);
         census.cultures.push(fname.to_string());
         census.files += got.files;
         census.code.extend(got.code);
@@ -1033,7 +1020,7 @@ mod tests {
             json!({"name": "plain", "version": "1", "carries": {"rules": "rules.md"}}).to_string(),
         )
         .unwrap();
-        let census = check_culture(&dir, &dir.join("culture").join("plain"), None);
+        let census = check_culture(&dir.join("culture").join("plain"));
         // run.py is code (a non-data extension); rules.md and culture.json are data and parse.
         // The census walks the culture dir's parent, so the code path is relative to it: plain/run.py.
         assert!(census.code.contains(&"plain/run.py".to_string()), "{:?}", census.code);

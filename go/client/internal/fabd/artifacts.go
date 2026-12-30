@@ -26,6 +26,7 @@ const (
 	// ExitArtifact is the exit of a job that succeeded while a file it was asked to return did not arrive.
 	ExitArtifact = 97
 	artifactWait = time.Hour
+	cancelArtifactWait = 10 * time.Second
 )
 
 // FetchArtifacts puts a finished job's artifacts in .fab-artifacts/<job> (FAB_ARTIFACT_DIR moves the base). A stream that
@@ -218,6 +219,20 @@ func fetchArtifactsOnce(b *Binding, project, jobID, base string, one *oneArtifac
 			return false, true
 		case errors.As(err, &cut):
 			return retry(err)
+		case isNoArtifacts(err) && jobStoppedByHand(b, project, jobID):
+			time.Sleep(cancelArtifactWait)
+			errLine("artifact delivery of %s was asked before its run had ended; asking once more after %s", jobID, cancelArtifactWait)
+			again, againErr := CallSink(b, request, tarPath, most, artifactWait)
+			switch {
+			case againErr == nil:
+				reply = again
+			case errors.As(againErr, &full):
+				errLine("artifact delivery STOPPED for %s at %s: %s; the partial download was deleted. Free space or set FAB_ARTIFACT_DIR to a disk with room", jobID, SizeWords(most), bound)
+				return false, true
+			default:
+				errLine("artifact delivery FAILED for %s: %v; its files, when the node packed them, come back with `fab job artifacts %s`", jobID, againErr, jobID)
+				return false, true
+			}
 		default:
 			return fail(err)
 		}
@@ -569,4 +584,30 @@ func artifactLibcLine(raw json.RawMessage) string {
 		}
 	}
 	return "artifact build-host libc: " + label + " (provenance only; not a binary ABI requirement or compatibility check)"
+}
+
+// isNoArtifacts reads fabd's "this job holds no files" refusal (ErrorCode::NoArtifacts, "NO_ARTIFACTS").
+func isNoArtifacts(err error) bool {
+	var ref *Refused
+	return errors.As(err, &ref) && ref.Code == "NO_ARTIFACTS"
+}
+
+// jobStoppedByHand reads a job whose last stop was a cancel of its own (fab kill / job.cancel): the reason fabd writes
+// names who stopped it, so a fetch that was asked in the same moment knows to ask once more before printing the failure.
+func jobStoppedByHand(b *Binding, project, jobID string) bool {
+	reply, err := Call(b, proto.Request{Op: "job.get", Fields: map[string]any{"project": project, "job": jobID}}, "", 20*time.Second)
+	if err != nil {
+		return false
+	}
+	doc, _ := reply["job"].(map[string]any)
+	if doc == nil {
+		return false
+	}
+	// A hand-cancelled running job is still CANCEL_REQUESTED while its attempt thread is being killed (engine's
+	// cancel_job_judged), so both words mean "stopped by hand" here.
+	switch Str(doc["state"]) {
+	case "CANCELLED", "CANCEL_REQUESTED":
+		return true
+	}
+	return false
 }

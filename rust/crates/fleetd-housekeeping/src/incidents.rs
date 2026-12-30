@@ -76,8 +76,6 @@ pub const RETIRED_INCIDENTS: &[(&str, &str)] = &[
     ),
 ];
 
-const FRONT_UNITS: &[&str] = &[crate::incidents_probes::FRONT_SYSTEMD_UNIT];
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 pub enum Status {
@@ -121,7 +119,7 @@ pub struct IncidentSpec {
     pub repair_tier: Option<RepairTier>,
     pub fallback_tier: Option<RepairTier>,
     pub owner: AlertOwner,
-    pub units: &'static [&'static str],
+    pub front: bool,
     pub self_probe: bool,
     pub every_s: Option<f64>,
 }
@@ -135,7 +133,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: Some(RepairTier::Tier1LinksAndFiles),
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -145,7 +143,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: Some(RepairTier::Tier1LinksAndFiles),
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -155,7 +153,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: Some(RepairTier::Tier1LinksAndFiles),
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -165,7 +163,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: Some(RepairTier::Tier2InProcessListener),
         fallback_tier: Some(RepairTier::Tier3Restart),
         owner: AlertOwner::Owner,
-        units: FRONT_UNITS,
+        front: true,
         self_probe: true,
         every_s: None,
     },
@@ -175,7 +173,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: Some(RepairTier::Tier3Restart),
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: FRONT_UNITS,
+        front: true,
         self_probe: true,
         every_s: None,
     },
@@ -186,7 +184,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: FRONT_UNITS,
+        front: true,
         self_probe: false,
         every_s: None,
     },
@@ -196,7 +194,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FabLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: Some(60.0),
     },
@@ -206,7 +204,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FabLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: Some(60.0),
     },
@@ -216,7 +214,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -226,7 +224,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -236,7 +234,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::OwnerAndFleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -246,7 +244,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::OwnerAndFleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -256,7 +254,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -266,7 +264,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -276,7 +274,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -286,7 +284,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::OwnerAndFleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -296,7 +294,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -306,7 +304,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::OwnerAndFleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -316,7 +314,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -326,7 +324,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::Owner,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -336,7 +334,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -346,7 +344,7 @@ pub const ENTRIES: &[IncidentSpec] = &[
         repair_tier: None,
         fallback_tier: None,
         owner: AlertOwner::FleetLead,
-        units: &[],
+        front: false,
         self_probe: false,
         every_s: None,
     },
@@ -471,9 +469,9 @@ pub fn snapshot_is_green(snapshot: &SharedIncidentSnapshot, key: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct QuotaRoom {
     pub pool: String,
-    pub room_pct: Option<f64>,
-    pub burn_pct_h: Option<f64>,
-    pub reset_in_s: Option<f64>,
+    /// What the pool strands at its soonest refill (`planner::modes::soonest_waste`): pool points, the refill's epoch
+    /// second, whose account refills. None when the room dated no refill or carried no stranded points: UNKNOWN.
+    pub waste: Option<(f64, f64, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -552,6 +550,7 @@ pub struct IncidentSeams {
     pub cursor_bytes: Option<u64>,
     pub scheduler_floor_s: Option<f64>,
     pub signing_wake_min_s: Option<f64>,
+    pub default_every_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -795,11 +794,26 @@ impl IncidentEngine {
         format!("{key} resumed for next incident pass")
     }
 
-    fn entry_cadence_s(&self, spec: &IncidentSpec, settings: &Settings) -> f64 {
+    fn default_every_s(&self) -> f64 {
+        const DEFAULT_EVERY_S: f64 = 300.0;
+        if let Some(v) = self.seams.default_every_s {
+            return v.max(1.0);
+        }
+        let mut scoped = BTreeMap::new();
+        fleetd_infra::scoped_env::apply(&self.global, &mut scoped);
+        scoped
+            .get("FLEETD_TEST_INCIDENTS_EVERY_S")
+            .and_then(|s| s.parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(DEFAULT_EVERY_S)
+            .max(1.0)
+    }
+
+    fn entry_cadence_s(&self, spec: &IncidentSpec, _settings: &Settings) -> f64 {
         const SCHEDULER_FLOOR_S: f64 = 1.0;
         const SIGNING_WAKE_MIN_S: f64 = 60.0;
         let floor = self.seams.scheduler_floor_s.unwrap_or(SCHEDULER_FLOOR_S).max(1.0);
-        let default_every = (settings.int("incidents.every_s").max(1) as f64).max(floor);
+        let default_every = self.default_every_s().max(floor);
         const RED_REPROBE_S: f64 = 30.0;
         let red_reprobe = RED_REPROBE_S.max(floor);
         let signing_min = self.seams.signing_wake_min_s.unwrap_or(SIGNING_WAKE_MIN_S).max(0.0);
@@ -818,11 +832,11 @@ impl IncidentEngine {
     }
 
     /// Earliest next wake delay across all selected incidents honoring per-incident cadences,
-    /// scheduler floor, `incidents.reprobe_s`, and `incidents.flip_reprobe_s`.
+    /// scheduler floor, the post-repair reprobe cadence, and the flip-reprobe cadence.
     pub fn next_wake_s(&self, settings: &Settings, now: f64) -> f64 {
         const SCHEDULER_FLOOR_S: f64 = 1.0;
         let floor = self.seams.scheduler_floor_s.unwrap_or(SCHEDULER_FLOOR_S).max(1.0);
-        let default_every = (settings.int("incidents.every_s").max(1) as f64).max(floor);
+        let default_every = self.default_every_s().max(floor);
         const SELF_PROBE_GRACE_S: f64 = 120.0;
         let self_probe_grace_s = SELF_PROBE_GRACE_S;
         let mut min_wait = default_every;
@@ -905,13 +919,11 @@ impl IncidentEngine {
         }
     }
 
-    fn is_dark(&self, spec: &IncidentSpec, darks: &[DarkRecord], now: f64) -> bool {
+    fn is_dark(&self, spec: &IncidentSpec, darks: &[DarkRecord], now: f64, settings: &Settings) -> bool {
         if dark_covers(darks, None, Some(spec.id), now).is_some() {
             return true;
         }
-        spec.units
-            .iter()
-            .any(|u| dark_covers(darks, Some(u), None, now).is_some())
+        spec.front && dark_covers(darks, Some(&crate::incidents_probes::front_unit(settings)), None, now).is_some()
     }
 
     fn probe_entry(
@@ -990,7 +1002,7 @@ impl IncidentEngine {
                 const QUOTA_UNDERBURN_PCT: f64 = 90.0;
                 match &self.seams.quota_rooms {
                     Some(f) => match f(now) {
-                        Ok(rooms) => probe_quota_underburn(&rooms, QUOTA_UNDERBURN_LEAD_S, QUOTA_UNDERBURN_PCT),
+                        Ok(rooms) => probe_quota_underburn(&rooms, now, QUOTA_UNDERBURN_LEAD_S, QUOTA_UNDERBURN_PCT),
                         Err(why) => ProbeReading::unknown(format!("not read: {why}")),
                     },
                     None => ProbeReading::unknown("not read: quota headroom source not bound"),
@@ -1244,7 +1256,7 @@ impl IncidentEngine {
 
         for spec in &specs {
             let id = spec.id.to_string();
-            if self.is_dark(spec, &darks, now) {
+            if self.is_dark(spec, &darks, now, settings) {
                 let r = ProbeReading {
                     status: Status::Planned,
                     detail: "declared dark (PLANNED); no repair or page".into(),
@@ -1523,20 +1535,19 @@ impl IncidentEngine {
             }
 
             // Rule 3 + Tier 3 restart guards: unit started < 5 min ago AND socket hello liveness check!
-            if tier == RepairTier::Tier3Restart {
-                if let Some(unit) = spec.units.first() {
-                    if let Some(uptime_fn) = &self.seams.unit_uptime_s {
-                        if let Some(up_s) = uptime_fn(unit, now) {
-                            if up_s < UNIT_START_HOLD_S {
-                                held_reasons.insert(
-                                    id,
-                                    format!(
-                                        "held: {unit} started {:.0}s ago (< {:.0}s)",
-                                        up_s, UNIT_START_HOLD_S
-                                    ),
-                                );
-                                continue;
-                            }
+            if tier == RepairTier::Tier3Restart && spec.front {
+                if let Some(uptime_fn) = &self.seams.unit_uptime_s {
+                    let unit = crate::incidents_probes::front_unit(settings);
+                    if let Some(up_s) = uptime_fn(&unit, now) {
+                        if up_s < UNIT_START_HOLD_S {
+                            held_reasons.insert(
+                                id,
+                                format!(
+                                    "held: {unit} started {:.0}s ago (< {:.0}s)",
+                                    up_s, UNIT_START_HOLD_S
+                                ),
+                            );
+                            continue;
                         }
                     }
                 }

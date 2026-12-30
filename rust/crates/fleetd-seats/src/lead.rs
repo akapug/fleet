@@ -25,8 +25,7 @@ fn order(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, se
     let room = record.get("room").and_then(Value::as_str).filter(|r| !r.is_empty());
     let room_project = room.and_then(|r| crate::duty::project_key_from_global(global, r).ok().flatten());
     const OUTBOX_LEAD_PROJECT: &str = "fleet";
-    // Build the team policy lazily only when a registered project actually has an authored team to validate:
-    // use the caller's setting fold when it supplies `project_state.team_roles`, else fall back to `<global>/settings.json`.
+    // Build the team policy lazily only when a registered project actually has an authored team to validate.
     let mut policy: Option<Result<crate::team::Policy, String>> = None;
     let project_leads: Vec<String> = [room_project, Some(OUTBOX_LEAD_PROJECT.to_owned())]
         .into_iter()
@@ -34,10 +33,7 @@ fn order(global: &Path, chat_dir: Option<&Path>, record: &Map<String, Value>, se
         .filter_map(|project| {
             let lead = crate::team::lead_lazy(global, &project, || {
                 policy
-                    .get_or_insert_with(|| match setting("project_state.team_roles") {
-                        Some(v) => crate::team::Policy::of(|k| (k == "project_state.team_roles").then(|| v.clone())),
-                        None => crate::team::home_policy(global),
-                    })
+                    .get_or_insert_with(|| crate::team::home_policy(global))
                     .clone()
             })
             .ok()

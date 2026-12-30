@@ -183,10 +183,21 @@ fn load_map<T: for<'de> Deserialize<'de>>(memo: Option<&serde_json::Map<String, 
         .unwrap_or_default()
 }
 
-fn every(s: &Settings) -> Duration {
-    let raw = s.number("bones.key429.sample_s").unwrap_or(60.0);
-    let clamped = if raw.is_finite() { raw.clamp(1.0, 86_400.0) } else { 60.0 };
-    fleetd_infra::time::safe_duration_secs(clamped)
+const KEY429_SAMPLE_S: f64 = 60.0;
+
+fn sample_s(root: &Path) -> f64 {
+    let mut scoped = BTreeMap::new();
+    fleetd_infra::scoped_env::apply(root, &mut scoped);
+    scoped
+        .get("FLEETD_TEST_KEY429_SAMPLE_S")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(KEY429_SAMPLE_S)
+        .clamp(1.0, 86_400.0)
+}
+
+fn every(root: &Path) -> Duration {
+    fleetd_infra::time::safe_duration_secs(sample_s(root))
 }
 
 fn deliver(tell: Option<&Tell>, seat: Option<&str>, text: &str, key: &str) -> bool {
@@ -267,7 +278,7 @@ impl Pass {
     }
 
     pub(crate) fn first(root: &Path) -> Duration {
-        every(&Settings::load(root).unwrap_or_else(|_| Settings::empty()))
+        every(root)
     }
 
     fn dirs(&self, s: &Settings) -> Vec<PathBuf> {
@@ -289,7 +300,7 @@ impl Pass {
         /// SSH timeout in seconds for each node proxy-log read.
         const KEY429_NODE_TIMEOUT_S: u64 = 15;
         let nodes_on = s.flag("bones.key429.nodes");
-        let every_s = KEY429_NODE_EVERY * s.number("bones.key429.sample_s").unwrap_or(60.0).max(1.0);
+        let every_s = KEY429_NODE_EVERY * sample_s(&self.root);
         let timeout_s = KEY429_NODE_TIMEOUT_S;
         let ssh = {
             let v = s.text("seats.node_census_ssh");
@@ -326,7 +337,8 @@ impl Pass {
         let min_429: u64 = 10;
         let sustain: i64 = 3;
         let clear_s: f64 = 600.0;
-        let owner_s = s.number("bones.key429.phone_after_s").unwrap_or(1800.0);
+        const KEY429_PHONE_AFTER_S: f64 = 1800.0;
+        let owner_s = KEY429_PHONE_AFTER_S;
         /// Maximum tail bytes read per proxy log on a key429 pass.
         const KEY429_TAIL_BYTES: u64 = 8_388_608;
         let tail_bytes = KEY429_TAIL_BYTES;
@@ -465,11 +477,11 @@ impl Body for Pass {
         let s = match self.load_settings(now) {
             Ok(s) => s,
             Err(why) => {
-                ctx.wake_in(every(&Settings::empty()));
+                ctx.wake_in(every(&self.root));
                 return Outcome::Failed(why);
             }
         };
-        ctx.wake_in(every(&s));
+        ctx.wake_in(every(&self.root));
         match self.fire_with_settings(now, &s) {
             Err(why) => Outcome::Failed(why),
             Ok(true) => Outcome::Changed,
@@ -509,11 +521,9 @@ mod hardening_w3_tests {
     use super::*;
 
     #[test]
-    fn every_clamps_huge_sample_s() {
-        let mut doc = serde_json::Map::new();
-        doc.insert("bones.key429.sample_s".into(), json!(1e30));
-        let d = every(&Settings::from_doc(doc));
-        assert!(d <= Duration::from_secs(86_400), "every must clamp huge sample_s, got {d:?}");
+    fn every_defaults_to_60s() {
+        let dir = std::env::temp_dir().join(format!("g5-w3-key429-every-{}", std::process::id()));
+        assert_eq!(every(&dir), Duration::from_secs(60));
     }
 
     #[test]
@@ -548,21 +558,21 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(crate::settings::OVERRIDES);
-        std::fs::write(&path, json!({"bones.key429.sample_s": 45}).to_string()).unwrap();
+        std::fs::write(&path, json!({"bones.key429.window_min": 15}).to_string()).unwrap();
 
         let mut pass = Pass::new(&dir, None, None);
         // Far-future `now` satisfies racy-clean (`now - max(mtime, ctime) >= 2.0`) deterministically with zero sleep.
         let s1 = pass.load_settings(4_000_000_000.0).unwrap();
-        assert_eq!(s1.number("bones.key429.sample_s"), Some(45.0));
+        assert_eq!(s1.number("bones.key429.window_min"), Some(15.0));
         assert!(pass.cached_settings.is_some());
 
         let s2 = pass.load_settings(4_000_000_060.0).unwrap();
-        assert_eq!(s2.number("bones.key429.sample_s"), Some(45.0));
+        assert_eq!(s2.number("bones.key429.window_min"), Some(15.0));
 
         // Modify file size -> stamp changes -> cache invalidates immediately.
-        std::fs::write(&path, json!({"bones.key429.sample_s": 120, "extra": "bump"}).to_string()).unwrap();
+        std::fs::write(&path, json!({"bones.key429.window_min": 30, "extra": "bump"}).to_string()).unwrap();
         let s3 = pass.load_settings(4_000_000_120.0).unwrap();
-        assert_eq!(s3.number("bones.key429.sample_s"), Some(120.0));
+        assert_eq!(s3.number("bones.key429.window_min"), Some(30.0));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

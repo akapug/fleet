@@ -968,34 +968,29 @@ pub(crate) fn probe_paused_past_due_live_loaded(
     evaluate_paused_past_due(loaded, now, unit_files.as_ref(), fenced_units)
 }
 
-/// Probe `quota-underburn`: projects `used_at_reset = (100 - room_pct) + burn_pct_h * (reset_in_s / 3600)`
-/// inside `lead_s`. An unreadable room or slope returns `UNKNOWN`, never `GREEN`.
-pub fn probe_quota_underburn(rooms: &[QuotaRoom], lead_s: f64, underburn_pct: f64) -> ProbeReading {
+pub fn probe_quota_underburn(rooms: &[QuotaRoom], now: f64, lead_s: f64, underburn_pct: f64) -> ProbeReading {
     if rooms.is_empty() {
         return ProbeReading::unknown("no quota headroom readings available");
     }
+    let threshold = 100.0 - underburn_pct;
     let mut red = Vec::new();
     let mut unread = Vec::new();
     for r in rooms {
-        let Some(reset_s) = r.reset_in_s else {
-            unread.push(format!("{}: reset unread", r.pool));
+        let Some((points, at, who)) = r.waste.as_ref() else {
+            unread.push(format!("{}: waste unread", r.pool));
             continue;
         };
-        if reset_s < 0.0 || reset_s > lead_s {
+        let to_refill_s = at - now;
+        if !(to_refill_s > 0.0 && to_refill_s <= lead_s) {
             continue;
         }
-        let (Some(room), Some(burn)) = (r.room_pct, r.burn_pct_h) else {
-            unread.push(format!("{}: room/burn unread", r.pool));
-            continue;
-        };
-        let used_at_reset = (100.0 - room) + burn * (reset_s / 3600.0);
-        if used_at_reset < underburn_pct {
+        if *points > threshold {
             red.push(format!(
-                "{} projected {:.1}% < {:.1}% at reset ({:.1}h left)",
+                "{}: {:.1} % of {} is lost at its refill in {:.1} h",
                 r.pool,
-                used_at_reset,
-                underburn_pct,
-                reset_s / 3600.0
+                points,
+                who,
+                to_refill_s / 3600.0
             ));
         }
     }
@@ -1005,7 +1000,12 @@ pub fn probe_quota_underburn(rooms: &[QuotaRoom], lead_s: f64, underburn_pct: f6
     if !unread.is_empty() {
         return ProbeReading::unknown(unread.join("; "));
     }
-    ProbeReading::green(format!("{} pool(s) on pace", rooms.len()))
+    ProbeReading::green(format!(
+        "{} pool(s): none strands more than {:.0} % at a refill inside {:.1} h",
+        rooms.len(),
+        threshold,
+        lead_s / 3600.0
+    ))
 }
 
 #[derive(Clone, Debug)]
@@ -1622,7 +1622,10 @@ pub fn evaluate_timer_failed(
             off.push(format!("{unit} {active}"));
         }
     }
-    // Also surface any loaded user `.timer` (or its backing `.service`) currently in `failed` state.
+    let rendered_keys: BTreeSet<String> = rendered_timers
+        .iter()
+        .map(|t| t.strip_suffix(".timer").unwrap_or(t).to_string())
+        .collect();
     for (unit, (_, active, _)) in live_units {
         if active != "failed" {
             continue;
@@ -1647,6 +1650,17 @@ pub fn evaluate_timer_failed(
                 Some("masked" | "masked-runtime")
             ) {
                 continue;
+            }
+        }
+        // A unit Fleet did not render is another team's own, and when the last thing it printed is
+        // its own `fleet chat: id <id>` row it already told its own people: that is not Fleet's
+        // incident. Silence is not a telling — `said` knowing nothing, or printing some other line,
+        // still rings — and a unit of a rendered timer rings whatever its last line says.
+        if !rendered_keys.contains(key) {
+            if let Some(why) = said(unit) {
+                if is_own_chat_post(&why) {
+                    continue;
+                }
             }
         }
         let entry = format!("{unit} failed");
@@ -1755,15 +1769,48 @@ pub(crate) fn probe_timer_failed_live_with_pauses(
     )
 }
 
-/// The last line the unit's own process printed, not what systemd said of it.
+/// The last thing a unit printed is its own `fleet chat: id <id>` row — the post it made for its own
+/// people — and not some other line that merely mentions one.
+fn is_own_chat_post(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("fleet chat: id ") else {
+        return false;
+    };
+    let id = rest.trim();
+    id.len() >= 8 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 fn last_words(unit: &str, timeout: Duration, output_max_bytes: usize) -> Option<String> {
+    last_words_resolved(unit, timeout, output_max_bytes, None)
+}
+
+/// [`last_words`], with `systemctl` and `journalctl` resolved from `bin` when it is `Some` (a test
+/// seam: a stub stands in for the real systemd, and no process-wide `PATH` is touched); `None`
+/// resolves them from `PATH` as production does. Same contract.
+fn last_words_resolved(unit: &str, timeout: Duration, output_max_bytes: usize, bin: Option<&Path>) -> Option<String> {
     const LONGEST: usize = 400;
-    let mut cmd = std::process::Command::new("journalctl");
-    cmd.args(["--user", "--quiet", "--no-pager", "--output=cat", "--lines=1", &format!("_SYSTEMD_USER_UNIT={unit}")]);
+    let invocation = invocation_id_resolved(unit, timeout, output_max_bytes, bin)?;
+    let mut cmd = match bin {
+        Some(dir) => std::process::Command::new(dir.join("journalctl")),
+        None => std::process::Command::new("journalctl"),
+    };
+    cmd.args(["--user", "--quiet", "--no-pager", "--output=cat", "--lines=1", &format!("_SYSTEMD_INVOCATION_ID={invocation}")]);
     let out = fleetd_infra::child::bounded(&mut cmd, None, timeout).ok()?;
     let line = String::from_utf8_lossy(out.out.get(..out.out.len().min(output_max_bytes))?).split_whitespace().collect::<Vec<_>>().join(" ");
     let cut: String = line.chars().take(LONGEST).collect();
     (!cut.is_empty()).then(|| if cut.len() < line.len() { cut + "..." } else { cut })
+}
+
+/// The id of the unit's last run, from `systemctl --user show -p InvocationID UNIT`, with `systemctl`
+/// resolved from `bin` when it is `Some` (a test seam).
+fn invocation_id_resolved(unit: &str, timeout: Duration, output_max_bytes: usize, bin: Option<&Path>) -> Option<String> {
+    let mut cmd = match bin {
+        Some(dir) => std::process::Command::new(dir.join("systemctl")),
+        None => std::process::Command::new("systemctl"),
+    };
+    cmd.args(["--user", "--quiet", "--no-pager", "show", "-p", "InvocationID", "--value", unit]);
+    let out = fleetd_infra::child::bounded(&mut cmd, None, timeout).ok()?;
+    let id = String::from_utf8_lossy(out.out.get(..out.out.len().min(output_max_bytes))?).trim().to_string();
+    (!id.is_empty()).then_some(id)
 }
 
 pub(crate) fn probe_dropped_units_live(shared_units: &crate::doctor_estate::Units) -> ProbeReading {
@@ -1776,16 +1823,11 @@ pub(crate) fn probe_dropped_units_live(shared_units: &crate::doctor_estate::Unit
     }
 }
 
-pub(crate) fn fenced_legacy_units(settings: &crate::settings::Settings) -> BTreeSet<String> {
-    let key = match settings.value("legacy_fence.units").is_array() {
-        true => "legacy_fence.units",
-        false => "prior_fence.units",
-    };
-    let mut set: BTreeSet<String> = settings.words(key).into_iter().collect();
-    // Ensure default fenced legacy follower units are always included even when settings catalog omits legacy_fence.units.
-    set.insert("fab-release-follow.timer".into());
-    set.insert("fab-release-follow.service".into());
-    set
+pub(crate) fn fenced_legacy_units(_settings: &crate::settings::Settings) -> BTreeSet<String> {
+    BTreeSet::from([
+        "fab-release-follow.timer".into(),
+        "fab-release-follow.service".into(),
+    ])
 }
 
 fn active_pause_keys_from_loaded(loaded: &PauseRegistryLoad, now: f64) -> BTreeSet<String> {
@@ -2362,23 +2404,29 @@ pub fn scan_hog_tool_children(_proc_root: &Path) -> Result<Vec<HogCandidate>, St
     Err("not read: procfs hog scan unsupported on non-Linux".into())
 }
 
-/// Live systemd user unit name for the resident front daemon (external host unit contract).
-pub(crate) const FRONT_SYSTEMD_UNIT: &str = "fleet-fleetd-current.service";
+pub fn front_unit(settings: &crate::settings::Settings) -> String {
+    let named = settings.text("release.follow.front_unit");
+    if named.trim().is_empty() {
+        fleetd_infra::settings_read::fleet_default_text("release.follow.front_unit")
+    } else {
+        named.trim().to_owned()
+    }
+}
 
-/// Bounded Tier-3 resident restart via `systemctl --user restart` on Linux.
+/// Bounded Tier-3 resident restart via `systemctl --user restart` on `unit`, the front unit [`front_unit`] reads.
 #[cfg(target_os = "linux")]
-pub fn restart_residents_systemd(timeout: Duration) -> Result<String, String> {
+pub fn restart_residents_systemd(unit: &str, timeout: Duration) -> Result<String, String> {
     let mut cmd = std::process::Command::new("systemctl");
-    cmd.args(["--user", "restart", FRONT_SYSTEMD_UNIT]);
+    cmd.args(["--user", "restart", unit]);
     match fleetd_infra::child::bounded(&mut cmd, None, timeout) {
         Ok(o) if o.status.is_some_and(|s| s.success()) => {
-            Ok(format!("restarted {FRONT_SYSTEMD_UNIT}"))
+            Ok(format!("restarted {unit}"))
         }
         Ok(o) => {
             let err = String::from_utf8_lossy(&o.err);
             let msg = err.trim();
             if msg.is_empty() {
-                Err(format!("systemctl --user restart {FRONT_SYSTEMD_UNIT} failed"))
+                Err(format!("systemctl --user restart {unit} failed"))
             } else {
                 Err(format!("systemctl restart failed: {msg}"))
             }
@@ -2388,7 +2436,7 @@ pub fn restart_residents_systemd(timeout: Duration) -> Result<String, String> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub fn restart_residents_systemd(_timeout: Duration) -> Result<String, String> {
+pub fn restart_residents_systemd(_unit: &str, _timeout: Duration) -> Result<String, String> {
     Err("no repair connected: systemd user restart unsupported on this OS".into())
 }
 
@@ -2396,6 +2444,7 @@ pub fn restart_residents_systemd(_timeout: Duration) -> Result<String, String> {
 mod timer_census_limit_tests {
     use super::*;
     use crate::incidents::Status;
+    use std::os::unix::fs::PermissionsExt;
 
     /// The bug that paged: services that restarted in a burst while their server was down, and were up again.
     #[test]
@@ -2471,6 +2520,78 @@ mod timer_census_limit_tests {
         );
         assert_eq!(res.status, Status::Unknown, "{res:?}");
         assert!(res.detail.contains("health.timer_max_units"), "{res:?}");
+    }
+
+    #[test]
+    fn a_foreign_failed_timer_that_told_its_own_people_is_not_an_incident() {
+        let (dropped, fenced, paused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        // One rendered timer of Fleet's own, kept healthy, so GREEN stands for "nothing to ring".
+        let rendered = vec!["fleet-keep.timer".to_string()];
+        let mut unit_files = BTreeMap::new();
+        unit_files.insert("fleet-keep.timer".to_string(), "enabled".to_string());
+        unit_files.insert("teammate-nightly-gate.service".to_string(), "static".to_string());
+        unit_files.insert("fab-release-follow.service".to_string(), "static".to_string());
+        let mut live = BTreeMap::new();
+        live.insert("fleet-keep.timer".to_string(), ("loaded".into(), "active".into(), "waiting".into()));
+        live.insert("teammate-nightly-gate.timer".to_string(), ("loaded".into(), "waiting".into(), "elapsed".into()));
+        live.insert("teammate-nightly-gate.service".to_string(), ("loaded".into(), "failed".into(), "failed".into()));
+        let run = |said: &dyn Fn(&str) -> Option<String>| {
+            evaluate_timer_failed(&rendered, &dropped, &fenced, &live, Some(&unit_files), &paused, said)
+        };
+        // Told its own people: the last line is its own `fleet chat: id` post.
+        let told = run(&|u| (u == "teammate-nightly-gate.service").then(|| "fleet chat: id 762d529c791a".to_string()));
+        assert_eq!(told.status, Status::Green, "a foreign unit that posted its own chat row is not an incident: {told:?}");
+        // Silent: a failed line that is not its post still rings.
+        let silent = run(&|u| (u == "teammate-nightly-gate.service").then(|| "red legs: follower".to_string()));
+        assert_eq!(silent.status, Status::Red, "a foreign unit that failed without a post must ring: {silent:?}");
+        assert!(silent.detail.contains("red legs: follower"), "{silent:?}");
+        // `said` knows nothing: that is silence, not a post, so it still rings.
+        let none = run(&|_| None);
+        assert_eq!(none.status, Status::Red, "silence is not 'told': a foreign unit with no last line must ring: {none:?}");
+        // A rendered timer's own backing service rings whatever its last line says: the cure is
+        // for foreign units only.
+        let rendered_own = vec!["fleet-keep.timer".to_string(), "fab-release-follow.timer".to_string()];
+        live.insert("fab-release-follow.timer".to_string(), ("loaded".into(), "waiting".into(), "elapsed".into()));
+        live.insert("fab-release-follow.service".to_string(), ("loaded".into(), "failed".into(), "failed".into()));
+        let rendered_backing = evaluate_timer_failed(
+            &rendered_own, &dropped, &fenced, &live, Some(&unit_files), &paused,
+            &|_| Some("fleet chat: id 762d529c791a".to_string()),
+        );
+        assert!(rendered_backing.detail.contains("fab-release-follow.service"), "a rendered timer's unit always rings: {rendered_backing:?}");
+    }
+
+    #[test]
+    fn a_timer_whose_last_run_silent_rings_even_when_an_earlier_run_posted() {
+        let home = crate::home::Home::new("timer-last-run-silent");
+        let bin = home.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        // `systemctl --user show -p InvocationID --value <unit>`: the id of the unit's LAST run.
+        let systemctl = bin.join("systemctl");
+        fs::write(&systemctl, "#!/bin/sh\necho 11111111111111111111111111111111\n").unwrap();
+        fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o755)).unwrap();
+        let journalctl = bin.join("journalctl");
+        fs::write(&journalctl, "#!/bin/sh\ncase \"$*\" in\n*_SYSTEMD_USER_UNIT=*) echo 'fleet chat: id 762d529c791a' ;;\nesac\nexit 0\n").unwrap();
+        fs::set_permissions(&journalctl, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let read = last_words_resolved("teammate-nightly-gate.service", Duration::from_secs(5), 4096, Some(&bin));
+        // The last run printed nothing: `None`, and `None` already rings (evaluate_timer_failed).
+        assert!(read.is_none(), "the last run printed nothing, so last_words_resolved must be None, got {read:?}");
+
+        // The ring, end to end: a foreign timer whose last run is silent rings even though an
+        // earlier run posted. evaluate_timer_failed sees `said` = None here and rings.
+        let (dropped, fenced, paused) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        let rendered = vec!["fleet-keep.timer".to_string()];
+        let mut unit_files = BTreeMap::new();
+        unit_files.insert("fleet-keep.timer".to_string(), "enabled".to_string());
+        unit_files.insert("teammate-nightly-gate.service".to_string(), "static".to_string());
+        let mut live = BTreeMap::new();
+        live.insert("fleet-keep.timer".to_string(), ("loaded".into(), "active".into(), "waiting".into()));
+        live.insert("teammate-nightly-gate.timer".to_string(), ("loaded".into(), "waiting".into(), "elapsed".into()));
+        live.insert("teammate-nightly-gate.service".to_string(), ("loaded".into(), "failed".into(), "failed".into()));
+        // `said` returns None for the failed unit: its last run was silent. It must ring.
+        let reading = evaluate_timer_failed(&rendered, &dropped, &fenced, &live, Some(&unit_files), &paused, &|_| None);
+        assert_eq!(reading.status, Status::Red, "a silent last run must ring: {reading:?}");
+        assert!(reading.detail.contains("teammate-nightly-gate.service"), "the failed unit must be named: {reading:?}");
     }
 
     #[test]

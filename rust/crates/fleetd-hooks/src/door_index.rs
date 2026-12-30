@@ -376,7 +376,7 @@ impl BaseLoaded {
     fn rows(&self) -> &[Arc<StoreEntry>] {
         self.rows.get_or_init(|| {
             PARSES.with(|c| c.set(c.get() + 1));
-            let racy = fleetd_store::store_jit::racy_s(&self.global_dir);
+            let racy = fleetd_store::store_jit::RACY_S;
             store_model::rows_of_read_shared(&self.global_dir, &self.roots, &self.files, racy, self.now).rows
         })
     }
@@ -418,7 +418,7 @@ fn load_project_rows(
     let mut scoped = Vec::with_capacity(base.files.len() + extra_files.len());
     scoped.extend(base.files.iter().cloned());
     scoped.extend(extra_files.iter().cloned());
-    let racy = fleetd_store::store_jit::racy_s(&base.global_dir);
+    let racy = fleetd_store::store_jit::RACY_S;
     store_model::rows_of_read_shared(&base.global_dir, &roots, &scoped, racy, base.now).rows
 }
 

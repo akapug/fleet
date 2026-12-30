@@ -639,7 +639,7 @@ fn host_paths(line: &str) -> String {
             b.get(i + 1 + n).filter(|c| **c == b'/' || **c == b'\\').map(|_| n + 2)
         } else if b[i].is_ascii_alphabetic() && b.get(i + 1) == Some(&b':') && matches!(b.get(i + 2), Some(b'/' | b'\\')) {
             Some(3)
-        } else if b[i] == b'/' {
+        } else if b[i] == b'/' && b.get(i + 1).is_some_and(|c| !stop(*c)) {
             Some(1)
         } else {
             None
@@ -1239,6 +1239,16 @@ mod scratch_and_why_tests {
         ] {
             assert!(why_text(line, 400).is_some_and(|w| w.contains("line id 0123456789ab") || w.to_ascii_lowercase().contains("line id a1b2c3d4e5f6")), "kept: {line}");
         }
+    }
+
+    #[test]
+    fn why_text_keeps_a_lone_slash_and_masks_a_real_host_path() {
+        let kept = why_text("name it with user.name / user.email", 240).expect("the line holds no credential");
+        assert_eq!(kept, "name it with user.name / user.email", "a lone slash before a space is no host path: {kept}");
+        // a slash last in the line is kept too: nothing follows it to make a path
+        assert_eq!(why_text("look at /", 240).as_deref(), Some("look at /"));
+        // a real host path still masks
+        assert_eq!(why_text("see /home/x/y now", 240).as_deref(), Some("see [path] now"));
     }
 
     // danger: secret: the carve-out is for the exact grammar only; a value beside it, a forged shape or a credential word elsewhere keeps nothing.

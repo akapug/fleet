@@ -98,9 +98,6 @@ pub struct FoldPort {
     pub session_path: Option<&'static str>,
     /// The argv tail that resumes one through the family's own CLI, `{session}` filled.
     pub resume_argv: Option<&'static str>,
-    /// The CLI only fills its input box with a first-turn word when it reopens a session, so a resume types that turn
-    /// into the pane instead.
-    pub resume_types_first_turn: bool,
     /// The prefix cv's catalog puts before the family's native session id.
     pub cv_id_prefix: Option<&'static str>,
     /// `cv port --thinking` for the read-out.
@@ -190,9 +187,15 @@ pub struct Family {
     pub context: Option<&'static str>,
     /// The argv tail that has the CLI run a first prompt and stay interactive, `{prompt}` filled as one word.
     pub first_turn_argv: Option<&'static str>,
-    /// The argv tail that takes `first_turn_argv`'s place for a headless helper: the CLI runs that one prompt with no
-    /// terminal and exits. None: unmeasured, and its helper is started as its seat is.
+    /// The argv tail that takes `first_turn_argv`'s place where there is no terminal (a headless helper, a seat on the
+    /// headless host): the CLI runs that one prompt and exits. None: its `first_turn_argv` does that by itself where it has
+    /// no terminal (Claude Code), or it has no such form, and then a seat of it is refused on the headless host.
+    /// Words before a `{flags}` go right after the program, before the flags of the seat's recorded line.
     pub print_argv: Option<&'static str>,
+    /// The argv tail of one such run that goes on in a session it had, `{session}` and `{prompt}` filled, for a CLI whose
+    /// print form is a subcommand with a session word of its own. None: the family's resume words beside its program
+    /// ([`FoldPort::resume_argv`]), then `print_argv`.
+    pub print_resume_argv: Option<&'static str>,
     /// Regex on the title of the limit DIALOG drawn over the composer (`harnesses.py` `wall_dialog`).
     pub wall_dialog: Option<&'static str>,
     /// Regex on the pane line printed when a turn finishes (`harnesses.py` `turn_end`).
@@ -264,10 +267,10 @@ const FAMILY_BASE: Family = Family {
     meters: &[], fold: None, port: None, compaction: "native", push: "agent", labels: &[],
     wakes_itself: None, mid_turn_input: false, own_loop: false, models: &[], launcher: None,
     home_env: "XDG_CONFIG_HOME", own_session: None, exit_text: None, lost_regex: None,
-    mcp: None, context: None, first_turn_argv: None, print_argv: None, wall_dialog: None, turn_end: None, no_turn: None,
+    mcp: None, context: None, first_turn_argv: None, print_argv: None, print_resume_argv: None, wall_dialog: None, turn_end: None, no_turn: None,
 };
 const FOLD_PORT_BASE: FoldPort = FoldPort {
-    cv: None, window: None, resume: None, session_path: None, resume_argv: None, resume_types_first_turn: false,
+    cv: None, window: None, resume: None, session_path: None, resume_argv: None,
     cv_id_prefix: None, cv_thinking: None, writer: None, session_store: None, session_entries: &[], mint_session: None,
 };
 
@@ -318,7 +321,7 @@ static DEVIN_PORT: FoldPort = FoldPort {
 static DEVIN_MCP: McpSource = McpSource { files: &[], argv: &["devin", "mcp", "list"], none: None };
 
 static OPENCODE_PORT: FoldPort = FoldPort {
-    resume_argv: Some("--session {session}"), resume_types_first_turn: true,
+    resume_argv: Some("--session {session}"),
     // opencode2's id is chosen at launch and no hook reports it: fleet mints one so the record can name it.
     mint_session: Some("ses_{id}"),
     ..FOLD_PORT_BASE
@@ -361,6 +364,7 @@ pub static FAMILIES: &[Family] = &[
         name: "codex", cli: Some("codex"), hooks: Some("codex-hooks"), port: Some(CODEX_PORT),
         wakes_itself: Some(false), mid_turn_input: true, home_env: "CODEX_HOME", exit_text: Some("/exit"),
         mcp: Some(CODEX_MCP), first_turn_argv: Some("{prompt}"), print_argv: Some("exec {prompt}"),
+        print_resume_argv: Some("exec resume {session} {prompt}"),
         turn_end: Some(r"^\s*Worked for [0-9hms. ]+"), ..FAMILY_BASE
     },
     Family {
@@ -373,7 +377,10 @@ pub static FAMILIES: &[Family] = &[
     },
     Family {
         name: "opencode", cli: Some("opencode"), comms: &["opencode", "opencode2"], hooks: Some("opencode-plugin"), port: Some(OPENCODE_PORT), wakes_itself: Some(false),
-        first_turn_argv: Some("--prompt {prompt}"), wall_dialog: Some("Free limit reached"),
+        // Its first turn is typed into the pane: with `--prompt` 2.5.1 now and then only fills its input box, and the
+        // agent stands there deaf. `run` before the line's own flags: after them 2.5.1 answers "Unrecognized flag: --auto
+        // in command opencode run".
+        print_argv: Some("run {flags} {prompt}"), wall_dialog: Some("Free limit reached"),
         turn_end: Some(OPENCODE_TURN_END), no_turn: Some(OPENCODE_NO_TURN), ..FAMILY_BASE
     },
     Family {
@@ -383,12 +390,12 @@ pub static FAMILIES: &[Family] = &[
     },
     Family {
         name: "cursor", cli: Some("cursor"), hooks: Some("claude-settings"), port: Some(CURSOR_PORT),
-        mcp: Some(CURSOR_MCP), context: Some("cursor"), first_turn_argv: Some("{prompt}"), ..FAMILY_BASE
+        mcp: Some(CURSOR_MCP), context: Some("cursor"), first_turn_argv: Some("{prompt}"), print_argv: Some("-p {prompt}"), ..FAMILY_BASE
     },
     Family {
         name: "grok", cli: Some("grok"), hooks: Some("claude-settings"), meters: GROK_METERS,
         port: Some(GROK_PORT), exit_text: Some("/exit"), mcp: Some(GROK_MCP),
-        first_turn_argv: Some("{prompt}"), ..FAMILY_BASE
+        first_turn_argv: Some("{prompt}"), print_argv: Some("-p {prompt}"), ..FAMILY_BASE
     },
 ];
 
@@ -632,6 +639,17 @@ pub fn hookless(harness: &str, record: Option<&serde_json::Map<String, serde_jso
     }
 }
 
+/// Whether the seat runs on the headless host: no window, and each of its turns is one run of its program that ends.
+pub fn headless(record: &serde_json::Map<String, serde_json::Value>) -> bool {
+    record.get("pane_host").and_then(serde_json::Value::as_str) == Some("headless")
+}
+
+/// Whether fleet starts this seat's turns itself, so it owes no waiter: a typed line for a program only its pane wakes
+/// ([`hookless`]), a new run of its program for a seat with no window, whatever its harness.
+pub fn fleet_wakes(harness: &str, record: Option<&serde_json::Map<String, serde_json::Value>>) -> bool {
+    record.is_some_and(headless) || hookless(harness, record)
+}
+
 /// The family row that serves a record of this harness, with `harness` forced to the word asked for.
 fn family_row(harness: &str, record: Option<&serde_json::Map<String, serde_json::Value>>) -> Option<&'static Family> {
     let mut owned = serde_json::Map::new();
@@ -787,6 +805,13 @@ pub fn pi_run_dir(record: &serde_json::Map<String, serde_json::Value>) -> Option
 
 pub fn pi_config_dir(record: &serde_json::Map<String, serde_json::Value>) -> Option<String> {
     pi_dirs(record).and_then(|(cfg, _)| cfg)
+}
+
+/// The folder an agent keeps its skills, rules and settings in: its record's `config_home`, else the `--config-dir` its
+/// launch line names, for the record of a pi agent holds none.
+pub fn config_home(record: &serde_json::Map<String, serde_json::Value>) -> Option<std::path::PathBuf> {
+    record.get("config_home").and_then(serde_json::Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
+        .or_else(|| pi_config_dir(record)).map(Into::into)
 }
 
 /// The session file a seat's launcher keeps and resumes (`Family::own_session`, a pi seat), or why its launch line names
@@ -1072,85 +1097,6 @@ impl Start {
         Ok(())
     }
 
-    /// Insert or update an env var on this start, propagating it inside an OS-user launcher wrapper
-    /// (`<launcher> -n -u <user> -- env -i ...`) when present so post-build helper markers cross the boundary.
-    pub fn propagate_env(&mut self, key: String, value: String) {
-        if !valid_env_name(&key) {
-            return;
-        }
-        self.env.insert(key.clone(), value.clone());
-        if self.argv.len() >= 10
-            && self.argv[1] == "-n"
-            && self.argv[2] == "-u"
-            && self.argv[4] == "--"
-            && self.argv[6] == "seat-exec"
-        {
-            if matches!(key.as_str(), "HOME" | "USER" | "LOGNAME") {
-                return;
-            }
-            let prefix = format!("{key}=");
-            let entry = format!("{key}={value}");
-            let mut pos = 7;
-            while pos < self.argv.len() {
-                match self.argv[pos].as_str() {
-                    "--" => {
-                        self.argv.insert(pos, "--env".to_owned());
-                        self.argv.insert(pos + 1, entry);
-                        return;
-                    }
-                    "--env" => {
-                        if let Some(slot) = self.argv.get_mut(pos + 1) {
-                            if slot.starts_with(&prefix) {
-                                *slot = entry;
-                                return;
-                            }
-                        }
-                        pos += 2;
-                    }
-                    "--uid" | "--chdir" => pos += 2,
-                    _ => return,
-                }
-            }
-            return;
-        }
-        if self.argv.len() >= 7
-            && self.argv[1] == "-n"
-            && self.argv[2] == "-u"
-            && self.argv[4] == "--"
-            && self.argv[5] == "env"
-            && self.argv[6] == "-i"
-        {
-            let prefix = format!("{key}=");
-            let entry = format!("{key}={value}");
-            let mut pos = 7;
-            while pos < self.argv.len() && self.argv[pos].contains('=') && !self.argv[pos].starts_with('/') {
-                if self.argv[pos].starts_with(&prefix) {
-                    self.argv[pos] = entry;
-                    return;
-                }
-                pos += 1;
-            }
-            self.argv.insert(pos, entry);
-        }
-    }
-
-    /// Whether this start wraps its command in an isolated OS-user launcher with an inner `cd`
-    /// (`<launcher> -n -u <user> -- env -i K=V... /bin/sh -c ISOLATED_CHDIR_SH sh <dir> <cmd...>`).
-    pub fn has_isolated_inner_chdir(&self) -> bool {
-        has_isolated_inner_chdir_argv(&self.argv)
-    }
-
-    /// Directory the outer daemon or client process should enter before exec/spawning this start.
-    /// For an isolated OS-user start whose inner wrapper changes into `self.cwd` after switching UID,
-    /// return neutral `"/"` while preserving `self.cwd` as the recorded worktree/home path.
-    pub fn outer_cwd(&self) -> &str {
-        if self.has_isolated_inner_chdir() && std::path::Path::new(&self.cwd).is_absolute() {
-            "/"
-        } else {
-            &self.cwd
-        }
-    }
-
     /// [`Start::mode_said`] as the tail of an answer or log line.
     pub fn mode_note(&self) -> String {
         self.mode_said.as_ref().map(|said| format!("; {said}")).unwrap_or_default()
@@ -1233,7 +1179,7 @@ const STAGE_TMPFS: u8 = 0;
 const STAGE_RW: u8 = 1;
 const STAGE_RO: u8 = 2;
 
-/// The filesystem facts `build_bwrap_argv` needs.
+/// The filesystem facts `try_build_bwrap_argv` needs.
 pub trait Fs {
     /// `os.path.exists`.
     fn exists(&self, path: &str) -> bool;
@@ -1447,7 +1393,7 @@ pub fn discover_git_mounts(fs: &dyn Fs, worktree: Option<&str>) -> (Vec<String>,
     (rw, ro)
 }
 
-/// The `home` fields `build_bwrap_argv` reads (`sandbox.py` uses `getattr(home, name, None)`).
+/// The `home` fields `try_build_bwrap_argv` reads (`sandbox.py` uses `getattr(home, name, None)`).
 #[derive(Debug, Clone, Default)]
 pub struct SandboxHome {
     /// `home.global_dir`.
@@ -1677,41 +1623,10 @@ impl ProtectedRoots {
     }
 }
 
-pub fn build_bwrap_argv(
-    fs: &dyn Fs,
-    req: &BwrapRequest,
-    socket_for: &dyn Fn(&str) -> Option<String>,
-) -> Vec<String> {
-    plan_bwrap_argv(fs, req, socket_for, false).unwrap_or_default()
-}
-
-/// Fallible counterpart to [`build_bwrap_argv`]: returns [`Err(SandboxUnavailable)`] when any
-/// requested writable mount (worktree/launch cwd, git metadata, config_home, scratch env dir, or
-/// socket) overlaps a protected root.
 pub fn try_build_bwrap_argv(
     fs: &dyn Fs,
     req: &BwrapRequest,
     socket_for: &dyn Fn(&str) -> Option<String>,
-) -> Result<Vec<String>, SandboxUnavailable> {
-    plan_bwrap_argv(fs, req, socket_for, true)
-}
-
-fn allow_or_refuse(
-    check: Result<(), SandboxUnavailable>,
-    fail_on_violation: bool,
-) -> Result<bool, SandboxUnavailable> {
-    match check {
-        Ok(()) => Ok(true),
-        Err(err) if fail_on_violation => Err(err),
-        Err(_omitted) => Ok(false),
-    }
-}
-
-fn plan_bwrap_argv(
-    fs: &dyn Fs,
-    req: &BwrapRequest,
-    socket_for: &dyn Fn(&str) -> Option<String>,
-    fail_on_violation: bool,
 ) -> Result<Vec<String>, SandboxUnavailable> {
     let mut cmd: Vec<String> = vec![
         req.bwrap_exe.clone(),
@@ -1768,41 +1683,31 @@ fn plan_bwrap_argv(
     let mut git_ro_paths: Vec<String> = Vec::new();
     let mut chdir_wt: Option<String> = None;
     if let Some(wt) = req.worktree.as_deref().and_then(norm) {
-        if allow_or_refuse(protected.check_writable(fs, "worktree", &wt, &[]), fail_on_violation)? {
-            add_mount(&mut mounts, &wt, "--bind", STAGE_RW, Some(&wt));
-            chdir_wt = Some(wt.clone());
-            let (git_rw, git_ro) = discover_git_mounts(fs, Some(&wt));
-            for hooks in &git_ro {
-                if let Some(n) = norm(hooks) {
-                    git_ro_paths.extend(path_forms(fs, &n));
-                }
-                add_mount(&mut mounts, hooks, "--ro-bind", STAGE_RO, Some(hooks));
+        protected.check_writable(fs, "worktree", &wt, &[])?;
+        add_mount(&mut mounts, &wt, "--bind", STAGE_RW, Some(&wt));
+        chdir_wt = Some(wt.clone());
+        let (git_rw, git_ro) = discover_git_mounts(fs, Some(&wt));
+        for hooks in &git_ro {
+            if let Some(n) = norm(hooks) {
+                git_ro_paths.extend(path_forms(fs, &n));
             }
-            for meta in &git_rw {
-                if allow_or_refuse(protected.check_writable(fs, "gitdir", meta, &[]), fail_on_violation)? {
-                    add_mount(&mut mounts, meta, "--bind", STAGE_RW, Some(meta));
-                }
-            }
+            add_mount(&mut mounts, hooks, "--ro-bind", STAGE_RO, Some(hooks));
+        }
+        for meta in &git_rw {
+            protected.check_writable(fs, "gitdir", meta, &[])?;
+            add_mount(&mut mounts, meta, "--bind", STAGE_RW, Some(meta));
         }
     }
     if let Some(config_home) = req.config_home.as_deref().and_then(norm) {
-        if allow_or_refuse(
-            protected.check_writable(fs, "config_home", &config_home, &git_ro_paths),
-            fail_on_violation,
-        )? {
-            add_mount(&mut mounts, &config_home, "--bind", STAGE_RW, Some(&config_home));
-        }
+        protected.check_writable(fs, "config_home", &config_home, &git_ro_paths)?;
+        add_mount(&mut mounts, &config_home, "--bind", STAGE_RW, Some(&config_home));
     }
     for scratch_key in SCRATCH_ENV_KEYS {
         if let Some(value) = req.env.get(*scratch_key) {
             if value.starts_with('/') {
                 if let Some(norm_val) = norm(value) {
-                    if allow_or_refuse(
-                        protected.check_writable(fs, scratch_key, &norm_val, &git_ro_paths),
-                        fail_on_violation,
-                    )? {
-                        add_mount(&mut mounts, &norm_val, "--bind-try", STAGE_RW, Some(&norm_val));
-                    }
+                    protected.check_writable(fs, scratch_key, &norm_val, &git_ro_paths)?;
+                    add_mount(&mut mounts, &norm_val, "--bind-try", STAGE_RW, Some(&norm_val));
                 }
             }
         }
@@ -1828,12 +1733,12 @@ fn plan_bwrap_argv(
             match (&folder, inside) {
                 (Some(folder), true) => add_mount(&mut mounts, folder, "--ro-bind", STAGE_RO, Some(folder)),
                 _ => {
-                    if allow_or_refuse(protected.check_socket(fs, sock), fail_on_violation)? {
-                        add_mount(&mut mounts, sock, "--bind", STAGE_RW, Some(sock));
-                    }
+                    protected.check_socket(fs, sock)?;
+                    add_mount(&mut mounts, sock, "--bind", STAGE_RW, Some(sock));
                 }
             }
-        } else if allow_or_refuse(protected.check_socket(fs, sock), fail_on_violation)? {
+        } else {
+            protected.check_socket(fs, sock)?;
             add_mount(&mut mounts, sock, "--bind", STAGE_RW, Some(sock));
         }
     }
@@ -1893,249 +1798,44 @@ pub fn wrap_start_argv(
     try_build_bwrap_argv(fs, &request, socket_for)
 }
 
-/// Safe fallback PATH inside `env -i` when the start carries no explicit PATH.
-pub(crate) const ISOLATED_DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-/// POSIX shell snippet used inside an isolated OS-user launcher (`wrap_os_user_argv`) to `cd` into the
-/// principal's worktree AFTER switching UID (`sh -c ISOLATED_CHDIR_SH sh <dir> <cmd...>`).
-pub(crate) const ISOLATED_CHDIR_SH: &str = "cd \"$1\" && shift && exec \"$@\"";
-
-/// Whether `argv` already opens with the isolated inner `cd` wrapper (`["/bin/sh", "-c", ISOLATED_CHDIR_SH, "sh", <dir>, <cmd...>]`).
-fn starts_with_isolated_chdir(argv: &[String]) -> bool {
-    argv.len() >= 6
-        && argv[0] == "/bin/sh"
-        && argv[1] == "-c"
-        && argv[2] == ISOLATED_CHDIR_SH
-        && argv[3] == "sh"
-        && !argv[4].is_empty()
-}
-
-/// Whether `argv` is an isolated OS-user launcher wrapper that changes directory inside the target principal.
-/// Accepts the narrow `fleetd seat-exec ... --chdir <abs> ... -- <cmd>` form and the legacy `env -i ... /bin/sh -c` form.
-pub(crate) fn has_isolated_inner_chdir_argv(argv: &[String]) -> bool {
-    if argv.len() < 11
-        || argv[1] != "-n"
-        || argv[2] != "-u"
-        || argv[4] != "--"
-    {
-        return false;
-    }
-    if argv.get(6).map(String::as_str) == Some("seat-exec") {
-        let mut pos = 7;
-        let mut has_chdir = false;
-        while pos < argv.len() {
-            match argv[pos].as_str() {
-                "--" => return has_chdir && pos + 1 < argv.len(),
-                "--chdir" => {
-                    if argv.get(pos + 1).is_some_and(|d| !d.is_empty()) {
-                        has_chdir = true;
-                        pos += 2;
-                    } else {
-                        return false;
-                    }
-                }
-                "--uid" | "--env" => {
-                    if pos + 1 >= argv.len() {
-                        return false;
-                    }
-                    pos += 2;
-                }
-                _ => return false,
-            }
-        }
-        return false;
-    }
-    if argv.len() < 13 || argv[5] != "env" || argv[6] != "-i" {
-        return false;
-    }
-    let mut pos = 7;
-    while pos < argv.len() && argv[pos].contains('=') && !argv[pos].starts_with('/') {
-        pos += 1;
-    }
-    starts_with_isolated_chdir(&argv[pos..])
-}
-
-/// Whether a rendered start shell line (`Start::line()` or `Start::order_second()`) performs its own `cd`
-/// inside an isolated OS-user boundary. Parses the leading `exec env ...` command so prompt prose in a
-/// non-isolated command cannot spoof it.
-pub(crate) fn has_isolated_inner_chdir(line: &str) -> bool {
-    let head = if let Some(rest) = line.strip_prefix("order() { ") {
-        rest.split_once(" \"$@\"; }").map_or(rest, |(body, _)| body)
-    } else {
-        line
-    };
-    let Ok(words) = split_words(head) else { return false };
-    let mut i = 0;
-    if words.get(i).map(String::as_str) == Some("exec") { i += 1; }
-    if words.get(i).map(String::as_str) != Some("env") { return false; }
-    i += 1;
-    while i < words.len() {
-        if words[i] == "-u" && i + 1 < words.len() {
-            i += 2;
-            continue;
-        }
-        if words[i].contains('=') && !words[i].starts_with('/') {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    has_isolated_inner_chdir_argv(&words[i..])
-}
-
-pub fn wrap_os_user_argv(
-    launcher: &str,
-    principal: &fleetd_infra::os_user::ResolvedPrincipal,
-    env: &std::collections::BTreeMap<String, String>,
-    unset: &[String],
-    chdir: Option<&std::path::Path>,
-    argv: &[String],
-) -> Result<Vec<String>, SandboxUnavailable> {
-    if launcher.trim().is_empty() {
-        return Err(SandboxUnavailable(
-            "trusted OS-user launcher path is empty; refusing without shared-login fallback".to_owned(),
-        ));
-    }
-    if argv.is_empty() {
-        return Err(SandboxUnavailable(
-            "isolated start has no command argv; refusing without shared-login fallback".to_owned(),
-        ));
-    }
-    if !fleetd_infra::os_user::valid_os_username(&principal.user) || principal.uid == 0 {
-        return Err(SandboxUnavailable(format!(
-            "invalid or privileged OS user {:?} (uid {}); refusing without shared-login fallback",
-            principal.user, principal.uid
-        )));
-    }
-    if !principal.home.is_absolute() {
-        return Err(SandboxUnavailable(format!(
-            "enrolled OS user '{}' has non-absolute home '{}'; refusing without shared-login fallback",
-            principal.user,
-            principal.home.display()
-        )));
-    }
-    let fleetd_bin = crate::duty::fleetd_word();
-    let mut out = vec![
-        launcher.to_owned(),
-        "-n".to_owned(),
-        "-u".to_owned(),
-        principal.user.clone(),
-        "--".to_owned(),
-        fleetd_bin,
-        "seat-exec".to_owned(),
-        "--uid".to_owned(),
-        principal.uid.to_string(),
-    ];
-    if let Some(dir) = chdir.filter(|d| !d.as_os_str().is_empty()) {
-        if !starts_with_isolated_chdir(argv) {
-            out.push("--chdir".to_owned());
-            out.push(dir.to_string_lossy().into_owned());
-        }
-    }
-    out.push("--env".to_owned());
-    out.push(format!(
-        "PATH={}",
-        env.get("PATH")
-            .filter(|p| !p.is_empty())
-            .map(String::as_str)
-            .unwrap_or(ISOLATED_DEFAULT_PATH)
-    ));
-    if !env.contains_key("FAB_HOME") && !unset.iter().any(|u| u == "FAB_HOME") {
-        out.push("--env".to_owned());
-        out.push(format!("FAB_HOME={}", principal.home.join(".fab").to_string_lossy()));
-    }
-    for (k, v) in env {
-        if !valid_env_name(k)
-            || matches!(k.as_str(), "HOME" | "USER" | "LOGNAME" | "PATH")
-            || unset.iter().any(|u| u == k)
-        {
-            continue;
-        }
-        out.push("--env".to_owned());
-        out.push(format!("{k}={v}"));
-    }
-    out.push("--".to_owned());
-    out.extend(argv.iter().cloned());
-    Ok(out)
-}
-
-/// Wrap `argv` per `seats.sandbox_mode` AND (when `principal` is `Some`) bind the start to its enrolled
-/// unprivileged OS user via [`wrap_os_user_argv`]. Fails closed on unsupported hosts without fallback.
-#[allow(clippy::too_many_arguments)]
-pub fn wrap_start_argv_with_os_user(
-    fs: &dyn Fs,
-    settings: &dyn Settings,
-    argv: &[String],
-    harness: Option<&str>,
-    proxy_dir_hint: Option<String>,
-    platform: &str,
-    which: &dyn Fn(&str) -> Option<String>,
-    req_common: &BwrapRequest,
-    socket_for: &dyn Fn(&str) -> Option<String>,
-    principal: Option<&fleetd_infra::os_user::ResolvedPrincipal>,
-    unset: &[String],
-) -> Result<Vec<String>, SandboxUnavailable> {
-    let inner = wrap_start_argv(
-        fs,
-        settings,
-        argv,
-        harness,
-        proxy_dir_hint,
-        platform,
-        which,
-        req_common,
-        socket_for,
-    )?;
-    let Some(principal) = principal else {
-        return Ok(inner);
-    };
-    let launcher = match fleetd_infra::os_user::host_support(platform, which) {
-        fleetd_infra::os_user::HostSupport::Supported { launcher } => launcher,
-        fleetd_infra::os_user::HostSupport::Unsupported(why) => {
-            return Err(SandboxUnavailable(format!(
-                "{why}; refusing without shared-login fallback"
-            )));
-        }
-    };
-    let mut env = req_common.env.clone();
-    if let Some(rel) = req_common.home.release_dir.as_deref() {
-        let rel_bin = format!("{}/bin", rel.trim_end_matches('/'));
-        if fs.is_dir(&rel_bin) {
-            let base = env
-                .get("PATH")
-                .filter(|p| !p.is_empty())
-                .map(String::as_str)
-                .unwrap_or(ISOLATED_DEFAULT_PATH);
-            if !base.split(':').any(|part| part == rel_bin) {
-                env.insert("PATH".to_owned(), format!("{rel_bin}:{base}"));
-            }
-        }
-    }
-    let chdir = req_common
-        .worktree
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(std::path::Path::new);
-    wrap_os_user_argv(&launcher, principal, &env, unset, chdir, &inner)
-}
-
 // -- the name/family↔model guard (`namedmodel.py`) --------------------------------------------------
 
 pub const MODELS_BY_NAME_KEY: &str = "seat.models_by_name";
-pub const MODEL_WINDOW_SUFFIX_KEY: &str = "seat.model_window_suffix";
+pub const MODEL_WINDOW_SUFFIX: &str = "[1m]";
 pub const PROXY_EXTRA_MODELS_KEY: &str = "proxy.config_extra_models";
 pub const SEAT_WINDOWS_KEY: &str = "compaction.seat_windows";
 pub const WINDOW_CAP_TOKENS: i64 = 4_000_000;
-pub const MIN_WINDOW_TOKENS: i64 = 100_000;
+/// The least window fleet saves. Claude Code keeps 33,000 of a window free (20,000 for the answer, 13,000 before it
+/// compacts), so under this it compacts at nearly every turn.
+pub const MIN_WINDOW_TOKENS: i64 = 40_000;
+/// Claude Code raises a smaller [`WINDOW_ENV`] to this. A model not Claude's takes a smaller window from
+/// [`MODEL_WINDOW_ENV`] too; a Claude model ignores that word.
+pub const CLAUDE_MIN_WINDOW_TOKENS: i64 = 100_000;
+/// What Claude Code takes a model not Claude's to hold.
+pub const MODEL_WINDOW_ENV: &str = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+/// Is `model` named and not Claude's, so that [`MODEL_WINDOW_ENV`] reaches it?
+pub fn not_claudes_model(model: Option<&str>) -> bool {
+    model.map(str::to_ascii_lowercase).is_some_and(|m| {
+        !m.is_empty() && !m.contains("claude") && !["opus", "sonnet", "haiku", "fable", "default", "opusplan", "best"].contains(&m.split('[').next().unwrap_or(""))
+    })
+}
 
-/// The one env name a per-seat window writes (`window.py` `WINDOW_ENV`); never `CLAUDE_CODE_MAX_CONTEXT_TOKENS`.
+/// The env name a per-seat window writes (`window.py` `WINDOW_ENV`); under [`CLAUDE_MIN_WINDOW_TOKENS`] it writes [`MODEL_WINDOW_ENV`] beside it.
 pub const WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
 /// harnesses.py `WINDOW_NAMES`: the launch words that place a Claude seat's compaction (it compacts at the smaller).
-pub const WINDOW_NAMES: [&str; 2] = [WINDOW_ENV, "CLAUDE_CODE_MAX_CONTEXT_TOKENS"];
+pub const WINDOW_NAMES: [&str; 2] = [WINDOW_ENV, MODEL_WINDOW_ENV];
 
-/// The immutable inline `--settings` payload carrying ONLY [`WINDOW_ENV`] (`window.py` `inline_settings_json`:
+/// The env words a saved window of `tokens` is.
+fn window_words(tokens: i64) -> impl Iterator<Item = (&'static str, String)> {
+    let names: &[&str] = if tokens < CLAUDE_MIN_WINDOW_TOKENS { &WINDOW_NAMES } else { &[WINDOW_ENV] };
+    names.iter().map(move |name| (*name, tokens.to_string()))
+}
+/// The immutable inline `--settings` payload carrying ONLY [`window_words`] (`window.py` `inline_settings_json`:
 /// `json.dumps({"env": {WINDOW_ENV: str(tokens)}}, separators=(",", ":"), sort_keys=True)`).
-pub fn inline_settings_json(tokens: i64) -> String { serde_json::json!({"env": {WINDOW_ENV: tokens.to_string()}}).to_string() }
+pub fn inline_settings_json(tokens: i64) -> String {
+    let env: std::collections::BTreeMap<_, _> = window_words(tokens).collect();
+    serde_json::json!({"env": env}).to_string()
+}
 
 /// Every `--settings` value on a launch argv before its `--` (`window.py` `_settings_args`).
 fn settings_args(argv: &[String]) -> Vec<&str> {
@@ -2155,7 +1855,7 @@ pub fn has_file_settings_flag(argv: &[String]) -> bool { settings_args(argv).ite
 
 /// Lay a per-seat window override onto a claude start (`harnesses.py` `_apply_seat_window`, `window.py`): with no
 /// override nothing changes; a mutable file-backed `--settings` REFUSES before `env` is touched; an explicit inline
-/// `--settings` wins and nothing changes; otherwise `env` gets [`WINDOW_ENV`] and the argv an immutable inline
+/// `--settings` wins and nothing changes; otherwise `env` gets [`window_words`] and the argv an immutable inline
 /// `--settings`, placed before `--`, else before a trailing first-turn prompt, else last.
 pub fn apply_seat_window(
     seat: &str, window: Option<i64>, env: &mut std::collections::BTreeMap<String, String>, argv: Vec<String>, has_first_turn: bool,
@@ -2166,7 +1866,7 @@ pub fn apply_seat_window(
             --settings flag; use inline JSON --settings or reset the seat window to default"));
     }
     if argv.iter().take_while(|w| *w != "--").any(|w| w == "--settings" || w.starts_with("--settings=")) { return Ok(argv); }
-    env.insert(WINDOW_ENV.into(), win.to_string());
+    env.extend(window_words(win).map(|(name, value)| (name.to_owned(), value)));
     let mut out = argv;
     let at = match out.iter().position(|w| w == "--") { Some(at) => at, None if has_first_turn && out.len() >= 2 => out.len() - 1, None => out.len() };
     out.splice(at..at, ["--settings".to_owned(), inline_settings_json(win)]);
@@ -2181,7 +1881,7 @@ pub const SEAT_ENV_REFUSED: &[&str] = &[
     "CLAUDE_CONFIG_DIR", "FLEET_CHAT_NAME", "FLEET_SEAT_HARNESS", "FLEETD_KEY_FILE", KEY_PLACE_ENV, "FLEETD_SOCK", "FLEET_STATE_ROOT", "FLEET_HOME", "FAB_HOME", "PATH",
     "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "FLEET_MODEL_BACKEND", "FLEET_CHAT_ROOM", "FLEET_RESTORE_LAUNCH",
     "FLEET_AGENT_HARNESS", "FLEET_NATIVE_SOCK",
-    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN",
     "FLEET_FOLLOW_ACCOUNT", "FLEET_WORK_INTEGRATOR", "FAB_WORK_INTEGRATOR", "MELD_WORK_INTEGRATOR",
     "FLEET_SEAT_ROLE", "CLAUDE_SECURESTORAGE_CONFIG_DIR", "MCP_TOOL_TIMEOUT",
     crate::harnesskeys::ACCOUNT_DIALOG_OFF,
@@ -2325,12 +2025,7 @@ type NameInputs = (Vec<(String, Vec<String>)>, String);
 /// Where the name words and suffix come from, resolved once for the guard functions.
 fn name_inputs(settings: &dyn Settings) -> Result<NameInputs, Error> {
     let words = word_list(settings, MODELS_BY_NAME_KEY)?;
-    let suffix = match settings.setting(MODEL_WINDOW_SUFFIX_KEY) {
-        Lookup::Value(v) => v.as_str().map(str::to_owned).unwrap_or_default(),
-        Lookup::Absent => String::new(),
-        Lookup::Unreadable(why) => return Err(Error::unreadable(why)),
-    };
-    Ok((name_table(&words), suffix))
+    Ok((name_table(&words), MODEL_WINDOW_SUFFIX.to_owned()))
 }
 
 pub fn refusal(
@@ -2429,7 +2124,7 @@ pub fn wall_regex(record: &serde_json::Map<String, serde_json::Value>, settings:
     let cat = match cli {
         Some(c) => keyed(settings, "seats.vendor_cli_limit_regex", c)?,
         None => match record.get("harness").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
-            Some(h) => keyed(settings, "seats.wall_regex_by_harness", h)?,
+            Some(h) => crate::gather::wall_regex_for_harness(h).map(str::to_owned),
             None => None,
         },
     };
@@ -2452,16 +2147,12 @@ pub fn zone_of(record: &serde_json::Map<String, serde_json::Value>, zones: &[Str
     crate::health::vendor_zone(cli, zones)
 }
 
-/// Shipped dismiss keys for modal vendor CLIs (`<cli>=<key>`).
-const VENDOR_CLI_DISMISS_KEYS: &[&str] = &["opencode=esc"];
+const VENDOR_CLI_DISMISS_KEYS: &[(&str, &str)] = &[("opencode", "esc")];
 
 pub fn dismiss_key(record: &serde_json::Map<String, serde_json::Value>, _settings: &dyn Settings) -> Result<Option<String>, Error> {
     let Some(fam) = program_row(record).filter(|f| f.wall_dialog.is_some()) else { return Ok(None); };
-    let Some(cli) = record.get("cli").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).or(fam.cli) else { return Ok(None); };
-    Ok(VENDOR_CLI_DISMISS_KEYS.iter().find_map(|w| {
-        let (k, v) = w.split_once('=')?;
-        k.trim().eq_ignore_ascii_case(cli).then(|| v.trim().to_owned()).filter(|s| !s.is_empty())
-    }))
+    let cli = record.get("cli").and_then(|v| v.as_str()).filter(|s| !s.is_empty()).or(fam.cli);
+    Ok(cli.and_then(|name| VENDOR_CLI_DISMISS_KEYS.iter().find(|(c, _)| *c == name).map(|(_, k)| (*k).to_owned())))
 }
 
 /// The pane line regex a seat's CLI prints when a turn finishes (`Family::turn_end`), or None.

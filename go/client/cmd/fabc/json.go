@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/akapug/fleet/client/internal/pyval"
 )
 
 // This file ports Python's json.dumps for the shapes cmd_* print: default
@@ -144,47 +146,9 @@ func writePyList(b *strings.Builder, list []any, indent, depth int) {
 	b.WriteString("]")
 }
 
-// writePyString is json.dumps' ensure_ascii escaping: quote and backslash
-// escaped, the C0 controls their short escapes or \u00XX, and every rune at
-// 0x7f or above a \uXXXX (astral runes a UTF-16 surrogate pair) — Python
-// does not leave printable non-ASCII raw under ensure_ascii.
+// writePyString is json.dumps' ensure_ascii escaping, held once by pyval.Dumps.
 func writePyString(b *strings.Builder, s string) {
-	b.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"':
-			b.WriteString(`\"`)
-		case '\\':
-			b.WriteString(`\\`)
-		case '\n':
-			b.WriteString(`\n`)
-		case '\r':
-			b.WriteString(`\r`)
-		case '\t':
-			b.WriteString(`\t`)
-		case '\b':
-			b.WriteString(`\b`)
-		case '\f':
-			b.WriteString(`\f`)
-		default:
-			if r < 0x20 || r >= 0x7f {
-				writePyEscape(b, r)
-			} else {
-				b.WriteRune(r)
-			}
-		}
-	}
-	b.WriteByte('"')
-}
-
-func writePyEscape(b *strings.Builder, r rune) {
-	if r > 0xffff {
-		// UTF-16 surrogate pair, as ensure_ascii emits for astral runes.
-		r -= 0x10000
-		b.WriteString(fmt.Sprintf(`\u%04x\u%04x`, 0xd800+(r>>10), 0xdc00+(r&0x3ff)))
-		return
-	}
-	b.WriteString(fmt.Sprintf(`\u%04x`, r))
+	b.WriteString(pyval.Dumps(s, pyval.Opts{ASCII: true}))
 }
 
 // pyFloat is repr(float): shortest round-trip with a '.' or exponent always

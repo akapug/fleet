@@ -7,8 +7,8 @@ import "testing"
 func TestLaunchSeatReadsOnlyTheSeatWordBeforeTheDoubleDash(t *testing.T) {
 	cases := map[string][]string{
 		"lead-seat": {"--seat", "lead-seat", "--", "--model", "m"},
-		"s.1":         {"--cwd", "/x", "--seat=s.1"},
-		"":            {"--", "--seat", "after-dash"},
+		"s.1":       {"--cwd", "/x", "--seat=s.1"},
+		"":          {"--", "--seat", "after-dash"},
 	}
 	for want, args := range cases {
 		if got := launchSeat(args); got != want {

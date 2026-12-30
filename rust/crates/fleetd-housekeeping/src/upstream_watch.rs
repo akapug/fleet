@@ -49,11 +49,22 @@ impl Default for UpstreamWatchSettings {
 }
 
 const MAX_INSTALLED_VERSIONS: i64 = 1000;
+const CHANGELOG_URL: &str = "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md";
 const FETCH_TIMEOUT_S: i64 = 45;
 const FETCH_MAX_BYTES: i64 = 2_097_152;
 const CHANGELOG_EXCERPT_CHARS: i64 = 6000;
 const ROW_MAX_CHARS: i64 = 24_000;
 const STATE_MAX_BYTES: i64 = 1_048_576;
+
+fn default_changelog_url() -> String {
+    #[cfg(debug_assertions)]
+    if let Ok(url) = std::env::var("FLEETD_TEST_UPSTREAM_CHANGELOG_URL") {
+        if !url.trim().is_empty() {
+            return url;
+        }
+    }
+    CHANGELOG_URL.to_owned()
+}
 
 impl UpstreamWatchSettings {
     pub fn from_settings(s: &Settings) -> Self {
@@ -64,7 +75,7 @@ impl UpstreamWatchSettings {
             do_not_track: s.value(DO_NOT_TRACK_KEY) == Value::Bool(true),
             versions_dir: s.text("upstream_watch.versions_dir"),
             max_installed_versions: MAX_INSTALLED_VERSIONS,
-            changelog_url: s.text("upstream_watch.changelog_url"),
+            changelog_url: default_changelog_url(),
             fetch_timeout_s: FETCH_TIMEOUT_S,
             fetch_max_bytes: FETCH_MAX_BYTES,
             changelog_excerpt_chars: CHANGELOG_EXCERPT_CHARS,

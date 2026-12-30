@@ -58,6 +58,11 @@ func serveChild(t *testing.T, release string, env []string, args ...string) (str
 	return string(out), cmd.ProcessState.ExitCode()
 }
 
+const (
+	fabclientMark = "CURRENT"
+	compiledMark  = "PRIOR"
+)
+
 func TestComputeCallsPriorSentToPythonRunCurrentFabClientAndTheRestStayCompiled(t *testing.T) {
 	bound := []string{"FABD_CLIENT_ROOT=/nonexistent/client-root", "FABD_SOCKET="}
 	tree := "0123456789abcdef0123456789abcdef01234567"
@@ -73,9 +78,9 @@ func TestComputeCallsPriorSentToPythonRunCurrentFabClientAndTheRestStayCompiled(
 		{bound, []string{"test", "--patch=-", "--", "true"}, "CURRENT"},
 		{bound, []string{"test", "--", "true", "--patch=-"}, "PRIOR"},
 		{append(bound, "FAB_MIN_CORE_SPEED=0.5"), []string{"test", "--", "true"}, "CURRENT"},
-		{bound, []string{"status", "--waits"}, "CURRENT"},
+		{bound, []string{"status", "--waits"}, compiledMark},
 		{[]string{"FABD_CLIENT_ROOT=", "FABD_SOCKET=", "FABD_TOKEN_FILE=", "FABD_PROJECT=", "FABD_REPO=", "FAB_HOME=" + t.TempDir()},
-			[]string{"status", "--pass-overs", "--json", "--client-root", "/nonexistent/client-root"}, "CURRENT"},
+			[]string{"status", "--pass-overs", "--json", "--client-root", "/nonexistent/client-root"}, compiledMark},
 		{bound, []string{"test", "--tree", tree, "--", "true"}, "PRIOR"},
 		{bound, []string{"status"}, "PRIOR"},
 		{bound, []string{"status", "job_0123456789abcdef01234567"}, "PRIOR"},
@@ -107,8 +112,6 @@ func TestWithoutCurrentFabClientThePythonOnlyCallKeepsPriorsAnswer(t *testing.T)
 	}
 }
 
-// P1-1: fab status --waits --window-min 30 --until 1700000000 carries flag values, not two positional job words, so
-// namesAJob returns false and an unbound computeServe routes it to nodeRead -> bin/fabclient instead of exit 2.
 func TestStatusWaitsWindowFlagsAreNotJobNames(t *testing.T) {
 	if fabd.NamesAJob([]string{"status", "--waits", "--window-min", "30", "--until", "1700000000"}) {
 		t.Fatal("namesAJob treated --window-min / --until values as job names")
@@ -136,7 +139,7 @@ func TestComputeRoutingEdgeCases(t *testing.T) {
 		{withSpeed, []string{"run", "--", "true"}, "CURRENT"},
 		{withSpeed, []string{"build", "--", "true"}, "CURRENT"},
 		{withSpeed, []string{"test", "--", "--help"}, "CURRENT"},
-		{withSpeed, []string{"status", "--waits", "--window-min", "30", "--until", "1700000000"}, "CURRENT"},
+		{withSpeed, []string{"status", "--waits", "--window-min", "30", "--until", "1700000000"}, compiledMark},
 		{withSpeed, []string{"status"}, "PRIOR"},
 		{withSpeed, []string{"kill", jobID}, "PRIOR"},
 		{withSpeed, []string{"artifacts", jobID}, "PRIOR"},
@@ -275,38 +278,33 @@ func TestPostPinFlagsRouteToCurrentFabClientAndPlainCallsStayCompiled(t *testing
 		line []string
 		mark string
 	}{
-		// The pinned client silently ignores --pass-overs and returns ordinary status.
-		{[]string{"status", "--pass-overs", "--json"}, "CURRENT"},
-		{[]string{"status", "--window-min", "30", "--pass-overs", "--job", jobID}, "CURRENT"},
-		{[]string{"status", "--", "--pass-overs"}, "PRIOR"},
+		{[]string{"status", "--pass-overs", "--json"}, compiledMark},
+		{[]string{"status", "--window-min", "30", "--pass-overs", "--job", jobID}, compiledMark},
+		{[]string{"status", "--", "--pass-overs"}, compiledMark},
 
-		// 1. fab job list --submitted-by, --before, --json
-		{[]string{"job", "list", "--submitted-by", "fleet/seat"}, "CURRENT"},
-		{[]string{"job", "list", "--submitted-by=fleet/seat"}, "CURRENT"},
-		{[]string{"job", "list", "--before", "42"}, "CURRENT"},
-		{[]string{"job", "list", "--before=42"}, "CURRENT"},
-		{[]string{"job", "list", "--json"}, "CURRENT"},
-		{[]string{"job", "list", "--running", "--limit", "5", "--submitted-by", "fleet/seat", "--before", "42", "--json"}, "CURRENT"},
-		{[]string{"job", "list"}, "PRIOR"},
-		{[]string{"job", "list", "--running", "--limit", "5"}, "PRIOR"},
+		{[]string{"job", "list", "--submitted-by", "fleet/seat"}, fabclientMark},
+		{[]string{"job", "list", "--submitted-by=fleet/seat"}, fabclientMark},
+		{[]string{"job", "list", "--before", "42"}, fabclientMark},
+		{[]string{"job", "list", "--before=42"}, fabclientMark},
+		{[]string{"job", "list", "--json"}, fabclientMark},
+		{[]string{"job", "list", "--running", "--limit", "5", "--submitted-by", "fleet/seat", "--before", "42", "--json"}, fabclientMark},
+		{[]string{"job", "list"}, fabclientMark},
+		{[]string{"job", "list", "--running", "--limit", "5"}, fabclientMark},
 		{[]string{"job", "top", jobID, "--json"}, "PRIOR"},
 		{[]string{"job", "list", "--json", "--help"}, "PRIOR"},
 
-		// 2. fab job cancel --reason
-		{[]string{"job", "cancel", jobID, "--reason", "superseded"}, "CURRENT"},
-		{[]string{"job", "cancel", jobID, "--reason=superseded"}, "CURRENT"},
-		{[]string{"job", "cancel", "--reason", "superseded", jobID}, "CURRENT"},
-		{[]string{"job", "cancel", jobID}, "PRIOR"},
-		{[]string{"job", "cancel", jobID, "--reason", "superseded", "--help"}, "PRIOR"},
+		{[]string{"job", "cancel", jobID, "--reason", "superseded"}, compiledMark},
+		{[]string{"job", "cancel", jobID, "--reason=superseded"}, compiledMark},
+		{[]string{"job", "cancel", "--reason", "superseded", jobID}, compiledMark},
+		{[]string{"job", "cancel", jobID}, compiledMark},
+		{[]string{"job", "cancel", jobID, "--reason", "superseded", "--help"}, compiledMark},
+		{[]string{"kill", jobID, "--reason", "superseded"}, compiledMark},
+		{[]string{"kill", jobID, "--reason=superseded"}, compiledMark},
+		{[]string{"kill", "host-a", jobID, "--reason", "superseded"}, compiledMark},
+		{[]string{"kill", jobID}, compiledMark},
+		{[]string{"kill", jobID, "--reason", "superseded", "-h"}, compiledMark},
 
-		// 3. fab kill --reason
-		{[]string{"kill", jobID, "--reason", "superseded"}, "CURRENT"},
-		{[]string{"kill", jobID, "--reason=superseded"}, "CURRENT"},
-		{[]string{"kill", "host-a", jobID, "--reason", "superseded"}, "CURRENT"},
-		{[]string{"kill", jobID}, "PRIOR"},
-		{[]string{"kill", jobID, "--reason", "superseded", "-h"}, "PRIOR"},
-
-		// 4. fab test|build|run --isolated-network, --no-snapshot, --snapshot, --repo-id
+		// 3. fab test|build|run --isolated-network, --no-snapshot, --snapshot, --repo-id
 		{[]string{"test", "--isolated-network", "none", "--", "true"}, "CURRENT"},
 		{[]string{"test", "--isolated-network=none", "--", "true"}, "CURRENT"},
 		{[]string{"build", "--isolated-network", "none", "--", "true"}, "CURRENT"},
@@ -325,7 +323,7 @@ func TestPostPinFlagsRouteToCurrentFabClientAndPlainCallsStayCompiled(t *testing
 		{[]string{"test", "--", "echo", "--isolated-network", "none", "--no-snapshot", "--snapshot", "--repo-id", "demo"}, "PRIOR"},
 		{[]string{"test", "--isolated-network", "none", "--help"}, "PRIOR"},
 
-		// 5. fab agreement --repo-id
+		// 4. fab agreement --repo-id
 		{[]string{"agreement", "publish", "--file", "/tmp/a.json", "--repo-id", "demo"}, "CURRENT"},
 		{[]string{"agreement", "publish", "--file", "/tmp/a.json", "--repo-id=demo"}, "CURRENT"},
 		{[]string{"agreement", "publish", "--file", "/tmp/a.json", "--fabd-repo", "demo"}, "PRIOR"},
@@ -346,8 +344,6 @@ func TestPostPinFlagsRouteToCurrentFabClientAndPlainCallsStayCompiled(t *testing
 	// Fallback on releases without bin/fabclient: every post-pin flag family stays on bin/fabc-client.
 	for _, line := range [][]string{
 		{"job", "list", "--submitted-by", "fleet/seat"},
-		{"job", "cancel", jobID, "--reason", "superseded"},
-		{"kill", jobID, "--reason", "superseded"},
 		{"test", "--isolated-network", "none", "--", "true"},
 		{"agreement", "publish", "--file", "/tmp/a.json", "--repo-id", "demo"},
 		{"maint", "reboot", "host-a", "--ack-drop", "fleet-foo.service"},

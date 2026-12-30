@@ -786,10 +786,10 @@ pub fn old_daemon_report(
     now: f64,
 ) -> Option<Value> {
     let pane_host = setting("seats.pane_host").and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-    if !pane_host.is_empty() && pane_host.split('@').next() != Some("orca") {
+    if !pane_host.is_empty() && pane_host.trim() != crate::host::AUTO_HOST && pane_host.split('@').next() != Some("orca") {
         return None;
     }
-    let overdue_days = setting(LAG_DAYS_KEY).and_then(|v| v.as_u64()).unwrap_or(1);
+    let overdue_days = setting(LAG_DAYS_KEY).and_then(|v| v.as_u64()).unwrap_or(7);
     let path = |key: &str| {
         setting(key)
             .and_then(|v| v.as_str().map(str::to_owned))
@@ -933,8 +933,8 @@ pub fn judge_orca(reading: &Value, now: f64, bound: LagBound) -> Value {
 // the hub's, into `<dir>/<host>.json`; [`read_clients`] reads those records and [`judge_clients`] compares each
 // client with the hub's window (the process whose runtime port the client types into), never with the release bar.
 
-/// Where the client records are read (the orca-client-check job (beside orca-release-check) writes one `<host>.json` per client); empty: none.
-pub const CLIENT_DIR_KEY: &str = "seats.orca_client_version_dir";
+/// Where the client records are read (the orca-client-check job beside orca-release-check writes one `<host>.json` per client).
+pub const DEFAULT_CLIENT_DIR: &str = "~/.local/state/orca-client-version";
 /// What is known about typing between two releases: words `CLIENT:HUB:ok` (tried) or `CLIENT:HUB:bad` (known to fail).
 pub const CLIENT_PAIRS_KEY: &str = "seats.orca_client_pairs";
 /// How old a client record may be, in seconds, before it is too old to judge (prior default of seats.orca_client_stale_s).

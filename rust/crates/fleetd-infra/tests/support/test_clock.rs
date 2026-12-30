@@ -30,6 +30,16 @@ pub fn hold_test_clock() -> HeldTestClockGuard {
     HeldTestClockGuard { prev: HELD_TEST_CLOCK.with(|c| c.replace(Some(held))) }
 }
 
+/// Stop this thread's [`super::unix_now_ns`] and [`super::instant_now`] at a chosen epoch second, so a test that
+/// reads the clock at a fixed instant (a moment between one day's UTC end and its local end, say) does not depend
+/// on when it runs. [`super::UtcTimestamp::now`] reads the held `epoch_ns`; the monotonic `at` is left at now, which
+/// no epoch-reading caller consults.
+pub fn hold_test_clock_at(epoch_s: i64) -> HeldTestClockGuard {
+    let epoch_ns = i128::from(epoch_s) * 1_000_000_000;
+    let held = Held { at: super::instant_now(), epoch_ns };
+    HeldTestClockGuard { prev: HELD_TEST_CLOCK.with(|c| c.replace(Some(held))) }
+}
+
 /// Move a held clock on by `d`; false when this thread holds none.
 pub(super) fn step_held(d: Duration) -> bool {
     HELD_TEST_CLOCK.with(|c| {

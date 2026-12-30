@@ -63,7 +63,7 @@ impl Estate {
 const NAMED: &str = r#"{"chat.owner_names": ["Robin"], "seats.pane_host": "headless"}"#;
 /// His names in any case, and names that are nobody's but an agent's: one only contains his.
 const HIS: [&str; 5] = ["Robin", "robin", "ROBIN", "owner", "Owner"];
-const NOT_HIS: [&str; 4] = ["seat-a", "robin-2", "not-robin", "admin"];
+const NOT_HIS: [&str; 4] = ["seat-a", "robin-2", "not-robin", "admin-2"];
 
 fn refused_as_his(said: &str, name: &str) -> bool { said.contains(&format!("{name} is a name of the owner, no agent can carry it; take another name")) }
 

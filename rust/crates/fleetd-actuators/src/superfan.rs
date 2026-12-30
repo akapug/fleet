@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-const SETTING_KEYS: [&str; 9] = [
+const SETTING_KEYS: [&str; 8] = [
     "superfan.model",
     "superfan.provider",
     "superfan.router_host",
@@ -22,7 +22,6 @@ const SETTING_KEYS: [&str; 9] = [
     "superfan.router_key_ref",
     "superfan.router_key_seat",
     "superfan.answer_budget",
-    "superfan.reader_think",
     "superfan.model_timeout_s",
 ];
 
@@ -270,9 +269,7 @@ fn call_router(global: &Path, state_root: &Path, st: &Settings, prompt: &str, no
         "max_tokens": budget,
         "messages": [{"role": "user", "content": prompt}]
     });
-    if !reader_thinks(st) {
-        thinking_off(&mut body_doc);
-    }
+    thinking_off(&mut body_doc);
     let (doc, _) = post_router_json(global, state_root, st, &body_doc, notes)?;
     if let Some(blocks) = doc.get("content").and_then(Value::as_array) {
         for block in blocks {
@@ -302,6 +299,16 @@ fn seat_port(state_root: &Path, route: &str, seat: &str) -> Result<i64, String> 
     fleetd_seats::proxy::proxy_port(&key_seat_record(state_root, seat)?).ok_or_else(|| format!("seat {seat} names no proxy port"))
 }
 
+/// The seat override of the router: the seat's own local proxy as the endpoint every router key reads (`superfan.router_key_seat`) and the host it listens on.
+fn seat_override(st: &mut Settings, seat: &str, port: Option<i64>) {
+    if let Some(port) = port {
+        st.values.insert("superfan.router_host".into(), Value::String("127.0.0.1".into()));
+        st.values.insert("superfan.router_port".into(), Value::from(port));
+    }
+    st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
+    st.values.insert("superfan.router_key_seat".into(), Value::String(seat.to_string()));
+}
+
 /// The door `seat:<seat>:<model>` names, for a caller that writes its own request (fire_cure.rs): the same port and key
 /// [`ask_route`] asks with.
 pub fn seat_door(global: &Path, state_root: &Path, route: &str) -> Result<SeatDoor, String> {
@@ -312,8 +319,7 @@ pub fn seat_door(global: &Path, state_root: &Path, route: &str) -> Result<SeatDo
     }
     let port = seat_port(state_root, route, seat)?;
     let mut st = Settings::load(global);
-    st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
-    st.values.insert("superfan.router_key_seat".into(), Value::String(seat.to_string()));
+    seat_override(&mut st, seat, None);
     let key = resolve_router_key(global, state_root, &st, &mut Vec::new());
     Ok(SeatDoor { url: format!("http://127.0.0.1:{port}/v1/messages"), key, model: model.to_string() })
 }
@@ -324,19 +330,6 @@ const READER_BUDGET: i64 = 6000;
 /// long answers were cut and read as "gave no HTTP answer".
 const READER_SECONDS: i64 = 180;
 
-/// Whether a reader asked through [`ask_route`] thinks before it writes.
-fn reader_thinks(st: &Settings) -> bool {
-    match st.values.get("superfan.reader_think") {
-        None => false,
-        Some(v) if v.is_boolean() => v.as_bool().unwrap_or(false),
-        Some(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
-        Some(Value::String(s)) => {
-            let s = s.trim().to_ascii_lowercase();
-            !s.is_empty() && !matches!(s.as_str(), "false" | "0" | "no" | "off")
-        }
-        Some(_) => false,
-    }
-}
 
 /// The knob that turns thinking off on the engine `ask_route`'s `seat:` route reaches: `"thinking": {"type": "disabled"}`, the word `sendcheck` (fleetd-chat `sendcheck.rs:452`, same engine) and the console voice front (`no_think_chat_body`) already send.
 fn thinking_off(body: &mut Value) {
@@ -379,10 +372,7 @@ pub fn ask_route(global: &Path, state_root: &Path, route: &str, prompt: &str) ->
             if kind == "seat" {
                 let seat = parts.next().unwrap_or("");
                 let port = seat_port(state_root, route, seat)?;
-                st.values.insert("superfan.router_host".into(), Value::String("127.0.0.1".into()));
-                st.values.insert("superfan.router_port".into(), Value::from(port));
-                st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
-                st.values.insert("superfan.router_key_seat".into(), Value::String(seat.to_string()));
+                seat_override(&mut st, seat, Some(port));
             }
             if let Some(model) = parts.next().filter(|m| !m.trim().is_empty()) {
                 st.values.insert("superfan.model".into(), Value::String(model.trim().to_string()));
@@ -445,10 +435,7 @@ pub fn ask_step_in_route(
             if kind == "seat" {
                 let seat = parts.next().unwrap_or("");
                 let port = seat_port(state_root, route, seat)?;
-                st.values.insert("superfan.router_host".into(), Value::String("127.0.0.1".into()));
-                st.values.insert("superfan.router_port".into(), Value::from(port));
-                st.values.insert("superfan.router_key_ref".into(), Value::String(String::new()));
-                st.values.insert("superfan.router_key_seat".into(), Value::String(seat.to_string()));
+                seat_override(&mut st, seat, Some(port));
             }
             let model = parts
                 .next()
@@ -687,9 +674,9 @@ mod tests {
         fs::write(&id_file, "AGE-SECRET-KEY-1NEVERLEAK\n").unwrap();
         fs::set_permissions(&id_file, fs::Permissions::from_mode(0o600)).unwrap();
 
-        // Oversized secret past the 16 KiB vault cap -> `secret_vault_unsafe`.
+        // Oversized secret past `tool_secrets.max_bytes` -> `secret_vault_unsafe`.
         let big_file = vault.join("oversized");
-        fs::write(&big_file, "x".repeat(16_385)).unwrap();
+        fs::write(&big_file, "1234567890123456").unwrap();
         fs::set_permissions(&big_file, fs::Permissions::from_mode(0o600)).unwrap();
 
         // Symlinked secret -> `secret_vault_unsafe`.
@@ -715,7 +702,8 @@ mod tests {
                 json!({
                     "superfan.router_key_ref": key_ref,
                     "tool_secrets.backend": "file",
-                    "tool_secrets.vault": vault.to_string_lossy()
+                    "tool_secrets.vault": vault.to_string_lossy(),
+                    "tool_secrets.max_bytes": 8
                 })
                 .to_string(),
             )

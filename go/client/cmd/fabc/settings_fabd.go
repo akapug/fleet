@@ -20,6 +20,7 @@ type fabdAsk struct {
 	Value   json.RawMessage `json:"value"`
 	Because string          `json:"because"`
 	Default json.RawMessage `json:"default"`
+	JSON    bool            `json:"json"`
 }
 
 // saySettings prints the front's answer to a settings tail and exits its rc; a fabd ask is made and exits as fabd answers.
@@ -88,15 +89,54 @@ func askFabd(ask *fabdAsk) int {
 		}
 		return 0
 	}
-	value, source := pyJSON(reply["value"], 0), "fabd: its policy file"
+	file := fabd.Str(reply["file"])
+	withFile := func(label string) string {
+		if file != "" {
+			return label + " " + file
+		}
+		return label
+	}
+	var rawDefault any
+	if len(ask.Default) > 0 {
+		rawDefault = ask.Default
+	}
+	effectiveVal := reply["value"]
+	source := withFile("fabd: its policy file")
 	switch {
 	case reply["value"] == nil:
-		value, source = pyJSON(ask.Default, 0), "fabd holds none: the default"
+		if reply["in_force"] != nil {
+			effectiveVal = reply["in_force"]
+		} else {
+			effectiveVal = rawDefault
+		}
+		source = "fabd holds none: the default"
+	case reply["source"] == "fab settings":
+		source = withFile("fabd: fab settings")
+	case reply["source"] == "policy file":
+		if file != "" {
+			source = "fabd: policy file " + file
+		} else {
+			source = "fabd: its policy file"
+		}
 	case reply["source"] == "live" && ask.Reads == "start":
-		source = "fabd: set since it started, read at its next start"
+		source = withFile("fabd: set since it started, read at its next start")
 	case reply["source"] == "live":
-		source = "fabd: set live"
+		source = withFile("fabd: set live")
 	}
-	fmt.Printf("%s = %s (%s)\n", ask.Key, value, source)
+	if ask.JSON {
+		doc := pyOrdered{
+			{"key", ask.Key},
+			{"value", effectiveVal},
+			{"default", rawDefault},
+			{"until", nil},
+			{"source", source},
+		}
+		if file != "" {
+			doc = append(doc, pyOrdered{{"file", file}}...)
+		}
+		fmt.Println(pyJSON(doc, 0))
+		return 0
+	}
+	fmt.Printf("%s = %s (%s)\n", ask.Key, pyJSON(effectiveVal, 0), source)
 	return 0
 }

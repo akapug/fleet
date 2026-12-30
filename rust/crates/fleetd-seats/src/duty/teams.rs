@@ -205,6 +205,22 @@ pub(super) fn require_act(duty: &SeatsDuty, call: &Call<'_>, label: &str, act: &
     Err(CliAnswer::refuse(2, format!("{label}: refused - {actor} leads {project}, but {why}; ask {WHO_RUNS_IT}")))
 }
 
+impl SeatsDuty {
+    /// [`require_act`] for `fleet stop` and `fleet start` (crate::fleet), its refusal as words.
+    pub(crate) fn may_run(&self, call: &Call<'_>, label: &str, act: &str, seat: &str) -> Result<(), String> {
+        let record = self.register().get_map(seat).map_err(|e| format!("its record did not read ({e})"))?.ok_or("it has no seat record")?;
+        require_act(self, call, label, act, seat, &record, &Beyond::default()).map_err(|refused| refused.lines.into_iter().chain(refused.notes).collect::<Vec<_>>().join(" "))
+    }
+
+    /// [`super::relaunch::answer_by_deadline`] for those two verbs.
+    pub(crate) fn answer_in_time<W>(&self, deadline: std::time::Instant, seat: &str, verb: &str, pending: CliAnswer, work: W) -> CliAnswer
+    where
+        W: FnOnce(&SeatsDuty) -> CliAnswer + Send + 'static,
+    {
+        super::relaunch::answer_by_deadline(self, deadline, seat, verb, pending, work)
+    }
+}
+
 /// Why `seat` is held by a hand its project's lead does not undo, or None: any freeze that stands, and a rest that stands or
 /// a stop on purpose, set neither by the lead nor by an agent of the project nor by one of fleet's own passes.
 fn other_hand(duty: &SeatsDuty, actor: &str, project: &str, seat: &str, record: &Map<String, Value>) -> Option<String> {

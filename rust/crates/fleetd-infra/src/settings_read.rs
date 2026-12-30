@@ -95,13 +95,6 @@ fn as_i64_val(v: &Value) -> Option<i64> {
         .or_else(|| v.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
 }
 
-fn as_u64_val(v: &Value) -> Option<u64> {
-    v.as_u64()
-        .or_else(|| v.as_i64().and_then(|i| u64::try_from(i).ok()))
-        .or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64))
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
-}
-
 fn as_f64_val(v: &Value) -> Option<f64> {
     v.as_f64()
         .filter(|f| f.is_finite())
@@ -120,10 +113,6 @@ pub fn fleet_default_bool(key: &str) -> bool {
 
 pub fn fleet_default_i64(key: &str) -> i64 {
     as_i64_val(&fleet_default(key)).unwrap_or(0)
-}
-
-pub fn fleet_default_u64(key: &str) -> u64 {
-    as_u64_val(&fleet_default(key)).unwrap_or(0)
 }
 
 pub fn fleet_default_f64(key: &str) -> f64 {
@@ -451,13 +440,12 @@ mod tests {
         assert_eq!(fleet_default_i64("compaction.carry_max_pct"), 40);
         assert_eq!(fleet_default_text("planner.front_seats_dir"), "fleetd-front/seats");
         assert_eq!(fleet_default_text("planner.seats_dir"), "seats");
-        assert_eq!(fleet_default_u64("servicetier.slice_cpu_weight"), 100);
         assert_eq!(fleet_default_words("precompute.force_flags"), vec!["tengu_sepia_moth"]);
 
         let mut ov = Map::new();
-        ov.insert("bones.outbound.due_min".to_owned(), json!("wrong-type"));
+        ov.insert("bones.poll_s".to_owned(), json!("wrong-type"));
         let view = ShippedView::fleet(&ov);
-        assert_eq!(view.number("bones.outbound.due_min"), 60.0);
+        assert_eq!(view.number("bones.poll_s"), 60.0);
         assert!(fleet_default_bool("bones.outbound.enabled"));
         ov.insert("precompute.force_flags".to_owned(), json!({"add": ["x"], "drop": []}));
         assert_eq!(ShippedSettings::with(ov).words_raw("precompute.force_flags"), vec!["tengu_sepia_moth", "x"]);
@@ -473,7 +461,7 @@ mod tests {
         assert!(broken.broken().is_some());
         assert!(!off_if_unread(broken.broken().is_none().then(|| broken.bool("bones.outbound.enabled"))));
         assert_eq!(off_if_unread(broken.broken().is_none().then(|| broken.int("compaction.carry_max_pct"))), 0);
-        assert_eq!(off_if_unread(broken.broken().is_none().then(|| broken.number("bones.outbound.due_min"))), 0.0);
+        assert_eq!(off_if_unread(broken.broken().is_none().then(|| broken.number("bones.poll_s"))), 0.0);
         assert!(!off_if_unread::<bool>(None));
         assert_eq!(off_if_unread::<usize>(None), 0);
         assert_eq!(off_if_unread::<f64>(Some(2.5)), 2.5);

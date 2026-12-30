@@ -1,6 +1,7 @@
 //! A RISE over the trailing hour: the hub's task births per second and the CPU of its short-lived children, each a minute bucket against the mean of the buckets before it, paged when they stay over a multiple of that mean, whatever load5 says.
 
 use super::fmt_g;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
 /// The two things that rise.
@@ -10,13 +11,21 @@ pub enum RiseKind {
     Births,
     /// Cores of reaped short-lived children (the fork stream's spawners' cutime+cstime over the slice).
     ShortLivedCores,
+    /// The median births rate of the last [`SUSTAINED_MIN`] minutes over the births bar, load or not. A rise compares
+    /// with the hour before, so a hub that stays high stops rising and told nobody.
+    Sustained,
 }
+
+/// The minutes the median is taken over, and how many of them must have read (a restart empties the buckets).
+const SUSTAINED_MIN: i64 = 30;
+const SUSTAINED_READ: usize = 25;
 
 impl RiseKind {
     pub fn as_str(self) -> &'static str {
         match self {
             RiseKind::Births => "births",
             RiseKind::ShortLivedCores => "short-lived-cores",
+            RiseKind::Sustained => "births-sustained",
         }
     }
 }
@@ -32,6 +41,8 @@ pub struct RiseSettings {
     pub trailing_min: usize,
     /// `stack.hub.births_rise_cores_floor` (1): short-lived cores under this are never over.
     pub cores_floor: f64,
+    /// `stack.hub.births_per_s_bar`: the line the 30-minute median is held against; 0 turns that page off.
+    pub sustained_bar: f64,
 }
 
 impl RiseSettings {
@@ -58,6 +69,8 @@ pub struct RisePage {
     pub kind: RiseKind,
     pub minute: i64,
     pub text: String,
+    /// For [`RiseKind::Sustained`], the unit of the top spawner: who is told follows from whose it is.
+    pub unit: Option<String>,
 }
 
 /// One kind's run of adjacent minutes and whether it has emitted a page request, independent of delivery.
@@ -67,11 +80,21 @@ struct Episode {
     emitted: bool,
 }
 
+/// What the onset file keeps of the median, so a release restart (many a day) neither blanks its 30 minutes nor
+/// sends its page again: the births rate of each minute, and whether the page went and the median has not fallen since.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Median {
+    pub minutes: BTreeMap<i64, f64>,
+    pub told: bool,
+}
+
 /// The minute buckets and both episodes, handed look to look on the births reading.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Rise {
     buckets: BTreeMap<RiseKind, BTreeMap<i64, f64>>,
     episodes: BTreeMap<RiseKind, Episode>,
+    /// The median's own minutes, apart from the rise's buckets: a restart restores these and no rise baseline.
+    median: BTreeMap<i64, f64>,
     last: Option<i64>,
 }
 
@@ -125,18 +148,75 @@ impl Rise {
             }
             if over && !ep.emitted {
                 ep.emitted = true;
-                pages.push(RisePage { kind, minute: m, text: text(kind, value, mean, s, sample) });
+                pages.push(RisePage { kind, minute: m, text: text(kind, value, mean, s, sample), unit: None });
             } else if !over && ep.emitted {
                 ep.emitted = false;
             }
         }
+        pages.extend(self.sustained(m, sample, s));
         pages
+    }
+
+    /// The median as it stands, `told` while its page is out and it has not fallen.
+    pub fn median(&self) -> Median {
+        Median { minutes: self.median.clone(), told: self.episodes.get(&RiseKind::Sustained).is_some_and(|e| e.emitted) }
+    }
+
+    /// Whether every kept minute still inside the window is here (false right after a restart).
+    pub fn holds(&self, kept: &Median) -> bool {
+        let newest = kept.minutes.keys().chain(self.median.keys()).max().copied().unwrap_or_default();
+        kept.minutes.range(newest - SUSTAINED_MIN + 1..).all(|(m, _)| self.median.contains_key(m))
+    }
+
+    /// Take back what a process before this one kept. A minute has one reading, its first: a kept one stands over
+    /// what this process read in it before the file was taken.
+    pub fn restore(&mut self, kept: &Median) {
+        self.median.extend(kept.minutes.iter().map(|(&m, &v)| (m, v)));
+        if kept.told {
+            self.episodes.entry(RiseKind::Sustained).or_default().emitted = true;
+        }
+    }
+
+    /// One page when the median of the last [`SUSTAINED_MIN`] minutes goes over the bar, and none again until it
+    /// is back at or under it.
+    fn sustained(&mut self, m: i64, sample: &MinuteSample, s: &RiseSettings) -> Option<RisePage> {
+        if s.sustained_bar <= 0.0 {
+            return None;
+        }
+        if let Some(v) = sample.births_per_s.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.median.entry(m).or_insert(v);
+        }
+        self.median.retain(|&b, _| b > m - SUSTAINED_MIN);
+        let mut read: Vec<f64> = self.median.values().copied().collect();
+        if read.len() < SUSTAINED_READ {
+            return None;
+        }
+        read.sort_by(f64::total_cmp);
+        let median = read[read.len() / 2];
+        let ep = self.episodes.entry(RiseKind::Sustained).or_default();
+        if median <= s.sustained_bar {
+            ep.emitted = false;
+            return None;
+        }
+        if std::mem::replace(&mut ep.emitted, true) {
+            return None;
+        }
+        let top = sample.births_parents.first();
+        let unit = top.and_then(|(who, _)| who.rsplit_once(" in ")).map(|(_, unit)| unit.to_owned());
+        let who = top.map_or_else(|| "UNKNOWN (no slice named one this minute)".to_owned(), |(who, n)| format!("{who} ({n} births)"));
+        let text = format!(
+            "task births median {median:.0}/s (threads incl.) over the last {SUSTAINED_MIN} minutes, bar {:.0}/s, whatever load5 reads; top spawner now: {who}",
+            s.sustained_bar
+        );
+        Some(RisePage { kind: RiseKind::Sustained, minute: m, text, unit })
     }
 }
 
 fn text(kind: RiseKind, value: f64, mean: f64, s: &RiseSettings, sample: &MinuteSample) -> String {
     let run = format!("over {}x the trailing {}-minute mean for {} minute(s)", fmt_g(s.x), s.trailing_min, s.minutes);
     match kind {
+        // Worded by `sustained`, which has the median.
+        RiseKind::Sustained => String::new(),
         RiseKind::Births => {
             let parents: Vec<String> = sample.births_parents.iter().map(|(who, n)| format!("{who} ({n} births)")).collect();
             format!(

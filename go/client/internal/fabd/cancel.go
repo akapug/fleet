@@ -9,6 +9,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 // CancelFields names the caller just as a submit's serves does. A shared principal
@@ -24,13 +26,14 @@ func CancelFields(project, jobID, key, reason string) map[string]any {
 	return fields
 }
 
-// Caller is the seat and session this client runs for, as its environment names them.
+// Caller is the seat and session this client runs for, resolving a frozen pre-rename FLEET_CHAT_NAME via lineage.
 func Caller() map[string]any {
 	by := map[string]any{}
-	for name, env := range map[string]string{"seat": "FLEET_CHAT_NAME", "session": "CLAUDE_CODE_SESSION_ID"} {
-		if value := os.Getenv(env); value != "" {
-			by[name] = value
-		}
+	if seat := ownkey.CurrentSeatEnv(); seat != "" {
+		by["seat"] = seat
+	}
+	if session := os.Getenv("CLAUDE_CODE_SESSION_ID"); session != "" {
+		by["session"] = session
 	}
 	return by
 }

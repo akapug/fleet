@@ -20,8 +20,8 @@ pub const LOOK: &str = "timer:kernel:tick:stack-fab";
 /// One git or capacity answer read whole up to this many bytes.
 const READ_CAP: usize = 16 << 20;
 
-/// One source: the layers' settings as this look read them and the look's time, to the reading or why it did not read.
-pub type Read<T> = Arc<dyn Fn(&LayerSettings, f64) -> Result<T, String> + Send + Sync>;
+/// Each reader borrows this look’s settings or seat census, never a snapshot from a previous look.
+pub type Read<T, Input = LayerSettings> = Arc<dyn Fn(&Input, f64) -> Result<T, String> + Send + Sync>;
 
 /// A closure as a source (its signature inferred from the bound, so a binding needs no annotations).
 pub fn source<T, F>(f: F) -> Read<T>
@@ -37,22 +37,22 @@ pub type BindProbe = (Option<bool>, String);
 
 /// The sources the composition binds; a None source leaves its layer UNMEASURED, naming that nothing is bound.
 #[derive(Clone, Default)]
-pub struct Sources {
+pub struct Sources<S = ()> {
     /// fabd's capacity.read reply (the object `fab capacity --json` prints).
     pub fab: Option<Read<Value>>,
-    /// The `fab whoami` shell-binding probe (`stack.fab.shell_probe`, `stack.fab.probe_cwd`, `stack.fab_timeout_s`).
+    /// The `fab whoami` shell-binding probe (`fab_shell_probe`, `FAB_TIMEOUT_S`).
     pub fab_bind: Option<Read<BindProbe>>,
     pub land: Option<Read<LandPace>>,
     pub live: Option<Read<LiveLag>>,
-    pub seat_releases: Option<Read<SeatReleases>>,
+    pub seat_releases: Option<Read<SeatReleases, S>>,
     pub routes: Option<Read<Unanswered>>,
-    pub tokens: Option<Read<super::TokensReading>>,
-    pub comms: Option<Read<Vec<super::CommsSeat>>>,
+    pub tokens: Option<Read<super::TokensReading, S>>,
+    pub comms: Option<Read<Vec<super::CommsSeat>, S>>,
     pub memory: Option<Read<super::Read<Vec<super::Read<super::CarryRecord>>>>>,
     /// The memory layer's fold-window leg: every live seat's newest session transcript bytes.
-    pub session_sizes: Option<Read<super::Read<Vec<super::SessionSize>>>>,
+    pub session_sizes: Option<Read<super::Read<Vec<super::SessionSize>>, S>>,
     /// The hub layer's seat memory leg: every live seat's process memory beside its family's ceiling.
-    pub seat_memory: Option<Read<Vec<super::SeatMemory>>>,
+    pub seat_memory: Option<Read<Vec<super::SeatMemory>, S>>,
     pub esteem: Option<Read<super::Read<super::EsteemReading>>>,
     pub lanes: Option<Read<Lanes>>,
     pub rooms: Option<Read<Rooms>>,
@@ -625,9 +625,6 @@ pub struct LayerSettings {
     pub landed_rooms_max: u64,
     pub gc_ok_max_h: f64,
     pub lane_refs: Vec<String>,
-    /// `stack.fab.probe_cwd`: the registered checkout the `fab whoami` probe runs from; empty: the project
-    /// `console.fabd_client_root` is bound to in the fleet registry.
-    pub fab_probe_cwd: String,
     /// `stack.fab.shell_probe`: false, or no fab here (`fab_off`), runs no probe and shows no `fab client binds` item.
     pub fab_shell_probe: bool,
     /// `stack.fab.shell_seen_s`: seconds back the fab binding sensor compares seats' own fab calls.
@@ -672,7 +669,6 @@ impl LayerSettings {
             landed_rooms_max: WORK_LANDED_ROOMS_MAX,
             gc_ok_max_h: WORK_GC_OK_MAX_H,
             lane_refs: vec!["refs/remotes/origin/lane/".to_owned()],
-            fab_probe_cwd: value(values, "stack.fab.probe_cwd")?.as_str().unwrap_or_default().trim().to_owned(),
             fab_shell_probe: !fab_off(values),
             fab_shell_seen_s: 600.0,
             needs: super::NeedsSettings::from_values(values),
@@ -956,12 +952,12 @@ pub fn fab_extra_items(fab: &FabSettings, s: &LayerSettings, reply: &Value, now:
         callers.sort_unstable();
         callers.dedup();
         out_caller.push(StackItem::new("caller-held waits", LayerState::Ok,
-            format!("{} queued job(s) held by their caller's pin, oldest {}; callers: {}", caller_held.len(), ago_words(oldest), callers.join(", ")),
+            format!("{} queued job(s) held by their caller's pin or exclusions, oldest {}; callers: {}", caller_held.len(), ago_words(oldest), callers.join(", ")),
             "not fab's wait: never breaks the layer"));
     } else if let QueueCoverage::Partial(sq) = &coverage {
         if let Some(cls) = sq.class.as_ref().filter(|c| c.caller_held_count > 0) {
             out_caller.push(StackItem::new("caller-held waits", LayerState::Ok,
-                format!("{} queued job(s) held by their caller's pin (site-wide, {} hidden), oldest {}",
+                format!("{} queued job(s) held by their caller's pin or exclusions (site-wide, {} hidden), oldest {}",
                     cls.caller_held_count, sq.hidden, ago_words(cls.caller_held_oldest_s.unwrap_or(0.0))),
                 "not fab's wait: never breaks the layer"));
         }
@@ -1474,14 +1470,19 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
                 String::new()
             };
             let engine_named = c.engine.iter().take(DEFAULT_OFF_NAMES_MAX)
-                .map(|o| format!(
-                    "{} {} (off since {}; {}{})",
-                    o.project,
-                    o.key,
-                    ago_words(now - o.since as f64),
-                    o.why.as_deref().unwrap_or("no reason"),
-                    if o.overdue { ", overdue" } else { "" },
-                ))
+                .map(|o| {
+                    let who = if o.project.is_empty() {
+                        o.key.clone()
+                    } else {
+                        format!("{} {}", o.project, o.key)
+                    };
+                    format!(
+                        "{who} (off since {}; {}{})",
+                        ago_words(now - o.since as f64),
+                        o.why.as_deref().unwrap_or("no reason"),
+                        if o.overdue { ", overdue" } else { "" },
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join("; ");
             let engine_more = if c.engine.len() > DEFAULT_OFF_NAMES_MAX {
@@ -1491,6 +1492,8 @@ pub fn work_layer(s: &LayerSettings, reads: &LayerReads, now: f64) -> Vec<StackI
             };
             let engine = if c.engine.is_empty() {
                 String::new()
+            } else if named.is_empty() {
+                format!("engine: {engine_named}{engine_more}")
             } else {
                 format!("; engine: {engine_named}{engine_more}")
             };
@@ -1532,7 +1535,7 @@ pub fn read_at(layer: &str, reads: &LayerReads) -> Option<f64> {
 
 // -- The look ---------------------------------------------------------------------------------------------------------
 
-fn timed<T>(costs: &mut Vec<SourceCost>, source: &'static str, read: impl FnOnce() -> T) -> T {
+pub(super) fn timed<T>(costs: &mut Vec<SourceCost>, source: &'static str, read: impl FnOnce() -> T) -> T {
     let from = fleetd_infra::proc::thread_cpu();
     let mark = fleetd_infra::proc::thread_read_mark();
     let got = read();
@@ -1555,9 +1558,9 @@ fn slow_due<T>(held: &Option<Taken<T>>, at: f64, look_s: f64) -> bool {
     held.as_ref().is_none_or(|t| t.why.is_some() || at - t.asked >= (SLOW_LOOKS - 0.5) * look_s)
 }
 
-struct Look { state_root: PathBuf, hub: super::look::Held, sources: Sources }
+struct Look<S, F> { state_root: PathBuf, hub: super::look::Held, sources: Sources<S>, census: F }
 
-impl Body for Look {
+impl<S, F: Fn() -> S + Send> Body for Look<S, F> {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let at = secs(ctx.now);
         let s = match LayerSettings::read(&file_values(&self.state_root)) {
@@ -1582,13 +1585,14 @@ impl Body for Look {
         let fab_bind = if s.fab_shell_probe { self.sources.fab_bind.as_ref().map(|f| timed(&mut costs, "fab_bind", || f(&s, at))) } else { None };
         let land = self.sources.land.as_ref().map(|f| timed(&mut costs, "land", || f(&s, at)));
         let live = self.sources.live.as_ref().map(|f| timed(&mut costs, "live", || f(&s, at)));
-        let seat_releases = self.sources.seat_releases.as_ref().map(|f| timed(&mut costs, "seat_releases", || f(&s, at)));
+        let seats = timed(&mut costs, "seat_census", &self.census);
+        let seat_releases = self.sources.seat_releases.as_ref().map(|f| timed(&mut costs, "seat_releases", || f(&seats, at)));
         let routes = self.sources.routes.as_ref().map(|f| timed(&mut costs, "routes", || f(&s, at)));
-        let tokens = self.sources.tokens.as_ref().map(|f| timed(&mut costs, "tokens", || f(&s, at)));
-        let comms = self.sources.comms.as_ref().filter(|_| comms_due).map(|f| timed(&mut costs, "comms", || f(&s, at)));
+        let seat_memory = self.sources.seat_memory.as_ref().map(|f| timed(&mut costs, "seat_memory", || f(&seats, at)));
+        let tokens = self.sources.tokens.as_ref().map(|f| timed(&mut costs, "tokens", || f(&seats, at)));
+        let comms = self.sources.comms.as_ref().filter(|_| comms_due).map(|f| timed(&mut costs, "comms", || f(&seats, at)));
         let memory = self.sources.memory.as_ref().map(|f| timed(&mut costs, "memory", || f(&s, at)));
-        let session_sizes = self.sources.session_sizes.as_ref().filter(|_| sizes_due).map(|f| timed(&mut costs, "session_sizes", || f(&s, at)));
-        let seat_memory = self.sources.seat_memory.as_ref().map(|f| timed(&mut costs, "seat_memory", || f(&s, at)));
+        let session_sizes = self.sources.session_sizes.as_ref().filter(|_| sizes_due).map(|f| timed(&mut costs, "session_sizes", || f(&seats, at)));
         let esteem = self.sources.esteem.as_ref().map(|f| timed(&mut costs, "esteem", || f(&s, at)));
         let lanes = self.sources.lanes.as_ref().map(|f| timed(&mut costs, "lanes", || f(&s, at)));
         let rooms = self.sources.rooms.as_ref().map(|f| timed(&mut costs, "rooms", || f(&s, at)));
@@ -1638,7 +1642,7 @@ impl Body for Look {
 }
 
 /// Mount the layers look over `hub` (the stack look's held reading, look.rs) with the sources the composition binds.
-pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result<(), String> {
+pub fn mount<S: 'static>(bones: &Bones, hub: &super::look::Held, sources: Sources<S>, census: impl Fn() -> S + Send + 'static) -> Result<(), String> {
     hold(hub).layers.bound = Bound {
         fab: sources.fab.is_some(),
         fab_bind: sources.fab_bind.is_some(),
@@ -1657,7 +1661,7 @@ pub fn mount(bones: &Bones, hub: &super::look::Held, sources: Sources) -> Result
         settings_owed: sources.settings_owed.is_some(),
         default_off: sources.default_off.is_some(),
     };
-    let body = Look { state_root: bones.state_root().to_path_buf(), hub: Arc::clone(hub), sources };
+    let body = Look { state_root: bones.state_root().to_path_buf(), hub: Arc::clone(hub), sources, census };
     bones.mount(LOOK, Mount {
         inputs: Vec::new(),
         due_in: None,
@@ -1690,9 +1694,9 @@ fn run(argv: &[String], dir: Option<&Path>, timeout: Duration) -> Result<String,
 /// fabd's capacity.read through the fab client: `stack.fab.capacity_argv` (default `fab capacity --json`), bounded by
 /// `stack.fab_timeout_s`, its answer one JSON object.
 /// `fab whoami` from a registered checkout with every `FABD_*` variable unset (crate::ops_passes::fabbind::probe), the
-/// fab layer's `fab client binds` item: `stack.fab.probe_cwd`, `stack.fab_timeout_s`.
+/// fab layer's `fab client binds` item (`FAB_TIMEOUT_S`).
 pub fn fabbind_probe(global: PathBuf) -> Read<BindProbe> {
-    Arc::new(move |s: &LayerSettings, _now: f64| Ok(crate::ops_passes::fabbind::probe(&global, &s.fab_probe_cwd, s.fab_timeout_s)))
+    Arc::new(move |s: &LayerSettings, _now: f64| Ok(crate::ops_passes::fabbind::probe(&global, "", s.fab_timeout_s)))
 }
 
 /// Return the most recent fresh `fab capacity --json` object held by the layers look (`layers.fab`)

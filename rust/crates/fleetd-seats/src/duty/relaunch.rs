@@ -120,16 +120,56 @@ pub(super) fn stopped_timers(record: &Map<String, Value>, session: &str, spill: 
     stopped_timers_with_bound(record, session, RELAUNCH_TIMERS_TAIL_DEFAULT, spill)
 }
 
+/// The seat's own transcript's last `bound` bytes as timer records, and whether they show every armed timer: a cut tail
+/// with no carry listing a one-shot may miss one armed before it, since the exit's carry lists none.
+fn timer_tail(record: &Map<String, Value>, session: &str, bound: u64) -> Result<(Vec<(i64, Value)>, bool), String> {
+    let path = ["config_home", "launched_home"].iter()
+        .filter_map(|k| record.get(*k).and_then(Value::as_str).filter(|h| !h.is_empty()))
+        .find_map(|home| crate::facts::newest_transcript(home, session))
+        .ok_or("no transcript of its session was found")?;
+    let hist = timer_records(&path, bound).map_err(|err| format!("its transcript did not read: {err}"))?;
+    let covered = std::fs::metadata(&path).is_ok_and(|m| m.len() <= bound) || hist.iter().any(|(_, d)| d.pointer("/attachment/tasks").and_then(Value::as_array).is_some_and(|t| t.iter().any(|t| t.get("recurring") == Some(&Value::Bool(false)))));
+    Ok((hist, covered))
+}
+
+/// Whether a projected transcript record is a scheduled-task fire notice (which can only end a one-shot, never arm one).
+fn is_timer_fire(d: &Value) -> bool {
+    matches!(
+        (d.get("type").and_then(Value::as_str), d.get("subtype").and_then(Value::as_str)),
+        (Some("system"), Some("scheduled_task_fire"))
+    ) || (d.get("type").and_then(Value::as_str) == Some("user")
+        && d.get("turnOrigin").and_then(Value::as_str) == Some("scheduled"))
+}
+
+/// The session timers a seat holds armed now, each with its next fire ([`super::OwnReads`]). Only a Claude Code
+/// transcript names them; timers armed or carried before `record["started_at"]` were stopped when the prior process
+/// exited, so only records at or after `started_at` (plus untimestamped fire notices) count.
+pub(super) fn armed_now(record: &Map<String, Value>) -> Result<super::OwnTimers, String> {
+    if !super::claude_harness(record) { return Err("its program keeps no timers fleet reads".into()); }
+    let session = record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).ok_or("its record names no session")?;
+    let (hist, covered) = timer_tail(record, session, RELAUNCH_TIMERS_TAIL_DEFAULT)?;
+    let hist = match record.get("started_at").and_then(Value::as_f64).filter(|s| s.is_finite() && *s > 0.0) {
+        Some(since) => {
+            let since_ms = (since * 1000.0) as i64;
+            hist.into_iter().filter(|(_, d)| {
+                let at = crate::fold::epoch_ms(d.get("timestamp").and_then(Value::as_str));
+                if at > 0 { at >= since_ms } else { is_timer_fire(d) }
+            }).collect()
+        }
+        None => hist,
+    };
+    let now = UtcTimestamp::now().ok_or("the clock did not read")?.as_unix_f64();
+    let armed = crate::fold::armed_timers(&hist, (now * 1000.0) as i64).into_iter()
+        .map(|t| { let next = (!t.missed).then(|| crate::fold::next_fire(&t.cron, now as i64)).flatten(); (t, next) })
+        .collect();
+    Ok(super::OwnTimers { armed, covered })
+}
+
 // writes: fleet's own
 pub(super) fn stopped_timers_with_bound(record: &Map<String, Value>, session: &str, bound: u64, spill: Option<(&Path, bool)>) -> Option<String> {
     let head = RELAUNCH_TIMERS_LINE_DEFAULT.trim();
     if bound == 0 || head.is_empty() || session.is_empty() { return None; }
-    let path = ["config_home", "launched_home"].iter()
-        .filter_map(|k| record.get(*k).and_then(Value::as_str).filter(|h| !h.is_empty()))
-        .find_map(|home| crate::facts::newest_transcript(home, session))?;
-    let hist = timer_records(&path, bound).ok()?; // fail-open-allow: a transcript that does not read names no timer, as before
-    // A cut tail with no carry listing a one-shot may miss one armed before it: the exit's carry lists none.
-    let covered = std::fs::metadata(&path).is_ok_and(|m| m.len() <= bound) || hist.iter().any(|(_, d)| d.pointer("/attachment/tasks").and_then(Value::as_array).is_some_and(|t| t.iter().any(|t| t.get("recurring") == Some(&Value::Bool(false)))));
+    let (hist, covered) = timer_tail(record, session, bound).ok()?; // fail-open-allow: a transcript that does not read names no timer, as before
     let now_ms = UtcTimestamp::now().map_or(0, |t| (t.as_unix_f64() * 1000.0) as i64);
     let timers = crate::fold::armed_timers(&hist, now_ms);
     let calls = |missed: bool| timers.iter().filter(|t| t.missed == missed)
@@ -430,6 +470,7 @@ fn classify_timer_line(text: &str, pending: &mut Vec<(String, bool)>) -> Option<
                 out.insert("type".into(), Value::String("system".into()));
                 out.insert("subtype".into(), Value::String("scheduled_task_fire".into()));
                 out.insert("taskId".into(), Value::String(tid.to_owned()));
+                need_timestamp = true;
             }
         }
         (Some("user"), _) if v.get("turnOrigin").and_then(Value::as_str) == Some("scheduled") => {
@@ -437,6 +478,7 @@ fn classify_timer_line(text: &str, pending: &mut Vec<(String, bool)>) -> Option<
                 out.insert("type".into(), Value::String("user".into()));
                 out.insert("turnOrigin".into(), Value::String("scheduled".into()));
                 out.insert("scheduledTaskId".into(), Value::String(tid.to_owned()));
+                need_timestamp = true;
             }
         }
         _ => {}
@@ -776,7 +818,7 @@ fn relaunch_asked(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], answer: Re
     let held = if bools.contains("--dry-run") || matches!(asked, Asked::Held { .. } | Asked::Moved) { None } else {
         match duty.hold_start(seat, call.caller_text("name").unwrap_or("caller")) {
             Ok(held) => Some(held),
-            Err(holder) => return CliAnswer::refuse(1, format!("fleet seat relaunch: refusing to relaunch {seat}: the relaunch {holder} asked is still running; nothing was typed, queued, stopped or started. Its outcome goes to {}", duty.state_root.join("seats").join(format!("{seat}.relaunch.log")).display())),
+            Err(holder) => return CliAnswer::refuse(1, format!("fleet seat relaunch: refusing to relaunch {seat}: {}; nothing was typed, queued, stopped or started. Its outcome goes to {}", super::start::held_by(seat, &holder), duty.state_root.join("seats").join(format!("{seat}.relaunch.log")).display())),
         }
     };
     let keep = bools.contains("--keep-rest");
@@ -874,6 +916,8 @@ fn relaunch_asked(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], answer: Re
     // ([`fresh_start`]); a session the caller names is resumed.
     let outgrown = if fresh {
         Some(fresh_start(seat, session, call.caller_text("name").unwrap_or("caller"), flags.get("--why").copied().or_else(|| words.get(1).copied())))
+    } else if let Some((sid, home)) = super::rehome::left_session(&record).filter(|(sid, _)| session == Some(sid.as_str())) {
+        Some(format!("{seat}'s project has a Claude account of its own, so {seat} begins a new conversation there; session {sid} stays on {home}"))
     } else if req_session.is_none() { session.and_then(|s| outgrown(duty, seat, &record, s)) } else { None };
     let session = if outgrown.is_some() { None } else { session };
     let renders = !bools.contains("--dry-run") && crate::proxy::renders_config(&record);
@@ -1032,7 +1076,7 @@ fn relaunch_asked(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], answer: Re
                                     .unwrap_or(at.now);
                                 let ask = crate::helperdoor::Ask { by, work: None, at_once: force, drain: false };
                                 let looked = open_door(duty, seat, &record, &at, ask, rest, asked, true).and_then(|opening| match opening {
-                                    Opening::Opened => step_door(duty, seat, &at, true, at.knobs.for_exit(force)),
+                                    Opening::Opened => step_door(duty, seat, &pids, &at, true, at.knobs.for_exit(force)),
                                     Opening::Version(why) => { version_held = Some(why.clone()); Ok(crate::helperdoor::Step::Waits(why)) }
                                     Opening::Lead(why) => Ok(crate::helperdoor::Step::Waits(why)),
                                 });
@@ -1135,13 +1179,10 @@ fn start_would_refuse(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>,
     super::start::prepare_home(duty, super::start::HomePrep { label: "the start", seat, record, cwd: Path::new(&start.cwd), start, mode: StartMode::Relaunch,
         no_install: false, model: None, lock_wait: std::time::Duration::ZERO, left: std::time::Duration::ZERO, moving_to: pending_move, ask: true })?;
     if let Some(cwd) = pending_move.map_or(Some(Path::new(&start.cwd)), |to| to.is_dir().then_some(to)).filter(|_| running.is_some()) {
-        // For an isolated OS-user seat, `prepare_home` already verified folder trust as that user.
-        if !super::start::is_isolated_seat(duty, seat, record) {
-            match duty.start_trust_refusal(seat, record, cwd) {
-                Ok(None) => {}
-                Ok(Some(why)) => return Err(format!("the start: REFUSED - its folder trust: {why}")),
-                Err(err) => return Err(format!("the start: REFUSED - its folder trust: {err}")),
-            }
+        match duty.start_trust_refusal(seat, record, cwd) {
+            Ok(None) => {}
+            Ok(Some(why)) => return Err(format!("the start: REFUSED - its folder trust: {why}")),
+            Err(err) => return Err(format!("the start: REFUSED - its folder trust: {err}")),
         }
     }
     if let (Some(sid), Some(from), Some(home)) = (session, record.get("rehomed_from").and_then(Value::as_str), record.get("config_home").and_then(Value::as_str)) {
@@ -1203,7 +1244,7 @@ fn refused_turn_edge(duty: &SeatsDuty, record: &Map<String, Value>, now: f64) ->
 }
 
 /// A refused ask over a running seat stays queued with its reason and nothing typed (crate::relaunchqueue `turn_end`): the
-/// seat waker asks it again at a new turn end (or after `seats.relaunch_drain_s` when hooks date no edges), never spinning
+/// seat waker asks it again at a new turn end (or after 600 s when hooks date no edges), never spinning
 /// on every idle tick, never stalling helper offers (`TAKEN_BACK`), and never carrying `--now` into a turn-end retry.
 fn hold_refused(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], why: &str) -> String {
     use crate::relaunchqueue as q;
@@ -1337,13 +1378,13 @@ fn relaunch_pending(w: &Finish, records_dir: &Path) -> CliAnswer {
         Some(StopHow::Close) if live => "its pane's process is ended".to_owned(),
         Some(StopHow::End) if live => "its pane's process is ended and its pane closed".to_owned(),
         _ if w.gone => "its process is gone, so nothing is stopped".to_owned(),
-        _ => "it starts beside its live process, proves itself first, and then ends the old window".to_owned(),
+        _ => FOLD_PLAN.to_owned(),
     };
     let mut pids: Vec<i32> = w.census.rows.iter().filter(|r| !r.child && !r.headless && r.seat.as_deref() == Some(seat)).map(|r| r.pid).collect();
     pids.extend(w.census.by_seat.get(seat).into_iter().flatten().copied());
     pids.sort_unstable();
     pids.dedup();
-    let old = if pids.is_empty() || !live { String::new() } else {
+    let old = if pids.is_empty() || !live || w.stop.is_none() { String::new() } else {
         format!("; its old process ({}) is waited on up to {}s before the new one starts", pids.iter().map(|p| format!("pid {p}")).collect::<Vec<_>>().join(", "), crate::relaunchstop::NOW_EXIT_DEFAULT_S as i64)
     };
     let log = records_dir.join(format!("{seat}.relaunch.log"));
@@ -1628,12 +1669,13 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
     let (session, role) = (published_session(&record, &start), start_role(duty, seat, &record));
     let landed = host.landed(&handle);
     let launch = crate::wake::rebind::Launch { handle: &handle, pane_key: landed.pane_key.as_deref(), by: "relaunch", asked_by: super::start::seat_caller(duty, Some(by.as_str())), session: session.as_deref(), role: role.as_deref(), started: started.as_ref() };
-    let proven = confirm_start(duty, seat, &record, &launch);
+    let (proven, recorded) = confirm_and_record(duty, seat, &record, &launch, release_commit.as_deref());
     // A vendor's move onto another session was proven above; any other start by its process in the new pane.
     let runs = proven.is_some() || (req_session.is_some() && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI));
-    let recorded = crate::wake::rebind::record_start_with_release(&duty.register(), seat, &record, &launch, proven, release_commit.as_deref());
     if let Err(why) = &recorded {
         crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunched onto {handle}, but its record did not take the start: {why}; `fleet seat rebind {seat} --apply` binds it"));
+    } else if let Some(note) = super::start::join_started(duty, seat, &record, &start) {
+        crate::wake::relaunch::append_log(&records_dir, seat, &note);
     }
     if let Some(p) = &intent_path {
         if recorded.is_ok() { crate::wake::relaunch::note_restarted(&duty.register(), &records_dir, seat, p); }
@@ -1644,16 +1686,21 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
         let ended = if !runs { Err(format!("the new one in {handle} is not proven to run")) }
             else if let Err(why) = &recorded { Err(format!("the record did not take the new start: {why}")) }
             else {
-                // Ending it cuts its helpers, as ending any process of it does: only a caller who said so, or a count of
-                // none read over the old run. Unknown is never nobody.
-                let forced = args.iter().any(|a| a == "--no-drain" || a == "--force");
-                match if forced { Some(0) } else { duty.helpers_running_with_census(&record, &census) } {
-                    Some(0) => duty.relaunch_bounds(&hs)
-                        .map_err(|e| format!("fleet seat relaunch: {seat}: {e}; nothing was typed, stopped or started"))
-                        .and_then(|bounds| crate::relaunchstop::stop_first_now(host, seat, &record, &census, &duty.proc_root, &crate::relaunchstop::Stop::End, &|| Ok(()), &bounds, "fleet seat relaunch")),
-                    Some(n) => Err(format!("{n} helper(s) of it run, and ending it cuts them")),
-                    None => Err("its helpers could not be counted, and ending it would cut any that run".to_owned()),
-                }
+                let blocked = std::cell::Cell::new(None);
+                let still = || {
+                    let why = match duty.helpers_running_with_census(&record, &census) {
+                        Some(0) => return Ok(()),
+                        Some(n) => format!("{n} helper(s) of it run, and ending it cuts them"),
+                        None => "its helpers could not be counted, and ending it would cut any that run".to_owned(),
+                    };
+                    // The stop-first wrapper says nothing started. This start already succeeded.
+                    blocked.set(Some(why.clone()));
+                    Err(why)
+                };
+                duty.relaunch_bounds(&hs)
+                    .map_err(|e| e.to_string())
+                    .and_then(|bounds| crate::relaunchstop::stop_first_now(host, seat, &record, &census, &duty.proc_root, &crate::relaunchstop::Stop::End, &still, &bounds, "fleet seat relaunch"))
+                    .map_err(|why| blocked.take().unwrap_or(why))
             };
         match ended {
             Ok(typed) => {
@@ -1688,10 +1735,7 @@ fn relaunch_finish(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, w: Finish
 /// The transcript carried from the home the seat left is fed to its start: the record names that home no more.
 fn carry_consumed(duty: &SeatsDuty, seat: &str) {
     let register = duty.register();
-    let cleared = register.get_map(seat).map_err(|e| e.to_string()).and_then(|r| r.ok_or_else(|| "no record".to_owned())).and_then(|mut r| {
-        r.remove("rehomed_from");
-        record::put_map(&register, seat, &mut r).map(|_| ()).map_err(|e| e.to_string())
-    });
+    let cleared = register.update_map(seat, |r| { r.remove("rehomed_from"); true }).map_err(|e| e.to_string()).and_then(|had| had.then_some(()).ok_or_else(|| "no record".to_owned()));
     if let Err(why) = cleared {
         crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &format!("its transcript was carried, but rehomed_from was not cleared ({why})"));
     }
@@ -1792,16 +1836,18 @@ fn seat_pids(duty: &SeatsDuty, record: &Map<String, Value>, census: &crate::cens
     crate::relaunchstop::would_end(seat, record, census, &duty.proc_root)
 }
 
+const FOLD_PLAN: &str = "a fold onto another session starts beside the live process and ends the old window only after the new one is proven and the old one has no running helpers";
+
 /// The plan's drain step: what a relaunch does to a live process before it starts the new one.
 fn drain_plan(now_mode: bool, no_drain: bool, fold: bool, vendor: bool, exit: Option<&str>) -> String {
     match (now_mode, no_drain, fold, vendor, exit) {
         (true, _, _, _, Some(x)) => format!("none (--now): Escape, then {x} typed into its pane, and its process waited on (up to {}s)", crate::relaunchstop::NOW_EXIT_DEFAULT_S as i64),
         (true, ..) => "none (--now): its family names no exit text, so --now refuses; --no-drain ends its pane's process".to_owned(),
+        (_, _, true, ..) => format!("none: {FOLD_PLAN}"),
         (_, true, ..) => "none (--no-drain): its pane's process is ended, and waited on".to_owned(),
-        (_, _, true, ..) => "none: a fold onto another session starts beside the live process, proves itself first, and then ends the old window".to_owned(),
         (_, _, _, false, Some(x)) => format!("{x} typed into its pane once its turn has ended, and the seat waker starts it once its process is gone"),
         (_, _, _, false, None) => "refused: seats.relaunch_now_exit_text is empty, so no exit can be typed".to_owned(),
-        (_, _, _, true, x) => format!("a live process waits for its turn to end (its turn reads between turns; past seats.relaunch_drain_s its status names the pid still running), then {}, and it starts once its process is gone",
+        (_, _, _, true, x) => format!("a live process waits for its turn to end (its turn reads between turns; past 600s its status names the pid still running), then {}, and it starts once its process is gone",
             x.map_or_else(|| "its pane's process is ended (its family names no exit text)".to_owned(), |x| format!("Escape and {x} (its family's exit) are typed"))),
     }
 }
@@ -1817,7 +1863,6 @@ pub(super) fn first_turn_plan(start: &crate::recipe::Start) -> String {
 
 #[allow(clippy::too_many_arguments)]
 fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<String, Value>, census: &crate::census::Census, rest: &[String], exit_text: Option<&str>, why: &str, fresh_start: bool, version_held: Option<&str>, door_tried: bool) -> CliAnswer {
-    use crate::host::Settings;
     use crate::relaunchqueue as q;
     let host = match resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "relaunch") { Ok(h) => h, Err(e) => return CliAnswer::refuse(1, e) };
     let (handle, pids) = match crate::relaunchstop::custody_pane(host.as_ref(), seat, record, census, &duty.proc_root, "fleet seat relaunch") {
@@ -1838,7 +1883,20 @@ fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
     let mut doc = q::record(seat, rest, &whose, &at, &handle, exit, &pids, false);
     doc.insert(q::TURN_END.into(), json!(true));
     doc.insert(q::QUEUED_AT.into(), json!(since));
-    if let Some(told) = queued.as_ref().and_then(|d| d.get(MOVE_TOLD)) { doc.insert(MOVE_TOLD.into(), told.clone()); }
+    if let Some(to) = cwd_arg(rest) {
+        if queued.as_ref().and_then(doc_cwd) == Some(to) {
+            if let Some(told) = queued.as_ref().and_then(|d| d.get(MOVE_TOLD)) {
+                doc.insert(MOVE_TOLD.into(), told.clone());
+            }
+            if let Some(move_at) = queued.as_ref().and_then(|d| d.get(MOVE_QUEUED_AT)) {
+                doc.insert(MOVE_QUEUED_AT.into(), move_at.clone());
+            }
+        } else if queued.is_some() {
+            // Redirected to a new target (or --cwd added to an existing queued restart): start this move's own clock
+            // and clear the prior target's notice so the redirected move waits its own bound and uses a fresh tell key.
+            doc.insert(MOVE_QUEUED_AT.into(), json!(now));
+        }
+    }
     if fresh_start {
         doc.insert(q::FRESH_START.into(), json!(true));
     }
@@ -1863,9 +1921,9 @@ fn queue_turn_end(duty: &SeatsDuty, call: &Call<'_>, seat: &str, record: &Map<St
         return CliAnswer::refuse(1, format!("fleet seat relaunch: {seat}'s turn has not ended ({why}), and its queued record did not write ({e}); nothing was typed or queued"));
     }
     let ends = if exit.is_empty() { "its pane's process is ended (its family names no exit text)".to_owned() } else { format!("Escape and {exit} (its family's exit) are typed into its pane") };
-    let bound = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root }.number("seats.relaunch_drain_s").unwrap_or_else(|_| super::settings::shipped_num("seats.relaunch_drain_s"));
+    let bound = duty.timings.relaunch_drain_s.unwrap_or(crate::relaunchstop::RELAUNCH_DRAIN_DEFAULT_S);
     crate::wake::relaunch::append_log(&records_dir, seat, &format!("relaunch queued by {by} to its turn end in pane {handle}: its turn has not ended ({why}); nothing was typed"));
-    CliAnswer::out(0, vec![format!("fleet seat relaunch: {seat}: queued - its turn has not ended ({why}), and {} is not measured to hold a typed exit to its turn end, so nothing was typed. Once it reads between turns the seat waker relaunches it (within bones.seat_wake.look_s): {ends}, and it starts again once its pid has ended; past seats.relaunch_drain_s ({}s) it stays queued and its status names the pid still running. `fleet seat status {seat}` shows it; {} instead",
+    CliAnswer::out(0, vec![format!("fleet seat relaunch: {seat}: queued - its turn has not ended ({why}), and {} is not measured to hold a typed exit to its turn end, so nothing was typed. Once it reads between turns the seat waker relaunches it (within bones.seat_wake.look_s): {ends}, and it starts again once its pid has ended; past {}s it stays queued and its status names the pid still running. `fleet seat status {seat}` shows it; {} instead",
         record.get("harness").and_then(Value::as_str).unwrap_or("its CLI"), bound as i64, crate::relaunchstop::cuts_the_turn(seat, exit_text))])
 }
 
@@ -1874,20 +1932,45 @@ pub(super) fn arm_typed_turn(duty: &SeatsDuty, seat: &str, handle: &str, turn: &
     arm_typed_turn_for(duty, seat, handle, turn, None)
 }
 
+/// The looks at a typed first turn after it went in, one each `pane_busy_s`.
+const TAKEN_LOOKS: u32 = 15;
+
+/// THE ENTER OF A FIRST TURN CAN BE LOST where the program draws late: the box read right after the line is still
+/// empty, reads as taken, and the line then stands there; the next line goes in glued to it, or the agent never
+/// begins. Until its turn runs, look again: a box that holds our line and nothing else gets its Enter. The text is
+/// never typed twice. The seat's pane queue stays held meanwhile.
+fn see_it_taken(duty: &SeatsDuty, seat: &str, pane: &str, line: &str, look: std::time::Duration) {
+    let named = duty.register().get_map(seat).ok().flatten().and_then(|r| r.get("pane_host").and_then(Value::as_str).map(str::to_owned));
+    let Ok(host) = resolve_host(duty, named.as_deref(), "type") else { return };
+    for _ in 0..TAKEN_LOOKS {
+        std::thread::sleep(look);
+        if duty.watches().is_stopping() || duty.verdict(seat).is_ok_and(|(_, f)| f.turn.as_word().is_some_and(|w| w != crate::state::TURN_BETWEEN)) {
+            return;
+        }
+        if host.tail(pane, crate::host::SUBMIT_TAIL_LINES).is_ok_and(|screen| crate::host::box_is_only(&screen, line)) && host.send(pane, "", true).is_err() {
+            return;
+        }
+    }
+}
+
 /// A recovered opening beside a live old window has two mains. Even a waiter younger than both
 /// can belong to the old one. Use the new main's proven (pid, start tick), never wall-clock time.
 fn arm_typed_turn_for(duty: &SeatsDuty, seat: &str, handle: &str, turn: &str, recovered: Option<(i32, u64)>) -> String {
-    use crate::panewake_watches::{turn_watch, WatchOutcome};
+    use crate::panewake_watches::turn_watch;
     use std::sync::atomic::{AtomicBool, Ordering};
     let (deadline_s, look_s) = (crate::wake::waiters::REARM_VERIFY_S, duty.timings.pane_busy_s.unwrap_or(crate::gather::PANE_BUSY_DEFAULT_S).max(0.05));
     let line = turn.split_whitespace().collect::<Vec<_>>().join(" ");
     let owner = Arc::new(duty.sibling());
     let ready = Arc::new(AtomicBool::new(false));
+    // Capture the published launch, not the time this observer happened to start. A pane may be reused.
+    let started_at = duty.register().get_map(seat).ok().flatten().and_then(|rec| rec.get("started_at").and_then(Value::as_f64));
+    let Some(at) = started_at else {
+        return log_typed_turn(duty, seat, handle, None, Some(&crate::panewake_watches::WatchOutcome::Refused("launch stamp unavailable".into())));
+    };
     let still_owed = {
         let (d, s, h, r) = (Arc::clone(&owner), seat.to_owned(), handle.to_owned(), Arc::clone(&ready));
         move || {
-            let bound = d.register().get_map(&s).ok().flatten().is_some_and(|rec| rec.get("handle").and_then(Value::as_str) == Some(h.as_str()));
-            if !bound { return false; }
+            if !launch_still_bound(&d, &s, &h, at) { return false; }
             let census = d.walk_census();
             // No program of the seat seen yet: nothing says whose a waiter is, so it covers nothing.
             let covered = census.by_seat.contains_key(&s) && census.waiters.get(&s).is_some_and(|pids| {
@@ -1902,39 +1985,40 @@ fn arm_typed_turn_for(duty: &SeatsDuty, seat: &str, handle: &str, turn: &str, re
     };
     let first_turn_ready = { let r = Arc::clone(&ready); move || r.load(Ordering::SeqCst) };
     let send = {
-        let (d, s) = (Arc::clone(&owner), seat.to_owned());
-        move |text: &str, _row: &str| match seat_type_line(&d, &s, text) {
-            TypeAs::Sent(_) => Ok(()),
-            TypeAs::Held(w) | TypeAs::Refused(w) => Err(w),
-            TypeAs::Usage => Err("its first turn is empty".to_owned()),
+        let (d, s, h) = (Arc::clone(&owner), seat.to_owned(), handle.to_owned());
+        // A slow start draws nothing for a while, and a still, empty window reads between turns: a line typed there is
+        // lost. The box of a program fleet knows is seen first.
+        let known = duty.register().get_map(seat).ok().flatten().is_some_and(|rec| crate::recipe::program_row(&rec).is_some_and(|f| f.name != crate::recipe::VENDOR_CLI));
+        let look = fleetd_infra::time::safe_duration_secs(look_s);
+        move |text: &str, _row: &str| {
+            // The typer resolves the seat again. Exclude another local start between
+            // the last identity check and that lookup, including same-handle reuse.
+            let typed = {
+                let _held = d.hold_relaunch(&s, "first turn")?;
+                if !launch_still_bound(&d, &s, &h, at) { return Err("the launch changed".into()); }
+                seat_type_line(&d, &s, text, known)
+            };
+            match typed {
+                TypeAs::Sent(pane) => {
+                    see_it_taken(&d, &s, &pane, text, look);
+                    Ok(())
+                }
+                TypeAs::Held(w) | TypeAs::Refused(w) => Err(w),
+                TypeAs::Usage => Err("its first turn is empty".to_owned()),
+            }
         }
     };
-    let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
-    let started = turn_watch(duty.watches(), seat, &format!("{handle}:{}", now as i64), line,
+    let started = turn_watch(duty.watches(), seat, &format!("{handle}:{at}"), line,
         fleetd_infra::time::safe_duration_secs(deadline_s), fleetd_infra::time::safe_duration_secs(look_s), still_owed, first_turn_ready, send);
-    let phrase = {
-        let handle = handle.to_owned();
-        move |out: &WatchOutcome| match out {
-            WatchOutcome::Sent => format!("first turn typed into pane {handle}"),
-            WatchOutcome::Covered(_) => format!("first turn not typed into pane {handle}: not owed (a waiter of the new process is armed, or its record names another pane)"),
-            WatchOutcome::Pending(w) | WatchOutcome::Unknown(w) | WatchOutcome::Refused(w) => format!("first turn NOT typed into pane {handle}: {w}"),
-        }
-    };
-    let records_dir = duty.state_root.join("seats");
     match (started.immediate, started.worker) {
-        (Some(out), _) => {
-            let said = phrase(&out);
-            crate::wake::relaunch::append_log(&records_dir, seat, &said);
-            said
-        }
+        (Some(out), _) => log_typed_turn(duty, seat, handle, None, Some(&out)),
         (None, Some(worker)) => {
             let seat_o = seat.to_owned();
-            let logged = phrase.clone();
+            let pane = handle.to_owned();
             let duty_name = format!("typed-turn-log-{seat}");
             let joined = std::thread::Builder::new().name(duty_name.clone()).spawn(move || {
                 fleetd_infra::dutyio::fold(&duty_name, || {
-                    let said = worker.join().map_or_else(|_| "first turn: its watch panicked, so delivery is UNKNOWN".to_owned(), |out| logged(&out));
-                    crate::wake::relaunch::append_log(&records_dir, &seat_o, &said);
+                    log_typed_turn(&owner, &seat_o, &pane, started_at, worker.join().ok().as_ref());
                 });
             });
             let tail = if joined.is_ok() { "its outcome goes to its relaunch log" } else { "its outcome is not logged (no thread)" };
@@ -1944,13 +2028,55 @@ fn arm_typed_turn_for(duty: &SeatsDuty, seat: &str, handle: &str, turn: &str, re
     }
 }
 
+fn log_typed_turn(duty: &SeatsDuty, seat: &str, handle: &str, started_at: Option<f64>, out: Option<&crate::panewake_watches::WatchOutcome>) -> String {
+    use crate::panewake_watches::WatchOutcome;
+    let said = match out {
+        None => "first turn: its watch panicked, so delivery is UNKNOWN".to_owned(),
+        Some(out) => match out {
+            WatchOutcome::Sent => format!("first turn typed into pane {handle}"),
+            WatchOutcome::Covered(_) => format!("first turn not typed into pane {handle}: not owed (a waiter of the new process is armed, or its record names another pane)"),
+            WatchOutcome::Pending(w) | WatchOutcome::Unknown(w) | WatchOutcome::Refused(w) => format!("first turn NOT typed into pane {handle}: {w}"),
+        },
+    };
+    crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &said);
+    // Only the worker exhausts the window. Immediate refusals have no launch stamp here;
+    // a daemon stop also returns Unknown, but is not a timeout.
+    if let (Some(at), Some(WatchOutcome::Unknown(_) | WatchOutcome::Refused(_))) = (started_at, out) {
+        if !duty.watches().is_stopping() { tell_first_turn_timeout(duty, seat, handle, at); }
+    }
+    said
+}
+
+fn launch_still_bound(duty: &SeatsDuty, seat: &str, handle: &str, at: f64) -> bool {
+    duty.register().get_map(seat).ok().flatten().is_some_and(|rec| {
+        rec.get("handle").and_then(Value::as_str) == Some(handle) && rec.get("started_at").and_then(Value::as_f64) == Some(at)
+    })
+}
+
+fn tell_first_turn_timeout(duty: &SeatsDuty, seat: &str, handle: &str, at: f64) {
+    let Some(tell) = &duty.seat_tell else { return };
+    let Ok(Some(rec)) = duty.register().get_map(seat) else { return };
+    if rec.get("handle").and_then(Value::as_str) != Some(handle) || rec.get("started_at").and_then(Value::as_f64) != Some(at) { return; }
+    // Unlike lead_to_tell, never fall through to another project's lead or the integrator.
+    let Some(project) = ["project", "room"].into_iter().find_map(|k| rec.get(k)?.as_str().map(str::trim).filter(|s| !s.is_empty())) else { return };
+    let Some(lead) = crate::lead::room_lead(&duty.global_dir, duty.chat_dir.as_deref(), project, record::now_epoch()) else { return };
+    let key = format!("seats/first-turn/{seat}@{at}");
+    let body = format!("[ACT] @{lead} {seat}'s first turn was not typed within {} seconds. Check its pane and relaunch log before sending it by hand.", crate::wake::waiters::REARM_VERIFY_S);
+    if let Err(why) = tell(&lead, &body, &key) {
+        if !why.starts_with(fleetd_bones::bnw::REUSED) {
+            crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &format!("first turn: could not tell {lead}: {why}"));
+        }
+    }
+}
+
+
 /// A START ANSWERS ITS CLI'S OWN QUESTION.
 pub(super) fn arm_prompt_answer(duty: &SeatsDuty, seat: &str, handle: &str, record: &Map<String, Value>) -> Option<String> {
     use crate::host::Settings;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
     let rows = crate::cliprompt::table(&hs);
     let secs = |key: &str, default: f64| hs.number(key).ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(default).min(86_400.0);
-    let (window_s, look_s) = (crate::cliprompt::watch_s(&hs), duty.timings.pane_busy_s.unwrap_or(crate::gather::PANE_BUSY_DEFAULT_S).max(0.05));
+    let (window_s, look_s) = (crate::cliprompt::watch_s(duty.timings.blocking_prompt_watch_s), duty.timings.pane_busy_s.unwrap_or(crate::gather::PANE_BUSY_DEFAULT_S).max(0.05));
     let account = {
         let (pages, unread) = crate::accountpage::Pages::from_settings(&hs);
         if let Some(why) = unread { crate::wake::relaunch::append_log(&duty.state_root.join("seats"), seat, &format!("pane {handle}: {why}")); }
@@ -2027,8 +2153,10 @@ impl DoorOf {
         }
     }
 
-    fn step(&self, seat: &str, busy: bool, knobs: crate::helperdoor::Knobs) -> Result<crate::helperdoor::Step, String> {
+    /// `jobs`: no tool shell of a Claude Code seat does more than wait on a fab job (a counted family's reading says so itself).
+    fn step(&self, seat: &str, busy: bool, knobs: crate::helperdoor::Knobs, jobs: bool) -> Result<crate::helperdoor::Step, String> {
         match &self.source {
+            DoorSource::Claude { dirs, census } if jobs => crate::helperdoor::step_over_job_waits(&self.records_dir, seat, dirs, busy, knobs, self.now, census.as_ref()),
             DoorSource::Claude { dirs, census } => crate::helperdoor::step(&self.records_dir, seat, dirs, busy, knobs, self.now, census.as_ref()),
             DoorSource::Counted { reading, .. } => crate::helperdoor::step_counted(&self.records_dir, seat, reading.clone(), busy, knobs, self.now),
         }
@@ -2102,10 +2230,23 @@ fn door_of_with(duty: &SeatsDuty, record: &Map<String, Value>, session: Option<&
         return None;
     }
     let session = session.or_else(|| record.get("session").and_then(Value::as_str)).unwrap_or("");
-    let reading = match duty.agy_lines(record, census, pids) {
+    let mut reading = match duty.vendor_lines(record, census, pids) {
         Some(lines) => crate::helperdoor::named_reading(family.name, lines),
         None => crate::helperdoor::counted_reading(family.name, duty.vendor_helper_count(record, family.name, census, pids)),
     };
+    // A helper's own wait lets it be ended now only while nothing else runs under the seat's processes: a call that does
+    // more than wait, whoever's it is, has each of them waited for.
+    if reading.helpers.iter().any(|h| h.runs == crate::helperdoor::Runs::Job) {
+        let seat = record.get("seat").and_then(Value::as_str).unwrap_or("");
+        let held = match (pids, census) {
+            (Some(pids), _) => pids.to_vec(),
+            (None, Some(census)) => seat_pids(duty, record, census, seat),
+            (None, None) => duty.live_seat_pids(record, seat),
+        };
+        if crate::seatmem::job_calls(duty, &held).is_none() {
+            for helper in &mut reading.helpers { helper.runs = crate::helperdoor::Runs::Working; }
+        }
+    }
     Some(DoorOf {
         records_dir: duty.state_root.join("seats"),
         session: session.to_owned(),
@@ -2146,10 +2287,14 @@ fn door_of_ended(duty: &SeatsDuty, record: &Map<String, Value>, session: Option<
 
 /// Step the door and, when a counted vendor door transitions `Wait -> Cut` with running helpers, tell the seat once
 /// beside the per-helper hook notice (`helperdoor::tell`) so helpers in long calls or silent parents also hear it.
-pub(super) fn step_door(duty: &SeatsDuty, seat: &str, at: &DoorOf, busy: bool, knobs: crate::helperdoor::Knobs) -> Result<crate::helperdoor::Step, String> {
+/// `pids`: the seat's processes as the caller's own census names them; a look walks no census of its own.
+pub(super) fn step_door(duty: &SeatsDuty, seat: &str, pids: &[i32], at: &DoorOf, busy: bool, knobs: crate::helperdoor::Knobs) -> Result<crate::helperdoor::Step, String> {
     let was_wait = at.is_counted()
         && crate::helperdoor::read(&at.records_dir, seat).is_some_and(|d| d.counted && d.phase == crate::helperdoor::Phase::Wait);
-    let res = at.step(seat, busy, knobs)?;
+    // A Claude Code helper's own transcript is read for its wait only once the seat's tool shells all wait: at least one, as
+    // one that waits on a job has its shell there.
+    let jobs = !at.is_counted() && crate::seatmem::job_calls(duty, pids).is_some_and(|n| n > 0);
+    let res = at.step(seat, busy, knobs, jobs)?;
     if was_wait {
         if let Some(d) = crate::helperdoor::read(&at.records_dir, seat).filter(|d| d.counted && d.phase == crate::helperdoor::Phase::Cut) {
             let left = d.helpers.iter().filter(|h| h.fate == crate::helperdoor::Fate::Running).count();
@@ -2204,12 +2349,19 @@ impl SeatsDuty {
         }
     }
 
-    /// The running helpers of an agy seat, a line each, by the bound reader of `fleet seat helpers`; None for another
-    /// family or with no reader bound. A count of 0 needs no lines.
-    fn agy_lines(&self, record: &Map<String, Value>, census: Option<&crate::census::Census>, pids: Option<&[i32]>) -> Option<Result<Vec<Value>, String>> {
-        let lines = self.helper_lines()?;
-        if crate::recipe::program_row(record).map(|f| f.name) != Some("agy") { return None; }
-        if self.vendor_helper_count(record, "agy", census, pids) == Ok(0) { return Some(Ok(Vec::new())); }
+    /// Devin's live IDs are the count itself. Never skip the list on a cached zero or apply agy's age filter to it.
+    fn vendor_lines(&self, record: &Map<String, Value>, census: Option<&crate::census::Census>, pids: Option<&[i32]>) -> Option<Result<Vec<Value>, String>> {
+        let family = crate::recipe::program_row(record)?.name;
+        let Some(lines) = self.helper_lines() else {
+            // A count-only front may maintain its own count-only door, never replace known identities with slots.
+            let seat = record.get("seat")?.as_str()?;
+            return (family == "devin" && crate::helperdoor::read(&self.state_root.join("seats"), seat)
+                .is_some_and(|d| d.coming() && d.helpers.iter().any(crate::helperdoor::Helper::named_devin)))
+                .then(|| Err("the Devin helper list reader is missing".into()));
+        };
+        if family == "agy" && self.vendor_helper_count(record, "agy", census, pids) == Ok(0) {
+            return Some(Ok(Vec::new()));
+        }
         let owned;
         let pids = match pids {
             Some(pids) => pids,
@@ -2219,7 +2371,13 @@ impl SeatsDuty {
                 &owned
             }
         };
-        Some(lines(record, pids, &self.proc_root))
+        Some(lines(record, pids, &self.proc_root).and_then(|rows| {
+            // A partial list must not finish a previously observed helper. A later tick can reconcile a race.
+            if family == "devin" && self.vendor_helper_count(record, family, census, Some(pids))? > rows.len() {
+                return Err("the Devin helper list is shorter than its live count".into());
+            }
+            Ok(rows)
+        }))
     }
 
     /// How many helpers of the seat run now: asks the ONE bound `census.rs` reader (`helper_census`) across Claude, agy,
@@ -2263,7 +2421,8 @@ enum Opening {
     Lead(String),
 }
 
-const VERSION_DAYS: &str = "seats.version_restart_days";
+/// Shipped age (days) before a stale-binary-only restart opens its helper door (1 day).
+const VERSION_RESTART_DAYS_DEFAULT: f64 = 1.0;
 
 /// How long a typed exit has to end its process, or show its dialog, before it is taken for declined.
 const EXIT_TAKES_S: f64 = 60.0;
@@ -2285,13 +2444,12 @@ fn first_version_ask(duty: &SeatsDuty, seat: &str, args: &[String], pids: &[i64]
 }
 
 fn version_days(duty: &SeatsDuty) -> f64 {
-    use crate::host::Settings;
-    DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root }.number(VERSION_DAYS).unwrap_or_else(|_| super::settings::shipped_num(VERSION_DAYS))
+    duty.timings.version_restart_days.unwrap_or(VERSION_RESTART_DAYS_DEFAULT)
 }
 
 /// Whether an ask made at `asked` still waits for a moment without helpers, and cuts none. Orca's always does. A
-/// newer version's does until it is older than `seats.version_restart_days` (0: for ever): a busy lead has no such
-/// moment, so from then it takes the ordinary door.
+/// newer version's does until it is older than [`VERSION_RESTART_DAYS_DEFAULT`] (1 day; 0 in tests: for ever): a
+/// busy lead has no such moment, so from then it takes the ordinary door.
 fn holds_for_version(duty: &SeatsDuty, args: &[String], asked: f64, now: f64) -> bool {
     if !version_only(args) { return false; }
     let days = version_days(duty);
@@ -2300,6 +2458,19 @@ fn holds_for_version(duty: &SeatsDuty, args: &[String], asked: f64, now: f64) ->
 
 // Independent of LONG_TURN_TOLD: the seat's turn may already be old when the move is requested.
 const MOVE_TOLD: &str = "move_lead_told";
+// When the current `--cwd` target was requested if redirected on top of an already-queued restart.
+const MOVE_QUEUED_AT: &str = "move_queued_at";
+
+fn cwd_arg(args: &[String]) -> Option<&str> {
+    args.windows(2).find(|p| p[0] == "--cwd").map(|p| p[1].as_str()).filter(|to| !to.is_empty())
+}
+
+fn doc_cwd(doc: &Map<String, Value>) -> Option<&str> {
+    doc.get("args")
+        .and_then(Value::as_array)
+        .and_then(|args| args.windows(2).find(|p| p[0].as_str() == Some("--cwd")).and_then(|p| p[1].as_str()))
+        .filter(|to| !to.is_empty())
+}
 
 /// The first seat that leads `seat` and is not itself.
 fn lead_to_tell(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Option<String> {
@@ -2324,22 +2495,20 @@ pub(super) fn turn_over(duty: &SeatsDuty, record: &Map<String, Value>, now: f64)
 /// ([`crate::relaunchqueue::QUESTION_SEEN`]) is taken for dropped and typed once more
 /// ([`crate::relaunchqueue::TYPED_AGAIN`]), only once its turn is over. A version alone types it at each later quiet moment.
 fn exit_declined(duty: &SeatsDuty, record: &Map<String, Value>, args: &[String], doc: &Map<String, Value>, screen: &str, now: f64) -> bool {
-    use crate::host::Settings;
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    let option = hs.text("seats.relaunch_now_dialog").unwrap_or_default();
     (version_only(args) || !doc.contains_key(crate::relaunchqueue::TYPED_AGAIN) && !doc.contains_key(crate::relaunchqueue::QUESTION_SEEN) && turn_over(duty, record, now))
         && now - doc.get(crate::relaunchqueue::TYPED_AT).and_then(Value::as_f64).unwrap_or(0.0) >= EXIT_TAKES_S
-        && crate::relaunchstop::exit_dialog(screen, &crate::cliprompt::guarding(&hs), &option).is_none()
+        && crate::relaunchstop::exit_dialog(screen, &crate::cliprompt::guarding(&hs), crate::relaunchstop::RELAUNCH_NOW_DIALOG).is_none()
 }
 
 /// THE ONE PLACE A WAITING RESTART'S DOOR OPENS, for a fresh ask and for a queued one that has none.
 ///
 /// A SEAT THAT WORKS IS NOT ENDED FOR ITS VERSION ALONE: its door opens only at a moment its turn has ended with no
-/// helper and no background work. A newer version's ask older than `seats.version_restart_days` opens it as any
-/// restart does, and its lead is told once; with 0, and for Orca's, it waits however long, and past that many days
-/// after the ask (`asked`) its lead is told daily. Leads and experts go one at a time. `busy`: its background work
-/// runs. Any other door that is open stays open, `--force` waits for nobody, and a node's drain, which has bounds
-/// of its own, for no other lead.
+/// helper and no background work. A newer version's ask older than [`VERSION_RESTART_DAYS_DEFAULT`] (1 day) opens
+/// it as any restart does, and its lead is told once; with 0, and for Orca's, it waits however long, and past that
+/// many days after the ask (`asked`) its lead is told daily. Leads and experts go one at a time. `busy`: its
+/// background work runs. Any other door that is open stays open, `--force` waits for nobody, and a node's drain,
+/// which has bounds of its own, for no other lead.
 #[allow(clippy::too_many_arguments)] // the seat, its door, who asks in which words, and what the look read
 fn open_door(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, at: &DoorOf, ask: crate::helperdoor::Ask<'_>, args: &[String], asked: f64, busy: bool) -> Result<Opening, String> {
     use crate::helperdoor as door;
@@ -2349,9 +2518,9 @@ fn open_door(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, at: &Doo
         let days = version_days(duty);
         let held = ((at.now - asked) / 86_400.0).max(0.0) as i64;
         let (ever, then) = if crate::harnessver::asked(args) && days > 0.0 {
-            ("yet", format!("{held} day(s) so far; once the ask is older than {days} day(s), {VERSION_DAYS}, its restart door opens: no new helper starts, and those still running past the door's bounds are cut and continued after it"))
+            ("yet", format!("{held} day(s) so far; once the ask is older than {days} day(s), its restart door opens: no new helper starts, and those still running past the door's bounds are cut and continued after it"))
         } else {
-            ("ever", format!("{held} day(s) so far; its lead is told from day {days}, {VERSION_DAYS}"))
+            ("ever", format!("{held} day(s) so far; its lead is told from day {days}"))
         };
         return Ok(Opening::Version(format!("asked for its version alone, no helper of it is {ever} cut for that: it restarts at the first moment its turn has ended with no helper and no background work ({then})")));
     }
@@ -2383,7 +2552,7 @@ fn open_door(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, at: &Doo
     if shut && !version && version_only(args) {
         if let (Some(tell), Some(lead)) = (&duty.seat_tell, lead_to_tell(duty, seat, record)) {
             let held = ((at.now - asked) / 86_400.0).max(0.0) as i64;
-            let words = format!("[FYI] @{lead} {seat} still ran its old version {held} day(s) after the ask, so its restart door is open now ({VERSION_DAYS}): its helpers are waited for, then told to commit, cut and continued after it. `fleet seat status {seat}` shows it.");
+            let words = format!("[FYI] @{lead} {seat} still ran its old version {held} day(s) after the ask, so its restart door is open now: its helpers are waited for, then told to commit, cut and continued after it. `fleet seat status {seat}` shows it.");
             let _ = tell(&lead, &words, &format!("seats/restart-version-open/{seat}@{}", asked as i64));
         }
     }
@@ -2524,10 +2693,9 @@ fn promise_since(hs: &DutyHostSettings<'_>, records_dir: &Path, seat: &str, quie
 /// none runs; Err names it, or why that is UNKNOWN.
 pub(super) fn background_work(duty: &SeatsDuty, record: &Map<String, Value>, tail: Option<&str>, own: &[i64]) -> Result<(), String> {
     let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
-    use crate::host::Settings;
     use crate::relaunchqueue as q;
     let records_dir = duty.state_root.join("seats");
-    let promise = hs.number(q::PROMISE_S).unwrap_or(600.0);
+    let promise = q::PROMISE_DEFAULT_S;
     let over = promise > 0.0
         && record.get("seat").and_then(Value::as_str).is_some_and(|seat| {
             let Some(doc) = q::read(&records_dir, seat) else { return false };
@@ -2706,7 +2874,7 @@ pub(super) fn queue_relaunch(duty: &SeatsDuty, call: &Call<'_>, seat: &str, reco
     if let Some(at) = &door {
         let asked = crate::relaunchqueue::read(&at.records_dir, seat).and_then(|q| q.get(crate::relaunchqueue::QUEUED_AT).and_then(Value::as_f64)).unwrap_or(at.now);
         let looked = open_door(duty, seat, record, at, ask, rest, asked, waits.is_some()).and_then(|opening| match opening {
-            Opening::Opened => step_door(duty, seat, at, waits.is_some() && !narrow, at.knobs.for_exit(force)),
+            Opening::Opened => step_door(duty, seat, &seat_pids(duty, record, census, seat), at, waits.is_some() && !narrow, at.knobs.for_exit(force)),
             Opening::Version(why) => { version_held = Some(why.clone()); Ok(crate::helperdoor::Step::Waits(why)) }
             Opening::Lead(why) => Ok(crate::helperdoor::Step::Waits(why)),
         });
@@ -2994,6 +3162,12 @@ impl SeatsDuty {
         crate::wake::relaunch::begun_elsewhere(&self.state_root.join("seats"), seat, &self.proc_root).map_or(Ok(held), Err)
     }
 
+    /// Whether a start, stop or relaunch of `seat` is already underway in this fleetd or another one.
+    pub(crate) fn start_held(&self, seat: &str) -> bool {
+        self.relaunching.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains_key(seat)
+            || crate::wake::relaunch::begun_elsewhere(&self.state_root.join("seats"), seat, &self.proc_root).is_some()
+    }
+
     /// The window a relaunch had asked for when its fleetd was replaced, put on the record as that relaunch's own end would
     /// have -> its line; None while no process of it stands. Its helpers are counted from the record
     /// ([`Self::count_helpers`]).
@@ -3009,7 +3183,14 @@ impl SeatsDuty {
         if opening.carried { carry_consumed(self, seat); }
         crate::relaunchqueue::remove(&self.state_root.join("seats"), seat);
         let mut line = format!("its new window had opened (handle={handle}, pid {pid}), so nothing more was started");
-        if let Err(why) = recorded { line += &format!("; its record did not take it: {why}; `fleet seat rebind {seat} --apply` binds it"); }
+        if let Err(why) = recorded {
+            line += &format!("; its record did not take it: {why}; `fleet seat rebind {seat} --apply` binds it");
+        } else {
+            let cwd = census.rows.iter().find(|row| row.pid == pid).and_then(|row| row.cwd.as_deref());
+            if let Some(note) = super::start::join_opened(self, seat, record, opening.session.as_deref(), cwd) {
+                line += &format!("; {note}");
+            }
+        }
         let overlap = opening.before.iter().any(|(pid, born)| !crate::relaunchstop::ended(&self.proc_root, *pid, Some(*born)));
         if overlap {
             line += "; ITS OLD WINDOW STILL STANDS: look at it, and close it yourself once you do not need it";
@@ -3101,7 +3282,7 @@ impl SeatsDuty {
                 let family = crate::recipe::program_row(&record).map(|f| f.name).unwrap_or("vendor");
                 // An agy helper counts as running after the start only by a record of its own written since: what the old process
                 // left unfinished is not running.
-                let after = match self.agy_lines(&record, Some(&census), None) {
+                let after = match (family == "agy").then(|| self.vendor_lines(&record, Some(&census), None)).flatten() {
                     Some(lines) => {
                         let (since, now) = (door.started_at.unwrap_or(door.until).floor(), record::now_epoch());
                         lines.map(|lines| lines.iter().filter(|h| h["age_s"].as_f64().is_some_and(|age| now - age >= since)).count())
@@ -3299,7 +3480,7 @@ impl SeatsDuty {
 
     /// A version-only ask held behind a seat's work promises nothing, so its word is taken back at once and nothing pauses for
     /// it; a door an earlier look left open goes. The seat hears once a day that it waits, and past
-    /// `seats.version_restart_days` its lead does.
+    /// [`VERSION_RESTART_DAYS_DEFAULT`] (1 day) its lead does.
     #[allow(clippy::too_many_arguments)] // the queue, its seat and the look's reading
     fn hold_version(&self, records_dir: &Path, seat: &str, record: &Map<String, Value>, doc: &mut Map<String, Value>, why: &str, asked: f64, now: f64) -> Result<(), String> {
         use crate::relaunchqueue as q;
@@ -3336,9 +3517,8 @@ impl SeatsDuty {
 
     #[allow(clippy::too_many_arguments)]
     fn queued_turn_end(&self, call: &Call<'_>, records_dir: &Path, seat: &str, mut doc: Map<String, Value>, args: &[String], record: &Map<String, Value>, pass: &mut QueuedPass, shut: Option<String>) -> Option<String> {
-        use crate::host::Settings;
         use crate::relaunchqueue as q;
-        let drain_s = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }.number("seats.relaunch_drain_s").unwrap_or_else(|_| super::settings::shipped_num("seats.relaunch_drain_s"));
+        let drain_s = self.timings.relaunch_drain_s.unwrap_or(crate::relaunchstop::RELAUNCH_DRAIN_DEFAULT_S);
         let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
         let since = doc.get(q::QUEUED_AT).and_then(Value::as_f64).unwrap_or(now);
         let census = pass.turn_census.get_or_insert_with(|| self.walk_census_cached());
@@ -3353,7 +3533,8 @@ impl SeatsDuty {
             .flatten();
         let door = door_slot.as_ref().filter(|at| crate::helperdoor::read(&at.records_dir, seat).is_some_and(|d| d.coming()));
         let force = args.iter().any(|a| a == "--force");
-        let look = |busy: bool| door.map(|at| step_door(self, seat, at, busy, at.knobs.for_exit(force)));
+        let held = door.map(|_| seat_pids(self, record, census, seat)).unwrap_or_default();
+        let look = |busy: bool| door.map(|at| step_door(self, seat, &held, at, busy, at.knobs.for_exit(force)));
         let (mut over, mut until, mut unread, mut busy_held) = (false, shut.clone().unwrap_or_default(), None, false);
         match look(true) {
             None => {}
@@ -3400,7 +3581,7 @@ impl SeatsDuty {
             } else {
                 ("its turn has not ended".to_owned(), if until.is_empty() { until } else { format!("; {until}") })
             };
-            let why = format!("{lead} within seats.relaunch_drain_s ({}s) and its pid {live} still runs, so nothing was typed, stopped or started; it stays queued and fires at its next turn end{bound} ({})", drain_s as i64, crate::relaunchstop::cuts_the_turn(seat, doc.get("exit").and_then(Value::as_str).filter(|x| !x.is_empty())));
+            let why = format!("{lead} within {}s and its pid {live} still runs, so nothing was typed, stopped or started; it stays queued and fires at its next turn end{bound} ({})", drain_s as i64, crate::relaunchstop::cuts_the_turn(seat, doc.get("exit").and_then(Value::as_str).filter(|x| !x.is_empty())));
             return self.queued_held(records_dir, seat, doc, &why);
         }
         if !over { stamp_quiet(records_dir, seat, &mut doc, now); }
@@ -3453,9 +3634,8 @@ impl SeatsDuty {
             // A lost exit's second typing never goes over a person's answer: the question stands now, or a look read it.
             if doc.contains_key(q::TYPED_AGAIN) {
                 let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
-                let option = hs.text("seats.relaunch_now_dialog").unwrap_or_default();
                 let handle = doc.get("handle").and_then(Value::as_str).unwrap_or("?").to_owned();
-                if tail.as_deref().is_some_and(|screen| crate::relaunchstop::exit_dialog(screen, &crate::cliprompt::guarding(&hs), &option).is_some()) {
+                if tail.as_deref().is_some_and(|screen| crate::relaunchstop::exit_dialog(screen, &crate::cliprompt::guarding(&hs), crate::relaunchstop::RELAUNCH_NOW_DIALOG).is_some()) {
                     doc.insert(q::QUESTION_SEEN.into(), json!(true));
                     return self.queued_held(records_dir, seat, doc, &format!("its pane {handle} shows the exit question, so nothing was typed; a person looks at the pane"));
                 }
@@ -3519,7 +3699,7 @@ impl SeatsDuty {
             }
         }
         // A restart held by `hold_refused` is re-asked only when a NEW turn edge occurred since the last refusal (or after
-        // `seats.relaunch_drain_s` when hooks date no edges), so idle ticks never busy-loop `relaunch_seat` or spam logs.
+        // 600 s when hooks date no edges), so idle ticks never busy-loop `relaunch_seat` or spam logs.
         if let Some(refused_at) = doc.get(q::REFUSED_AT).and_then(Value::as_f64) {
             let cur_edge = refused_turn_edge(self, record, now);
             let prev_edge = doc.get(q::REFUSED_EDGE).and_then(Value::as_f64);
@@ -3580,10 +3760,9 @@ impl SeatsDuty {
     }
 
     /// THE PROMISE'S ONE END (crate::relaunchqueue `QUIET_AT`): stamp the first quiet turn of a queued restart, and
-    /// `seats.restart_promise_s` past it take the word back, once. A restart door still inside its own bounds ends it
+    /// [`crate::relaunchqueue::PROMISE_DEFAULT_S`] (600 s) past it take the word back, once. A restart door still inside its own bounds ends it
     /// itself. Some: the line of the take-back.
     fn promise_step(&self, records_dir: &Path, seat: &str, record: &Map<String, Value>, doc: &mut Map<String, Value>, pass: &mut QueuedPass, now: f64) -> Option<String> {
-        use crate::host::Settings;
         use crate::relaunchqueue as q;
         if doc.contains_key(q::TAKEN_BACK) { return None; }
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
@@ -3601,7 +3780,7 @@ impl SeatsDuty {
             }
         };
         if q::is_fresh_start(doc) {
-            let bound_h = hs.number(q::FRESH_START_DRAIN_H).unwrap_or(q::FRESH_START_DRAIN_DEFAULT_H);
+            let bound_h = q::FRESH_START_DRAIN_DEFAULT_H;
             if bound_h > 0.0 {
                 let Some(q::FreshStartDrain::Expired { why, since, .. }) = q::fresh_start_drain_of(doc, now, bound_h) else {
                     return None;
@@ -3617,7 +3796,7 @@ impl SeatsDuty {
                 return Some(line);
             }
         }
-        let bound = hs.number(q::PROMISE_S).unwrap_or(600.0);
+        let bound = q::PROMISE_DEFAULT_S;
         if bound <= 0.0 { return None; }
         let Some(quiet) = doc.get(q::QUIET_AT).and_then(Value::as_f64) else {
             // A drain that typed nothing reads its turn anyway and stamps there ([`SeatsDuty::queued_turn_end`]).
@@ -3650,23 +3829,34 @@ impl SeatsDuty {
 
     fn long_turn_bound(&self) -> f64 {
         use crate::host::Settings;
-        DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }.number(crate::relaunchqueue::LONG_TURN_S).unwrap_or(3600.0)
+        DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }.number(crate::relaunchqueue::LONG_TURN_S).unwrap_or(900.0)
+    }
+
+    /// Fleet starts `seat` no more on this boot (waketick.rs, an agent that died alone): its lead is told once, by the key.
+    pub(crate) fn tell_stays_down(&self, seat: &str, boot: &str, why: &str) {
+        let record = self.register().get_map(seat).ok().flatten().unwrap_or_default();
+        let (Some(tell), Some(lead)) = (&self.seat_tell, lead_to_tell(self, seat, &record)) else { return };
+        let words = format!("[ACT] @{lead} {seat} keeps ending and is down now: {why}. `fleet seat resume {seat}` starts it; `fleet seat status {seat}` says how it stood.");
+        if let Err(why) = tell(&lead, &words, &format!("seats/stays-down/{seat}@{boot}")) {
+            crate::wake::relaunch::append_log(&self.state_root.join("seats"), seat, &format!("{lead} was not told that {seat} stays down ({why})"));
+        }
     }
 
     /// Chat's look::moving holds new work before the first quiet turn starts the promise clock.
     /// Date the hold by the queue, not hook edges: a vendor CLI can have none.
     fn tell_stalled_move(&self, records_dir: &Path, seat: &str, record: &Map<String, Value>, doc: &mut Map<String, Value>, args: &[String], now: f64) {
         use crate::relaunchqueue as q;
-        let Some(to) = args.windows(2).find(|p| p[0] == "--cwd").map(|p| p[1].as_str()).filter(|to| !to.is_empty()) else { return };
+        let Some(to) = cwd_arg(args) else { return };
         if record.get("worktree").and_then(Value::as_str).map(Path::new) == Some(Path::new(to))
             || doc.get(MOVE_TOLD).and_then(Value::as_str) == Some(to) || doc.contains_key(q::QUIET_AT)
             || doc.contains_key(q::TAKEN_BACK) || crate::pytext::py_truthy(record.get("frozen")) || q::is_fresh_start(doc) { return; }
-        let Some(since) = q::queued_epoch(doc) else { return };
+        let Some(since) = doc.get(MOVE_QUEUED_AT).and_then(Value::as_f64).or_else(|| q::queued_epoch(doc)) else { return };
         let bound = self.long_turn_bound();
         if bound <= 0.0 || now - since < bound { return; }
         let (Some(tell), Some(lead)) = (&self.seat_tell, lead_to_tell(self, seat, record)) else { return };
         let words = format!("[FYI] @{lead} {seat}'s move to {to} still waits for its turn to end. New work is held until the move. `fleet seat status {seat}` shows the queue.");
-        if let Err(why) = tell(&lead, &words, &format!("seats/restart-move/{seat}@{}", since as i64)) {
+        let target = &fleetd_infra::crypto::sha256_hex(to.as_bytes())[..12];
+        if let Err(why) = tell(&lead, &words, &format!("seats/restart-move/{seat}@{}:{target}", since as i64)) {
             crate::wake::relaunch::append_log(records_dir, seat, &format!("{lead} was not told of the stalled move ({why}); the next look tries again"));
             return;
         }
@@ -3723,21 +3913,21 @@ impl SeatsDuty {
     /// The queued process still runs: when its pane shows the exit dialog (its turn ended into the queued exit), the
     /// one reader of its own background work ([`background_work`]) decides, and its answer goes through the one gated
     /// key door (`fleet seat type`/`key`'s: hold, presence; [`seat_gate`]). None runs, or the queue was `--force`d over
-    /// work that is named: the dialog is confirmed on its `seats.relaunch_now_dialog` option. Some runs, or its reading
-    /// is UNKNOWN: Esc backs the dialog out and the queue becomes a turn-end one with nothing typed, waiting on that
-    /// work ([`queue_background_wait`]'s record), so the seat is back at its box and hears its wakes; its exit is typed
-    /// again at the first look that reads none running. THE CLASS: the dialog was known by a bare substring of its
-    /// tail, and a dialog held for work stayed up, so a pane at it was deaf until a person answered; a pane that did
-    /// not read, or that asked another question, said nothing. Each now says why on the record (`fleet seat status`)
-    /// and in its relaunch log. A pane gone too narrow to read is fitted first and read again; that decides nothing,
-    /// [`background_work`] still does. One that stays narrow says so on the record, and a dialog read there all the
-    /// same is backed out with Esc, since a screen cut at the pane's edge proves no work absent.
+    /// work that is named: the dialog is confirmed on its [`crate::relaunchstop::RELAUNCH_NOW_DIALOG`] ("Exit and stop
+    /// tasks") option. Some runs, or its reading is UNKNOWN: Esc backs the dialog out and the queue becomes a turn-end
+    /// one with nothing typed, waiting on that work ([`queue_background_wait`]'s record), so the seat is back at its
+    /// box and hears its wakes; its exit is typed again at the first look that reads none running. THE CLASS: the
+    /// dialog was known by a bare substring of its tail, and a dialog held for work stayed up, so a pane at it was deaf
+    /// until a person answered; a pane that did not read, or that asked another question, said nothing. Each now says
+    /// why on the record (`fleet seat status`) and in its relaunch log. A pane gone too narrow to read is fitted first
+    /// and read again; that decides nothing, [`background_work`] still does. One that stays narrow says so on the
+    /// record, and a dialog read there all the same is backed out with Esc, since a screen cut at the pane's edge
+    /// proves no work absent.
     fn queued_dialog(&self, records_dir: &Path, seat: &str, doc: &Map<String, Value>, record: &Map<String, Value>, pass: &mut QueuedPass) -> Option<String> {
-        use crate::host::Settings;
         use crate::relaunchqueue as q;
         if doc.get("dialog_confirmed").and_then(Value::as_bool) == Some(true) { return None; }
         let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
-        let option = hs.text("seats.relaunch_now_dialog").ok().filter(|t| !t.is_empty())?;
+        let option = crate::relaunchstop::RELAUNCH_NOW_DIALOG;
         let handle = doc.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty())?;
         let host = match resolve_host(self, record.get("pane_host").and_then(Value::as_str), "relaunch") {
             Ok(host) => host,
@@ -3751,7 +3941,7 @@ impl SeatsDuty {
             crate::wake::relaunch::append_log(records_dir, seat, &format!("{said}, to read what its typed exit opened"));
         }
         let rows = crate::cliprompt::guarding(&hs);
-        let prompt = match crate::relaunchstop::exit_dialog(&tail, &rows, &option) {
+        let prompt = match crate::relaunchstop::exit_dialog(&tail, &rows, option) {
             None => {
                 if let Some(why) = narrow {
                     return self.queued_held(records_dir, seat, doc.clone(), &format!("whether its pane shows the exit dialog is UNKNOWN: {why}, so no key was typed; a person can answer it in the pane"));
@@ -3811,7 +4001,7 @@ impl SeatsDuty {
         let step_s = self.timings.pane_busy_s.unwrap_or(crate::gather::PANE_BUSY_DEFAULT_S);
         let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
         let answer = match &work {
-            Ok(()) => crate::cliprompt::Answer::Option(option.clone()),
+            Ok(()) => crate::cliprompt::Answer::Option(option.to_owned()),
             Err(_) => crate::cliprompt::Answer::Keys(crate::relaunchstop::ESCAPE.to_owned()),
         };
         let not_typed = match gated.answer_into(seat, handle, &crate::relaunchstop::exit_dialog_answer(&prompt, answer), step_s, &mut sleep) {
@@ -3858,6 +4048,53 @@ impl SeatsDuty {
 #[cfg(test)]
 mod queued_scaling_tests {
     use super::*;
+
+    // danger: refusal: a seat whose first turn never landed stays silent without anyone knowing.
+    #[test]
+    fn first_turn_timeout_tells_only_its_project_lead_once_per_launch() {
+        use crate::panewake_watches::{turn_watch, WatchOutcome};
+        use std::{fs, sync::Mutex, time::Duration};
+        let root = unique_dir("first-turn-timeout");
+        fs::create_dir(root.join("seats")).unwrap();
+        fs::write(root.join("settings.json"), "{}").unwrap();
+        fs::write(root.join("registry.json"), r#"{"version":1,"projects":{"alpha":{"name":"alpha","path":"/x/alpha"}}}"#).unwrap();
+        fs::write(root.join("registry-authored.json"), r#"{"version":1,"projects":{"alpha":{"path":"/x/alpha","team":{"v":1,"members":[{"seat":"lead-1","family":"claude","role":"lead"}]}}}}"#).unwrap();
+        let bind = |pane: &str, at: f64| fs::write(record::record_path(&root, "toy"), json!({"seat":"toy", "handle":pane, "started_at":at, "project":"alpha"}).to_string()).unwrap();
+        bind("p", 10.5);
+        let rows = Arc::new(Mutex::new(std::collections::BTreeMap::new()));
+        let inbox = rows.clone();
+        let duty = SeatsDuty::new(&root, &root, None).with_seat_tell(Arc::new(move |to, body, key| {
+            assert_eq!(to, "lead-1");
+            assert!(body.contains("toy") && !body.contains("private"), "{body}");
+            inbox.lock().unwrap().insert(key.to_owned(), body.to_owned());
+            Ok(())
+        }));
+        let finish = |at, out: &WatchOutcome| log_typed_turn(&duty, "toy", "p", Some(at), Some(out));
+        let timeout = |ready| turn_watch(duty.watches(), "toy", "p:10.5", "private".into(), Duration::ZERO, Duration::ZERO,
+            || true, move || ready, |_, _| Err("private refusal".into())).worker.unwrap().join().unwrap();
+        let (unknown, refused) = (timeout(false), timeout(true));
+        assert!(matches!(unknown, WatchOutcome::Unknown(_)) && matches!(refused, WatchOutcome::Refused(_)));
+        finish(10.5, &WatchOutcome::Sent);
+        finish(10.5, &WatchOutcome::Covered("waiter".into()));
+        finish(10.5, &WatchOutcome::Pending("queued".into()));
+        log_typed_turn(&duty, "toy", "p", None, Some(&refused));
+        bind("replacement", 10.5);
+        finish(10.5, &refused);
+        bind("p", 10.6);
+        finish(10.5, &unknown);
+        assert!(rows.lock().unwrap().is_empty());
+        finish(10.6, &unknown);
+        assert_eq!(rows.lock().unwrap().len(), 1);
+        assert!(finish(10.6, &refused).contains("private refusal"));
+        assert_eq!(rows.lock().unwrap().len(), 1);
+        bind("p", 10.7);
+        finish(10.7, &refused);
+        bind("p", 10.8);
+        duty.watches().stop();
+        finish(10.8, &unknown);
+        assert_eq!(rows.lock().unwrap().len(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
 
     fn unique_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -4111,11 +4348,6 @@ mod queued_scaling_tests {
         let proc_root = root.join("proc");
         std::fs::create_dir_all(&proc_root).unwrap();
         std::fs::write(proc_root.join("stat"), "btime 1700000000\n").unwrap();
-        std::fs::write(
-            root.join("settings.json"),
-            r#"{"seats.census_ttl_s": 60, "seats.relaunch_drain_s": 600}"#,
-        )
-        .unwrap();
 
         for i in 0..6 {
             let seat = format!("steady-{i}");
@@ -4130,6 +4362,8 @@ mod queued_scaling_tests {
         }
 
         let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.timings.version_restart_days = Some(0.0);
+        duty.timings.census_ttl_s = Some(60.0);
         duty.proc_root = proc_root.clone();
 
         // Pass 1 populates the census cache once and records the initial held message.
@@ -4167,7 +4401,7 @@ mod queued_scaling_tests {
         for d in [&proc_root, &proj, &seats] {
             std::fs::create_dir_all(d).unwrap();
         }
-        std::fs::write(root.join("settings.json"), r#"{"seats.restart_promise_s": 600}"#).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{}"#).unwrap();
 
         let now = record::now_epoch();
         let pid: i64 = 41_000;
@@ -4196,6 +4430,7 @@ mod queued_scaling_tests {
         let rec = json!({"seat": "s1", "config_home": home.display().to_string(), "session": sid});
         let rec = rec.as_object().unwrap();
         let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.timings.version_restart_days = Some(0.0);
         duty.proc_root = proc_root;
 
         // 1. Control: quiet_at is older than restart_promise_s (700s ago) with no helperdoor and no TAKEN_BACK:
@@ -4274,7 +4509,7 @@ mod queued_scaling_tests {
         for d in [&proc_root, &seats, &home] { std::fs::create_dir_all(d).unwrap(); }
         std::fs::write(proc_root.join("stat"), "btime 1700000000\n").unwrap();
         std::fs::write(root.join("settings.json"), json!({
-            "seats.stale_binary_relaunch": true, "seats.version_restart_days": 0,
+            "seats.stale_binary_relaunch": true,
             "seats.relaunch_agent_row_marks": ["◯"], "seats.restart_helpers_wait_s": 900, "seats.restart_helpers_cut_s": 120
         }).to_string()).unwrap();
 
@@ -4335,6 +4570,7 @@ mod queued_scaling_tests {
         crate::helperdoor::open(&seats, "door-seat", "22222222-2222-2222-2222-222222222222", &[sub_b], now - 3600.0, crate::helperdoor::Ask { by: "door-seat", work: None, at_once: false, drain: false }, crate::helperdoor::Knobs { wait_s: 900.0, cut_s: 120.0, back_s: 1800.0 }, now - 60.0, Some(&claude_rows)).unwrap();
 
         let mut duty = SeatsDuty::new(&root, &root, None);
+        duty.timings.version_restart_days = Some(0.0);
         duty.proc_root = proc_root;
         duty.host_fn = Some(Arc::new(|_| Ok(Box::new(RowHost))));
         duty.helper_census = Some(crate::atrest::HelperCensus { claude_rows, seat_helpers: Arc::new(|_, _, _| Ok(0)), devin_sessions: Arc::new(|_, _, _| Ok(BTreeMap::new())) });

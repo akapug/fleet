@@ -96,7 +96,7 @@ pub const LANDED_LEAD: &str = "FYI, nothing to do: landed: ";
 
 /// Such a line: heard beside the author's next call, and it starts no idle seat by itself, only rides with what does.
 pub fn landed_line(m: &Row) -> bool {
-    let text = m.get("text").and_then(|v| v.as_str()).unwrap_or_default();
+    let text = fleetd_infra::chat_lead::heard(m).unwrap_or_default();
     m.get("from").and_then(|v| v.as_str()) == Some("auto-land") && text[crate::address::lead_tokens(text).len()..].starts_with(LANDED_LEAD)
 }
 
@@ -109,7 +109,7 @@ pub fn hold_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> b
     if frm.trim().is_empty() {
         return false;
     }
-    let Some(text) = m.get("text").and_then(|v| v.as_str()) else {
+    let Some(text) = fleetd_infra::chat_lead::heard(m) else {
         return false;
     };
     if landed_line(m) {
@@ -168,15 +168,13 @@ pub fn pair_fyi(settings: &Settings, m: &Row, names: &[String]) -> bool {
     if let Some(sealed) = needs_act::sealed_form(settings, m, names) {
         return sealed != RING;
     }
-    if crate::address::declared_act(m.get("text").and_then(|v| v.as_str()).unwrap_or_default())
+    if crate::address::declared_act(fleetd_infra::chat_lead::heard(m).unwrap_or_default())
         || m.get("rfrom")
             .is_some_and(|v| names_match(&py_str(v), names.iter()))
     {
         return false;
     }
-    let Some(text) = m
-        .get("text")
-        .and_then(|v| v.as_str())
+    let Some(text) = fleetd_infra::chat_lead::heard(m)
         .filter(|t| !t.trim().is_empty())
     else {
         return false;
@@ -248,10 +246,10 @@ pub fn deliverable(
             && m.get("tfrom")
                 .is_some_and(|v| names_match(&py_str(v), names.iter()));
     }
-    let Some(text) = m.get("text").filter(|v| truthy(Some(v))) else {
+    if !truthy(m.get("text")) {
         return false;
-    };
-    let text = text.as_str().unwrap_or_default();
+    }
+    let text = fleetd_infra::chat_lead::heard(m).unwrap_or_default();
     if parent_addressed(m, &names) {
         return true; // independent parent echo, even parent -> child
     }
@@ -297,7 +295,7 @@ pub fn deliverable(
         && scope.project_only
         && broadcast(
             text,
-            true,
+            settings.flag("wake.broadcast_lead_only"),
             owner_message(m, settings),
         )
     {
@@ -312,14 +310,14 @@ pub fn deliverable(
     // posts do NOT auto-wake.
     broadcast(
         text,
-        true,
+        settings.flag("wake.broadcast_lead_only"),
         owner_message(m, settings),
     )
 }
 
 /// `address.addressed(row, address)`: exact child mentions only, including parent-to-child posts.
 pub fn addressed(row: &Row, address: &str) -> bool {
-    let text = row.get("text").and_then(|v| v.as_str()).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or("");
     !["dm", "react", "ack", "ambient", "restored"]
         .iter()
         .any(|k| truthy(row.get(*k)))
@@ -363,7 +361,7 @@ pub fn seat_scope(store: &crate::store::ChatStore, seat: &str, now: i64) -> Scop
 
 /// `address.parent_addressed`: a public child address is independently owed to its canonical parent.
 pub fn parent_addressed(m: &Row, names: &[String]) -> bool {
-    let Some(text) = m.get("text").and_then(|v| v.as_str()) else {
+    let Some(text) = fleetd_infra::chat_lead::heard(m) else {
         return false;
     };
     if truthy(m.get("dm"))
@@ -479,6 +477,11 @@ mod tests {
         assert!(
             deliverable(&s, &tagged, "seat-b", &lane, &sc, false, false),
             "the lane is routing truth for a dm row"
+        );
+        let own = row(json!({"from": "seat-b", "text": "hi", "dm": "seat-b", "helper": "caller1"}));
+        assert!(
+            deliverable(&s, &own, "seat-b", &lane, &sc, false, false),
+            "a seat's own stamped row is still delivered to it: the alarm alone drops it"
         );
     }
 

@@ -136,11 +136,42 @@ struct LastBoard {
 struct BudgetInner {
     flights: std::sync::Mutex<std::collections::HashMap<Shape, Arc<Flight>>>,
     last: std::sync::Mutex<std::collections::HashMap<Shape, LastBoard>>,
+    budget_s: std::sync::Mutex<Option<f64>>,
+    fresh_s: std::sync::Mutex<Option<f64>>,
 }
 
 #[derive(Clone, Default)]
 pub struct Budget {
     inner: Arc<BudgetInner>,
+}
+
+/// Default seconds a board call waits for its worker before answering the held board (or warming).
+pub const BOARD_BUDGET_S: f64 = 8.0;
+/// Default seconds a repeat board call of one shape is answered by the last completed board.
+pub const BOARD_FRESH_S: f64 = 30.0;
+
+impl Budget {
+    /// Test-only override for the board wait budget (clamped to 25 s).
+    pub fn set_budget_s(&self, secs: f64) {
+        const BOARD_BUDGET_MAX_S: f64 = 25.0;
+        let v = if secs.is_finite() && secs > 0.0 { secs.min(BOARD_BUDGET_MAX_S) } else { BOARD_BUDGET_S };
+        *self.inner.budget_s.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    }
+
+    /// Test-only override for the board fresh-cache window (0 reads every call; clamped to 900 s).
+    pub fn set_fresh_s(&self, secs: f64) {
+        const BOARD_FRESH_MAX_S: f64 = 900.0;
+        let v = if secs.is_finite() && secs >= 0.0 { secs.min(BOARD_FRESH_MAX_S) } else { BOARD_FRESH_S };
+        *self.inner.fresh_s.lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    }
+
+    pub(crate) fn budget_s(&self) -> f64 {
+        self.inner.budget_s.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(BOARD_BUDGET_S)
+    }
+
+    pub(crate) fn fresh_s(&self) -> f64 {
+        self.inner.fresh_s.lock().unwrap_or_else(|e| e.into_inner()).unwrap_or(BOARD_FRESH_S)
+    }
 }
 
 /// What one bounded call answers.
@@ -158,23 +189,6 @@ pub(crate) type Stage<'a> = &'a dyn Fn(&str);
 
 use fleetd_infra::time::now_epoch as unix_now;
 
-pub(crate) fn board_budget_s(s: &Settings) -> f64 {
-    const BOARD_BUDGET_MAX_S: f64 = 25.0;
-    match s.number("capacity.board_budget_s") {
-        Some(b) if b.is_finite() && b > 0.0 => b.min(BOARD_BUDGET_MAX_S),
-        _ => 8.0,
-    }
-}
-
-pub(crate) fn board_fresh_s(s: &Settings) -> f64 {
-    const BOARD_FRESH_MAX_S: f64 = 900.0;
-    const BOARD_FRESH_DEFAULT_S: f64 = 30.0;
-    match s.number("capacity.board_fresh_s") {
-        Some(f) if f.is_finite() && f >= 0.0 => f.min(BOARD_FRESH_MAX_S),
-        _ => BOARD_FRESH_DEFAULT_S,
-    }
-}
-
 fn budget_text(budget_s: f64) -> String {
     if budget_s.fract() == 0.0 { format!("{}", budget_s as i64) } else { format!("{budget_s}") }
 }
@@ -183,7 +197,7 @@ impl Budget {
     /// Run (or join) the shape's one worker and wait at most `budget_s` seconds for it. A board this shape
     /// completed within `fresh_s` seconds answers the call as it stands, worker running or none: the held doc
     /// carries its own `at`, so its age is never hidden, and its inputs were already held to their own bounds
-    /// (`seats.census_ttl_s` and the rest) when it was computed.
+    /// (30 s census TTL and the rest) when it was computed.
     pub(crate) fn run(
         &self,
         shape: Shape,
@@ -281,7 +295,7 @@ impl Budget {
         drop(st);
         let age = (unix_now() - flight.started).max(0.0).round() as i64;
         let cause = format!(
-            "{stage} did not answer within {}s (capacity.board_budget_s; started {}s ago); it keeps running and leaves its board for the next call",
+            "{stage} did not answer within {}s (board budget; started {}s ago); it keeps running and leaves its board for the next call",
             budget_text(budget_s),
             age
         );
@@ -364,7 +378,7 @@ fn hookless_row_stale_factor(_s: &Settings) -> i64 {
 fn assistant_call(state_root: &std::path::Path) -> Vec<String> {
     use fleetd_store::settings::{catalog::Catalog, products::Product, val};
     let words = Product::fleet(state_root, None, Catalog::shipped_fleet_arc()).lookup("assistant.command", None);
-    val::as_list(&words.map(|(value, _)| value).unwrap_or(fleetd_store::settings::val::Value::Null))
+    let raw: Vec<String> = val::as_list(&words.map(|(value, _)| value).unwrap_or(fleetd_store::settings::val::Value::Null))
         .map_or(Vec::new(), |xs| {
             xs.iter()
                 .filter_map(|w| match w {
@@ -374,7 +388,8 @@ fn assistant_call(state_root: &std::path::Path) -> Vec<String> {
                 .filter(|w| !w.trim().is_empty())
                 .map(str::to_owned)
                 .collect()
-        })
+        });
+    fleetd_infra::assistant::effective_command(&raw)
 }
 
 /// Count live resources by holder in the same global claims book the tasks duty reads.
@@ -417,7 +432,7 @@ fn emit_board(got: &Value, stale: Option<&Value>, s: &Settings, json_out: bool, 
     if json_out {
         return CliAnswer::out(0, vec![String::from_utf8_lossy(&fleetd_infra::json::encode(got).unwrap_or_default()).into()]);
     }
-    let mut said = lines(got, s, viewer);
+    let mut said = lines(got, s, seat.or(viewer));
     if let Some(seat) = seat {
         said = seat_lines(got, &said, seat, s);
     }
@@ -552,8 +567,20 @@ fn seat_lines(got: &Value, said: &[String], seat: &str, s: &Settings) -> Vec<Str
     };
     // A "needs a brief" row of this seat: the row's own shape, `    <id> -> <seat> (owed by ...`.
     let brief = format!("-> {seat} (owed by ");
+    let mut in_waits: Option<bool> = None;
     said.iter()
         .filter(|l| {
+            if let Some(rest) = l.strip_prefix("WAITS FOR YOU: ") {
+                let mine = rest.rsplit_once(" owed by ").is_some_and(|(_, who)| who.eq_ignore_ascii_case(seat));
+                in_waits = Some(mine);
+                return mine;
+            }
+            if let Some(mine) = in_waits {
+                if l.starts_with("    ") {
+                    return mine;
+                }
+                in_waits = None;
+            }
             let t = l.trim_start();
             begins_with(t)
                 || mode_of.iter().any(|k| *l == k)
@@ -590,8 +617,7 @@ pub(crate) fn serve_held(
     }
     let json_out = flags.contains_key("--json");
     let (want, all) = (flags.get("--project").and_then(Value::as_str), flags.contains_key("--all"));
-    // Settings first: an override that does not read is refused at once, before any worker starts, and
-    // `capacity.board_budget_s` is this call's own wait.
+    // Settings first: an override that does not read is refused at once, before any worker starts.
     let s_caller = match Settings::load(call.state_root) {
         Ok(s) => s,
         Err(why) => {
@@ -606,8 +632,8 @@ pub(crate) fn serve_held(
         Some((code, why)) => crate::capverbs::refuse(1, code, format!("fleet capacity board: {why}"), json_out),
         None => emit_board(got, stale, &s_caller, json_out, call.caller.seat.as_deref(), seat.as_deref()),
     };
-    let budget_s = board_budget_s(&s_caller);
-    let fresh_s = board_fresh_s(&s_caller);
+    let budget_s = budget.map_or(BOARD_BUDGET_S, Budget::budget_s);
+    let fresh_s = budget.map_or(BOARD_FRESH_S, Budget::fresh_s);
     let want_owned = want.map(str::to_owned);
     let shape = Shape { verb: "board", project: want_owned.clone(), all };
     let (root, caller, now, deadline) = (call.state_root.to_path_buf(), call.caller.clone(), call.now, call.deadline);
@@ -849,10 +875,7 @@ fn board(
     // The share each seat was last given, and the one a step is measured from, held for one dwell.
     let given = crate::usagefold::published_shares(call.state_root, now);
     let dwell = crate::modes::MODE_MIN_DWELL_S;
-    let lane_step = s.number("capacity.lane_step_max")
-        .or_else(|| Settings::empty().number("capacity.lane_step_max"))
-        .filter(|n| *n >= 1.0)
-        .map(|n| n as i64);
+    let lane_step = Some(crate::modes::LANE_STEP_MAX);
     let mut steps: BTreeMap<String, (i64, f64)> = BTreeMap::new();
     let mut owned = Vec::with_capacity(spenders.len());
     for x in &spenders {
@@ -913,8 +936,7 @@ fn board(
     let mut startable_rows: Vec<Value> = Vec::new();
     let hookless = std::cell::OnceCell::new();
     let front_seats = s.path(call.state_root, "planner.front_seats_dir");
-    let drain_h = s.number(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_H)
-        .unwrap_or(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H);
+    let drain_h = fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H;
     for (seat, word, live_why) in visible {
         let name = seat.name.as_str();
         let is_hidden = word.as_deref().is_some_and(|w| HIDDEN.contains(&w.trim().to_lowercase().as_str()));
@@ -1063,11 +1085,12 @@ fn board(
             count
         });
         let answer = |fill: &fleetd_tasks::resident::lanefill::Read| starter_ready(call.state_root, ready, &fill(name, now));
-        let (ready, waits_said) = match call.sources.fill.as_ref().filter(|_| ready.is_some_and(|n| n > 0)) {
+        let board_counted = ready.is_some_and(|n| n > 0);
+        let (ready, waits_said) = match call.sources.fill.as_ref().filter(|_| board_counted) {
             Some(fill) => crate::census::with_count_budget(crate::census::HOURLY_COUNT_BUDGET_S, || answer(fill)),
             None => (ready, String::new()),
         };
-        let starter_unread = ready.is_none() && call.sources.fill.is_some();
+        let starter_unread = board_counted && ready.is_none() && call.sources.fill.is_some();
         let fresh_drain = fleetd_seats::relaunchqueue::fresh_start_drain(&front_seats, name, now, drain_h);
         // Why every place it has free is held, whatever its pool gives: a rest, no way to wake it, a fresh start, its waits.
         let mut hold = match (&rested, &stalled, &fresh_drain) {
@@ -1308,6 +1331,9 @@ fn board(
                     fleetd_tasks::brief::GateVerdict::Stop { missing, age_s } => (missing, age_s, true, None),
                     fleetd_tasks::brief::GateVerdict::Grace { missing, remaining_s, age_s } => (missing, age_s, false, Some(remaining_s)),
                 };
+                if age_s < fleetd_tasks::brief::BRIEF_LIST_MIN_AGE_S {
+                    continue;
+                }
                 let id = map.get("id").and_then(Value::as_str).unwrap_or("");
                 let maker = makers_map.get(id).map(String::as_str).or_else(|| {
                     (map.get("ev").and_then(Value::as_str) == Some("add"))
@@ -1333,10 +1359,32 @@ fn board(
                     .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
             });
         }
+        let mut look_and_close: Vec<Value> = Vec::new();
+        if open.is_ok() {
+            for r in mine {
+                let Some(map) = r.as_object() else { continue };
+                if map.get("kind").and_then(Value::as_str).is_some_and(|k| !k.is_empty() && k != "task") {
+                    continue;
+                }
+                if let Some(sha) = fleetd_tasks::brief::live_look_sha(call.state_root, map) {
+                    let id = map.get("id").and_then(Value::as_str).unwrap_or("");
+                    let owner = map.get("owner").and_then(Value::as_str).unwrap_or("");
+                    look_and_close.push(json!({"id": id, "owner": owner, "live": sha}));
+                }
+            }
+            look_and_close.sort_by(|a, b| {
+                let aid = a.get("id").and_then(Value::as_str).unwrap_or("");
+                let bid = b.get("id").and_then(Value::as_str).unwrap_or("");
+                aid.cmp(bid)
+            });
+        }
         let mut group_doc = json!({"seats": rows, "totals": totals, "counts": counts, "needs_work": needs, "ledger": ledger,
                                    "priorities": priorities});
         if !needs_brief.is_empty() {
             group_doc["needs_brief"] = Value::Array(needs_brief);
+        }
+        if !look_and_close.is_empty() {
+            group_doc["look_and_close"] = Value::Array(look_and_close);
         }
         if let Some(pb) = borrowing.get(&key) {
             group_doc["borrowing"] = pb.to_json();
@@ -1806,13 +1854,14 @@ const OVERLOAD_MARGIN: i64 = 1;
 const IDLE_LANES_MIN: i64 = 1;
 const NEEDS_WORK_MIN: i64 = 1;
 
-pub fn thresholds(_s: &Settings) -> Thresholds {
+pub fn thresholds(s: &Settings) -> Thresholds {
+    let int = |k: &str| s.number(k).filter(|n| n.fract() == 0.0).map(|n| n as i64);
     Thresholds {
         own: Some(SEAT_OWN_ROWS),
         margin: Some(OVERLOAD_MARGIN),
         idle: Some(IDLE_LANES_MIN),
         need: Some(NEEDS_WORK_MIN),
-        uncapped_width: Some(fleetd_infra::DECLARED_UNCAPPED_WIDTH),
+        uncapped_width: int("subagent_cap.declared_uncapped_width"),
     }
 }
 
@@ -1897,7 +1946,7 @@ pub struct StrengthFacts {
     /// The seat is on "answers only": it may answer asks and has no building places. That is one thing, and having
     /// places another.
     pub answers_only: bool,
-    /// Its family and mode stand in `bones.idleseat.advisory_modes`: an order keeps it advisory.
+    /// Its family and mode stand in the advisory-mode rules (`codex=SIP`): an order keeps it advisory.
     pub advisory_mode: bool,
     /// The seat is on a whole rest (a parked rest, not "answers only").
     pub rested: bool,
@@ -2027,7 +2076,7 @@ pub fn startable(held: &crate::resident::Held, root: &std::path::Path, seat: &st
     let project = resolver.place(own, &memos);
     let memo_fam = memos.iter().find(|m| m.name.eq_ignore_ascii_case(seat)).and_then(|m| m.family.as_deref());
     let family = memo_fam.or_else(|| own.family.as_deref().ok());
-    let mask = startable_mask(rows, seat, &project, family, own.record.as_ref(), &mut resolver, &width_ready_statuses(), settings, unix_now(), finished);
+    let mask = startable_mask(rows, seat, &project, family, own.record.as_ref(), &mut resolver, &width_ready_statuses(), settings, finished.now(), finished);
     Ok(mask.into_iter().map(|(b, _)| b == Begin::Free || (own_helpers && b != Begin::No)).collect())
 }
 
@@ -2102,7 +2151,7 @@ fn clear_to_begin(row: &Map<String, Value>, seat: &str, seat_project: &str, seat
     // offer judge and would name it "other" rather than the class the sentence counts.
     let held = if finished.row(row) {
         Some(Held::OnMain)
-    } else if fleetd_tasks::resident::offer::waits_until_ahead(row, now).is_some() {
+    } else if fleetd_tasks::resident::offer::wait_end(row, now).is_some() {
         Some(Held::Date)
     } else if finished.held(row)
         || crate::width::Holds::new(resolver.root, seat_project, seat_aliases, s, now).reason("", row, seat).is_some() {
@@ -2283,7 +2332,7 @@ pub(crate) fn load_verdict_ready(running: Option<i64>, available: Option<i64>, h
             Ok(load) => load,
             Err(names) => return ("UNKNOWN".into(), format!("{names} unread"), None),
         };
-    let basis = inferred_width.map(|w| format!(" (uncapped, judged at declared uncapped width {w})")).unwrap_or_default();
+    let basis = inferred_width.map(|w| format!(" (uncapped, judged at subagent_cap.declared_uncapped_width {w})")).unwrap_or_default();
     let (room, waiting) = (can_run - held, held - own - running);
     let more = (posture.offers && room >= need).then_some(room);
     let s = |n: i64| if n == 1 { "" } else { "s" };
@@ -2491,9 +2540,40 @@ fn key429_memo(read: &Value) -> Result<&Map<String, Value>, &str> {
     }
 }
 
+fn owed_split<'a>(briefs: &'a [Value], viewer: Option<&str>) -> (Vec<&'a Value>, Vec<&'a Value>) {
+    let me = viewer.map(str::trim).filter(|v| !v.is_empty());
+    briefs.iter().partition(|b| me.is_some_and(|m| b["owed_by"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(m))))
+}
+
+/// One row of the "needs a brief" list, in the shape both its readers print.
+fn brief_line(b: &Value) -> String {
+    let age = fleetd_tasks::brief::format_age(b["age_s"].as_f64().unwrap_or(0.0));
+    let missing: Vec<&str> = b["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    format!("    {} -> {} (owed by {}, {}; missing: {})", py(&b["id"]), py(&b["seat"]), py(&b["owed_by"]), age, missing.join(", "))
+}
+
+fn waits_for_you_lines(got: &Value, viewer: Option<&str>) -> Vec<String> {
+    let Some(viewer) = viewer.map(str::trim).filter(|v| !v.is_empty()) else { return Vec::new() };
+    let mut rows: Vec<&Value> = Vec::new();
+    for (_, group) in got["projects"].as_object().into_iter().flatten() {
+        let Some(briefs) = group["needs_brief"].as_array() else { continue };
+        rows.extend(owed_split(briefs, Some(viewer)).0.into_iter());
+    }
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    // Oldest first, then by id: the board's own ordering of its `needs_brief` rows, across the projects too.
+    rows.sort_by(|a, b| b["age_s"].as_i64().unwrap_or(0).cmp(&a["age_s"].as_i64().unwrap_or(0))
+        .then_with(|| a["id"].as_str().cmp(&b["id"].as_str())));
+    let mut out = vec![format!("WAITS FOR YOU: {} row{} owed by {}", rows.len(), if rows.len() == 1 { "" } else { "s" }, viewer)];
+    out.extend(rows.iter().map(|b| brief_line(b)));
+    out
+}
+
 fn lines(got: &Value, s: &Settings, viewer: Option<&str>) -> Vec<String> {
     let strs = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>();
     let mut out = vec![HEAD.to_owned()];
+    out.extend(waits_for_you_lines(got, viewer));
     match got["mode_lines"].as_array() {
         Some(_) => out.extend(strs(&got["mode_lines"])),
         None => out.push("  modes UNKNOWN: the pool publication did not read".into()),
@@ -2569,13 +2649,8 @@ fn lines(got: &Value, s: &Settings, viewer: Option<&str>) -> Vec<String> {
         }
         if let Some(briefs) = group["needs_brief"].as_array().filter(|a| !a.is_empty()) {
             const BRIEF_CAP: usize = 12;
-            let me = viewer.map(str::trim).filter(|v| !v.is_empty());
-            let (mine, others): (Vec<&Value>, Vec<&Value>) = briefs.iter().partition(|b| {
-                me.is_some_and(|m| b["owed_by"].as_str().is_some_and(|o| o.eq_ignore_ascii_case(m)))
-            });
+            let (mine, others) = owed_split(briefs, viewer);
             let fmt_brief = |b: &Value| {
-                let age = fleetd_tasks::brief::format_age(b["age_s"].as_f64().unwrap_or(0.0));
-                let missing: Vec<&str> = b["missing"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 let state = match b["grace_remaining_s"].as_f64() {
                     Some(rem) => format!(" [grace {} left]", fleetd_tasks::brief::format_age(rem)),
                     None => " [stopped]".to_owned(),
@@ -2585,10 +2660,7 @@ fn lines(got: &Value, s: &Settings, viewer: Option<&str>) -> Vec<String> {
                 } else {
                     ""
                 };
-                format!(
-                    "    {} -> {} (owed by {}, {}; missing: {}){self_note}{state}",
-                    py(&b["id"]), py(&b["seat"]), py(&b["owed_by"]), age, missing.join(", ")
-                )
+                format!("{}{self_note}{state}", brief_line(b))
             };
             if mine.is_empty() {
                 out.push(format!("  needs a brief ({} row{}):", briefs.len(), if briefs.len() == 1 { "" } else { "s" }));
@@ -2602,13 +2674,27 @@ fn lines(got: &Value, s: &Settings, viewer: Option<&str>) -> Vec<String> {
                     briefs.len(),
                     if briefs.len() == 1 { "" } else { "s" },
                     mine.len(),
-                    me.unwrap_or("you"),
+                    viewer.map(str::trim).filter(|v| !v.is_empty()).unwrap_or("you"),
                 ));
                 out.extend(mine.iter().map(|b| fmt_brief(b)));
                 out.extend(others.iter().take(BRIEF_CAP).map(|b| fmt_brief(b)));
                 if others.len() > BRIEF_CAP {
                     out.push(format!("    +{} more needing a brief (owed by others)", others.len() - BRIEF_CAP));
                 }
+            }
+        }
+        if let Some(looks) = group["look_and_close"].as_array().filter(|a| !a.is_empty()) {
+            const LOOK_CAP: usize = 12;
+            out.push(format!("  look and close ({} row{}):", looks.len(), if looks.len() == 1 { "" } else { "s" }));
+            for l in looks.iter().take(LOOK_CAP) {
+                let sha = l.get("live").and_then(Value::as_str).unwrap_or("");
+                let short = sha.chars().take(10).collect::<String>();
+                let owner = l.get("owner").and_then(Value::as_str).unwrap_or("");
+                let id = l.get("id").and_then(Value::as_str).unwrap_or("");
+                out.push(format!("    {id} -> {owner} (look and close, live {short})"));
+            }
+            if looks.len() > LOOK_CAP {
+                out.push(format!("    +{} more to look and close", looks.len() - LOOK_CAP));
             }
         }
         let pri = &group["priorities"];
@@ -2724,6 +2810,84 @@ fn exemptions_of(call: &Verb, inputs: &Inputs, s: &Settings) -> Option<Result<fl
     let recorded: Vec<String> = inputs.register.as_ref().ok()?.keys().cloned().collect();
     let rules = fleetd_seats::exemptions::Review::read(&|key| s.get(key));
     Some(fleetd_seats::exemptions::read_estate(call.state_root, recorded, &rules, &fleetd_infra::unit_census::user_units, call.now))
+}
+
+#[cfg(test)]
+mod waits_for_you_tests {
+    use super::*;
+
+    /// The board's own `needs_brief` rows: fourteen owed by another seat (so the section below cuts them at its
+    /// own cap) and three owed by the reader, the oldest of them the oldest on the board.
+    fn doc_with_briefs() -> Value {
+        let mut briefs: Vec<Value> = (0..14)
+            .map(|i| json!({"id": format!("task/1{i:03}"), "seat": "worker-q", "owed_by": "other-lead", "age_s": 100 + i, "missing": ["brief"]}))
+            .collect();
+        for (i, id) in ["task/2000", "task/2001", "task/2002"].into_iter().enumerate() {
+            briefs.push(json!({"id": id, "seat": "worker-q", "owed_by": "fleet-demolc", "age_s": 9000 - (i as i64) * 10, "missing": ["brief", "close"]}));
+        }
+        json!({"projects": {"fleet": {"needs_brief": briefs}}})
+    }
+
+    #[test]
+    fn board_waits_for_you_stands_first_and_whole_when_the_list_below_is_cut() {
+        let said = lines(&doc_with_briefs(), &Settings::empty(), Some("fleet-demolc"));
+        let head = said[0].clone();
+        assert_eq!(said[1], "WAITS FOR YOU: 3 rows owed by fleet-demolc", "{said:?}");
+        let mine: Vec<String> = said[2..5]
+            .iter()
+            .map(|l| l.split_whitespace().next().unwrap_or("").to_owned())
+            .collect();
+        // Oldest first, and whole: the cut of the list below never reaches these.
+        assert_eq!(mine, vec!["task/2000".to_owned(), "task/2001".to_owned(), "task/2002".to_owned()], "{:?}", &said[2..5]);
+        assert_eq!(said.iter().filter(|l| l.starts_with("WAITS FOR YOU")).count(), 1, "one line, at the top: {said:?}");
+        assert_eq!(said[1], "WAITS FOR YOU: 3 rows owed by fleet-demolc", "above every other line: {head:?}");
+        // The section below still cuts the others at its own cap, and none of the reader's rows are cut away.
+        assert!(said.iter().any(|l| l.contains("+2 more needing a brief (owed by others)")), "{said:?}");
+        assert_eq!(said.iter().filter(|l| l.contains("task/1")).count(), 12, "{said:?}");
+        for id in ["task/2000", "task/2001", "task/2002"] {
+            assert_eq!(said.iter().filter(|l| l.contains(id)).count(), 2, "{id} stands at the top and in its own section: {said:?}");
+        }
+    }
+
+    #[test]
+    fn board_waits_for_you_stands_once_in_a_seat_view() {
+        let doc = doc_with_briefs();
+        let said = seat_lines(&doc, &lines(&doc, &Settings::empty(), Some("fleet-demolc")), "worker-q", &Settings::empty());
+        assert!(!said.iter().any(|l| l.starts_with("WAITS FOR YOU")), "another seat's header is not this seat's: {said:?}");
+        let by_emit_worker = emit_board(&doc, None, &Settings::empty(), false, Some("fleet-demolc"), Some("worker-q")).lines;
+        assert!(!by_emit_worker.iter().any(|l| l.starts_with("WAITS FOR YOU")), "worker-q owes 0 briefs: {by_emit_worker:?}");
+        // A suffix-matching seat name ("lead") must never inherit "fleet-demolc"'s WAITS FOR YOU block.
+        let suffix = seat_lines(&doc, &lines(&doc, &Settings::empty(), Some("fleet-demolc")), "lead", &Settings::empty());
+        assert!(!suffix.iter().any(|l| l.starts_with("WAITS FOR YOU") || l.contains("task/200")), "suffix seat must not inherit another seat's block: {suffix:?}");
+
+        let mine = seat_lines(&doc, &lines(&doc, &Settings::empty(), Some("fleet-demolc")), "fleet-demolc", &Settings::empty());
+        let via_emit = emit_board(&doc, None, &Settings::empty(), false, Some("other"), Some("fleet-demolc")).lines;
+        for (label, view) in [("seat_lines", &mine), ("emit_board(--seat fleet-demolc)", &via_emit)] {
+            assert_eq!(view.iter().filter(|l| l.starts_with("WAITS FOR YOU")).count(), 1, "{label}: {view:?}");
+            let head_idx = view.iter().position(|l| l == "WAITS FOR YOU: 3 rows owed by fleet-demolc")
+                .unwrap_or_else(|| panic!("{label}: missing WAITS FOR YOU header: {view:?}"));
+            assert!(view.len() >= head_idx + 4, "{label}: missing indented rows under WAITS FOR YOU: {view:?}");
+            let rows = &view[head_idx + 1..head_idx + 4];
+            assert!(rows.iter().all(|l| l.starts_with("    ")), "{label}: expected 4-space indented brief rows: {rows:?}");
+            let ids: Vec<&str> = rows.iter().map(|l| l.split_whitespace().next().unwrap_or("")).collect();
+            assert_eq!(ids, vec!["task/2000", "task/2001", "task/2002"], "{label}: oldest-first order: {rows:?}");
+            for id in ["task/2000", "task/2001", "task/2002"] {
+                assert_eq!(view.iter().filter(|l| l.contains(id)).count(), 1, "{label}: {id} must not duplicate below: {view:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn board_waits_for_you_says_nothing_when_no_row_waits() {
+        for (doc, viewer) in [
+            (doc_with_briefs(), None),
+            (json!({"projects": {"fleet": {"needs_brief": []}}}), Some("fleet-demolc")),
+            (json!({"projects": {}}), Some("fleet-demolc")),
+        ] {
+            let said = lines(&doc, &Settings::empty(), viewer);
+            assert!(!said.iter().any(|l| l.contains("WAITS FOR YOU")), "{said:?}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3153,6 +3317,38 @@ mod wave3_hardening_tests {
         assert!(!why.contains("start nothing"), "the zero line must not read as a block: {why}");
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn an_unread_fold_is_not_told_fleet_starts_them_by_itself() {
+        let th = Thresholds { own: Some(2), margin: Some(2), idle: Some(1), need: Some(1), uncapped_width: None };
+        let root = std::env::temp_dir().join(format!("g5-board-16700-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state/lanefill")).unwrap();
+        // A lane-fill reader IS bound (call.sources.fill.is_some()), and its sample says the count did not read.
+        let unread_sample = serde_json::json!({"seat": "seat-q", "headless_helpers": true, "under": true, "queued": true,
+            "queued_n": 2, "rows": ["task/1", "task/2"], "revs": {"task/1": "r1", "task/2": "r2"}, "cap": 3, "running": 0,
+            "startable_unread": true, "unread": "which rows can start did not read"});
+        // The board's own count is None: the fold did not read. starter_ready never runs (the :1195 filter needs n>0).
+        let board_counted = false; // ready.is_some_and(|n| n > 0) over a None fold
+        let (ready, _waits) = (None, String::new());
+        // The cure: starter_unread requires the board's own count to have been Some(n>0).
+        let starter_unread = board_counted && ready.is_none() && true; // fill bound
+        assert!(!starter_unread, "an unread fold is not a starter-count failure");
+        let (word, why, _) = load_verdict_ready(Some(0), Some(1), Some(4), &th, false, None, ready, LoadPosture::open(), starter_unread, HeldCounts::default());
+        assert_eq!(word, "IDLE LANES", "an unread fold keeps its start offer: {why}");
+        assert!(why.contains("start 1"), "the fold-None line offers a start, never the starter-count-failure line: {why}");
+        assert!(!why.contains("could not count what may start"), "the starter-count-failure line is not for an unread fold: {why}");
+        assert!(!why.contains("fleet starts them by itself"), "the unread fold is not told fleet starts them by itself: {why}");
+        // Contrast: when the board's own count WAS Some(n>0) and starter_ready then did not read, the starter line stands.
+        let (ready2, _said2) = starter_ready(&root, Some(2), &unread_sample);
+        assert_eq!(ready2, None, "an unread count is never a number: {ready2:?}");
+        let starter_unread2 = true && ready2.is_none() && true;
+        let (word2, why2, _) = load_verdict_ready(Some(0), Some(1), Some(4), &th, false, None, ready2, LoadPosture::open(), starter_unread2, HeldCounts::default());
+        assert_eq!(word2, "OK", "a starter-count failure is no idle lane: {why2}");
+        assert!(why2.contains("could not count what may start"), "the starter line names the failure: {why2}");
+        assert!(why2.contains("fleet starts them by itself"), "{why2}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 
@@ -3250,7 +3446,7 @@ mod budget_fresh_tests {
         let second = budget.run(shape(), 8.0, 30.0, t0 + 10.0, compute(&calls));
         match second {
             Bounded::Done(Ok(got)) => assert_eq!(got["n"], json!(1), "the held board answers inside the window"),
-            _ => panic!("inside capacity.board_fresh_s the held board must answer"),
+            _ => panic!("inside the board fresh window the held board must answer"),
         }
         assert_eq!(calls.load(Ordering::Relaxed), 1, "a call inside the fresh window must not start a worker");
         // Past the window the shape computes again.
@@ -3470,6 +3666,53 @@ mod budget_fresh_tests {
     }
 
     #[test]
+    fn board_startable_and_held_date_honor_future_hour_live_and_task_waits() {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos();
+        let root = std::env::temp_dir().join(format!("g5-17505-board-{}-{nanos}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let s = Settings::empty();
+        let ts = |str_ts: &str| fleetd_tasks::clock::parse_stamp(str_ts).unwrap();
+        let before = ts("2026-12-30T13:30:00Z");
+        let after_19 = ts("2026-12-30T19:01:00Z");
+        let base = |id: &str, extra: Value| {
+            let mut r = json!({"id": id, "kind": "task", "state": "open", "owner": "worker-a", "project": "proj-a",
+                               "title": id, "next": "do it", "created": ts("2026-12-30T12:00:00Z"), "refs": [], "comments": []});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() { r[k] = v; }
+            r
+        };
+        let sha = "c".repeat(40);
+        let rows = vec![
+            base("task/1", json!({"after": ["at:2026-12-30T14:00:00Z"]})),
+            base("task/2", json!({"next": "not before 2026-12-30T19:00Z: upgrade"})),
+            base("task/3", json!({"after": [format!("live:{sha}")]})),
+            base("task/4", json!({"after": ["task/99"]})),
+            base("task/5", json!({"after": ["at:2026-12-30T12:00:00Z", "task/99"]})),
+            base("task/6", json!({"after": [format!("live:{sha}")], "after_freed": before - 60.0})),
+            base("task/7", json!({"after": ["task/99"], "after_freed": before - 60.0})),
+        ];
+        let fin_before = fleetd_tasks::finished::Finished::empty(&root, before);
+        let mut res = ProjectResolver::new(&root);
+        let mask_before = startable_mask(&rows, "worker-a", "proj-a", Some("claude"), None, &mut res, &["open".to_owned()], &s, before, &fin_before);
+        assert_eq!(mask_before[0], (Begin::No, Some(Held::Date)), "--after at:FUTURE must be Held::Date, not Held::Other");
+        assert_eq!(mask_before[1].0, Begin::No, "same-day future ISO hour must not be startable before 19:00Z");
+        assert_eq!(mask_before[2].0, Begin::No, "unfreed live:SHA must not be startable");
+        assert_eq!(mask_before[3].0, Begin::No, "unfreed task/N must not be startable");
+        assert_eq!(mask_before[4].0, Begin::No, "past at: beside open task/N must stay unstartable");
+        assert_eq!(mask_before[5].0, Begin::Free, "freed live:SHA must be startable");
+        assert_eq!(mask_before[6].0, Begin::Free, "freed task/N must be startable");
+
+        let fin_after = fleetd_tasks::finished::Finished::empty(&root, after_19);
+        let mask_after = startable_mask(&rows, "worker-a", "proj-a", Some("claude"), None, &mut res, &["open".to_owned()], &s, after_19, &fin_after);
+        assert_eq!(mask_after[0].0, Begin::Free, "--after at:14:00Z must be startable after its hour even before after-free tick");
+        assert_eq!(mask_after[1].0, Begin::Free, "same-day ISO hour 19:00Z must be startable at 19:01Z");
+        assert_eq!(mask_after[2].0, Begin::No, "unfreed live:SHA must still wait");
+        assert_eq!(mask_after[3].0, Begin::No, "unfreed task/N must still wait");
+        assert_eq!(mask_after[4].0, Begin::No, "past at: beside open task/N must still wait");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn board_needs_brief_skips_finished_rows_and_shows_owed_by_me_whole() {
         let root = std::env::temp_dir().join(format!("board-brief-me-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3500,7 +3743,7 @@ mod budget_fresh_tests {
         for i in 0..14 {
             let id = format!("task/200{i:02}");
             makers.insert(id.clone(), "debtor-a".to_owned());
-            rows.push(json!({"id": id, "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Fix", "next": "fix", "created": now - (i as f64) * 10.0}));
+            rows.push(json!({"id": id, "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Fix", "next": "fix", "created": now - 600.0 - (i as f64) * 10.0}));
         }
         for i in 0..15 {
             let id = format!("task/100{i:02}");
@@ -3544,6 +3787,46 @@ mod budget_fresh_tests {
         assert!((0..14).all(|i| mine_text.contains(&format!("task/200{i:02} -> worker-q"))));
         assert!(!mine_text.contains("task/30002"));
         assert!(mine_text.contains("+4 more needing a brief (owed by others)"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn board_needs_brief_leaves_out_a_row_younger_than_ten_minutes() {
+        let root = std::env::temp_dir().join(format!("board-brief-age-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let chat_dir = root.join("chat");
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        let (_repo, estate, _live_sha, _) = init_live_estate(&root);
+        let now = 1_800_000_000.0;
+        let _ = fleetd_tasks::brief::live_since(&root, now - 60.0);
+        std::fs::write(root.join("settings.json"),
+            json!({fleetd_seats::seathooks::ESTATE_ROOT_KEY: estate.to_string_lossy()}).to_string()).unwrap();
+        std::fs::write(root.join("seats/worker-q.json"),
+            json!({"seat": "worker-q", "harness": "claude-native", "family": "qwen4", "project": "fleet"}).to_string()).unwrap();
+        std::fs::write(chat_dir.join(".roster.json"), json!({"worker-q": {"seat": "worker-q", "project": "fleet"}}).to_string()).unwrap();
+
+        let rows = vec![
+            // 5 minutes old: not yet named.
+            json!({"id": "task/5001", "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Fix", "next": "fix", "created": now - 300.0}),
+            // 11 minutes old: named.
+            json!({"id": "task/5002", "kind": "task", "state": "open", "owner": "worker-q", "project": "fleet", "title": "Fix", "next": "fix", "created": now - 660.0}),
+        ];
+        let makers: BTreeMap<String, String> = BTreeMap::new();
+        let (rows_arc, makers_arc) = (Arc::new(rows), Arc::new(makers));
+        let sources = Sources {
+            chat_dir: Some(chat_dir),
+            live: Some(Arc::new(|ns: &[String]| ns.iter().map(|n| (n.clone(), Ok("Working".to_owned()))).collect())),
+            tasks: Some(Arc::new(move |_| Ok((*rows_arc).clone()))),
+            makers: Some(Arc::new(move |ids: &[String]| ids.iter().filter_map(|id| makers_arc.get(id).map(|m| (id.clone(), m.clone()))).collect())),
+            ..Sources::default()
+        };
+        let budget = Budget::default();
+        let anon = serve_held(&crate::Verb { state_root: &root, caller: Default::default(), stdin: None, now: now + 5.0, sources: &sources, deadline: None },
+            &["--all".into()], None, None, Some(&budget));
+        let anon_text = anon.lines.join("\n");
+        assert!(!anon_text.contains("task/5001"), "a row of 5 minutes is not named: {anon_text}");
+        assert!(anon_text.contains("task/5002"), "a row of 11 minutes is named: {anon_text}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

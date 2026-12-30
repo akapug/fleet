@@ -7,7 +7,6 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "payload:tool_input", "payload:session_id", "setting:classbrief.mode",
-    "setting:classbrief.prior_art_mode", "setting:classbrief.prior_art_history", "setting:classbrief.angles_mode",
     "angles.named",
   ],
 };
@@ -90,7 +89,7 @@ const GUARD = /(?<![A-Za-z0-9_-])guard:[ \t]*([^\n]*)/gu;
 const GUARD_NONE = /^[`'"]*none(?![\p{L}\p{N}_-])/iu;
 const SHOWN_LIVE = /(?<![\p{L}\p{N}_])shown live by(?![\p{L}\p{N}_])[ \t:]*([^|\n]*)/iu;
 const GUARD_HINT = "[fleet class-brief] NOTE (guard): `guard: none` names no command; write: guard: none, shown live by COMMAND";
-const SWITCHES: readonly string[] = ["classbrief.mode", "classbrief.prior_art_mode", "classbrief.prior_art_history"];
+const SWITCHES: readonly string[] = ["classbrief.mode"];
 
 type Inputs = { readonly [key: string]: Json };
 
@@ -274,8 +273,7 @@ function namesAngles(host: Host, text: string): number {
   return found.size;
 }
 
-function owesAngles(host: Host, kind: string, inputs: Inputs): boolean {
-  if (host.fact("setting", "classbrief.angles_mode") !== "on") return false;
+function owesAngles(kind: string, inputs: Inputs): boolean {
   return member(kind, ANGLES_AGENT_TYPES) || DIAGNOSIS.test(said(inputs["description"]));
 }
 
@@ -295,9 +293,7 @@ function priorLines(text: string, history: boolean): MissingLine[] {
   return lines;
 }
 
-function classLines(host: Host, mode: string, inputs: Inputs, text: string): MissingLine[] {
-  const prior = host.fact("setting", "classbrief.prior_art_mode") === "on";
-  const history = prior && host.fact("setting", "classbrief.prior_art_history") === "on";
+function classLines(mode: string, inputs: Inputs, text: string): MissingLine[] {
   const lines: MissingLine[] = [];
   if (mode === "fields") {
     for (const key of ["description", "prompt"]) {
@@ -308,7 +304,7 @@ function classLines(host: Host, mode: string, inputs: Inputs, text: string): Mis
   }
   if (namesOpsWork(text)) return lines;
   if (!namesCaseOut(text)) lines.push(CASE_LINE);
-  if (prior) lines.push(...priorLines(text, history));
+  lines.push(...priorLines(text, true));
   return lines;
 }
 
@@ -319,13 +315,13 @@ function missingLines(host: Host, inputs: Inputs): Verdict | null {
   const kind = said(inputs["subagent_type"]);
   const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
   const change = member(kind, AGENT_TYPES);
-  const lines = change ? classLines(host, mode, inputs, text) : [];
+  const lines = change ? classLines(mode, inputs, text) : [];
   const also = lines.length ? [OPS_ALSO] : [];
   const switches = lines.length ? [...SWITCHES] : [];
   // A read-only brief owes the ANGLES line as a hint (anglesNote), never as this refusal.
-  if (owesAngles(host, kind, inputs) && !namesOpsWork(text) && namesAngles(host, text) < ANGLES_MIN && !(readOnly(kind, inputs) && !change)) {
+  if (owesAngles(kind, inputs) && !namesOpsWork(text) && namesAngles(host, text) < ANGLES_MIN && !(readOnly(kind, inputs) && !change)) {
     lines.push(ANGLES_LINE);
-    switches.push("classbrief.angles_mode");
+    if (!switches.includes("classbrief.mode")) switches.push("classbrief.mode");
   }
   if (!lines.length) return null;
   return { kind: "missing", lines, also, switches, name: "class-brief" };
@@ -337,7 +333,7 @@ function anglesNote(host: Host, inputs: Inputs): string | null {
   const kind = said(inputs["subagent_type"]);
   if (member(kind, AGENT_TYPES) || !readOnly(kind, inputs)) return null;
   const text = said(inputs["description"]) + "\n" + said(inputs["prompt"]);
-  if (!owesAngles(host, kind, inputs) || namesOpsWork(text) || namesAngles(host, text) >= ANGLES_MIN) return null;
+  if (!owesAngles(kind, inputs) || namesOpsWork(text) || namesAngles(host, text) >= ANGLES_MIN) return null;
   return "[fleet class-brief] NOTE (" + ANGLES_LINE.check + "): " + ANGLES_LINE.paste + " \u2014 " + ANGLES_LINE.why;
 }
 

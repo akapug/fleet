@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
 
@@ -265,8 +266,8 @@ func TestHostFormIsRoutewrapsRewrite(t *testing.T) {
 		{[]string{"tail", "node-a"}, ""},
 		{[]string{"node-a", "status"}, ""},
 	} {
-		if got := strings.Join(hostForm(c.args), " "); got != c.want {
-			t.Errorf("hostForm(%v) = %q, want %q", c.args, got, c.want)
+		if got := strings.Join(fabd.HostForm(c.args), " "); got != c.want {
+			t.Errorf("fabd.HostForm(%v) = %q, want %q", c.args, got, c.want)
 		}
 	}
 }
@@ -292,25 +293,25 @@ func TestModuleRunnerSwapsTheOneEngineStep(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(home, "proj", "settings.json"), []byte(`{"fabd.module_runner": ["-m", "tests"]}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s, err := newRouteState(tree)
+	s, err := fabd.NewRouteState(tree)
 	if err != nil {
 		t.Fatal(err)
 	}
 	step := `FAB_GATESLICE_LEAKS=fail timeout 600 python3 "$FAB_AUDIT_ENGINE" --serial "$1" >"$2/$1.log" 2>&1; rc=$?;`
 	line := []string{"test", "--host", "node-a", "--", "bash", "-c", "pre; " + step + " post"}
-	got, refused, err := s.moduleRunner(line, "proj")
+	got, refused, err := s.ModuleRunner(line, "proj")
 	if err != nil || refused != "" {
-		t.Fatalf("moduleRunner: %v %q", err, refused)
+		t.Fatalf("ModuleRunner: %v %q", err, refused)
 	}
 	want := `pre; timeout 600 python3 -m tests "$1" >"$2/$1.log" 2>&1; rc=$?; post`
 	if got[len(got)-1] != want {
 		t.Errorf("swapped step %q, want %q", got[len(got)-1], want)
 	}
-	if got, _, _ := s.moduleRunner(line, "other"); got[len(got)-1] != line[len(line)-1] {
+	if got, _, _ := s.ModuleRunner(line, "other"); got[len(got)-1] != line[len(line)-1] {
 		t.Errorf("a project with no runner kept its engine step: %q", got[len(got)-1])
 	}
 	twice := append(append([]string(nil), line[:len(line)-1]...), step+" "+step)
-	if _, refused, _ := s.moduleRunner(twice, "proj"); !strings.Contains(refused, "(2 found)") {
+	if _, refused, _ := s.ModuleRunner(twice, "proj"); !strings.Contains(refused, "(2 found)") {
 		t.Errorf("two engine steps: %q", refused)
 	}
 }

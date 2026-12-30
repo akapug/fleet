@@ -79,7 +79,7 @@ impl World {
         fs::create_dir_all(state.join("seats")).unwrap();
         fs::create_dir_all(state.join("harness-sessions")).unwrap();
         // The presence gate's two reads, 10 ms apart here (seats.presence_settle_s ships 2 s).
-        fs::write(global.join("settings.json"), r#"{"seats.presence_settle_s": 0.01, "seats.submit_settle_s": 0}"#).unwrap();
+        fs::write(global.join("settings.json"), r#"{"seats.presence_settle_s": 0.01}"#).unwrap();
         let chat = global.join("chat");
         fs::create_dir_all(&chat).unwrap();
         let census = Arc::new(Mutex::new(crate::census::Census::default()));
@@ -102,7 +102,11 @@ impl World {
         let mut world = World::new();
         let (host, global) = (FakeHost(Arc::clone(&world.pty)), world.duty.global_dir.clone());
         world.duty.host_fn = Some(Arc::new(move |_| {
-            let settings = DutyHostSettings { global: &global, state_root: &global };
+            let settings = TimedHostSettings {
+                inner: DutyHostSettings { global: &global, state_root: &global },
+                pane_tail_ttl_s: None,
+                submit_settle_s: Some(0.0),
+            };
             Ok(Box::new(crate::host::Typing::over(Box::new(host.clone()), global.clone(), &settings)) as Box<dyn PaneHost>)
         }));
         world
@@ -396,11 +400,6 @@ fn a_rename_goes_once_between_turns_with_the_title_a_start_gives() {
     world.pty.lock().unwrap().screen = crate::cliprompt::tests::CLAUDE_ACCOUNT.into();
     refused(&rename().unwrap().unwrap(), "This session belongs to another account");
     world.pty.lock().unwrap().screen = CLEAR.into();
-    let settings = world.duty.global_dir.join("settings.json");
-    let shipped = fs::read_to_string(&settings).unwrap();
-    fs::write(&settings, shipped.replace('{', "{\"seats.session_rename\": false, ")).unwrap();
-    assert_eq!(rename(), Ok(None));
-    fs::write(&settings, shipped).unwrap();
     assert_eq!(world.writes(), Vec::<String>::new());
     sent(&rename().unwrap().unwrap());
     let writes = world.writes();

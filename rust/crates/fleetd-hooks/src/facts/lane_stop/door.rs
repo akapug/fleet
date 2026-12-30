@@ -91,7 +91,7 @@ pub(crate) fn build_reply_index_v2(ctx: &LiveFactContext) -> Arc<(Vec<Value>, Ma
             return data;
         }
     }
-    let racy = fleetd_store::store_jit::racy_s(&ctx.global_dir);
+    let racy = fleetd_store::store_jit::RACY_S;
     // Reuse the store's per-file stat-keyed Arc<StoreEntry> cache (already gate-linked) so a
     // project switch or single-file edit never re-reads the full multi-MB premise/heuristic store.
     let read = sm::rows_of_read_shared(&ctx.global_dir, &roots, &files, racy, ctx.now_epoch);
@@ -179,6 +179,8 @@ fn door_scope_dir(ctx: &LiveFactContext, cwd: &str) -> std::path::PathBuf {
 }
 
 const DOOR_MARKS_MAX: usize = 4096;
+/// How long a delivered door note stays quiet for a seat across all its sessions and helpers (24 h).
+const DOOR_QUIET_S: f64 = 86_400.0;
 static DOOR_MARKS: LazyLock<Mutex<std::collections::HashMap<String, f64>>> = LazyLock::new(Mutex::default);
 
 /// Whether `key` is already marked inside `window` seconds. Pure when unheard or expired (never creates a fresh mark before
@@ -211,12 +213,13 @@ pub(crate) fn mark_seat_heard(global_dir: &Path, seat: &str, steer: &str, now: f
     }
 }
 
-/// Whether another context of this seat heard `steer` inside `door.quiet_s`: a note is one line per seat, not one
-/// per helper. `renew`: each act inside an active quiet window starts the quiet again, so a reflex waits for the
-/// act to stop without poisoning an expired window. A call that names no seat has its context's own mark only.
+/// Whether another context of this seat heard `steer` inside `DOOR_QUIET_S` (24 h): a note is one line per seat,
+/// not one per helper. `renew`: each act inside an active quiet window starts the quiet again, so a reflex waits
+/// for the act to stop without poisoning an expired window. A call that names no seat has its context's own mark
+/// only.
 fn seat_heard(ctx: &LiveFactContext, steer: &str, renew: bool) -> bool {
     let Some(seat) = resolved_seat(ctx) else { return false };
-    let quiet = ctx.settings.get("door.quiet_s").and_then(Value::as_f64).unwrap_or(86_400.0);
+    let quiet = ctx.door_quiet_s.unwrap_or(DOOR_QUIET_S);
     is_heard(&format!("{}\0{seat}\0{steer}", ctx.global_dir.display()), quiet, ctx.now_epoch, renew)
 }
 
@@ -286,9 +289,9 @@ fn sensor_mark(ctx: &LiveFactContext, args: &Value) -> Option<String> {
     Some(format!("{}\0{who}\0sensor {id}", ctx.global_dir.display()))
 }
 
-/// The reading, unless the seat heard this entry since the sensor last read otherwise and inside `door.quiet_s`: one line a seat and red.
+/// The reading, unless the seat heard this entry since the sensor last read otherwise and inside `DOOR_QUIET_S` (24 h): one line a seat and red.
 fn sensor_line(ctx: &LiveFactContext, args: &Value, entry: &Value) -> Value {
-    let quiet = ctx.settings.get("door.quiet_s").and_then(Value::as_f64).unwrap_or(86_400.0);
+    let quiet = ctx.door_quiet_s.unwrap_or(DOOR_QUIET_S);
     let said = sensor_mark(ctx, args).is_some_and(|key| {
         if is_heard(&key, quiet, ctx.now_epoch, false) {
             true
@@ -325,7 +328,7 @@ pub(super) fn read_door_sensor_admit(ctx: &LiveFactContext, args: &Value) -> Res
             }
             _ => "the alarm board has no valid timestamp".to_string(),
         };
-        let quiet = ctx.settings.get("door.quiet_s").and_then(Value::as_f64).unwrap_or(86_400.0);
+        let quiet = ctx.door_quiet_s.unwrap_or(DOOR_QUIET_S);
         let key = stale_board_mark(ctx);
         let already_noted = is_heard(&key, quiet, ctx.now_epoch, false);
         if !already_noted && quiet > 0.0 {

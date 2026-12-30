@@ -135,10 +135,14 @@ pub struct CostBars {
     pub ceiling: f64,
     /// A kind of call that costs over this multiple of what it cost in the version before is named; 0 names none.
     pub x: f64,
-    /// The least calls of a kind, in both versions, it is compared over.
+    /// The least calls of a kind, in both versions, it is compared over ([`CostBars::MIN_CALLS`]).
     pub min_calls: u64,
     /// The least cores more a kind must take to be named.
     pub min_cores: f64,
+}
+
+impl CostBars {
+    pub const MIN_CALLS: u64 = 20;
 }
 
 impl WatchSettings {
@@ -386,6 +390,10 @@ pub struct Watch {
     pub sha: String,
     pub previous: String,
     pub armed_at: u64,
+    /// The switch itself: the trial runs between it and `armed_at`, and release.follow.min_interval_s and the front's
+    /// start-up count from here. 0 in a watch written before this field: `armed_at` stands in.
+    #[serde(default)]
+    pub flipped_at: u64,
     pub pid: u32,
     pub restarts: u64,
     #[serde(default)]
@@ -612,7 +620,7 @@ pub enum Verdict {
 pub fn judge(w: &mut Watch, read: Result<Sample, NoSample>, now: u64, s: &WatchSettings) -> Verdict {
     let (armed_at, closes) = (w.armed_at, now >= w.armed_at.saturating_add(s.window_s));
     w.over = None;
-    let end = |line: String, closes: bool| if closes { Verdict::Passed(format!("{line}; {} s since the flip, past release.follow.watch_s {}", now.saturating_sub(armed_at), s.window_s)) } else { Verdict::Open(line) };
+    let end = |line: String, closes: bool| if closes { Verdict::Passed(format!("{line}; {} s since the flip, past watch_s {}", now.saturating_sub(armed_at), s.window_s)) } else { Verdict::Open(line) };
     let r = match read {
         // systemd gave up on it: there is nothing left to wait for.
         Err(NoSample::NoProcess(state)) if state == "failed" && s.unanswered_ticks > 0 => return Verdict::Breach("the front is gone: systemd runs no process for it and its unit reads failed".to_owned()),
@@ -714,7 +722,7 @@ fn cores(w: &mut Watch, r: &Sample, up_s: u64, s: &WatchSettings) -> Cores {
         w.baseline.as_ref().and_then(|b| b.cores).map_or("unread".to_owned(), |f| format!("{f:.2}")), s.cost.ceiling);
     if got <= s.cost.ceiling { return Cores::Line(line); }
     if span < s.sustain_s {
-        let line = format!("{line}: over the limit, not yet for release.follow.watch_sustain_s {}", s.sustain_s);
+        let line = format!("{line}: over the limit, not yet for watch_sustain_s {}", s.sustain_s);
         w.over = Some(line.clone());
         return Cores::Line(line);
     }
@@ -1068,7 +1076,6 @@ pub fn judge_health(w: &mut Watch, r: &Sample, load: Option<f64>, now: u64, s: &
         }
         CanaryDecision::Healthy => Some(false),
         CanaryDecision::ConfoundHold { reason } | CanaryDecision::Unknown { reason } => { held = Some(reason); None }
-        CanaryDecision::RollbackHeld { .. } => None,
     };
     let mut latency = None;
     if bars.p95_ms > 0.0 && !counts.hook_wall.is_empty() {
@@ -1145,11 +1152,18 @@ pub fn whole_due(ends: &[WatchEnd], w: &Watch, s: &WatchSettings, now: u64) -> O
         .then(|| format!("it runs whole, none did in the last release.follow.watch_whole_every_s {}", s.whole_every_s))
 }
 
+impl Watch {
+    /// When the front changed version.
+    pub fn flip(&self) -> u64 {
+        if self.flipped_at == 0 { self.armed_at } else { self.flipped_at.min(self.armed_at) }
+    }
+}
+
 /// Why the next ordinary version may not take this one's place yet. None once `least_s` have passed since the flip, a sample of
 /// each bar that is on was judged, and nothing is over its limit on a span still too short to breach: this version stood.
 pub fn holds(w: &Watch, s: &WatchSettings, least_s: u64, now: u64) -> Option<String> {
-    let after = now.saturating_sub(w.armed_at);
-    if after < least_s { return Some(format!("{after} s after its flip, under release.follow.min_interval_s {least_s}")); }
+    let after = now.saturating_sub(w.flip());
+    if after < least_s { return Some(format!("{after} s after its flip, under min_interval_s {least_s}")); }
     let bars = &s.health;
     if bars.samples == 0 || (bars.p95_ms <= 0.0 && bars.error_rate <= 0.0) { return Some("no latency or error bar is on".to_owned()); }
     if let Some(never) = health_never_judged(w, s) { return Some(never); }
@@ -1278,7 +1292,7 @@ mod tests {
     }
 
     fn armed(baseline: Option<Baseline>) -> Watch {
-        Watch { sha: SHA.to_owned(), previous: PREV.to_owned(), armed_at: 10_000, pid: 7, restarts: 0, baseline, points: vec![], unanswered: 0, units: vec![], unit_floor: BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: HealthWatch::default(), over: None, board_since: None }
+        Watch { sha: SHA.to_owned(), previous: PREV.to_owned(), armed_at: 10_000, flipped_at: 0, pid: 7, restarts: 0, baseline, points: vec![], unanswered: 0, units: vec![], unit_floor: BTreeMap::new(), unit_floor_known: true, unit_restarts: Default::default(), unit_points: BTreeMap::new(), answer_mark: None, answer_mark_up: None, answer_mark_pid: 0, answer_streak: 0, health: HealthWatch::default(), over: None, board_since: None }
     }
 
     /// The front at uptime `up` having burned `cores` since 0 and answered `rate` calls/s.
@@ -1399,6 +1413,20 @@ mod tests {
             assert_eq!(c.read(SHA, &mix(430, cheap, dear), &s), None);
             let named = c.read(SHA, &mix(900, cheap, dear), &s).map(|d| d.grew);
             assert_eq!(named.as_deref().map(|g| g.starts_with(want.unwrap_or("nothing"))), want.map(|_| true), "{named:?}");
+        }
+    }
+
+    #[test]
+    fn a_slow_task_list_is_named_by_the_calls_a_watch_holds_and_a_handful_of_calls_is_not() {
+        let s = WatchSettings { sustain_s: 600, cost: CostBars { min_calls: CostBars::MIN_CALLS, ..on().cost }, ..on() };
+        let listed = |up: u64, calls: u64, us_each: u64| Sample { pid: 7, up_s: Some(up), kinds: [("task.list".to_owned(), [calls, calls * us_each])].into(), ..Sample::default() };
+        for (calls, names) in [(34, true), (5, false)] {
+            let mut c = CostByKind::default();
+            assert_eq!(c.read(PREV, &listed(430, 0, 100_000), &s), None);
+            assert_eq!(c.read(PREV, &listed(1030, calls, 100_000), &s), None);
+            assert_eq!(c.read(SHA, &listed(430, 0, 1_311_000), &s), None);
+            let named = c.read(SHA, &listed(1030, calls, 1_311_000), &s);
+            assert_eq!(named.map(|d| (d.sha, d.grew)), names.then(|| (SHA.to_owned(), "task.list 0.1000 -> 1.3110 core seconds a call (0.07 cores more)".to_owned())), "{calls} calls");
         }
     }
 

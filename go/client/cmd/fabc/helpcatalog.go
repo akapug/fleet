@@ -61,6 +61,10 @@ func scopedSharedHelp(name string) string {
 		}
 		return "usage: fab " + name + " HOST (" + accepts + "; drain/kill/firmware flags are not served here)\n"
 	}
+	// want and wake begin with their own call: the shared `fab maint|node|book|...|want NODE`
+	// line is a call that does not work for them (want takes LABEL CORES, wake HOST), so it is
+	// left out of their pages. maint, book, gc and the rest keep it as they are.
+	sharedLineCallDoesNotWork := name == "want" || name == "wake"
 	var lines []string
 	keeping := false
 	for _, line := range strings.Split(helpText, "\n") {
@@ -68,6 +72,10 @@ func scopedSharedHelp(name string) string {
 		if strings.HasPrefix(trimmed, "fab ") {
 			fields := strings.Fields(trimmed)
 			keeping = slices.Contains(strings.Split(fields[1], "|"), name)
+			if keeping && sharedLineCallDoesNotWork && strings.Contains(fields[1], "|") {
+				keeping = false
+				continue
+			}
 		} else if !strings.HasPrefix(line, " ") {
 			keeping = false
 		}
@@ -79,6 +87,12 @@ func scopedSharedHelp(name string) string {
 		return "usage: fab " + name + " [args]\n"
 	}
 	page := "usage: " + strings.Join(lines, "\n       ") + "\n"
+	if name == "want" {
+		page += "\nexample: fab want my-build 32\n"
+	}
+	if name == "wake" {
+		page += "\nexample: fab wake HOST\n"
+	}
 	if name == "jest" || name == "vitest" || name == "js" {
 		page += "\n" + jobTree + "\n" + jobFlags
 	}

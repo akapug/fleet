@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/terminal"
 )
 
 // landQuestion is what `fleet land yes` asks a person, and the code by which the front knows the answer (fleetd-gates
@@ -25,7 +26,7 @@ func landShellIsNoPersons() string {
 	}
 	raw, _ := os.ReadFile(selfCgroup)
 	out, err := os.Stdout.Stat()
-	return notAPersons(string(raw), global, os.Getenv, stdinTerminal() && err == nil && out.Mode()&os.ModeCharDevice != 0)
+	return notAPersons(string(raw), global, os.Getenv, terminal.Person() && err == nil && out.Mode()&os.ModeCharDevice != 0)
 }
 
 // landAsk shows the question and takes the yes; anything else is why there is none.

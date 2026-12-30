@@ -78,7 +78,11 @@ func TestSnapshotSafeMakesTheSameSnapshotWithFewerGitStarts(t *testing.T) {
 func TestSnapshotSafeRefusesAnUnbornHead(t *testing.T) {
 	repo := t.TempDir()
 	runGit(t, repo, "init", "-q", repo)
-	if _, _, err := SnapshotSafe(repo, nil); err == nil || !strings.Contains(err.Error(), "fab: git rev-parse failed") {
+	_, _, err := SnapshotSafe(repo, nil)
+	if err == nil {
+		t.Fatal("an unborn HEAD snapshot: expected an error")
+	}
+	if !strings.Contains(err.Error(), "this folder has no commit yet") {
 		t.Fatalf("an unborn HEAD snapshot: %v", err)
 	}
 }

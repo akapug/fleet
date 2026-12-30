@@ -69,12 +69,24 @@ const CACHE_VERSION: u64 = 5;
 const CODEX_POLICY: &str = "eligibility-policy.json";
 const CODEX_STATE: &str = "state.json";
 const SPLIT_AUTHORITY_WHY: &str = "no single shared family spend authority; isolated pools remain per-seat";
-const STAMP_KEYS: [&str; 14] = [
+const STAMP_KEYS: [&str; 10] = [
     "poolfold.dry_window", "switchrule.excluded_homes", "switchrule.fallback_order",
-    "switchrule.idle_fresh_s", "switchrule.pool_plan",
     "switchrule.reading_stale_pct",
-    "switchrule.session_wall_pct", "switchrule.week_room_pct", "switchrule.week_wall_pct", "capacity.banked_resets",
-    "capacity.homed_pools", "capacity.observed_readings", "claudepace.baseline_capacity_weight", "capacity_pool.account_classes"];
+    "switchrule.week_room_pct", "switchrule.week_wall_pct", "capacity.banked_resets",
+    "capacity.homed_pools", "capacity.observed_readings", "capacity_pool.account_classes"];
+
+/// Least age (seconds) of the held common capacity record before a changed fact re-produces it.
+const PACELOOP_MIN_GAP_S: f64 = 300.0;
+
+fn paceloop_min_gap_s(root: &Path) -> f64 {
+    let mut scoped = BTreeMap::new();
+    fleetd_infra::scoped_env::apply(root, &mut scoped);
+    scoped
+        .get("FLEETD_TEST_PACELOOP_MIN_GAP_S")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .unwrap_or(PACELOOP_MIN_GAP_S)
+}
 
 // -- shared helpers -------------------------------------------------------------------------------------------------------
 
@@ -218,7 +230,7 @@ pub fn max_age_s(s: &Settings) -> f64 {
         let stem = stem.trim();
         (stem.strip_suffix(".timer").unwrap_or(stem) == unit).then(|| span_s(span.trim())).flatten().filter(|s| *s > 0.0)
     });
-    let period = worded.map_or_else(|| s.number("proxywatch.interval_s").unwrap_or_default(), f64::trunc);
+    let period = worded.map_or(crate::settings::PROXYWATCH_INTERVAL_S, f64::trunc);
     2.0 * period + CACHE_FRESH_MARGIN_S
 }
 
@@ -459,7 +471,7 @@ fn codex_policy(r: &Reader) -> Result<Withdrawn, String> {
     for row in rows {
         let entry = "invalid Codex eligibility policy entry";
         // Python str.strip() also strips the four C0 file/group/record/unit separators.
-        let valid_id = |s: &&str| !s.is_empty() && *s == s.trim_matches(|c: char| c.is_whitespace() || matches!(c, '\u{1c}'..='\u{1f}'));
+        let valid_id = |s: &&str| !s.is_empty() && *s == s.trim_matches(fleetd_infra::shell::is_py_space);
         let account = row["account_id"].as_str().filter(valid_id).ok_or(entry)?;
         let user = row["user_id"].as_str().filter(valid_id).ok_or(entry)?;
         if row.as_object().is_none_or(|obj| obj.len() != 2) {
@@ -505,7 +517,7 @@ pub struct Histories {
 
 fn slim(row: &Value) -> Value {
     let mut out = Map::new();
-    for k in ["account", "provider", "status", "probed_at", "tier", "answers_as", "email", "plan_epoch"] {
+    for k in ["account", "provider", "status", "probed_at", "tier", "answers_as", "email", "plan_epoch", "source"] {
         if let Some(v) = row.get(k) { out.insert(k.into(), v.clone()); }
     }
     for k in ["limit_resets_available", "fable_resets_available"] {
@@ -542,7 +554,8 @@ fn longtail_cut(row: &Value) -> Value {
 }
 
 fn native_pick(row: &Value) -> Option<(f64, String)> {
-    (row["provider"] == "anthropic" && truthy(&row["account"])).then(|| ts_epoch(&row["probed_at"]).map(|t| (t, String::new()))).flatten()
+    (row["provider"] == "anthropic" && truthy(&row["account"]) && row["source"] != crate::statusreading::SOURCE)
+        .then(|| ts_epoch(&row["probed_at"]).map(|t| (t, String::new()))).flatten()
 }
 
 fn codex_pick(row: &Value) -> Option<(f64, String)> {
@@ -680,7 +693,7 @@ impl Facts {
             .map(|(_, row)| row.clone()).collect();
         lines.sort_by(|a, b| n(&a["ts"]).unwrap_or(0.0).total_cmp(&n(&b["ts"]).unwrap_or(0.0)));
         let error = None;
-        let orca = self.orca.as_ref().map(|o| adapters::orca_readings(cfg, o, now)).unwrap_or_default();
+        let orca = self.orca.as_ref().map(|o| adapters::orca_readings(cfg, o, &[], now)).unwrap_or_default();
         Some(CodexFacts { reading, rows, lines, orca, error })
     }
 }
@@ -863,10 +876,6 @@ fn fold_pool(root: &Path, counts: &mut RequestCounts, cfg: &Cfg, family: &str, p
         if let Some((_, secs)) = fcfg.windows.iter().find(|w| w.0 == word) {
             p["burn_span_h"] = json!(*secs as f64 / kernel::HOUR);
             p["rate_basis"] = json!(kernel::RATE_BASIS.replace("{}", &word));
-        } else {
-            // A refill-adjusted pool has no single historical span.
-            p["burn_span_h"] = Value::Null;
-            p["rate_basis"] = fig["dry"]["basis_note"].clone();
         }
     }
     let held_rows: Vec<Value> = kept_out.iter().map(|m| fold::account(&account(m, &all_sizes), now, &fcfg, None)).collect();
@@ -1143,8 +1152,9 @@ impl Pass {
     }
 
     pub fn first(root: &Path) -> Duration {
-        let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
-        safe_secs(s.number("paceloop.first_s").unwrap_or_default(), 0.0, 86_400.0, 0.0)
+        const PACELOOP_FIRST_S: f64 = 30.0;
+        let first_s = paceloop_min_gap_s(root).min(PACELOOP_FIRST_S);
+        safe_secs(first_s, 0.0, 86_400.0, 0.0)
     }
 
     fn hold_off(&mut self, ctx: &mut Ctx, why: String) -> Outcome {
@@ -1206,8 +1216,7 @@ impl Pass {
             return self.hold_off(ctx, "paceloop.enabled is off: the producer writes nothing".into());
         }
         self.held_why = None;
-        let num = |k: &str| s.number(k).unwrap_or_default().max(0.0);
-        let (slack, gap) = (REFRESH_SLACK_S, num("paceloop.min_gap_s"));
+        let (slack, gap) = (REFRESH_SLACK_S, paceloop_min_gap_s(&self.root));
         let (mut held, mut held_doc) = fleetd_bones::clock::note_spent("held_pace", || self.held_meta.load(&path, &s, now));
         let due = match held {
             None => true,
@@ -1448,7 +1457,7 @@ mod tests {
         let corrected = run(pair());
         let burn = |p| crate::pools::Pool::of(p, now, None, None).burn_pct_h;
         assert_eq!((burn(&raw), burn(&corrected)), (Some(0.662), Some(0.662)));
-        assert!(corrected["burn_span_h"].is_null());
+        assert_eq!(corrected["burn_span_h"], json!(24.0));
         assert_eq!(corrected["fold"]["pace"], raw["fold"]["pace"]);
         let pastes = pair();
         let said = pastes.iter().collect::<Vec<_>>();
@@ -1461,6 +1470,50 @@ mod tests {
         let mut ambiguous = pair();
         ambiguous[1].by = Some("other".into());
         assert_ne!(run(ambiguous)["fold"]["pace"], raw["fold"]["pace"]);
+    }
+
+    // danger: reached-people: `fleet burn` refuses a just-filled pool as malformed for the first hours of its week.
+    #[test]
+    fn a_just_filled_pool_is_still_admitted_by_the_reader() {
+        let now = 1_798_600_000.0;
+        let cfg = Cfg::of(&Settings::from_doc(Map::new()));
+        // `filled` accounts of two were refilled a quarter of an hour ago; each burned a point an hour before.
+        let run = |filled: usize| {
+            let (mut members, mut series) = (Vec::new(), BTreeMap::new());
+            for (i, key) in ["a", "b"].into_iter().enumerate() {
+                let fresh = i < filled;
+                let points: Vec<Point> = (0..=100).rev().map(|q| {
+                    let h = f64::from(q) * 0.25;
+                    if fresh && h <= 0.25 { (now - h * 3600.0, 0.0, Some(now + 167.0 * 3600.0)) }
+                    else { (now - h * 3600.0, 60.0 - h, Some(now + 90.0 * 3600.0)) }
+                }).collect();
+                let (rate, why) = adapters::window_rate(&cfg, &points, now, &[]);
+                let last = points[points.len() - 1];
+                let week = kernel::window(&json!("7d"), Some(last.1), last.2, rate, why);
+                let rec = json!({"effective_plan": {"state": "baseline"}});
+                members.push(kernel::bound_account(&rec, key, key, vec![week], "codex pool", Some(true), true, None, json!({}), vec![],
+                                                   Some(1.0), Some(true), Some(now + 3600.0)));
+                series.insert(key.to_owned(), points);
+            }
+            let facts = Facts { policies: Ok(()), policy: Value::Null, codex: None, money: None, money_rows: vec![],
+                orca: None, longtail_rows: vec![], series, stated: vec![], devin_meters: vec![], claude: None, agy: None };
+            let args = kernel::PoolArgs { name: "codex pool".into(), family: "codex", hours: WINDOW_H, why: None, horizon: None,
+                prior: None, scope: kernel::SHARED, pool_id: "codex pool".into(), owner_resets: None };
+            let mut p = kernel::pool_pace(&cfg, args, &members, now);
+            p["keys"] = json!(["a", "b"]);
+            p["families"] = json!([]);
+            let mut held = Histories::new(&cfg.settings);
+            let mut counts = RequestCounts { index: &mut held.requests, path: PathBuf::new(), got: Some(Ok(Counts::new())) };
+            fold_pool(Path::new("."), &mut counts, &cfg, "codex", &mut p, &members, &[], &facts, None, now);
+            p
+        };
+        for filled in [2, 1] {
+            let p = run(filled);
+            assert!(crate::burn::reader_admits(&p, now), "{filled} filled: {p}");
+            // The family row reads UNKNOWN until every account's pace reads, and keeps its 24 h span.
+            assert_eq!((&p["state"], &p["why"], &p["burn_span_h"]), (&json!("UNKNOWN"), &json!("current burn UNKNOWN"), &json!(24.0)), "{filled} filled");
+            let read = crate::pools::Pool::of(&p, now, None, None);
+            assert_eq!((read.remaining_pct.is_some(), read.forecast.known), (true, filled == 1), "{filled} filled: {p}");        }
     }
 
     // danger: stuck: an account that was there and is gone reads as never set up, and nobody is told its pool is unread.

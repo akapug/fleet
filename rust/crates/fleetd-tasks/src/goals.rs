@@ -17,8 +17,9 @@ use serde_json::{json, Map, Value};
 use std::path::Path;
 
 pub(crate) const GOAL_USAGE: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.";
-pub(crate) const GOAL_HELP: &str = "usage: fab goal add TITLE... (--due WHEN | --recheck DUR) [--check CMD --bar '<=N'|'>=N' [--repo DIR] [--input PATH]... [--host NODE]] [--criterion TEXT]... [--ref REF]... [--owner SEAT] [--next TEXT] [--priority P0-P3] [--project NAME]\n       fab goal show|history ID | list [--all] [--json] | round ID | slowed ID TEXT... | done ID EVIDENCE... | abandon ID WHY... | revise ID [--title T] [--do TEXT --where TEXT --takes TEXT --if-not TEXT --tried TEXT] [--next T] [--owner S [--force --reason TEXT [--apply]]] [--due WHEN|--no-due] [--recheck DUR|--no-recheck] [--check CMD] [--bar B] [--repo DIR] [--input PATH]... [--host NODE|--no-host] [--project NAME] [--add-label LABEL]... [--remove-label LABEL]... [--because TEXT] | report [--since WHEN]\n       fab goal observed goal/N --evidence EVIDENCE [--close] (independent check of a legacy goal)\n       --host NODE makes the check host-bound: every round runs pinned hard on that node or records RED there, never another machine's number. It needs a fab runner in goalloop.run_argv and a node `fab nodes` lists.\nusage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
-pub(crate) const STEP_USAGE: &str = "usage: fleet step TASK --act TEXT [--owner SEAT [--force --reason TEXT [--apply]]] [--priority P0-P3] (--due WHEN | --recheck DUR) [--waits-for TEXT] [--dry-run] | fleet step TASK [--done EVIDENCE [--open-children-stay] | --abandon WHY | --clear] [--dry-run] | fleet step --list [--json] | fleet step --import PATH [--dry-run]";
+pub(crate) const STEP_USAGE: &str = "usage: fleet step TASK --act TEXT [--owner SEAT [--force --reason TEXT [--apply]]] [--priority P0-P3] (--due WHEN | --recheck DUR) [--waits-for TEXT] [--dry-run] | fleet step TASK [--done EVIDENCE [--open-children-stay] | --abandon WHY | --clear] [--dry-run] | fleet step --list [--json] | fleet step --import PATH [--dry-run]
+Sets the next act of a task: what is done next, by whom, by when. --done ends the task with what was seen, --abandon ends it with why.
+example: fleet step task/123 --act 'cure src/a.rs:40' --due 2h";
 
 const GOAL_FLAGS: [Flag; 31] = [
     Flag("--do", "do", Arity::Value),
@@ -473,7 +474,7 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
             }
         }
     }
-    let (out, state_change) = t.with_record(|r| {
+    let (mut out, state_change) = t.with_record(|r| {
         r.refresh()?;
         if listed {
             return Ok((list(r, say, Some("task"), false, as_json, None), None));
@@ -489,63 +490,69 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
             crate::owner::asks::notify_owner_ask_task_state(t.root(), t.chat.as_ref(), &row, &from_state, &to_state, by, &reason);
         }
     }
+    if out.gave.as_ref().is_some_and(|(owner, _)| owner.eq_ignore_ascii_case(by)) {
+        let union = Settings::load(t.root()).and_then(|st| t.union_rows(&st));
+        verbs::after_add(t, &mut out, by, Some(&union));
+    }
     out
 }
 
-fn step_forced(t: &Tasks, rid: &str, fields: &Map<String, Value>, by: &str, roster: &dyn Roster) -> Result<Say, String> {
-    let say = Say::default();
-    let refused = |code: i32, why: &str| Ok(Say::default().fail(code, &format!("fleet step: {why}")));
+fn forced_owner_move(t: &Tasks, rid: &str, fields: &Map<String, Value>, by: &str, roster: &dyn Roster) -> Result<Vec<String>, (i32, String)> {
     let force = match force_of(fields, by).and_then(|_| crate::override_door::ask(by, verbs::flag(fields, "reason"), "cli")) {
         Ok(force) => force,
-        Err(why) => return refused(2, &why),
+        Err(why) => return Err((2, why)),
     };
-    let st = Settings::load(t.root())?;
+    let st = Settings::load(t.root()).map_err(|e| (3, e.to_string()))?;
     // The right comes before anything is touched, as in `verbs::claim_forced`: settling an earlier intent writes to the row's
     // custody, and only one who may force it may cause that. The row is read again below, after that settling.
-    let held = t.with_record(|r| {
-        r.refresh()?;
-        Ok(r.get(rid).filter(|rec| !closed(rec)).cloned())
-    })?;
-    let Some(held) = held else { return refused(2, &format!("--force moves a held row; {rid} holds no open record")) };
+    let held = t
+        .with_record(|r| {
+            r.refresh()?;
+            Ok(r.get(rid).filter(|rec| !closed(rec)).cloned())
+        })
+        .map_err(|e| (3, e.to_string()))?;
+    let Some(held) = held else { return Err((2, format!("--force moves a held row; {rid} holds no open record"))) };
     if let Err(why) = verbs::may_force(t, &st, &held, &force) {
-        return refused(1, &why);
+        return Err((1, why));
     }
-    match t.with_custody(|c| c.actuator().prepared_force(rid))? {
+    match t.with_custody(|c| c.actuator().prepared_force(rid)).map_err(|e| (3, e.to_string()))? {
         Ok(None) => {}
         Ok(Some(earlier)) => {
-            if let Err(why) = verbs::recover_prepared(t, rid, &earlier)? {
-                return refused(1, &why);
+            if let Err(why) = verbs::recover_prepared(t, rid, &earlier).map_err(|e| (3, e.to_string()))? {
+                return Err((1, why));
             }
         }
-        Err(why) => return refused(1, &format!("UNKNOWN: {why}")),
+        Err(why) => return Err((1, format!("UNKNOWN: {why}"))),
     }
     let mut notes = Vec::new();
-    let read = t.with_record(|r| {
-        r.refresh()?;
-        let Some(rec) = r.get(rid).filter(|rec| !closed(rec)).cloned() else {
-            return Ok(Err((2, format!("--force moves a held row; {rid} holds no open record"))));
-        };
-        Ok(match revised(r, &rec, fields, by, roster, now(), true, &mut notes) {
-            Ok(new) => Ok((rec, new, r.path().to_path_buf())),
-            Err(Stop::No(why) | Stop::Same(why)) => Err((1, why)),
-            Err(Stop::Held { why, .. }) => Err((1, why)),
+    let read = t
+        .with_record(|r| {
+            r.refresh()?;
+            let Some(rec) = r.get(rid).filter(|rec| !closed(rec)).cloned() else {
+                return Ok(Err((2, format!("--force moves a held row; {rid} holds no open record"))));
+            };
+            Ok(match revised(r, &rec, fields, by, roster, now(), true, &mut notes) {
+                Ok(new) => Ok((rec, new, r.path().to_path_buf())),
+                Err(Stop::No(why) | Stop::Same(why)) => Err((1, why)),
+                Err(Stop::Held { why, .. }) => Err((1, why)),
+            })
         })
-    })?;
+        .map_err(|e| (3, e.to_string()))?;
     let (rec, mut new, source) = match read {
         Ok(read) => read,
-        Err((code, why)) => return refused(code, &why),
+        Err((code, why)) => return Err((code, why)),
     };
     let (old, to) = (s(&rec, "owner").trim().to_owned(), s(&new, "owner").to_owned());
     if old.is_empty() || old.eq_ignore_ascii_case(&to) {
-        return refused(1, &format!("{rid} has no other holder to force it from; move it without --force"));
+        return Err((1, format!("{rid} has no other holder to force it from; move it without --force")));
     }
     let lead = match verbs::may_force(t, &st, &rec, &force) {
         Ok(lead) => lead,
-        Err(why) => return refused(1, &why),
+        Err(why) => return Err((1, why)),
     };
-    let lease = match t.with_custody(|c| c.actuator().lease_of(rid))? {
+    let lease = match t.with_custody(|c| c.actuator().lease_of(rid)).map_err(|e| (3, e.to_string()))? {
         Ok(lease) => lease,
-        Err(why) => return refused(1, &format!("UNKNOWN: {why}")),
+        Err(why) => return Err((1, format!("UNKNOWN: {why}"))),
     };
     // The old holder's claim mark goes with the row; a mark the new owner already holds stays.
     if let Some(refs) = new.get_mut("refs").and_then(Value::as_array_mut) {
@@ -555,14 +562,21 @@ fn step_forced(t: &Tasks, rid: &str, fields: &Map<String, Value>, by: &str, rost
     crate::automeld::prepare(&mut new, "revise", by, &st);
     let state = s(&new, "state").to_owned();
     let ask = verbs::Forced { id: rid, by, to: &to, old: &old, kind: "owner", force: &force, lead: lead.as_deref(), lease: lease.as_deref(), approve: verbs::switch(fields, "apply") };
-    Ok(match verbs::force_move(t, &ask, &rec, &source, new)? {
-        Ok(verbs::Moved::Proposed(apply)) => say_lines(say, [format!("forced move of {rid}: proposed, nothing was written; apply it with: {apply}")]),
+    Ok(match verbs::force_move(t, &ask, &rec, &source, new).map_err(|e| (3, e.to_string()))? {
+        Ok(verbs::Moved::Proposed(apply)) => vec![format!("forced move of {rid}: proposed, nothing was written; apply it with: {apply}")],
         Ok(verbs::Moved::Done { undo }) => {
             let _ = crate::automeld::after_native(t, &st, rid, "revise", by);
-            say_lines(say, [format!("{rid} revise [{state}]"), format!("  {rid} is {to}'s, forced from {old}; {old} is fenced off it and told. Undo: {undo}")])
+            vec![format!("{rid} revise [{state}]"), format!("  {rid} is {to}'s, forced from {old}; {old} is fenced off it and told. Undo: {undo}")]
         }
-        Err(why) => return refused(1, &why),
+        Err(why) => return Err((1, why)),
     })
+}
+
+fn step_forced(t: &Tasks, rid: &str, fields: &Map<String, Value>, by: &str, roster: &dyn Roster) -> Result<Say, String> {
+    match forced_owner_move(t, rid, fields, by, roster) {
+        Ok(lines) => Ok(say_lines(Say::default(), lines)),
+        Err((code, why)) => Ok(Say::default().fail(code, &format!("fleet step: {why}"))),
+    }
 }
 
 fn step_row(
@@ -621,7 +635,12 @@ fn step_row(
         let title = current.as_ref().map(|c| s(c, "title")).filter(|t| !t.is_empty()).unwrap_or(rid).to_owned();
         fields.insert("title".into(), Value::from(title));
     }
-    (answer(say, create(r, "task", Some(rid), &fields, by, roster, dry), &[]), None)
+    let got = create(r, "task", Some(rid), &fields, by, roster, dry);
+    // A row this call made: its filer is told what it now holds, once the record is free.
+    let made = got.as_ref().ok().filter(|_| !dry).map(|row| (s(row, "owner").to_owned(), rid.to_owned()));
+    let mut say = answer(say, got, &[]);
+    say.gave = made;
+    (say, None)
 }
 
 fn preview(mut say: Say, path: &str, got: Result<Row, Stop>, as_json: bool) -> Say {
@@ -955,69 +974,17 @@ fn revise(
     append(r, new, "revise", by, note, Some(rec), dry)
 }
 
-/// `fab goal revise ID --owner SEAT --force --reason TEXT`: the forced leg [`step_forced`] runs for `fleet step`, so the old holder is fenced off the row and told, and the caller hears what moved rather than a stub saying that nothing could be forced.
-fn revise_forced(
-    t: &Tasks,
-    rid: &str,
-    fields: &Map<String, Value>,
-    by: &str,
-    roster: &dyn Roster,
-    say: &mut Say,
-) -> Result<(), String> {
-    let force = crate::override_door::ask(by, verbs::flag(fields, "reason"), "cli")?;
-    let st = Settings::load(t.root())?;
-    let held = t
-        .with_record(|r| {
-            r.refresh()?;
-            Ok(r.get(rid).filter(|rec| !closed(rec)).cloned())
-        })?;
-    let Some(held) = held else {
-        return Err(format!("--force moves a held row; {rid} holds no open record"));
-    };
-    let lead = verbs::may_force(t, &st, &held, &force)?;
-    let lease = t
-        .with_custody(|c| c.actuator().lease_of(rid))
-        .map_err(|why| format!("UNKNOWN: {why}"))?
-        .map_err(|why| format!("UNKNOWN: {why}"))?;
-    let read = t
-        .with_record(|r| {
-            r.refresh()?;
-            let Some(rec) = r.get(rid).filter(|rec| !closed(rec)).cloned() else {
-                return Err(format!("--force moves a held row; {rid} holds no open record"));
-            };
-            match revised(r, &rec, fields, by, roster, now(), true, &mut Vec::new()) {
-                Ok(new) => Ok((rec, new, r.path().to_path_buf())),
-                Err(Stop::No(why) | Stop::Same(why)) => Err(why),
-                Err(Stop::Held { why, .. }) => Err(why),
+/// `fab goal revise ID --owner SEAT --force --reason TEXT`: the forced leg [`forced_owner_move`] runs, the one `fleet step` runs, so the old holder is fenced off the row and told, and the caller hears what moved rather than a stub saying that nothing could be forced.
+fn revise_forced(t: &Tasks, rid: &str, fields: &Map<String, Value>, by: &str, roster: &dyn Roster, say: &mut Say) -> Result<(), String> {
+    match forced_owner_move(t, rid, fields, by, roster) {
+        Ok(lines) => {
+            for line in lines {
+                say.out(&line);
             }
-        })?;
-    let (rec, mut new, source) = read;
-    let (old, to) = (s(&rec, "owner").trim().to_owned(), s(&new, "owner").to_owned());
-    if old.is_empty() || old.eq_ignore_ascii_case(&to) {
-        return Err(format!("{rid} has no other holder to force it from; move it without --force"));
-    }
-    // The old holder's claim mark goes with the row; a mark the new owner already holds stays.
-    if let Some(refs) = new.get_mut("refs").and_then(Value::as_array_mut) {
-        refs.retain(|r| r.as_str().and_then(|r| r.strip_prefix(verbs::CLAIM_REF)).is_none_or(|holder| holder.eq_ignore_ascii_case(&to)));
-    }
-    verbs::stamp(&mut new, "revise", by, Value::from(format!("forced by {}: {}", force.by, force.reason)), now());
-    crate::automeld::prepare(&mut new, "revise", by, &st);
-    let state = s(&new, "state").to_owned();
-    let ask = verbs::Forced {
-        id: rid, by, to: &to, old: &old, kind: "owner", force: &force, lead: lead.as_deref(), lease: lease.as_deref(), approve: verbs::switch(fields, "apply"),
-    };
-    match verbs::force_move(t, &ask, &rec, &source, new)? {
-        Ok(verbs::Moved::Proposed(apply)) => {
-            say.out(&format!("forced move of {rid}: proposed, nothing was written; apply it with: {apply}"));
+            Ok(())
         }
-        Ok(verbs::Moved::Done { undo }) => {
-            let _ = crate::automeld::after_native(t, &st, rid, "revise", by);
-            say.out(&format!("{rid} revise [{state}]"));
-            say.out(&format!("  {rid} is {to}'s, forced from {old}; {old} is fenced off it and told. Undo: {undo}"));
-        }
-        Err(why) => return Err(why),
+        Err((_code, why)) => Err(why),
     }
-    Ok(())
 }
 
 fn revise_note(rec: &Row, new: &Row, fields: &Map<String, Value>) -> Value {
@@ -2054,6 +2021,23 @@ mod step_union_tests {
             assert_ne!(ask_denied.code, 0, "owner-ask routed row must be refused: {ask_said}");
             assert!(ask_said.contains("owner's own ask"), "owner-ask refusal explains why: {ask_said}");
             let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod step_help {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_step_says_what_a_step_is() {
+        for (page, first, example) in [
+            (STEP_USAGE, "usage: fleet step TASK --act TEXT [--owner SEAT [--force --reason TEXT [--apply]]] [--priority P0-P3] (--due WHEN | --recheck DUR) [--waits-for TEXT] [--dry-run] | fleet step TASK [--done EVIDENCE [--open-children-stay] | --abandon WHY | --clear] [--dry-run] | fleet step --list [--json] | fleet step --import PATH [--dry-run]", "example: fleet step task/"),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
         }
     }
 }

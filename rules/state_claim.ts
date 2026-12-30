@@ -37,8 +37,10 @@ const CLAIM_SHELL_ACTS: readonly string[] = ["fleet chat post", "fleet chat dm",
 const CLAIM_SPAWN_TOOLS: readonly string[] = ["Agent", "Task", "Workflow"];
 const CLAIM_HEDGE_WORDS: readonly string[] = [
   "unchecked", "unknown", "inferred", "i think", "probably", "maybe", "might", "if", "unless", "whether",
-  "when", "until", "once", "as soon as", "after", "before",
+  "when", "until", "once", "as soon as",
 ];
+// A trailing “after review” dates a claim. Only a prefix in its own clause can defer it.
+const TEMPORAL_PREFIX_RE = /after|before/giu;
 const CLAIM_SENTENCE_CHARS = 160;
 const CLAIM_MAX_CLAIMS = 3;
 const CLAIM_UNCHECKED_ENABLED = true;
@@ -534,12 +536,13 @@ function targetOf(
     command: true,
   });
   const [clauseStart, clauseEnd] = clauseBounds(sentence, hit.start, hit.end);
+  const prefix = sentence.slice(clauseStart, hit.start);
+  if (hasWordMatch(prefix, TEMPORAL_PREFIX_RE)) return null;
   if (hit.hasNo) {
     const after = toks.filter((t) => t.start >= hit.end && t.end <= clauseEnd);
     return after.length > 0 ? token(after[0], after[0].text) : null;
   }
   const before = toks.filter((t) => t.start >= clauseStart && t.end <= hit.start);
-  const prefix = sentence.slice(clauseStart, hit.start);
   if (hit.read === "landed") {
     const bareRef = lastBareRef(prefix);
     const tok = before.length > 0 ? before[before.length - 1] : null;
@@ -588,7 +591,7 @@ function targetOf(
   // A task is owned by its id, never by a phrase about it.
   if (hit.read === "assigned") return null;
   if (hit.read === "stuck") {
-    // A seat is one joined identifier (`fleet-demoqc-qwen-2`); prose like "fleet nothing" or bare "seat" is never a seat name.
+    // A seat is one joined identifier (`fleet-demotc-qwen-2`); prose like "fleet nothing" or bare "seat" is never a seat name.
     return JOINED_WORD.test(phrase) && isSeatToken(phrase) ? { text: phrase, command: false } : null;
   }
   if (hit.read === "live" || hit.read === "exists") {
@@ -737,7 +740,7 @@ const TASK_STATE_PHRASES: readonly (readonly [readonly string[], string])[] = [
 ];
 
 const OWNER_CARD_OPEN_RE = /\b(?:no|zero|0)\s+(?:open|pending)\s+(?:owner\s+|decision\s+)?(?:cards?|decisions?|asks?)\b|\b(?:no|zero|0)\s+(?:owner\s+)?(?:cards?|decisions?|asks?)\s+(?:waiting|pending|open)\b/i;
-const OWNER_CARD_ABSENCE_RE = /\b(?:(?:still\s+)?(?:no|zero|0)\s+(?:new\s+|owner\s+|decision\s+|open\s+|pending\s+)?(?:cards?|decisions?|asks?)|nothing\s+(?:new\s+)?(?:has\s+been\s+|was\s+)?filed)\b/i;
+const OWNER_CARD_ABSENCE_RE = /\b(?:(?:still\s+)?(?:no|zero|0)\s+(?:new\s+|owner\s+|decision\s+|open\s+|pending\s+)?(?:cards?|decisions?|asks?)|nothing\s+(?:new\s+)?(?:has\s+been\s+|was\s+)?filed)\b/gi;
 const OWNER_CARD_CONTEXT_RE = /\b(?:card|cards|ask|asks|filed|since|after|waiting|pending|open|owner|your\s+page|still\s+no|new\s+decision|decision\s+card)\b/i;
 const GPU_CARD_RE = /\b(?:gpu|rtx|pcie|vram|cuda|nvidia|amd|intel|slot|graphics|b70)\b/i;
 const SINCE_TIME_RE = /\b(?:since|after)\s+(\d{4}-\d{2}-\d{2}t\d{2}:\d{2}(?::\d{2})?(?:z|[+-]\d{2}:?\d{2})?|\d{1,2}:\d{2}\s*(?:a\.?m\.?|p\.?m\.?)?(?:\s*(?:pt|pst|pdt|mt|mst|mdt|ct|cst|cdt|et|est|edt|utc|gmt|z))?|\d{1,2}:\d{2}z)\b/i;
@@ -802,6 +805,7 @@ function collectOwnerClaims(text: string, getHedgeRe: () => RegExp | null): Owne
         }
         lastEnd = end;
         const [lo] = clauseBounds(masked, start, end);
+        if (hasWordMatch(masked.slice(lo, start), TEMPORAL_PREFIX_RE)) continue;
         const before = toks.filter((t) => t.start >= lo && t.end <= start);
         const tok = before.length > 0 ? before[before.length - 1] : null;
         if (tok === null) continue;
@@ -816,9 +820,11 @@ function collectOwnerClaims(text: string, getHedgeRe: () => RegExp | null): Owne
     }
 
     if (hasCardWord) {
-      const absMatch = OWNER_CARD_ABSENCE_RE.exec(masked);
-      if (absMatch !== null) {
+      OWNER_CARD_ABSENCE_RE.lastIndex = 0;
+      let absMatch: RegExpExecArray | null;
+      while ((absMatch = OWNER_CARD_ABSENCE_RE.exec(masked)) !== null) {
         const [lo, hi] = clauseBounds(masked, absMatch.index, absMatch.index + absMatch[0].length);
+        if (hasWordMatch(masked.slice(lo, absMatch.index), TEMPORAL_PREFIX_RE)) continue;
         const clause = masked.slice(lo, hi);
         if (OWNER_CARD_CONTEXT_RE.test(clause) && !(clause.toLowerCase().indexOf("card") >= 0 && GPU_CARD_RE.test(clause))) {
           const sinceM = SINCE_TIME_RE.exec(clause);
@@ -833,6 +839,7 @@ function collectOwnerClaims(text: string, getHedgeRe: () => RegExp | null): Owne
             out.push({ sentence, read: "owner_cards", subject: "recent", object: null });
           }
         }
+        break; // As before, consider only the first unconditional card claim.
       }
     }
   }

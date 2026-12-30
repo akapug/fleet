@@ -20,7 +20,7 @@
 //! THE OWNER IS TOLD ONCE, when every project that is not paused is quiet, outside `notify.quiet_hours`; again only after a
 //! row of substance came and ended again.
 
-use crate::bodies::{keep_record, num, read_record, text, Seams, Setting};
+use crate::bodies::{keep_record, read_record, Seams};
 use crate::wake::rest::{self, RestRecord};
 use crate::wake::Reader;
 use crate::SeatsDuty;
@@ -64,7 +64,7 @@ pub struct Left {
 }
 
 /// What the front binds: the ledger's count, a project's one registered name, and the push
-/// to the owner (title, text) -> whether it left.
+/// to the owner (title, text, the console page it opens) -> whether it left.
 #[derive(Clone)]
 pub struct Doors {
     pub read: Read,
@@ -73,7 +73,7 @@ pub struct Doors {
 }
 
 pub type Read = Arc<dyn Fn(f64) -> Result<Left, String> + Send + Sync>;
-pub type Push = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+pub type Push = Arc<dyn Fn(&str, &str, &str) -> bool + Send + Sync>;
 
 /// One agent of the dearest tier at a look.
 #[derive(Clone, Copy, Debug)]
@@ -127,7 +127,7 @@ pub fn quiet(global: &Path, project: &str, now: f64) -> bool {
         && doc["quiet"].as_array().is_some_and(|names| names.iter().any(|n| n.as_str() == Some(project)))
 }
 
-/// Whether `now` is inside the owner's quiet hours, "HH:MM-HH:MM" on his clock (`away.ending_tz`); an empty word sets none,
+/// Whether `now` is inside the owner's quiet hours, "HH:MM-HH:MM" on his clock (`America/Los_Angeles`); an empty word sets none,
 /// one that does not read is the shipped one.
 fn night(word: &str, zone: &str, now: f64) -> bool {
     fn minutes(t: &str) -> Option<i64> {
@@ -177,10 +177,6 @@ pub struct Watch {
 }
 
 impl Watch {
-    fn setting(&self) -> &Setting {
-        &self.seams.setting
-    }
-
     /// The agents of the dearest tier that are in the list, in a project.
     fn dearest(&self) -> Result<Vec<Dear>, String> {
         let table = crate::tiers::load_tier_table_shared(self.duty.fleet_global());
@@ -200,12 +196,14 @@ impl Watch {
 
     /// Whether `now` is in his quiet hours.
     fn asleep(&self, now: f64) -> bool {
-        night(NIGHT_DEFAULT, &text(self.setting(), "away.ending_tz"), now)
+        night(NIGHT_DEFAULT, "America/Los_Angeles", now)
     }
 
     /// The news of the climbs (crate::climbnews), on this clock and through this push: not in his quiet hours, nor during a call.
     pub(crate) fn climbs(&self, now: f64) -> Vec<String> {
-        let quiet_s = fleetd_infra::oncall::unclosed_min(Some(num(self.setting(), "console.voice_quiet_end_min", 0.0).max(0.0) as u64)) * 60;
+        /// Minutes a voice call stays open after quiet; formerly `console.voice_quiet_end_min`.
+        const VOICE_QUIET_END_MIN: u64 = 3;
+        let quiet_s = fleetd_infra::oncall::unclosed_min(Some(VOICE_QUIET_END_MIN)) * 60;
         let hold = self.asleep(now) || fleetd_infra::oncall::call_is_open(self.duty.state_root(), now as u64, quiet_s, 0);
         crate::climbnews::look(self.duty.fleet_global(), &*self.doors.push, hold, now)
     }
@@ -338,7 +336,7 @@ impl Watch {
             }
             let resting = !rested.is_empty() && dear.iter().all(|d| rested.contains_key(&d.name) || turns.get(d.name.as_str()).copied().flatten().is_none());
             let (title, body) = words(&left, resting);
-            if (self.doors.push)(&title, &body) {
+            if (self.doors.push)(&title, &body, "/work") {
                 next["told"] = json!(now);
             } else {
                 (next["armed"], next["asked"]) = (json!(true), json!(now));

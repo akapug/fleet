@@ -2,14 +2,14 @@
 //! once, from the page's own function (fleetd-console, bound by the front through [`SeatsDuty::with_dots`]). It copies no
 //! rule of that column: what the page leaves out (a standing choice, a waiter inside its grace) is no sign here, and what
 //! the page puts in is one. A sign with a remedy gets it, what a start of that seat would write there, and the list is read
-//! again. A sign still there after `bones.seat_harness.max_asks` tries is told ONCE; the same sign of the same seat is not
+//! again. A sign still there after 2 tries is told ONCE; the same sign of the same seat is not
 //! told again within a day, nor before it has been gone at a look.
 //!
 //! A sign a setting holds on purpose (the harness half's "not asked: ...") is told once with that reason, which names the
 //! setting, and again only when the reason changes. Every other harness sign is left to the harness half, which asks and
 //! pages by itself.
 //!
-//! Remedies: hooks and mcps, the start's own home writer ([`crate::seathooks::ensure_for_seat`], `ensure_opencode`); rules, the
+//! Remedies: hooks and mcps, the start's own home writer ([`crate::seathooks::seat_hooks`]); rules, the
 //! start's guide render; skills, the skills link sync over that one home; beacon and waiter, the beacon keeper (fleetd-chat
 //! beaconpass `rearm_one`) asked for that one seat at once, with its own limits. A look at which the keeper only waits (the
 //! seat is in a turn, or is arming itself) is no try. A face is the seat's own to invent: the seat is asked for it once,
@@ -18,13 +18,14 @@
 //! A red sign is told for a seat in any live state; any other waits while a rest stands for the seat. A sign counts as gone
 //! only at a look of a seat at work and not resting: the column says little of the others.
 //! A sign that has not read once since this pass started is no sign of the agent and spends no try: the server reads slowly
-//! just after a start. One still unread after `seats.dots.first_read_s` is told in ONE line about the reader, never one per
+//! just after a start. One still unread after [`FIRST_READ_S`] (900 s) is told in ONE line about the reader, never one per
 //! agent.
 //!
 //! `seats.dot_remedies` off: nothing is written and nobody is paged; the page still shows every sign.
 
-use crate::bodies::{keep_record, num, on, read_record, words, Emitted, Pass, Seams};
-use crate::harnessver::MAX_ASKS_KEY;
+use crate::bodies::{keep_record, on, read_record, words, Emitted, Pass, Seams};
+use crate::harnessver::MAX_ASKS;
+use crate::seathooks::SeatHooks;
 use crate::told::{CULTURE_SIGN, SILENT_SIGN};
 use crate::SeatsDuty;
 use serde_json::{json, Map, Value};
@@ -41,11 +42,9 @@ pub const LOOK_S: f64 = 120.0;
 /// The act's switch.
 pub const ENABLED_KEY: &str = "seats.dot_remedies";
 pub const UNREAD_TELL_KEY: &str = "seats.dot_unread_tell";
-/// Seconds a sign may stay unread after a start before the reader is told of; 0: such a sign is counted like any other.
-pub const FIRST_READ_KEY: &str = "seats.dots.first_read_s";
 /// Seconds a heard-from guest may run on out-of-step skills/rules before its keeper is paged.
 const OUT_OF_STEP_S: f64 = 7200.0;
-/// The default of [`FIRST_READ_KEY`].
+/// Seconds a sign may stay unread after a start before the reader is told of (900 s).
 const FIRST_READ_S: f64 = 900.0;
 /// Who hears of a dot, or a stale binary, that its remedy did not move.
 pub const PAGE_SEAT_KEY: &str = "bones.seat_harness.page_seat";
@@ -200,14 +199,15 @@ impl Watch {
 
     fn look(&mut self, read: &DotsFn, now: f64) -> Result<Vec<Emitted>, String> {
         let s = self.seams.setting.clone();
-        let (tries, look_s) = (num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64, LOOK_S);
+        let (tries, look_s) = (MAX_ASKS, LOOK_S);
         let unread_tell = on(&s, UNREAD_TELL_KEY);
         let path = self.duty.fleet_global().join(".state").join(RECORD);
-        let (mut book, mut asks): (Map<String, Value>, Map<String, Value>) = match read_record(&path).map_err(|e| format!("{RECORD} {e}"))? {
-            None => (Map::new(), Map::new()),
+        let (mut book, mut asks, mut unread_told): (Map<String, Value>, Map<String, Value>, Map<String, Value>) = match read_record(&path).map_err(|e| format!("{RECORD} {e}"))? {
+            None => (Map::new(), Map::new(), Map::new()),
             Some(doc) => (
                 doc.get("dots").and_then(Value::as_object).cloned().ok_or_else(|| format!("{RECORD} is not a seat-dots record"))?,
                 doc.get("asks").and_then(Value::as_object).cloned().unwrap_or_default(),
+                doc.get("unread").and_then(Value::as_object).cloned().unwrap_or_default(),
             ),
         };
         let mut out = Vec::new();
@@ -218,10 +218,10 @@ impl Watch {
         let rows = read()?;
         let mut bad = signs(&rows, unread_tell);
         let started = *self.started.get_or_insert(now);
-        let first_read = num(&s, FIRST_READ_KEY, FIRST_READ_S);
+        let first_read = FIRST_READ_S;
         if unread_tell && first_read > 0.0 {
             self.hold_back(&rows, &mut bad, now);
-            self.tell_unread(&rows, started, first_read, now);
+            self.tell_unread(&rows, started, first_read, now, &mut unread_told);
         }
         let readings = crate::harnessver::readings(self.duty.fleet_global());
         let held = |dot: &Bad| {
@@ -362,7 +362,7 @@ impl Watch {
         }
         self.close_asks(&asks, &book, &gone);
         asks.retain(|_, a| now - a["since"].as_f64().unwrap_or(now) < DAY_S);
-        keep_record(&path, &json!({"v": 1, "looked": now, "every": look_s, "dots": book, "asks": asks})).map_err(|e| format!("{RECORD} not written ({e})"))?;
+        keep_record(&path, &json!({"v": 1, "looked": now, "every": look_s, "dots": book, "asks": asks, "unread": unread_told})).map_err(|e| format!("{RECORD} not written ({e})"))?;
         Ok(out)
     }
 
@@ -390,7 +390,12 @@ impl Watch {
     }
 
     /// ONE row about the reader for every sign it has not read once in `first_read` seconds.
-    fn tell_unread(&mut self, rows: &[SeatDots], started: f64, first_read: f64, now: f64) {
+    fn tell_unread(&mut self, rows: &[SeatDots], started: f64, first_read: f64, now: f64, told: &mut Map<String, Value>) {
+        let still_unread = |seat: &str, dot: &str| self.never_read.get(seat).is_some_and(|never| never.contains_key(dot));
+        told.retain(|key, at| match key.split_once('/') {
+            Some((seat, dot)) => still_unread(seat, dot) && at.as_f64().is_some_and(|t| now - t < DAY_S),
+            None => false,
+        });
         let mut reasons: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         let mut due: Vec<(String, String)> = Vec::new();
         for (seat, never) in &self.never_read {
@@ -398,6 +403,9 @@ impl Watch {
                 continue;
             }
             for (dot, unread) in never.iter().filter(|(_, u)| !u.told && now - u.since >= first_read) {
+                if told.contains_key(&format!("{seat}/{dot}")) {
+                    continue;
+                }
                 reasons.entry(unread.why.clone()).or_default().insert(dot.clone());
                 due.push((seat.clone(), dot.clone()));
             }
@@ -415,6 +423,7 @@ impl Watch {
                     if let Some(unread) = self.never_read.get_mut(&seat).and_then(|never| never.get_mut(&dot)) {
                         unread.told = true;
                     }
+                    told.insert(format!("{seat}/{dot}"), json!(now));
                 }
             }
             Err(why) => self.why = Some(why),
@@ -523,12 +532,12 @@ impl Watch {
             _ => {
                 let settings = crate::duty::hook_settings(global);
                 let fleet_home = global.parent().unwrap_or(global);
-                if crate::vendor_trust::vendor_cli(record).as_deref() == Some("opencode") {
-                    crate::seathooks::ensure_opencode(record, &global.join("seats"), &settings)?;
-                } else {
-                    crate::seathooks::ensure_for_seat(seat, record, fleet_home, &settings)?;
+                match crate::seathooks::seat_hooks(seat, record, &global.join("seats"), fleet_home, &settings, true)? {
+                    SeatHooks::Hookless => Err("its program has no hook file that fleet writes".into()),
+                    SeatHooks::Unnamed => Err("its record names no folder for its hook file".into()),
+                    SeatHooks::Stale => Ok("its hook file was written again, as a start writes it".into()),
+                    SeatHooks::Current => Ok("its hook file is already what a start writes".into()),
                 }
-                Ok("its hook file was written again, as a start writes it".into())
             }
         }
     }

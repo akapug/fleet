@@ -34,7 +34,7 @@ pub const USAGE: &str = "usage: fleet seat guest join <seat> --project P --room 
   --tests-network any: its test runs on your build machines may fetch packages; as they are they have no network.
   --own: the other computer is yours too, so the fleet's own notes may go there (the right hints). Leave it out for another person's. join makes its record and key and prints the line that lets
   it in; --write also adds that line to ~/.ssh/authorized_keys. Run join in the project's folder, or name it with --cwd.
-  <seat> is PROJECT-FAMILY, with -2, -3 and so on for one more: app-claude-2 is of the family claude.
+  <seat> is PROJECT-FAMILY, with -2, -3 and so on for one more (app-codex-demofb-2 is of the family codex). A Claude agent's takes no number: beside the project's first, name its area (app-review-claude).
   leave takes the line out, revokes the key, moves its key files aside and removes the gate file; run it again if part of it could not be done.";
 
 const HELP: &str = "  help
@@ -46,7 +46,7 @@ const HELP: &str = "  help
   chat ack ID...      mark rows sent to this seat as handled
   chat ack ID reply ROW | chat ack ID task TASK
                       close an [ACT] row with its evidence: your own row in the project room, or a task of the project
-  task list | task show ID | task claim ID
+  task list | task show ID [--comments] | task claim ID
   task comment ID     stdin
   task add DUE TITLE  what is to be done on stdin: a new task of the project; DUE is a date (2026-01-31) or a time from now (3d, 12h)
   task close ID SHA CRITERION
@@ -199,7 +199,7 @@ fn named<'a>(word: &'a str, what: &str) -> Result<&'a str, String> {
 }
 
 fn row_id(word: &str) -> bool {
-    (8..=64).contains(&word.len()) && word.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    fleetd_infra::crypto::is_lower_hex_range(word, 8, 64)
 }
 
 fn task_id(word: &str) -> bool {
@@ -656,9 +656,9 @@ impl Gate {
                 _ => Err("N is 1 to 50".into()),
             },
             ["chat", "post"] => run(&["fleet", "chat", "post", "--room", &self.room, "--stdin"]).and_then(|run| Ok(Run { stdin: Some(text(stdin)?), ..run })),
-            ["chat", "ack", id, "task", task] => {
+            ["chat", "ack", id, "task", task] | ["chat", "ack", id, "done", "--task", task] => {
                 let rows = self.own_rows(&[id])?;
-                run(&["fleet", "chat", "ack", id_of(&rows[0].1), "done", "--task", self.own_task(task)?])
+                run(&["fleet", "chat", "ack", id_of(&rows[0].1), "done", "--task", self.own_or_owned_task(task)?])
             }
             ["chat", "ack", id, "reply", reply] => {
                 let rows = self.own_rows(&[id, reply])?;
@@ -690,10 +690,12 @@ impl Gate {
                 run(&argv).map(|run| Run { stdin: Some(row), ..run })
             }
             ["task", "list"] => run(&["fab", "task", "list", "--project", &self.project]),
-            ["task", verb @ ("show" | "claim"), task] => run(&["fab", "task", verb, self.own_task(task)?]),
+            ["task", "show", task] => run(&["fab", "task", "show", self.own_or_owned_task(task)?]),
+            ["task", "show", task, "--comments"] => run(&["fab", "task", "show", self.own_or_owned_task(task)?, "--comments"]),
+            ["task", "claim", task] => run(&["fab", "task", "claim", self.own_task(task)?]),
             ["task", "close", task, sha, words @ ..] if !words.is_empty() => {
-                let row = self.own_task_row(task)?;
-                if row["owner"].as_str() != Some(self.seat.as_str()) {
+                let row = self.own_or_owned_task_row(task)?;
+                if !row.as_object().is_some_and(|map| crate::record::row_belongs_to(&self.global, map, &self.seat)) {
                     return Err(format!("{task} is not this seat's row to close (its owner is {})", row["owner"].as_str().unwrap_or("none")));
                 }
                 if !(7..=40).contains(&sha.len()) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -706,7 +708,7 @@ impl Gate {
                 run(&["fab", "task", "close", task, &reason])
             }
             ["task", "comment", task] => {
-                let task = self.own_task(task)?;
+                let task = self.own_or_owned_task(task)?;
                 let body = text(stdin)?;
                 if body.starts_with('-') {
                     return Err("a comment does not start with -".into());
@@ -726,7 +728,7 @@ impl Gate {
                 run(&["fab", "task", "update", task, "--due", due, "--because", undashed(&text(stdin)?)?])
             }
             ["task", "update", task, "criterion"] => {
-                let task = self.own_task(task)?;
+                let task = self.own_or_owned_task(task)?;
                 run(&["fab", "task", "update", task, "--criterion", undashed(&text(stdin)?)?, "--because", "the seat that does it says what done is"])
             }
             ["store", verb @ ("miss" | "add" | "resolve"), ..] => Err(format!(
@@ -742,8 +744,8 @@ impl Gate {
         self.own_task_row(task).map(|_| task)
     }
 
-    /// A row of this project.
-    fn own_task_row(&self, task: &str) -> Result<Value, String> {
+    /// Reads `task`'s live JSON record from the task book and confirms `row["id"] == task`.
+    fn fetch_task_row(&self, task: &str) -> Result<Value, String> {
         if !task_id(task) {
             let full = (1..=9).contains(&task.len()) && task.bytes().all(|b| b.is_ascii_digit());
             let whole = if full { format!("task/{task}") } else { "task/NUMBER".into() };
@@ -755,11 +757,38 @@ impl Gate {
             let why = err.trim();
             return Err(if why.is_empty() { format!("{} is not a task of {}", task, self.project) } else { clip(why) });
         }
-        let filed = [&row["about"], &row["project"]].into_iter().filter_map(Value::as_str).find(|p| !p.is_empty());
-        if row["id"] != json!(task) || filed.map(|word| called_now(&self.global, word)).as_ref() != Some(&self.project) {
+        if row["id"] != json!(task) {
             return Err(format!("{task} is not a task of {}", self.project));
         }
         Ok(row)
+    }
+
+    /// Whether `row` is filed under this guest's own project (`about` when present, else `project`).
+    fn is_project_row(&self, row: &Value) -> bool {
+        let filed = [&row["about"], &row["project"]].into_iter().filter_map(Value::as_str).find(|p| !p.is_empty());
+        filed.map(|word| called_now(&self.global, word)).as_ref() == Some(&self.project)
+    }
+
+    /// A row of this project.
+    fn own_task_row(&self, task: &str) -> Result<Value, String> {
+        let row = self.fetch_task_row(task)?;
+        if !self.is_project_row(&row) {
+            return Err(format!("{task} is not a task of {}", self.project));
+        }
+        Ok(row)
+    }
+
+    fn own_or_owned_task_row(&self, task: &str) -> Result<Value, String> {
+        let row = self.fetch_task_row(task)?;
+        let belongs = row.as_object().is_some_and(|map| crate::record::row_belongs_to(&self.global, map, &self.seat));
+        if !self.is_project_row(&row) && !belongs {
+            return Err(format!("{task} is not a task of {}", self.project));
+        }
+        Ok(row)
+    }
+
+    fn own_or_owned_task<'a>(&self, task: &'a str) -> Result<&'a str, String> {
+        self.own_or_owned_task_row(task).map(|_| task)
     }
 
     fn addressed(&self, row: &Value) -> bool {
@@ -1170,7 +1199,7 @@ impl Ask {
         if !matches!(tests_network.as_str(), "none" | "any") {
             return Err("--tests-network is none or any".into());
         }
-        // pat-claude-2 is of the family claude.
+        // pat-codex-demofb-2 is of the family codex.
         let family = take("--family").or_else(|| seat.rsplit('-').find(|part| !part.bytes().all(|b| b.is_ascii_digit())).map(str::to_owned));
         let cwd = fs::canonicalize(take("--cwd").unwrap_or_else(|| ".".into())).map_err(|e| format!("--cwd: {e}"))?;
         let key = take("--key").ok_or("--key names the file of the other computer's public key")?.into();

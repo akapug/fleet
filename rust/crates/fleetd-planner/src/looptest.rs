@@ -7,7 +7,6 @@
 //! before them ([`LoopTest::noted`]): a meter that stays wrong agrees with itself after a day, never with what was
 //! noted while it was right. The verdict rides the family's mode row (`Mode::loop_test`).
 
-use crate::modes::family_word;
 use crate::pools::Pool;
 use crate::settings::Settings;
 use serde_json::{json, Value};
@@ -118,21 +117,13 @@ pub(crate) struct Cfg {
 }
 
 impl Cfg {
-    /// The settings for `family`: `capacity.loop_test.by_meter` (`family=FACTOR:LEAST`) over the general ones, whose factor
-    /// is the wider `weak_factor` where what ran is counted in helper-hours.
-    pub(crate) fn of(family: &str, unit: &str, s: &Settings) -> Cfg {
-        let own = s.words("capacity.loop_test.by_meter").iter().find_map(|w| {
-            let (head, rest) = w.split_once('=')?;
-            let (factor, least) = rest.split_once(':')?;
-            let number = |w: &str| w.trim().parse::<f64>().ok().filter(|n| n.is_finite());
-            (family_word(head.trim(), s) == family).then(|| Some((number(factor)?, number(least)?))).flatten()
-        });
+    /// The general loop-test thresholds, whose factor is the wider `weak_factor` where what ran is counted in helper-hours.
+    pub(crate) fn of(_family: &str, unit: &str, _s: &Settings) -> Cfg {
         const LOOP_TEST_FACTOR: f64 = 1.5;
         const LOOP_TEST_WEAK_FACTOR: f64 = 2.0;
         const LOOP_TEST_LEAST_PCT: f64 = 3.0;
         let factor = if unit == HELPERS { LOOP_TEST_WEAK_FACTOR } else { LOOP_TEST_FACTOR };
-        let (factor, least): (f64, f64) = own.unwrap_or((factor, LOOP_TEST_LEAST_PCT));
-        Cfg { factor: factor.max(1.0), least: least.max(1.0), drop: 5.0,
+        Cfg { factor: factor.max(1.0), least: LOOP_TEST_LEAST_PCT.max(1.0), drop: 5.0,
               fresh_s: crate::publisher::POOLFOLD_FRESH_S }
     }
 }
@@ -211,14 +202,10 @@ fn leads_to(path: &str, folder: &str) -> bool {
     })
 }
 
-/// The verdict on `family`'s `rooms` as its mode row carries it, or None with `capacity.loop_test.mode` off.
+/// The verdict on `family`'s `rooms` as its mode row carries it (shadow mode: computes and reports, never holds).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn of(root: &Path, family: &str, rooms: &[&Pool], scope: &Scope, samples: &[(f64, f64)], last: &Value, s: &Settings, now: f64) -> Option<LoopTest> {
-    let acts = match s.text("capacity.loop_test.mode").as_str() {
-        "on" => true,
-        "off" => return None,
-        _ => false,
-    };
+    let acts = false;
     let ran = match spent(root, family) {
         Some(tokens) => Ran::tokens(&tokens, |place| scope.holds(place)),
         None => Ran::helpers(samples),

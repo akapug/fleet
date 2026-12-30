@@ -12,6 +12,7 @@ use crate::recipe;
 use crate::state::{self, Facts};
 use crate::{Fact, SeatRecord};
 // state.py `_age` (344), the seat readings' age word.
+use fleetd_infra::shell::{self, ShellReadConfig};
 use fleetd_infra::time::state_age as age;
 use serde_json::{Map, Value};
 use std::cell::RefCell;
@@ -40,15 +41,25 @@ pub const UPSTREAM_CLEAR: [&str; 3] = ["HEALTHY", "TURN-DEGRADED", "FAMILY-MIXED
 
 pub mod keys {
     pub const TURN_STALL_S: &str = "seats.turn_stall_s";
-    pub const HOOK_RECENT_S: &str = "seats.hook_recent_s";
-    pub const BEACONLESS_GRACE_S: &str = "seats.beaconless_grace_s";
-    /// How old a screen the pane host holds may answer a look (crate::host::PaneHost::tail_held).
-    pub const PANE_TAIL_TTL_S: &str = "seats.pane_tail_ttl_s";
-    pub const WALL_REGEX_BY_HARNESS: &str = "seats.wall_regex_by_harness";
+    /// Fixed post-launch waiter grace in seconds (formerly `seats.beaconless_grace_s`).
+    pub const BEACONLESS_GRACE_DEFAULT_S: f64 = 180.0;
     pub const VENDOR_LIMIT_REGEX: &str = "seats.vendor_cli_limit_regex";
-    pub const WALL_REGEX: &str = "seats.wall_regex";
-    pub const FREEZE_DIR: &str = "proxy.freeze_record_dir";
 }
+
+/// Built-in pane wall regexes keyed by harness (prior default of `seats.wall_regex_by_harness`).
+pub const WALL_REGEX_BY_HARNESS: &[(&str, &str)] = &[
+    ("claude-native", r"(?i)you(?:'|’)?ve hit your [\w-]+ limit\b"),
+    ("claude-proxy", r"(?i)you(?:'|’)?ve hit your [\w-]+ limit\b"),
+    ("vendor-cli", r"\bpaused since \d{2}:\d{2}:\d{2}Z: https?://\S+(?: is not 200)?"),
+];
+
+/// Look up the built-in pane wall regex for `harness`.
+pub fn wall_regex_for_harness(harness: &str) -> Option<&'static str> {
+    WALL_REGEX_BY_HARNESS.iter().rev().find(|(h, _)| *h == harness).map(|(_, pat)| *pat)
+}
+
+/// How recent a seat's own hook record must be to answer whether a turn is open (300 s).
+pub const HOOK_RECENT_DEFAULT_S: f64 = 300.0;
 
 /// Seconds a recent wait expiry keeps a seat reading Listening across a re-arm gap.
 pub const REARM_LISTENING_DEFAULT_S: f64 = 60.0;
@@ -115,13 +126,14 @@ impl Boot {
         let id = fleetd_infra::fs::read_regular(&proc_root.join("sys/kernel/random/boot_id"))
             .ok()
             .map(|raw| String::from_utf8_lossy(&raw).trim().to_owned())
-            .filter(|id| !id.is_empty());
+            .filter(|id| !id.is_empty())
+            .map(|id| crate::waketick::of_this_start(id, proc_root));
         let epoch = match fleetd_infra::fs::read_regular(&proc_root.join("stat")) {
             Err(err) => Err(format!("/proc/stat would not read ({err})")),
             Ok(raw) => Ok(String::from_utf8_lossy(&raw)
                 .lines()
                 .find_map(|line| line.strip_prefix("btime ").and_then(|v| v.trim().parse::<f64>().ok()))
-                .unwrap_or(0.0)),
+                .map_or(0.0, |epoch| crate::waketick::epoch_of_this_start(epoch, proc_root))),
         };
         Boot { id, epoch }
     }
@@ -185,8 +197,7 @@ impl<'a> Gatherer<'a> {
             (None, None) => RecordInput::Absent,
         };
         let row = self.row(seat);
-        let freeze_dir = self.inst.settings.text(keys::FREEZE_DIR).unwrap_or_else(|_| facts::FREEZE_RECORD_DIR.to_owned());
-        let loadout = Loadout { global_dir: self.inst.global_dir, freeze_dir: &freeze_dir, bounds: Bounds::default() };
+        let loadout = Loadout { global_dir: self.inst.global_dir, freeze_dir: facts::FREEZE_RECORD_DIR, bounds: Bounds::default() };
         let row_session = row.and_then(|r| r.get("session")).and_then(Value::as_str);
         let reading = facts::read(&loadout, &Inputs { seat, record: input, row_session }, now);
         let mut f = reading.facts;
@@ -232,6 +243,7 @@ impl<'a> Gatherer<'a> {
         }
         det.retain(|_, why| !why.is_empty());
         f.details = det;
+        crate::facts::between_turns(rec, self.inst.boot.epoch.as_ref().ok().copied(), &mut f);
         crate::duty::elsewhere(&mut f, self.inst.settings.get(crate::duty::GUEST_SESSIONS_KEY).ok(), &[seat], self.inst.global_dir, now, || {
             self.inst.chat.last_seen(seat, row.unwrap_or(&Rows::new()))
         });
@@ -589,13 +601,13 @@ impl<'a> Gatherer<'a> {
 
     /// state.py `_beaconless` (1308).
     fn beaconless(&self, seat: &str, rec: Option<&Rows>, now: f64) -> Option<String> {
-        let grace = self.inst.settings.number(keys::BEACONLESS_GRACE_S).ok()?;
+        let grace = keys::BEACONLESS_GRACE_DEFAULT_S;
         let started = started_epoch(rec)?;
-        if grace <= 0.0 || now - started < grace {
+        if now - started < grace {
             return None;
         }
         Some(format!(
-            "BROKEN: no live waiter {} s after its launch (seats.beaconless_grace_s {}), so a DM wakes nothing. Type its first turn into its pane: fleet seat type {seat} --text \"<fleet_wake.spawn_first_turn_line>\"",
+            "BROKEN: no live waiter {} s after its launch (grace {} s), so a DM wakes nothing. Type its first turn into its pane: fleet seat type {seat} --text \"<spawn first turn>\"",
             (now - started) as i64,
             grace as i64
         ))
@@ -695,6 +707,11 @@ impl LiveReads<'_> {
             let dispatched = driver.as_ref().is_some_and(|d| pytext::py_truthy(d.get("dispatch")));
             let quiet = pane.and_then(|p| p.last_output_s);
             let busy = PANE_BUSY_DEFAULT_S;
+            if !dispatched {
+                if let Some(why) = self.folder_gone_on_pane(rec, pane) {
+                    return (Fact::word(state::TURN_ERRORED), Some(why));
+                }
+            }
             // A pane at its CLI's empty prompt (crate::cliprompt, seats.vendor_cli_idle_marker) is between turns, whatever
             // bytes it still writes. A held row is still a turn.
             let idle = (!dispatched).then(|| self.idle_prompt(rec, pane)).flatten();
@@ -897,6 +914,15 @@ impl LiveReads<'_> {
         crate::working::pane_in_flight(self.global_dir, self.proc_root, rec, pane.and_then(|p| p.leader), seen, self.now, window)
     }
 
+    fn folder_gone_on_pane(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> Option<String> {
+        let (rec, pane) = (rec?, pane?);
+        if remote_node(Some(rec)).is_some() {
+            return None;
+        }
+        let tail = self.pane_tail(rec.get("pane_host").and_then(Value::as_str), &pane.handle, PANE_TAIL_LINES_DEFAULT, false).ok()?;
+        crate::health::pane_folder_gone(&tail)
+    }
+
     /// The words for a local pane whose bottom screen window shows a `seats.blocking_prompts` question (crate::cliprompt).
     /// No table, no pane, or a node seat's pane: None, and no tail is read.
     fn blocked_at(&self, rec: Option<&Rows>, pane: Option<&Pane>) -> Option<String> {
@@ -970,7 +996,7 @@ impl LiveReads<'_> {
     pub fn hook_turn(&self, session: Option<&str>, rec: Option<&Rows>) -> Result<(Option<&'static str>, String), String> {
         let empty = Rows::new();
         let bar = |key: &str| self.setting_f64(key);
-        hook_word(self.global_dir, self.proc_root, session, self.now, rec.unwrap_or(&empty), crate::working::WORKING_WRITE_DEFAULT_S, &bar)
+        hook_word(self.global_dir, self.proc_root, session, self.now, rec.unwrap_or(&empty), HOOK_RECENT_DEFAULT_S, crate::working::WORKING_WRITE_DEFAULT_S, &bar)
     }
 
     /// state.py `hook_answered` (512).
@@ -979,10 +1005,7 @@ impl LiveReads<'_> {
         let (counters, why) = self.hook_record(session);
         let Some(counters) = counters else { return (Fact::Unknown, Some(why)) };
         let call = [edges(&counters, now).0, edge(counters.get("helper-call-at"), now)].into_iter().flatten().reduce(f64::max);
-        let bar = match self.setting_f64(keys::HOOK_RECENT_S) {
-            Ok(bar) => bar,
-            Err(why) => return (Fact::Unknown, Some(why)),
-        };
+        let bar = HOOK_RECENT_DEFAULT_S;
         match call {
             None => (Fact::Bool(false), Some("its own hooks record no call".to_owned())),
             Some(c) if now - c > bar => (Fact::Bool(false), Some(format!("its own hooks saw its last call {} ago, past the {}s bar", age(now - c), bar as i64))),
@@ -1023,8 +1046,7 @@ impl LiveReads<'_> {
             Err(why) => return (Fact::Unknown, Some(why)),
             Ok(None) => {
                 return (Fact::word(state::LINE_CLEAR), Some(format!(
-                    "{unwatched}no pane wall is measured for this seat: its record names no limit_regex, {} names no pattern for harness {}, and seats.wall_regex is empty",
-                    keys::WALL_REGEX_BY_HARNESS,
+                    "{unwatched}no pane wall is measured for this seat: its record names no limit_regex and harness {} has no built-in wall pattern",
                     py_repr_opt(rec.and_then(|r| r.get("harness")).and_then(Value::as_str))
                 )))
             }
@@ -1073,12 +1095,11 @@ impl LiveReads<'_> {
             return Ok(found);
         }
         if let Some(h) = rec.and_then(|r| r.get("harness")).and_then(Value::as_str).filter(|h| !h.is_empty()) {
-            if let Some(p) = harness_row(h, &words(keys::WALL_REGEX_BY_HARNESS)?) {
-                return Ok(Some(p));
+            if let Some(p) = wall_regex_for_harness(h) {
+                return Ok(Some(p.to_owned()));
             }
         }
-        let fallback = settings.text(keys::WALL_REGEX).map_err(|e| format!("setting {} did not read ({e})", keys::WALL_REGEX))?;
-        Ok((!fallback.is_empty()).then_some(fallback))
+        Ok(None)
     }
 
     fn watched(&self) -> Watched {
@@ -1099,7 +1120,7 @@ impl LiveReads<'_> {
             Ok(doc) => doc,
         };
         if !pytext::py_truthy(doc.get("upstream")) {
-            return (Some(Fact::Unknown), "proxywatch has recorded no upstream verdict yet".to_owned());
+            return (Some(Fact::Unknown), "no AI account has been checked yet".to_owned());
         }
         let Some(written) = doc.get("ts").filter(|v| !v.is_boolean()).and_then(facts::num) else {
             return (Some(Fact::Unknown), "proxywatch state carries no readable timestamp".to_owned());
@@ -1743,12 +1764,14 @@ pub(crate) fn own_turn_over(global: &Path, session: &str, now: f64, record: &Row
 /// Its hook record's edges, else its transcript's API-error ending; a turn end the record dates after its last call is
 /// IDLE only when no work of its session is still in flight ([`crate::working::in_flight`]), else WORKING naming the
 /// signal. `bar` reads each bound by its setting key when the read needs it; `Err` is a bound that did not read.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn hook_word(
     global: &Path,
     proc_root: &Path,
     session: Option<&str>,
     now: f64,
     record: &Rows,
+    hook_recent_s: f64,
     working_write_s: f64,
     bar: &dyn Fn(&str) -> Result<f64, String>,
 ) -> Result<(Option<&'static str>, String), String> {
@@ -1795,19 +1818,24 @@ pub(crate) fn hook_word(
     if provisional && quiet > IDLE_OWING_DEFAULT_S {
         return Ok((None, format!("turn start was {} ago without a call in this turn", age(quiet))));
     }
-    if !provisional && quiet > bar(keys::HOOK_RECENT_S)? {
+    if !provisional && quiet > hook_recent_s {
         if let Some(hung) = hung_request(config_home, session, TRANSCRIPT_TAIL_BYTES_DEFAULT, bar(keys::TURN_STALL_S)?, quiet, now, active) {
             return Ok((Some(state::TURN_JAMMED), hung));
         }
         if ended.is_none() {
             return Ok((None, format!("no turn end is recorded and its last call was {} ago", age(quiet))));
         }
-        return Ok((None, format!("its turn opened after its last turn end and nothing has run in it for {} (seats.hook_recent_s)", age(quiet))));
+        return Ok((None, format!("its turn opened after its last turn end and nothing has run in it for {} (recent bar {}s)", age(quiet), hook_recent_s as i64)));
     }
     Ok((Some("BUSY"), format!("its last call or turn start was {} ago, after its last turn end", age(quiet))))
 }
 
 /// A turn left hanging: its own hooks have been quiet for `quiet`, no tool call holds it, and its transcript ends on a record the model has not answered (a prompt, a tool result, a reply that stopped on no reason) that ITSELF has had no byte for `seats.turn_stall_s` — the case's own words.
+///
+/// THE WORD a reader tells this read from any other Stuck: [`crate::seatevents`] presses its one Escape only on a
+/// reason that carries it, so a turn held by an open tool call or a long thinking turn that still writes is left alone.
+pub const HUNG_REQUEST: &str = "its request to the model hung";
+
 fn hung_request(config_home: Option<&str>, session: Option<&str>, tail_bytes: u64, stall: f64, quiet: f64, now: f64, active: Option<f64>) -> Option<String> {
     if stall <= 0.0 || quiet < stall {
         return None;
@@ -1823,7 +1851,7 @@ fn hung_request(config_home: Option<&str>, session: Option<&str>, tail_bytes: u6
         crate::working::Ending::Mid(what, at) => at
             .filter(|at| active.is_none_or(|a| *at >= a) && (now - at).max(0.0) >= stall)
             .map(|_| format!(
-                "its turn opened {} ago and its transcript ends on {what}, with no tool call holding it and no byte since (seats.turn_stall_s {}): its request to the model hung",
+                "its turn opened {} ago and its transcript ends on {what}, with no tool call holding it and no byte since (seats.turn_stall_s {}): {HUNG_REQUEST}",
                 age(quiet),
                 stall as i64
             )),
@@ -1874,12 +1902,11 @@ pub fn session_hook_turn(
 ) -> (Option<&'static str>, String) {
     let bar = |key: &str| -> Result<f64, String> {
         Ok(match key {
-            keys::HOOK_RECENT_S => hook_recent_s,
             keys::TURN_STALL_S => turn_stall_s,
             other => return Err(format!("no bound {other} is given to this read")),
         })
     };
-    hook_word(global, Path::new("/proc"), Some(session), now, record, working_write_s, &bar).unwrap_or_else(|why| (None, why))
+    hook_word(global, Path::new("/proc"), Some(session), now, record, hook_recent_s, working_write_s, &bar).unwrap_or_else(|why| (None, why))
 }
 
 /// state.py `counters_path` (371).
@@ -2434,11 +2461,6 @@ fn turn_ending_with_streak(lines: &[String]) -> Option<(f64, String, usize)> {
 // The pane's own text.
 // ---------------------------------------------------------------------------------------------
 
-/// The `<harness>=<pattern>` text for `harness` (`Seats._wall_pattern`'s map row), first match.
-fn harness_row(harness: &str, words: &[String]) -> Option<String> {
-    words.iter().find_map(|w| w.split_once('=').filter(|(n, p)| n.trim() == harness && !p.is_empty()).map(|(_, p)| p.to_owned()))
-}
-
 /// harnesses.py `keyed(home, key, word)` (221-228): the value of `word`'s non-empty `word=value` entry, the last winning.
 fn keyed(words: &[String], word: &str) -> Option<String> {
     words.iter().rev().find_map(|w| w.split_once('=').filter(|(n, v)| n.trim() == word && !v.trim().is_empty()).map(|(_, v)| v.trim().to_owned()))
@@ -2591,21 +2613,29 @@ fn descendant_tree_from_tasks(proc_root: &Path, root: i64) -> TaskTree {
     TaskTree::Ready((children, ppids))
 }
 
-pub fn open_calls(proc: &dyn ProcFs, pid: i64) -> Option<Vec<(i64, String)>> {
+/// The tree of process `pid`: who each process started, and the command line of each below it. None when the process table
+/// does not list, or a process in the tree still runs and its stat or its command does not read (an unread answer, never
+/// none).
+fn tree_lines(proc: &dyn ProcFs, pid: i64) -> Option<(ProcTable, BTreeMap<i64, String>)> {
     let (children, parent) = match proc.root_hint().map(|root| descendant_tree_from_tasks(root, pid)) {
         Some(TaskTree::Ready(table)) => table,
         Some(TaskTree::Unreadable) => return None,
         Some(TaskTree::Unsupported) | None => {
             // A process left out of the table for a stat that does not read may be a call of this tree: whose it is nobody can say.
-            let ((children, parent), unread) = children_map(proc)?;
+            let (table, unread) = children_map(proc)?;
             if !unread.is_empty() { return None; }
-            (children, parent)
+            table
         }
     };
     let tree: Vec<i64> = pane_tree(&children, pid).into_iter().filter(|m| *m != pid).collect();
     // fail-open-allow: it fails closed: any error but a process gone makes the whole answer None, which its callers hold on
     if tree.iter().any(|m| i32::try_from(*m).is_ok_and(|m| proc.file(m, "cmdline").is_err_and(|e| !gone(&e)))) { return None; }
     let lines: BTreeMap<i64, String> = tree.into_iter().map(|m| (m, proc_cmdline(proc, m))).collect();
+    Some(((children, parent), lines))
+}
+
+pub fn open_calls(proc: &dyn ProcFs, pid: i64) -> Option<Vec<(i64, String)>> {
+    let ((children, parent), lines) = tree_lines(proc, pid)?;
     let wrapped: BTreeSet<i64> = lines.iter().filter(|(_, line)| call_sh_end(line).is_some()).map(|(m, _)| *m).collect();
     let mut out = Vec::new();
     for &call in &wrapped {
@@ -2625,6 +2655,76 @@ pub fn open_calls(proc: &dyn ProcFs, pid: i64) -> Option<Vec<(i64, String)>> {
         out.push((call, line.chars().take(CALL_HEAD).collect()));
     }
     Some(out)
+}
+
+/// Whether the shell command `command` only waits on a fab job, so it may be ended: the job runs on, and the restart's first
+/// turn has it waited for again. It waits (`fab test`, `fab job wait`) and all else of it only moves, waits or shows; a text
+/// the reader does not follow to its end, a loop, and a job that is cancelled with its client are not. UNKNOWN IS NEVER A WAIT.
+pub(crate) fn job_wait(command: &str) -> bool {
+    if command.contains("--cancel-on-exit") || command.contains("FAB_CANCEL_ON_EXIT") { return false; }
+    let Ok(read) = shell::read_with_config(command, None, &BTreeMap::new(), ShellReadConfig::default()) else { return false };
+    if read.unread.is_some() || read.loops > 0 { return false; }
+    let mut waits = false;
+    for command in &read.commands {
+        if command.redirects.iter().any(|(op, target)| op.contains('>') && (target.dynamic || target.text != "/dev/null")) {
+            return false;
+        }
+        let Some(first) = command.words.first() else { continue };
+        if first.dynamic { return false; }
+        let arg = |i: usize| command.args().get(i).filter(|a| !a.dynamic).map(|a| a.text.as_str());
+        match shell::basename(&first.text) {
+            "fab" | "fabc-client" => match (arg(0), arg(1)) {
+                (Some("test"), _) | (Some("job"), Some("wait")) => waits = true,
+                (Some("job"), Some("log" | "get")) => {}
+                _ => return false,
+            },
+            "cd" | "echo" | "printf" | "tail" | "head" | "cat" | "grep" | "set" | "sleep" | "true" => {}
+            _ => return false,
+        }
+    }
+    waits
+}
+
+/// [`job_wait`] of the command a hub-cost script runs, given as one shell word after the script's path, as agy describes a
+/// background task.
+pub fn job_task(wrapped: &str) -> bool {
+    let Some(end) = call_sh_end(wrapped) else { return false };
+    let Ok(read) = shell::read_with_config(&format!("w {}", &wrapped[end..]), None, &BTreeMap::new(), ShellReadConfig::default()) else { return false };
+    matches!(&read.commands[..], [w] if read.unread.is_none() && w.words.len() == 2 && !w.words[1].dynamic && job_wait(&w.words[1].text))
+}
+
+/// How many tool shells process `pid` runs, when each only waits on a fab job ([`job_wait`]), by the whole command its hub-cost
+/// script was given: the script stands as the shell's own process (agy) or under the shell Claude Code starts over it. A
+/// proven waiter's tree is the seat's waiter and no call. None when one does more, stands under no such script, or is of a
+/// job cancelled with its client (`FAB_CANCEL_ON_EXIT`); and when the table, a command or an environment does not read.
+pub fn job_calls(proc: &dyn ProcFs, pid: i64) -> Option<usize> {
+    let ((children, _), lines) = tree_lines(proc, pid)?;
+    // Some(whether it only waits) for a process that runs a hub-cost script over one command.
+    let script = |at: i64| -> Option<bool> {
+        let at = i32::try_from(at).ok()?;
+        let argv = proc.file(at, "cmdline").ok()?;
+        let words: Vec<String> = argv.split(|b| *b == 0).filter(|w| !w.is_empty()).map(|w| String::from_utf8_lossy(w).into_owned()).collect();
+        let [_, path, command] = &words[..] else { return None };
+        if crate::working::script_end(path) != Some(path.len()) { return None; }
+        let env = proc.file(at, "environ").ok();
+        Some(env.is_some_and(|env| !env.split(|b| *b == 0).any(|word| word.starts_with(b"FAB_CANCEL_ON_EXIT="))) && job_wait(command))
+    };
+    let (mut todo, mut seen, mut calls) = (vec![pid], BTreeSet::from([pid]), 0);
+    while let Some(at) = todo.pop() {
+        for &child in children.get(&at).into_iter().flatten() {
+            if !seen.insert(child) { continue; }
+            if !lines.get(&child).is_some_and(|line| crate::working::tool_shell(line)) {
+                todo.push(child);
+                continue;
+            }
+            let tree = pane_tree(&children, child);
+            if tree.iter().any(|&m| proven_waiter(proc, m)) { continue; }
+            let scripts: Vec<bool> = tree.iter().filter_map(|&m| script(m)).collect();
+            if scripts.is_empty() || !scripts.iter().all(|&waits| waits) { return None; }
+            calls += 1;
+        }
+    }
+    Some(calls)
 }
 
 pub fn open_tool(proc_root: &Path, leader: Option<i64>, now: f64, bar: f64) -> Option<(i64, f64, String)> {
@@ -3324,12 +3424,12 @@ impl Panes for LivePanes<'_> {
 
 impl LivePanes<'_> {
     /// A look may take a held screen (PaneHost::tail_held: Orca's process screen cache, younger than
-    /// `seats.pane_tail_ttl_s`) only when this walk's list shows the pane quiet for at least that long: every screen
-    /// the cache can hold was then read after the pane's last output, so it is the pane now. A pane that wrote inside
-    /// the TTL, one whose host names no last output, a list that did not read or a TTL that did not read is read now:
-    /// an unknown output is never "did not write".
+    /// [`crate::host::PANE_TAIL_TTL_DEFAULT_S`], 60 s) only when this walk's list shows the pane quiet for at least
+    /// that long: every screen the cache can hold was then read after the pane's last output, so it is the pane now. A
+    /// pane that wrote inside the TTL, one whose host names no last output, or a list that did not read is read now: an
+    /// unknown output is never "did not write".
     fn quiet_past_ttl(&self, host: Option<&str>, handle: &str) -> bool {
-        let Ok(ttl) = self.settings.number(keys::PANE_TAIL_TTL_S) else { return false };
+        let ttl = self.settings.pane_tail_ttl_s();
         let Ok(panes) = self.panes(host) else { return false };
         panes.iter().find(|p| p.handle == handle).and_then(|p| p.last_output_s).is_some_and(|quiet| quiet >= ttl)
     }
@@ -3838,12 +3938,14 @@ mod flight_teeth {
     /// actively streaming turn or a typed draft still reads mid-turn inside the busy window.
     #[test]
     fn opencode_251_idle_prompt_reads_between_turns_even_inside_pane_busy_window() {
-        use crate::cliprompt::tests::OPENCODE_251_IDLE;
+        use crate::cliprompt::tests::{opencode_251_killed, without_empty_rows, OPENCODE_251_IDLE};
         let streaming = OPENCODE_251_IDLE.replacen("  /private/tmp/fl/demo:main ", "  \u{2b1d}\u{2b1d}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}\u{25a0}  esc interrupt ", 1);
         let drafted = OPENCODE_251_IDLE.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}\n  \u{2503}  hello draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
         let rec = serde_json::json!({"seat": "demo-qwen", "harness": "vendor-cli", "cli": "opencode", "family": "opencode", "pane_host": "tmux", "handle": "seat-demo-qwen"});
         for (tag, screen, want_fact, want_why) in [
             ("idle-4s", OPENCODE_251_IDLE.to_owned(), Fact::word(state::TURN_BETWEEN), "empty prompt"),
+            ("killed-4s", opencode_251_killed(), Fact::word(state::TURN_BETWEEN), "empty prompt"),
+            ("killed-4s-orca", without_empty_rows(&opencode_251_killed()), Fact::word(state::TURN_BETWEEN), "empty prompt"),
             ("streaming-4s", streaming, Fact::word(state::TURN_MID), "wrote output 4s ago"),
             ("drafted-4s", drafted, Fact::word(state::TURN_MID), "wrote output 4s ago"),
         ] {
@@ -4154,10 +4256,7 @@ mod hooks_answered_tests {
     struct RecentBar;
     impl crate::host::Settings for RecentBar {
         fn get(&self, key: &str) -> Result<Value, String> {
-            match key {
-                keys::HOOK_RECENT_S => Ok(serde_json::json!(600)),
-                _ => Err(format!("{key} is not set")),
-            }
+            Err(format!("{key} is not set"))
         }
     }
 
@@ -4204,7 +4303,6 @@ mod hung_turn_tests {
     impl crate::host::Settings for Bounds {
         fn get(&self, key: &str) -> Result<Value, String> {
             match key {
-                keys::HOOK_RECENT_S => Ok(serde_json::json!(300)),
                 keys::TURN_STALL_S => Ok(serde_json::json!(1200)),
                 _ => Err(format!("{key} is not set")),
             }
@@ -4303,7 +4401,7 @@ mod hung_turn_tests {
     }
 
     /// The control arm: the same 21 quiet minutes with ONE OPEN TOOL CALL is a long build, never Stuck. What the seat
-    /// reads is what it read before this change (its hooks silent past seats.hook_recent_s), not a stall.
+    /// reads is what it read before this change (its hooks silent past HOOK_RECENT_DEFAULT_S), not a stall.
     #[test]
     fn a_turn_held_by_one_open_tool_call_is_never_stuck() {
         let (turn, verdict) = turn_of(
@@ -4532,5 +4630,15 @@ mod hook_record_link_tests {
             "the linked record still wins the comparison"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_wait_rejects_output_redirects_other_than_dev_null() {
+        assert!(!job_wait("fab job wait JOB && fab job log JOB > /tmp/out.log"));
+        assert!(!job_wait("fab job wait JOB && fab job log JOB >> /tmp/out.log"));
+        assert!(!job_wait("fab job wait JOB && > /tmp/out.log"));
+        assert!(!job_wait("fab job wait JOB > $OUT"));
+        assert!(job_wait("fab job wait JOB 2>&1"));
+        assert!(job_wait("fab job wait JOB > /dev/null"));
     }
 }

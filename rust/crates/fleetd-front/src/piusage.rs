@@ -3,6 +3,9 @@
 //! tokens to `<run dir>/pi-local-ledger.jsonl`; each becomes one request row of the proxy-usage ledger, which every
 //! reader of spend folds. A seat whose calls go through a loopback address is left out: the proxy or engine behind
 //! it is metered on its own, and its rows would count twice.
+//!
+//! Each is counted as an ESTIMATE: the whole cap out, and in as much as the seat's last summary that did come back
+//! read.
 
 use fleetd_infra::fs::{open_no_follow, read_no_follow, replace_atomic, ReplaceOptions};
 use fleetd_infra::time::UtcTimestamp;
@@ -40,7 +43,7 @@ impl Look {
 }
 
 /// The provider word and token contract of the vendor the seat calls itself, or None for a loopback address.
-fn direct(run_dir: &Path) -> Result<Option<(String, &'static str)>, String> {
+fn direct(run_dir: &Path) -> Result<Option<(String, &'static str, u64, String)>, String> {
     let path = run_dir.join("models.json");
     let (raw, _) = read_no_follow(&path, 1 << 20, false).map_err(|e| format!("{} did not read ({e})", path.display()))?;
     let doc: Value = fleetd_infra::json::decode(&raw).map_err(|_| format!("{} is not JSON", path.display()))?;
@@ -54,7 +57,8 @@ fn direct(run_dir: &Path) -> Result<Option<(String, &'static str)>, String> {
     if host == "localhost" || host.starts_with("127.") || host.starts_with("[::1]") { return Ok(None); }
     // pi counts cached input apart from the rest whatever the vendor, so either contract reads back as written.
     let contract = if provider["api"] == "anthropic-messages" { "independent" } else { "subset" };
-    Ok(Some((host.to_owned(), contract)))
+    let own = &provider["models"][0];
+    Ok(Some((host.to_owned(), contract, own["maxTokens"].as_u64().unwrap_or(0), own["id"].as_str().unwrap_or("").to_owned())))
 }
 
 /// One reply as the record a proxy would have handed over, or None when it spent nothing and failed nothing.
@@ -97,10 +101,13 @@ pub(crate) fn look(global: &Path, family: &str, seat: &str, run_dir: &Path, ts: 
     let st = file.metadata().map_err(failed)?;
     let kept = read_no_follow(&look.place, 1 << 20, false).ok().and_then(|(b, _)| fleetd_infra::json::decode::<Value>(&b).ok())
         .filter(|k| k["ino"] == json!(st.ino()) && k["at"].as_u64().is_some_and(|at| at <= st.len()));
-    let from = kept.as_ref().and_then(|k| k["at"].as_u64()).unwrap_or(0);
+    // A place kept before summaries were counted reads the ledger from its start once, for the failed ones alone.
+    let counted = kept.as_ref().map_or(0, |k| k["at"].as_u64().unwrap_or(0));
+    let mut summed = kept.as_ref().and_then(|k| k["summed"].as_u64());
+    let from = if summed.is_some() { counted } else { 0 };
     if from == st.len() { look.next = kept.unwrap_or(Value::Null); return Ok(look); }
-    let floor = if kept.is_some() { f64::MIN } else { ts - FIRST_LOOK_S };
-    let Some((provider, contract)) = direct(run_dir)? else { return Ok(look) };
+    let floor = if kept.is_some() && summed.is_some() { f64::MIN } else { ts - FIRST_LOOK_S };
+    let Some((provider, contract, cap, own_model)) = direct(run_dir)? else { return Ok(look) };
     let mut models: Map<String, Value> = kept.and_then(|k| k["models"].as_object().cloned()).unwrap_or_default();
 
     file.seek(SeekFrom::Start(from)).map_err(failed)?;
@@ -112,25 +119,35 @@ pub(crate) fn look(global: &Path, family: &str, seat: &str, run_dir: &Path, ts: 
         None if raw.len() as u64 == READ_MAX => raw.len(),
         None => 0,
     };
+    let mut next_line = from;
     for text in raw[..whole].split(|b| *b == b'\n') {
-        let Ok(line) = fleetd_infra::json::decode::<Value>(text) else { continue };
-        let proc = line["proc"].as_str().unwrap_or("");
-        match line["ev"].as_str() {
+        let old = next_line < counted;
+        next_line += text.len() as u64 + 1;
+        let Ok(mut line) = fleetd_infra::json::decode::<Value>(text) else { continue };
+        let proc = line["proc"].as_str().unwrap_or("").to_owned();
+        let proc = proc.as_str();
+        match line["ev"].as_str().map(str::to_owned).as_deref() {
             Some("request") => {
                 if let Some(model) = line["sent"]["model"].as_str() {
                     if models.len() >= MODELS_MAX && !models.contains_key(proc) { models.clear(); }
                     models.insert(proc.to_owned(), json!(model));
                 }
             }
-            Some("response" | "compaction") => {
+            Some(ev @ ("response" | "compaction" | "compaction_failed")) => {
+                if ev == "compaction" { summed = line["usage"]["input"].as_u64().or(summed); }
+                if ev == "compaction_failed" {
+                    if !line["error"].as_str().is_some_and(|e| e.contains("hit the token cap")) { continue; }
+                    line["usage"] = json!({"input": summed.unwrap_or(0), "output": cap});
+                } else if old { continue; }
                 let Some(at) = line["t"].as_f64().filter(|at| *at >= floor) else { continue };
-                let model = models.get(proc).and_then(Value::as_str).unwrap_or("");
+                // A process whose first call is a summary has named no model yet: it is the seat's own.
+                let model = models.get(proc).and_then(Value::as_str).unwrap_or(&own_model);
                 let Some(rec) = record(&line, at, model, &provider, contract) else { continue };
                 look.events.extend(crate::proxyusage::request_event(family, seat, None, None, &rec, ts, &HashMap::new()));
             }
             _ => {}
         }
     }
-    look.next = json!({"ino": st.ino(), "at": from + whole as u64, "models": models});
+    look.next = json!({"ino": st.ino(), "at": from + whole as u64, "models": models, "summed": summed.unwrap_or(0)});
     Ok(look)
 }

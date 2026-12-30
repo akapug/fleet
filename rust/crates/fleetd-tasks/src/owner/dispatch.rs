@@ -665,7 +665,7 @@ pub(super) fn read(t: &Tasks, call: &Call<'_>, args: &[String]) -> Result<Say, R
         None => return Ok(Say::default().fail(2, USAGE)),
     }
     let answer = t
-        .with_dispatch_book(|book, settings| super::dispatchread::read_book(book, seat, "fab dispatch", args, settings.melds_window_h))
+        .with_dispatch_book(|book, settings| super::dispatchread::read_book(t.root(), book, seat, "fab dispatch", args, settings.melds_window_h))
         .and_then(|res| res)
         .unwrap_or_else(|_| Say::default().fail(1, "fab dispatch: ledger unavailable; review rows UNKNOWN"));
     if !call.roster.current_seat(caller) { return Err(denied()); }
@@ -1189,6 +1189,45 @@ mod tests {
         assert!(lookup(&tasks, "coldrow0000000000000000000000001").is_err());
         let failed = record(&tasks, &call, "fab dispatch", &["verify".into(), "coldrow0000000000000000000000001".into(), patch, "proof".into()]).unwrap();
         assert_eq!(failed.code, 1, "{}", failed.stdout());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renamed_agent_sees_its_dispatches_with_mine_and_issued() {
+        use fleetd_infra::duty::Roster;
+        struct Open;
+        impl Roster for Open {
+            fn current_seat(&self, _: &Value) -> bool { true }
+            fn known(&self, _: &str) -> Option<bool> { Some(true) }
+            fn authorize(&self, _: &Value, _: &str) -> Result<(), Refusal> { Ok(()) }
+            fn with_authorized(&self, _: &Value, _: &str, f: &mut dyn FnMut()) -> Result<(), Refusal> { f(); Ok(()) }
+        }
+        let root = std::env::temp_dir().join(format!("g5-dispatch-renamed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join(".state")).unwrap();
+        fs::write(
+            root.join(".state/actors.json"),
+            r#"{"by_name":{"old-seat":"a1"},"actors":{"a1":{"canonical_name":"new-seat"}}}"#,
+        ).unwrap();
+        let rows = [
+            json!({"id":"d-old-rcpt", "recipient":"old-seat", "sender":"other", "ts":"2026-12-30T10:00:00Z", "lane":"l1"}),
+            json!({"id":"d-old-send", "recipient":"other", "sender":"old-seat", "ts":"2026-12-30T10:01:00Z", "lane":"l2"}),
+            json!({"id":"d-stranger", "recipient":"stranger", "sender":"other", "ts":"2026-12-30T10:02:00Z", "lane":"l3"}),
+        ];
+        let path = fabhome::for_global(&root).join("_global/dispatches.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, rows.iter().map(|r| r.to_string() + "\n").collect::<String>()).unwrap();
+        let tasks = Tasks::open(&root);
+        let request = json!({});
+        let caller = json!({"name": "new-seat", "seat_id": "id"});
+        let call = Call { op: "owner.run", request: request.as_object().unwrap(), caller: Some(&caller),
+            roster: &Open, deadline: Instant::now() + Duration::from_secs(10) };
+        let mine = read(&tasks, &call, &["list".into(), "--mine".into(), "--json".into()]).unwrap();
+        let mine_rows: Vec<Value> = serde_json::from_str(&mine.stdout()).unwrap();
+        assert_eq!(mine_rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["d-old-rcpt"], "mine: {}", mine.stdout());
+        let issued = read(&tasks, &call, &["list".into(), "--issued".into(), "--json".into()]).unwrap();
+        let issued_rows: Vec<Value> = serde_json::from_str(&issued.stdout()).unwrap();
+        assert_eq!(issued_rows.iter().map(|r| r["id"].as_str().unwrap()).collect::<Vec<_>>(), vec!["d-old-send"], "issued: {}", issued.stdout());
         let _ = fs::remove_dir_all(&root);
     }
 }

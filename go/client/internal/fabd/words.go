@@ -73,6 +73,37 @@ func GBWord(row map[string]any, name string) string {
 	return "-"
 }
 
+// availableMemoryMB uses the legacy field only when the byte field is absent.
+// An explicit null or zero is an unknown measurement, even during server skew.
+func availableMemoryMB(row map[string]any, legacyKey string) (float64, bool) {
+	if raw, present := row["memory_available_bytes"]; present {
+		bytes, ok := Number(raw)
+		return bytes / (1 << 20), ok && bytes > 0
+	}
+	mb, ok := Number(row[legacyKey])
+	return mb, ok && mb > 0
+}
+
+// MemoryMBWord is the memory figure in capacity's probe line, without the MB suffix.
+func MemoryMBWord(probe map[string]any) string {
+	mb, ok := availableMemoryMB(probe, "mem_mb")
+	if !ok {
+		return "-"
+	}
+	if _, fromBytes := probe["memory_available_bytes"]; fromBytes {
+		mb = math.Trunc(mb) // Keep the whole-MB probe display.
+	}
+	return strconv.FormatFloat(mb, 'f', -1, 64)
+}
+
+// MemoryGBWord is the rounded MEM-GB cell in the node table.
+func MemoryGBWord(row map[string]any) string {
+	if mb, ok := availableMemoryMB(row, "mem_free_mb"); ok {
+		return strconv.FormatFloat(mb/1024, 'f', 0, 64)
+	}
+	return "-"
+}
+
 func OrDash(row map[string]any, name string) string {
 	if value, ok := row[name]; ok && value != nil {
 		return PyStr(value)
@@ -95,12 +126,19 @@ func VolumeWord(volume map[string]any) string {
 }
 
 func RebootLines(b *Binding) ([]string, error) {
+	lines, _, err := RebootStatus(b)
+	return lines, err
+}
+
+// RebootStatus reads the boxes fabd reads for restarts and the policy it reads them under (its own words, "POLICY ...").
+// A fabd that gives no policy leaves the second word empty, as an older one did.
+func RebootStatus(b *Binding) ([]string, string, error) {
 	reply, err := CallRetrying(b, proto.Request{
 		Op:     "node.reboot",
 		Fields: map[string]any{"action": "status"},
 	}, "")
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	rows, _ := reply["nodes"].([]any)
 	lines := make([]string, 0, len(rows))
@@ -108,7 +146,11 @@ func RebootLines(b *Binding) ([]string, error) {
 		row, _ := one.(map[string]any)
 		lines = append(lines, fmt.Sprintf("REBOOT %-10s %s", HoldNodeName(row), Str(row["line"])))
 	}
-	return lines, nil
+	policy := ""
+	if doc, ok := reply["policy"].(map[string]any); ok {
+		policy = Str(doc["line"])
+	}
+	return lines, policy, nil
 }
 
 func HoldNodeName(row map[string]any) string {
@@ -241,6 +283,75 @@ func FailedJobLines(rows any) []string {
 		lines = append(lines, "no failed job in this list")
 	}
 	return lines
+}
+
+// JobListLines is `fab job list --lines` (and `--lines --running`): one line a job, newest first (fabd answers the page
+// in rid order, so the rows arrive newest first already). Fields as the brief: id, state, node, seat, age, the command cut
+// at 80 letters. A job without a node says "-" as every other missing field. Same writer shape as FailedJobLines.
+func JobListLines(rows any) []string {
+	items, _ := rows.([]any)
+	lines := make([]string, 0, len(items))
+	or := func(s string) string {
+		if s == "" {
+			return "-"
+		}
+		return s
+	}
+	now := time.Now().UnixMilli()
+	for _, item := range items {
+		m, _ := item.(map[string]any)
+		if m == nil {
+			continue
+		}
+		id := or(Str(m["id"]))
+		if id == "-" {
+			id = or(Str(m["job_id"]))
+		}
+		state := or(Str(m["state"]))
+		// node: fabd's job_doc stamps "node" from assigned_host; the failed rows read assigned_host directly.
+		node := or(Str(m["node"]))
+		if node == "-" {
+			node = or(Str(m["assigned_host"]))
+		}
+		// seat from serves (never submitted_by), as EnrichFailedJobs and ServedBy read it.
+		seat := "-"
+		if serves, _ := m["serves"].(map[string]any); serves != nil {
+			seat = or(strings.TrimSpace(Str(serves["seat"])))
+		}
+		// age: since submission (created_ms, stamped created_at in seconds), as fabd's rid order sorts it.
+		age := "-"
+		if sec, ok := Number(m["created_at"]); ok && sec > 0 {
+			age = ageWords(now - int64(sec*1000))
+		} else if ms, ok := Number(m["created_ms"]); ok && ms > 0 {
+			age = ageWords(now - int64(ms))
+		}
+		cmd := CommandWords(m)
+		if r := []rune(cmd); len(r) > 80 {
+			cmd = string(r[:80]) + "…"
+		}
+		lines = append(lines, strings.Join([]string{id, state, node, seat, age, or(cmd)}, "  "))
+	}
+	if len(lines) == 0 {
+		lines = append(lines, "no job of this project")
+	}
+	return lines
+}
+
+// ageWords is a duration in ms as "3d 4h", "4h 5m" or "5m": two words, coarse enough to read at a glance.
+func ageWords(ms int64) string {
+	if ms <= 0 {
+		return "0m"
+	}
+	s := ms / 1000
+	d, h, m := s/86400, (s%86400)/3600, (s%3600)/60
+	switch {
+	case d > 0:
+		return fmt.Sprintf("%dd %dh", d, h)
+	case h > 0:
+		return fmt.Sprintf("%dh %dm", h, m)
+	default:
+		return fmt.Sprintf("%dm", m)
+	}
 }
 
 // NotYourJob says what fabd's bare DENIED means for a verb that names a job: it answers so for a job of another project

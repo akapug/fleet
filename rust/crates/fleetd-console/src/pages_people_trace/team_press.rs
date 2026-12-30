@@ -78,7 +78,7 @@ pub(super) fn draw(rows: &[AgentRow<'_>], project: &str, press: bool, reads: &Se
         let _ = write!(out, r#"{}{places}<p class="sub">It answers for the lead and gains no right.</p><button>Save</button>{END}"#, open("stand-ins", Value::Null));
     }
     let on = |name: &str| members.iter().any(|m| seat(m).eq_ignore_ascii_case(name));
-    let free: String = rows.iter().filter(|r| r.project == project && super::team::is_up(r) && !on(&r.seat) && !r.family.is_empty())
+    let free: String = rows.iter().filter(|r| r.project == project && super::team::is_here(r) && !on(&r.seat) && !r.family.is_empty())
         .map(|r| option(&format!("{}:{plain}:{}", r.seat, r.family), &r.seat, false)).collect();
     if !free.is_empty() {
         let _ = write!(out, r#"{}<label>Add an agent<select name="add" data-as="list" required>{}{free}</select></label><p class="sub">It joins as a {}.</p><button>Add it</button>{END}"#, open("add", serde_json::json!({"no_lead": leads.is_empty()})), option("", "Pick one", true), esc(plain));

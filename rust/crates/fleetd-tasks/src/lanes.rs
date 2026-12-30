@@ -43,9 +43,7 @@ fn now() -> f64 {
 // A seat as the order ledger keys it: the one seat-name rule.
 use fleetd_seats::record::valid_name as seat_ok;
 
-fn full_id(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+use fleetd_infra::crypto::is_full_sha as full_id;
 
 fn lane_name(branch: &str) -> &str {
     let name = branch.trim();

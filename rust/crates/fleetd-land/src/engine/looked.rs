@@ -17,7 +17,7 @@ struct Main {
     undo: Undo,
     /// The look beside the round that proves reads main after it has moved, else before.
     late: bool,
-    /// An outside push becomes a landing in the log only on the next follow.
+    /// c4 is an outside push in the test's own file: git has it at once, and the log only on the next follow.
     outside: Option<AtomicBool>,
     /// What lands between the ask for the take-out and its push: its name and its file. Nothing lands before that then.
     at_push: Option<(&'static str, &'static str)>,
@@ -31,8 +31,8 @@ struct Main {
     out: Mutex<Vec<String>>,
 }
 
-/// The test is red on c5 as before; c1 and c2 were a pair, and c1 goes out only while c4 is looked at; or c4 breaks
-/// the test for another reason, and the red on c5 says so or has no words.
+/// The test is red on c5 as before; c1 and c2 were a pair, c4 takes c3 out, and c1 goes out only while c4 is looked at; or c4
+/// breaks the test for another reason, and the red on c5 says so or has no words.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Undo {
     Same,
@@ -44,6 +44,8 @@ enum Undo {
 const NOW: u64 = 1_000_000_000;
 /// The number of the first tree that main never had: the head of that number less c2.
 const WITHOUT: usize = 900;
+/// The file of the test itself: what lands in it may be the cure by name.
+const OWN_FILE: &str = "pkg/tests/suite.rs";
 
 pub(super) fn oid(n: usize) -> Oid {
     Oid::try_from(format!("{:040x}", n + 1)).unwrap()
@@ -57,6 +59,14 @@ fn test_id() -> TestId {
 fn land(n: usize, path: &str, undoes: Option<ChangeId>) -> Landed {
     let touched = crate::kinds::Touched { paths: [path.to_owned()].into(), ..Default::default() };
     Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: n as u64, waited: vec![], undoes, unread: false, none_owed: None, reader_ms: 0, lines: None }
+}
+
+/// What main took after this head, less what was taken out of it, as the door says it at a push.
+pub(super) fn since(log: &Rows, head: &Oid) -> Vec<Since> {
+    let rows = log.after(0, usize::MAX).unwrap();
+    let landed = rows.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None });
+    let since = landed.skip_while(|l| l.place.commit != *head).skip(1).filter(|l| l.undoes.is_none());
+    since.map(|l| Since { change: Some(l.change.clone()), commit: l.place.commit.clone(), paths: l.touched.paths.clone(), author: Some(l.author.clone()) }).collect()
 }
 
 /// What a hunt came to: who went, how it ended, and how often the heads that landed during the proof were asked.
@@ -133,13 +143,15 @@ impl Main {
     /// Main moves on once, while the take-out is proven.
     fn moves_on(&self) {
         if self.has(4) || self.at_push.is_some() {
-            // With both, c4 lands in the red's own file while the take-out is proven, cures nothing, and c5 comes at the push.
+            // With both, c4 lands in the red's own file while the take-out is proven, cures nothing, and c5 comes at the push
+            // after c4 was looked at.
             if self.overtaken && !self.has(4) {
-                self.log.append(NOW, Event::Landed(land(4, "pkg/tests/suite.rs", None))).unwrap();
+                self.log.append(NOW, Event::Landed(land(4, OWN_FILE, None))).unwrap();
             }
             return;
         }
-        self.log.append(NOW, Event::Landed(land(4, "cure", None))).unwrap();
+        let c4 = if self.undo == Undo::Pair { land(4, "b", Some(ChangeId("c3".into()))) } else { land(4, if self.outside.is_some() { OWN_FILE } else { "cure" }, None) };
+        self.log.append(NOW, Event::Landed(c4)).unwrap();
         if self.overtaken && self.undo != Undo::Pair {
             self.undoes_c1();
         }
@@ -151,9 +163,9 @@ impl Main {
 
     /// Main moves on as the take-out is about to be pushed.
     fn lands_at_push(&self) {
-        let Some((name, path)) = self.at_push else { return };
+        let Some((name, path)) = self.at_push.filter(|(name, _)| !name.ends_with("~5")) else { return };
         let n = if self.overtaken { 5 } else { 4 };
-        if !self.has(n) {
+        if !self.has(n) && (n == 4 || held(&self.asked).contains_key(&oid(4))) {
             self.log.append(NOW, Event::Landed(Landed { change: ChangeId(name.into()), ..land(n, path, None) })).unwrap();
         }
     }
@@ -236,20 +248,16 @@ impl Enter for Main {
         Err(Fault("not asked".into()))
     }
     fn undo_unless(&self, change: &ChangeId, _: &Oid, because: &Because, _: bool, cure: &Cure) -> Result<Option<Entered>, Fault> {
-        if self.at_push.is_some_and(|(name, _)| name.ends_with("~4")) || self.pending.swap(false, Ordering::SeqCst) {
-            let coming = Since { change: self.at_push.map(|(name, _)| ChangeId(name.into())), commit: oid(4), paths: Default::default() };
+        let refused = self.at_push.is_some_and(|(name, _)| name.ends_with("~5"));
+        if refused || self.at_push.is_some_and(|(name, _)| name.ends_with("~4")) || self.pending.swap(false, Ordering::SeqCst) {
+            let coming = Since { change: self.at_push.map(|(name, _)| ChangeId(name.into())), commit: oid(4), paths: Default::default(), author: Some("ann".into()) };
             assert!((cure.stops)(&oid(4), &[coming]));
-            return Ok(None);
+            return if refused { self.undo(change, because).map(Some) } else { Ok(None) };
         }
         self.lands_at_push();
-        let rows = self.log.after(0, usize::MAX)?;
-        let landed = rows.iter().filter_map(|e| if let Event::Landed(l) = &e.event { Some(l) } else { None });
-        let since: Vec<Since> = landed
-            .skip_while(|l| l.place.commit != *cure.red_on)
-            .skip(1)
-            .filter(|l| l.undoes.is_none())
-            .map(|l| Since { change: Some(l.change.clone()), commit: l.place.commit.clone(), paths: l.touched.paths.clone() })
-            .collect();
+        // The door reads main from git, not from the log.
+        let outside = self.outside.iter().filter(|pushed| pushed.load(Ordering::SeqCst)).map(|_| Since { change: None, commit: oid(4), paths: [OWN_FILE.to_owned()].into(), author: None });
+        let since: Vec<Since> = since(&self.log, cure.red_on).into_iter().chain(outside).collect();
         if since.last().is_some_and(|head| (cure.stops)(&head.commit, &since)) {
             return Ok(None);
         }
@@ -265,7 +273,7 @@ impl Enter for Main {
     }
 }
 
-/// danger: revert: an outside cure pushed during the proof has not reached the log when the engine decides to skip its last look.
+/// danger: revert: an outside cure pushed during the proof has not reached the log when the change is to go.
 #[test]
 fn a_cure_seen_only_on_follow_spares_the_change() {
     let (came, _) = Main::hunt_with(None, true, false, false, Some(AtomicBool::new(false)), None, Undo::Same);
@@ -296,33 +304,43 @@ fn one_that_went_out_behind_the_proof_owes_a_look_without_it() {
 }
 
 /// danger: revert: the cure landed while the take-out was proven, and good work goes out of main.
+///
+/// danger: reached-people: a proven bad change stays on main while main is asked about landings that have nothing to do with it.
 #[test]
-fn what_may_reach_the_test_is_asked_before_going() {
-    // What was asked is written down: which test, on which head, what it said, how long it took.
-    let beats = Main::hunt(Some(true), false, false, false).1;
-    let looked = format!("{} on {}: red, 0 s", test_id(), oid(4));
-    assert!(beats.contains(&looked), "{looked:?} {beats:?}");
+fn only_what_may_be_the_cure_by_name_is_asked_before_going() {
+    // c4 can reach the test, and that is all: the proof is enough. Nobody waits for the look beside the round, which may be there.
     for reached in [Some(true), None] {
-        let (came, _) = Main::hunt(reached, true, false, false);
-        assert_eq!((came.out.clone(), came.end, came.on_c4 > 0), (Vec::new(), Ending::Cured, true), "{reached:?} {came:?}");
-        // One look on c4 says enough. The one beside the round may have been sent there just as it was called off.
         for late in [false, true] {
             let (came, _) = Main::hunt(reached, false, false, late);
-            assert_eq!((came.out.clone(), came.looks), (vec!["c2".to_owned()], 1), "{reached:?} {late} {came:?}");
-            assert!((1..=1 + usize::from(late)).contains(&came.on_c4), "{reached:?} {late} {came:?}");
+            assert_eq!((came.out.clone(), came.end), (vec!["c2".to_owned()], Ending::TookOut), "{reached:?} {late} {came:?}");
+            assert!(came.on_c4 <= usize::from(late), "{reached:?} {late} {came:?}");
         }
     }
     // It is asked there and stays. A landing that has nothing to do with it stops nothing and costs no ask.
-    for (cures, lands, out, end) in [(true, ("c2~2", "pkg/tests/suite.rs"), vec![], Ending::Cured), (false, ("c4", "elsewhere"), vec!["c2".to_owned()], Ending::TookOut), (true, ("c2~3", "elsewhere"), vec![], Ending::Cured), (false, ("c2~4", "elsewhere"), vec![], Ending::NoAnswer)] {
+    for (cures, lands, out, end) in [(true, ("c2~2", OWN_FILE), vec![], Ending::Cured), (false, ("c4", "elsewhere"), vec!["c2".to_owned()], Ending::TookOut), (true, ("c2~3", "elsewhere"), vec![], Ending::Cured), (false, ("c2~4", "elsewhere"), vec![], Ending::NoAnswer)] {
         let (came, beats) = Main::hunt_with(None, cures, false, false, None, Some(lands), Undo::Same);
         assert_eq!((came.out.clone(), came.end, came.on_c4 > 0), (out, end, cures), "{lands:?} {came:?} {beats:?}");
     }
+    // In the test's own file, and no cure: it is asked once, and that is written down: which test, on which head, what it said,
+    // how long it took. Then the change goes.
+    let (came, beats) = Main::hunt_with(None, false, false, false, None, Some(("c4", OWN_FILE)), Undo::Same);
+    assert_eq!((came.out.clone(), came.end, came.on_c4), (vec!["c2".to_owned()], Ending::TookOut, 1), "{came:?} {beats:?}");
+    let looked = format!("{} on {}: red, 0 s", test_id(), oid(4));
+    assert!(beats.contains(&looked), "{looked:?} {beats:?}");
+}
+
+/// danger: revert: what stopped the push was refused and the change went, and then main, green for that, is taken for cured by it.
+#[test]
+fn a_change_that_went_after_all_is_out() {
+    let (came, beats) = Main::hunt_with(None, false, false, false, None, Some(("c2~5", OWN_FILE)), Undo::Same);
+    assert_eq!((came.out.clone(), came.end), (vec!["c2".to_owned()], Ending::TookOut), "{came:?} {beats:?}");
+    assert!(!beats.iter().any(|b| b.contains("which cured it") || b.contains("landed since it was last red")), "{beats:?}");
 }
 
 /// danger: revert: a look said red on c4 after the proof was made on c3. That answers for c4 and not for what lands behind it.
 #[test]
 fn a_push_is_held_against_the_newest_head_seen_red() {
-    for (cures, lands, out, end) in [(false, ("c5", "elsewhere"), vec!["c2".to_owned()], Ending::TookOut), (true, ("c5", "pkg/tests/suite.rs"), vec![], Ending::Cured)] {
+    for (cures, lands, out, end) in [(false, ("c5", "elsewhere"), vec!["c2".to_owned()], Ending::TookOut), (true, ("c5", OWN_FILE), vec![], Ending::Cured)] {
         let (came, beats) = Main::hunt_with(None, cures, true, false, None, Some(lands), Undo::Same);
         assert_eq!((came.out.clone(), came.end, came.on_c4, came.on_c5 > 0), (out, end, 1, cures), "{lands:?} {came:?} {beats:?}");
     }

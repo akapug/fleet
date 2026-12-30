@@ -61,6 +61,8 @@ pub struct HubcostPendingRecord {
     pub cwd: Option<String>,
     pub root: Option<String>,
     pub bg: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     pub recorded_at: String,
     #[serde(default, flatten)]
     pub extra: BTreeMap<String, Value>,
@@ -525,6 +527,7 @@ impl FleetEffectSink {
             cwd: opt_str(&effect.args, "cwd"),
             root: opt_str(&effect.args, "root"),
             bg: effect.args.get("bg").and_then(Value::as_bool).unwrap_or(false),
+            agent_id: opt_str(&effect.args, "agent_id"),
             recorded_at: now_rfc3339(),
             extra: ["hub_only", "walk"].into_iter().filter_map(|k| effect.args.get(k).map(|v| (k.to_owned(), v.clone()))).collect(),
         };
@@ -845,12 +848,8 @@ impl FleetEffectSink {
 
     fn apply_sensorgate_log(&self, effect: &ValidatedEffect) -> Result<(), SinkError> {
         let at = self.estate("sensorgate_log")?;
-        let name = at
-            .settings
-            .get("sensors.log_file")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains(".."))
-            .unwrap_or("sensor-guidance.jsonl");
+        const SENSOR_LOG_FILE: &str = "sensor-guidance.jsonl";
+        let name = SENSOR_LOG_FILE;
         let dir = at.global_dir.join(".state");
         fs::create_dir_all(&dir).map_err(|e| SinkError::Transient(e.to_string()))?;
         let row = effect.args.get("row").unwrap_or(&Value::Null);
@@ -1059,6 +1058,15 @@ impl FleetEffectSink {
             "mood_ask_mark" => crate::facts::mood::mark_asked(
                 Path::new(req_str(&effect.args, "state_dir")?),
                 req_str(&effect.args, "seat")?,
+                effect.args.get("now").unwrap_or(&Value::Null),
+            )
+            .map_err(SinkError::Transient)?,
+            "lead_sentence_mark" => crate::facts::mood::mark_lead_sentence_asked(
+                Path::new(req_str(&effect.args, "state_dir")?),
+                req_str(&effect.args, "seat")?,
+                req_str(&effect.args, "project")?,
+                effect.args.get("said_ts").unwrap_or(&Value::Null),
+                req_str(&effect.args, "said_text")?,
                 effect.args.get("now").unwrap_or(&Value::Null),
             )
             .map_err(SinkError::Transient)?,

@@ -93,7 +93,7 @@ fn denied(action: &str) -> Option<String> {
 }
 
 /// The four handler ops Duty 6 owns in `ledger/routes-duty1.jsonl`.
-pub const HOOKS_OPS: [&str; 4] = [
+pub const HOOKS_OPS: &[&str] = &[
     "hook.policy",
     "hook.after",
     "hook.stats",
@@ -494,6 +494,11 @@ impl HooksDuty {
     pub fn with_friction_tasks(mut self, tasks: Arc<fleetd_tasks::Tasks>) -> Self {
         let _ = self.host.config().tasks.set(Arc::clone(&tasks));
         self.friction_tasks = Some(tasks);
+        self
+    }
+
+    pub fn with_lands(self, lands: Arc<fleetd_land::lands::SharedEvery>) -> Self {
+        let _ = self.host.config().lands.set(lands);
         self
     }
 
@@ -1117,7 +1122,7 @@ use harness::*;
 use stats::*;
 
 pub(crate) use harness::process_age_s;
-pub use stats::{CLIENT_MAX_BIRTHS_KEY, DEFAULT_CLIENT_MAX_BIRTHS, RECENT_WALLS, TOKEN_BUDGET_KEY, TOKEN_CHARS_KEY};
+pub use stats::{CLIENT_MAX_BIRTHS_KEY, DEFAULT_CLIENT_MAX_BIRTHS, RECENT_WALLS};
 pub(crate) use stats::token_budget;
 pub(crate) use harness::Carried;
 

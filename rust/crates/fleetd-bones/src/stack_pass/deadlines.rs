@@ -354,11 +354,11 @@ pub fn derive_attempts(state: &mut DeadlineState, sample: Option<RunningAttemptS
     state.oldest_attempt = sample;
 }
 
-/// The `running attempts` item: Ok when 0 attempts are running or the oldest is below `front.attempt_age_max_s`,
-/// Broken at or over `front.attempt_age_max_s` so a hung body cannot go quiet after its initial deadline.
+/// The `running attempts` item: Ok when 0 attempts are running or the oldest is below `max_s` (1800 s),
+/// Broken at or over `max_s` so a hung body cannot go quiet after its initial deadline.
 pub fn attempt_age_item(sample: Option<&RunningAttemptSample>, max_s: f64) -> StackItem {
     let bar = format!(
-        "oldest running attempt < {} (front.attempt_age_max_s)",
+        "oldest running attempt < {}",
         fleetd_infra::time::ago_words(max_s)
     );
     let Some(s) = sample.filter(|s| s.running > 0) else {

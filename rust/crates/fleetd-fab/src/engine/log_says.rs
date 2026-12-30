@@ -76,6 +76,7 @@ pub(super) struct EndLog {
     pub(super) wide: Vec<u8>,
     pub(super) lacks_tool: bool,
     pub(super) lacks_tool_move: bool,
+    pub(super) not_executable: Option<String>,
     pub(super) cut_at_wall: bool,
     pub(super) box_refused: bool,
     /// Of a run of a part: the job that answered the rest (crate::reds_first).
@@ -88,7 +89,7 @@ pub(super) struct EndLog {
     pub(super) reason: Option<String>,
     pub(super) failed: bool,
     pub(super) zero_tests_fail: bool,
-    pub(super) test_summary: Option<String>,
+    pub(super) test_summary: Option<TestSummary>,
     pub(super) tests_ran: Option<usize>,
     pub(super) wall_word: Option<String>,
 }
@@ -105,24 +106,22 @@ impl EndLog {
         let wide_cut = wide.len() == WIDE_END_BYTES;
         let buf = &wide[wide.len().saturating_sub(LOG_END_BYTES)..];
         let again_of = crate::reds_first::again_of(buf);
-        let summary = test_summary(&wide, wide_cut);
-        let (test_summary, tests_ran) = match summary {
-            Some(s) => (Some(s.line), Some(s.ran)),
-            None => (None, None),
-        };
-        let (lacks_tool, lacks_tool_move, cut_at_wall, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail) = if o.exit_code != 0 {
+        let test_summary = test_summary(&wide, wide_cut);
+        let tests_ran = test_summary.as_ref().map(|s| s.ran);
+        let (lacks_tool, lacks_tool_move, not_executable, cut_at_wall, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail) = if o.exit_code != 0 {
             let move_ok = matches!(o.exit_code, 126 | 127) && missing_tool_in_log(buf);
+            let not_exec = if matches!(o.exit_code, 126 | 127) { not_executable_in_tree(buf) } else { None };
             // `timeout`'s own 124, with no word of whose timeout it was: the job's command ran past a bound it named.
             let cut = o.exit_code == 124 && !cut_named_in_log(buf);
-            (no_tool(o.exit_code, buf), move_ok, cut, disk_full_line(buf), full_disk_end(buf),
-                no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf))
-                    .or_else(|| first_compiler_error(buf)),
-                false, false)
+            let says = no_docker(buf).or_else(|| no_namespace(buf)).or_else(|| no_kvm(buf))
+                .or_else(|| first_compiler_error(buf))
+                .or_else(|| not_exec.as_deref().map(not_executable_why));
+            (no_tool(o.exit_code, buf), move_ok && not_exec.is_none(), not_exec, cut, disk_full_line(buf), full_disk_end(buf), says, false, false)
         } else {
             // A part of a whole ask may hold a changed module that has no test of its own.
             match with_empty_filter(log_says(&wide, wide_cut), &wide, wide_cut, filters).filter(|ls| ls.failed || again_of.is_none()) {
-                Some(ls) => (false, false, false, None, None, Some(ls.reason), ls.failed, ls.zero_tests_fail),
-                None => (false, false, false, None, None, None, false, false),
+                Some(ls) => (false, false, None, false, None, None, Some(ls.reason), ls.failed, ls.zero_tests_fail),
+                None => (false, false, None, false, None, None, None, false, false),
             }
         };
         let box_refused = o.exit_code == 97 && box_refused(buf);
@@ -132,7 +131,7 @@ impl EndLog {
             (Vec::new(), None)
         };
         let tests_red = tests_red(&wide);
-        Self { tests_red, wide, lacks_tool, lacks_tool_move, cut_at_wall, box_refused, again_of, red_tests, clippy_warnings, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail, test_summary, tests_ran, wall_word: None }
+        Self { tests_red, wide, lacks_tool, lacks_tool_move, not_executable, cut_at_wall, box_refused, again_of, red_tests, clippy_warnings, disk_full_hit, full_disk_end, reason, failed, zero_tests_fail, test_summary, tests_ran, wall_word: None }
     }
 }
 
@@ -168,13 +167,41 @@ const RED_ON_PURPOSE_HINT: &str = "; intentional red? print \"red on purpose: NA
 /// Appended to a TEST-kind count-0 failure reason so an intentional empty filter sees the opt-out.
 pub(super) const ZERO_TESTS_HINT: &str = "; meant 0 tests? print \"red on purpose: NAME\" at end";
 
+/// A shell or OS diagnostic that a required command/tool could not be found or executed. Read by [missing_tool_in_log]
+/// and, at a line, by [not_executable_in_tree]: the last of these is the word that decided the run.
+static MISSING: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)command not found|:\s+not found\b|(?:is|may) not (?:be )?installed|no such (?:command|subcommand|file or directory)|permission denied|exec format error").unwrap()
+});
+
 /// Whether `tail` carries a shell or OS diagnostic that a required command/tool could not be found or executed.
 /// Used with exit 126/127 to distinguish a box lacking a tool from a script explicitly exiting 127 with its own error.
 pub(super) fn missing_tool_in_log(tail: &[u8]) -> bool {
-    static MISSING: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)command not found|:\s+not found\b|(?:is|may) not (?:be )?installed|no such (?:command|subcommand|file or directory)|permission denied|exec format error").unwrap()
-    });
     MISSING.is_match(&String::from_utf8_lossy(tail))
+}
+
+pub(super) fn not_executable_in_tree(tail: &[u8]) -> Option<String> {
+    // The shell's last word decided the run: an earlier denial says nothing when a later line says a tool is missing
+    // (the job still lacks it, so it still moves). A fixed pattern is a hand-written scanner in this crate, so the
+    // path is the field before the denial: split on `: `, take the one before last.
+    let mut decided: Option<String> = None;
+    for line in String::from_utf8_lossy(tail).lines() {
+        let lower = line.to_ascii_lowercase();
+        // A denial is the end only while nothing after it says otherwise: a later missing tool, or a later denial whose
+        // path is no file of the tree, clears it, and the job moves as today.
+        if MISSING.is_match(&lower) && !lower.ends_with("permission denied") { decided = None; continue; }
+        if !lower.ends_with("permission denied") { continue; }
+        let fields: Vec<&str> = line.trim_end().split(": ").collect();
+        if fields.len() < 3 { continue; }
+        let path = fields[fields.len() - 2].trim();
+        if path.is_empty() || path.contains(char::is_whitespace) { continue; }
+        if path.starts_with("./") || path.starts_with(".\\") || (!path.starts_with('/') && path.contains('/')) { decided = Some(path.to_owned()); }
+        else { decided = None; }
+    }
+    decided
+}
+
+pub(super) fn not_executable_why(path: &str) -> String {
+    format!("{path} is not executable: chmod +x and commit it, or run it with bash {path}")
 }
 
 /// Whether the node said it refused the job before its command ran. Its exit 97 alone does not say so: a command that ended
@@ -725,16 +752,72 @@ pub(super) fn test_summary(tail: &[u8], cut: bool) -> Option<TestSummary> {
     test_summary_text(&text, cut)
 }
 
+pub(super) fn summary_for_exit(summary: Option<TestSummary>, exit_code: i32, zero_tests_failed: bool) -> Option<String> {
+    let summary = summary?;
+    if zero_tests_failed {
+        return Some(summary.line);
+    }
+    if exit_code == 0 && summary.failed > 0 {
+        return Some(format!("log count contradicts exit 0 (parsed: {}); going by exit 0", summary.line));
+    }
+    if exit_code != 0 && summary.failed == 0 && summary.ran > 0 {
+        let parsed = if summary.line.contains("0 failed") {
+            summary.line
+        } else {
+            format!("{}, 0 failed", summary.line)
+        };
+        return Some(format!("log count contradicts exit {exit_code} (parsed: {parsed}); going by exit {exit_code}"));
+    }
+    Some(summary.line)
+}
+
+/// Parse Python `unittest` closing status line (`OK`, `NO TESTS RAN`, `OK (skipped=1)`,
+/// `FAILED (failures=1, errors=2, skipped=1)`) into `(failed, skipped)`.
+fn parse_unittest_status(line: &str) -> Option<(usize, usize)> {
+    if line == "OK" || line == "NO TESTS RAN" {
+        return Some((0, 0));
+    }
+    let (is_failed, rest) = if let Some(inner) = line.strip_prefix("OK (").and_then(|s| s.strip_suffix(')')) {
+        (false, inner)
+    } else if let Some(inner) = line.strip_prefix("FAILED (").and_then(|s| s.strip_suffix(')')) {
+        (true, inner)
+    } else {
+        return None;
+    };
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut any = false;
+    for part in rest.split(", ") {
+        let (k, v) = part.split_once('=')?;
+        let n: usize = v.parse().ok()?;
+        any = true;
+        match k {
+            "failures" | "errors" | "unexpected successes" => failed += n,
+            "skipped" => skipped += n,
+            "expected failures" => {}
+            _ => return None,
+        }
+    }
+    if !any {
+        return None;
+    }
+    if is_failed && failed == 0 {
+        failed = 1;
+    }
+    Some((failed, skipped))
+}
+
 fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
     static CARGO: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"test result: (?:ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed").unwrap());
+        LazyLock::new(|| Regex::new(r"^test result: (?:ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed").unwrap());
+    static UNITTEST_RAN: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^Ran ([0-9]+) tests? in [0-9]+(?:\.[0-9]+)?s$").unwrap());
     static GO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^--- (PASS|FAIL): ").unwrap());
     static GO_PKG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^(ok|FAIL)\s+(\S+)\s+(.*)$").unwrap());
     static GO_EMPTY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\[no tests to run\]").unwrap());
 
-    let mut programs: Vec<(Option<String>, Option<usize>)> = if cut { vec![(None, None)] } else { Vec::new() };
+    let mut programs: Vec<(Option<String>, Option<(usize, usize)>)> = if cut { vec![(None, None)] } else { Vec::new() };
     let mut current: Option<usize> = cut.then_some(0);
-    let mut cargo_failed = 0usize;
     static ENDED: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"^test result: \w+\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored; ([0-9]+) measured; ([0-9]+) filtered out").unwrap());
     let mut exe = String::new();
@@ -742,10 +825,13 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
 
     let mut go_pkgs: Vec<(String, usize)> = Vec::new();
     let (mut go_ran, mut go_failed, mut go_pending_ran, mut go_nonverbose_ok, mut saw_go) = (0usize, 0usize, 0usize, 0usize, false);
+    let mut last_cargo_line: Option<usize> = None;
+    let mut last_go_line: Option<usize> = None;
+    let mut last_unittest: Option<(usize, usize, usize, usize)> = None;
+    let lines: Vec<&str> = text.lines().skip(usize::from(cut)).map(str::trim_end).collect();
     let part = text.lines().any(|l| l.starts_with(crate::reds_first::AGAIN_LINE));
 
-    for raw in text.lines().skip(usize::from(cut)) {
-        let line = raw.trim_end();
+    for (idx, &line) in lines.iter().enumerate() {
         let trimmed = line.trim_start();
         if let Some(c) = ENDED.captures(line) {
             let held: usize = (1..=5).filter_map(|i| c.get(i)).filter_map(|m| m.as_str().parse::<usize>().ok()).sum();
@@ -761,17 +847,30 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
             let passed: usize = c[1].parse().unwrap_or(0);
             let failed: usize = c[2].parse().unwrap_or(0);
             let n = passed + failed;
-            // Under a Running line only a line that starts as libtest's own counts: any other is quoted in a failure's text.
+            last_cargo_line = Some(idx);
             match current {
-                Some(i) if line.starts_with("test result:") => programs[i].1 = Some(n),
-                Some(_) => continue,
-                None => programs.push((None, Some(n))),
+                Some(i) => programs[i].1 = Some((n, failed)),
+                None => programs.push((None, Some((n, failed)))),
             }
-            cargo_failed += failed;
+            continue;
+        }
+        if let Some(c) = UNITTEST_RAN.captures(line) {
+            let ran: usize = c[1].parse().unwrap_or(0);
+            let status_at = match lines.get(idx + 1).copied() {
+                Some("") => lines.get(idx + 2).copied().map(|s| (idx + 2, s)),
+                Some(s) => Some((idx + 1, s)),
+                None => None,
+            };
+            if let Some((end_idx, status_line)) = status_at {
+                if let Some((u_failed, u_skipped)) = parse_unittest_status(status_line) {
+                    last_unittest = Some((ran, u_failed, u_skipped, end_idx));
+                }
+            }
             continue;
         }
         if let Some(c) = GO.captures(trimmed) {
             saw_go = true;
+            last_go_line = Some(idx);
             go_pending_ran += 1;
             go_ran += 1;
             if &c[1] == "FAIL" { go_failed += 1; }
@@ -782,10 +881,12 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
             let rest = &c[3];
             if GO_EMPTY.is_match(rest) {
                 saw_go = true;
+                last_go_line = Some(idx);
                 add_unit_count(&mut go_pkgs, pkg, 0);
                 go_pending_ran = 0;
             } else if go_pending_ran > 0 {
                 saw_go = true;
+                last_go_line = Some(idx);
                 add_unit_count(&mut go_pkgs, pkg, go_pending_ran);
                 go_pending_ran = 0;
             } else if &c[1] == "ok" {
@@ -795,15 +896,30 @@ fn test_summary_text(text: &str, cut: bool) -> Option<TestSummary> {
         }
         if GO_EMPTY.is_match(line) {
             saw_go = true;
+            last_go_line = Some(idx);
+        }
+    }
+
+    if let Some((u_ran, u_failed, u_skipped, u_end)) = last_unittest {
+        if last_cargo_line.is_none_or(|c| u_end > c) && last_go_line.is_none_or(|g| u_end > g) {
+            let line = if u_skipped > 0 {
+                format!("{}, {u_failed} failed, {u_skipped} skipped", plural(u_ran, "test", "tests"))
+            } else if u_failed > 0 {
+                format!("{} ({u_failed} failed)", plural(u_ran, "test", "tests"))
+            } else {
+                plural(u_ran, "test", "tests")
+            };
+            return Some(TestSummary { ran: u_ran, failed: u_failed, line });
         }
     }
 
     let mut cargo_crates: Vec<(String, usize)> = Vec::new();
-    let (mut cargo_ran, mut unnamed_cargo_ran, mut saw_cargo) = (0usize, 0usize, false);
-    for (name, n) in programs {
-        let Some(n) = n else { continue };
+    let (mut cargo_ran, mut cargo_failed, mut unnamed_cargo_ran, mut saw_cargo) = (0usize, 0usize, 0usize, false);
+    for (name, counts) in programs {
+        let Some((n, f)) = counts else { continue };
         saw_cargo = true;
         cargo_ran += n;
+        cargo_failed += f;
         match name {
             Some(name) => add_unit_count(&mut cargo_crates, name, n),
             None => unnamed_cargo_ran += n,
@@ -880,6 +996,12 @@ pub(super) fn log_says(read: &[u8], cut: bool) -> Option<LogSays> {
     static GO_PKG_FAIL: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(r"^FAIL\t[^\t]+\t").unwrap()
     });
+    static VITEST_BANNER: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^⎯+ +Startup Error +⎯+$").unwrap()
+    });
+    static VITEST_ERROR: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"^[A-Za-z]*Error\b").unwrap()
+    });
     // The whole line, or a passing check's own words ("ok   an unknown id is refused rc 1") would count.
     // Narrowed to a contiguous trailing summary block at the log's end (allowing `rc 0` siblings,
     // blank lines, and `red on purpose:`): mid-log expected-failure probes followed by green output stay green.
@@ -924,6 +1046,17 @@ pub(super) fn log_says(read: &[u8], cut: bool) -> Option<LogSays> {
         {
             if !test_quoted.iter().any(|q| q == said) { test_quoted.push(said.to_owned()); }
         }
+    }
+    let vitest_startup = lines.iter().enumerate().any(|(i, &line)| {
+        VITEST_BANNER.is_match(line)
+            && lines[i + 1..]
+                .iter()
+                .copied()
+                .find(|next| !next.is_empty())
+                .is_some_and(|next| VITEST_ERROR.is_match(next))
+    });
+    if vitest_startup && !test_quoted.iter().any(|q| q == "Startup Error") {
+        test_quoted.push("Startup Error".to_owned());
     }
     let mut trailing_rc: Vec<&str> = Vec::new();
     for &line in lines.iter().rev() {
@@ -1354,12 +1487,44 @@ mod tests {
 
         let other_runner = b"test result: ok. 0 passed; 0 failed; 0 ignored\nRan 7 tests in 8.943s\n\nOK\n";
         assert_eq!(log_says(other_runner, false), None);
-        assert_eq!(test_summary(other_runner, false), None);
+        assert_eq!(test_summary(other_runner, false), Some(super::TestSummary { ran: 7, failed: 0, line: "7 tests".into() }));
+        let pytest_runner = b"test result: ok. 0 passed; 0 failed; 0 ignored\n===== 7 passed in 1.23s =====\n";
+        assert_eq!(log_says(pytest_runner, false), None);
+        assert_eq!(test_summary(pytest_runner, false), None);
 
         assert!(super::missing_tool_in_log(b"bash: line 1: rustc: command not found\n"));
         assert!(super::missing_tool_in_log(b"sh: 1: cargo: not found\n"));
         assert!(super::missing_tool_in_log(b"bash: ./bin: Permission denied\n"));
         assert!(!super::missing_tool_in_log(b"custom assertion failed with status 127\n"));
+
+        let denied = b"bash: line 1: ./box.sh: Permission denied\n";
+        assert_eq!(super::not_executable_in_tree(denied).as_deref(), Some("./box.sh"), "{denied:?}");
+        assert_eq!(super::not_executable_in_tree(b"sh: scripts/run.sh: Permission denied\n").as_deref(), Some("scripts/run.sh"));
+        assert_eq!(super::not_executable_in_tree(b"bash: /usr/bin/box.sh: Permission denied\n"), None);
+        assert_eq!(super::not_executable_in_tree(b"bash: ./box.sh: No such file or directory\n"), None);
+        assert_eq!(super::not_executable_in_tree(b"bash: box.sh: command not found\n"), None);
+        // The last word decided the run: an earlier denial of a file of the tree says nothing when a later line names
+        // a missing tool. The job still lacks it, so it still moves (a look at this change found the first form).
+        assert_eq!(super::not_executable_in_tree(b"bash: ./opt.sh: Permission denied\ncargo: command not found\n"), None);
+        assert_eq!(super::not_executable_in_tree(b"bash: ./opt.sh: Permission denied\n").as_deref(), Some("./opt.sh"));
+        // A later denial whose path is no file of the tree clears it too: that end may run on another box, so the job moves.
+        assert_eq!(super::not_executable_in_tree(b"bash: line 1: ./helper.sh: Permission denied\nbash: line 2: /opt/tool: Permission denied\n"), None);
+        // The same read the run makes: `inspect` reads the log off disk, so the end it answers is the end the engine sees.
+        let dir = std::env::temp_dir().join(format!("fab-log-says-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a place to write a log");
+        let ran = |name: &str, code: i32, log: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, log).expect("the log stands where the run left it");
+            let out: Result<crate::engine::ExecutionOutput, ()> = Ok(crate::engine::ExecutionOutput { exit_code: code, log_path: path.to_string_lossy().into_owned(), cancelled: false, overrun: false, reserved_cpus: Vec::new(), cpu_s: None });
+            super::EndLog::inspect(&out, &[])
+        };
+        let moved = ran("moved.log", 126, b"bash: line 1: foo: command not found\n");
+        assert!(moved.lacks_tool && moved.lacks_tool_move && moved.not_executable.is_none() && moved.reason.is_none(), "a tool the box lacks moves: lack={} move={} own={:?}", moved.lacks_tool, moved.lacks_tool_move, moved.not_executable);
+        let own = ran("own.log", 126, denied);
+        assert!(own.lacks_tool && !own.lacks_tool_move, "a file of the tree is its own red: lack={} move={}", own.lacks_tool, own.lacks_tool_move);
+        assert!(own.not_executable.is_some(), "the file is named: {:?}", own.not_executable);
+        assert_eq!(own.reason.as_deref(), Some("./box.sh is not executable: chmod +x and commit it, or run it with bash ./box.sh"), "the reason says what to do with the file: {:?}", own.reason);
+        std::fs::remove_dir_all(&dir).ok();
         // >12 failing Cargo tests (ignoring nested stdout failure) and Go tests (collapsing TestSuites container to leaf subtests).
         let mut clog = String::from("     Running tests/suite.rs (/tmp/t/build/fleetd-fab/0123456789abcdef/out/suite-0123456789abcdef)\nrunning 20 tests\n");
         for i in 1..=15 { clog.push_str(&format!("test m::t{i:02} ... FAILED\n")); }
@@ -1381,5 +1546,78 @@ mod tests {
         let err_msg = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0716"},"spans":[{"file_name":"crates/fleetd-fab/src/server.rs","line_start":43,"is_primary":true}]}}"#;
         assert_eq!(super::extract_clippy_warnings(warn_msg.as_bytes(), false), Some(vec![super::ClippyWarning { file: "crates/fleetd-fab/src/server.rs".into(), line: 42, code: "clippy::unnecessary_to_owned".into() }]));
         assert_eq!(super::extract_clippy_warnings(format!("{warn_msg}\n{err_msg}").as_bytes(), false), Some(vec![]));
+    }
+
+    #[test]
+    fn a_vitest_startup_banner_with_its_error_is_red_but_quoted_words_are_not() {
+        // The job's real tail, colour codes included: 7 `⎯` left, 8 right (vitest pads to 30 columns).
+        let banner = format!("\u{1b}[31m{}\u{1b}[39m\u{1b}[1m\u{1b}[41m Startup Error \u{1b}[49m\u{1b}[22m\u{1b}[31m{}\u{1b}[39m", "⎯".repeat(7), "⎯".repeat(8));
+        let real = format!("{banner}\nError: Failed to load custom Reporter from basic\n  [cause]: Error: Failed to load url basic (resolved id: basic). Does the file exist?\n");
+        let got = log_says(real.as_bytes(), false).expect("a vitest startup error must not pass silently");
+        assert!(got.failed && got.reason.contains("Startup Error") && got.reason.contains("red on purpose: NAME"), "{got:?}");
+
+        // A grep's `file:line:` prefix, a banner with no Error line after it, and a test's own name all stay green.
+        assert_eq!(log_says(format!("out.log:41:{banner}\nout.log:42:Error: Failed to load custom Reporter from basic\n").as_bytes(), false), None);
+        assert_eq!(log_says(format!("{banner}\n2 passed\n").as_bytes(), false), None);
+        assert_eq!(log_says(b"test startup_error_banner ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored\n", false), None);
+
+        // "red on purpose: NAME" still opts the real banner out while keeping the reason.
+        let opted = log_says(format!("{real}\nred on purpose: reporter-probe\n").as_bytes(), false).expect("opted-out startup error keeps reason");
+        assert!(!opted.failed && opted.reason.contains("Startup Error"), "{opted:?}");
+    }
+
+    #[test]
+    fn unittest_summary_reads_outer_count_and_ignores_quoted_or_nested_counts() {
+        let dir = std::env::temp_dir().join(format!("fab-log-says-17487-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let inspect = |name: &str, code: i32, log: &[u8]| {
+            let path = dir.join(name);
+            std::fs::write(&path, log).expect("write log");
+            let out: Result<crate::engine::ExecutionOutput, ()> = Ok(crate::engine::ExecutionOutput {
+                exit_code: code, log_path: path.to_string_lossy().into_owned(), cancelled: false, overrun: false, reserved_cpus: Vec::new(), cpu_s: None,
+            });
+            super::EndLog::inspect(&out, &[])
+        };
+
+        // Exact witness shape of job_778acd850cd9266e5886d426 (ResourceWarning quotes fake cargo lines; unittest closes 149 / skipped=1 / exit 0).
+        let witness = concat!(
+            "/wt/test_port_screen.py:962: ResourceWarning: unclosed file\n",
+            "  open(bin_ + \"/cargo\", \"w\").write('#!/bin/sh\\necho \"test result: ok. 2 passed; 0 failed\"\\nexit 0\\n')\n",
+            "/wt/test_port_screen.py:969: ResourceWarning: unclosed file\n",
+            "  open(bin_ + \"/cargo\", \"w\").write('#!/bin/sh\\necho \"test result: FAILED. 0 passed; 1 failed\"\\nexit 101\\n')\n",
+            ".\n----------------------------------------------------------------------\nRan 149 tests in 73.206s\n\nOK (skipped=1)\n",
+        );
+        let got = test_summary(witness.as_bytes(), false).expect("unittest summary");
+        assert_eq!((got.ran, got.failed, got.line.as_str()), (149, 0, "149 tests, 0 failed, 1 skipped"));
+        let end = inspect("witness.log", 0, witness.as_bytes());
+        assert!(!end.failed && end.tests_ran == Some(149));
+        assert_eq!(super::summary_for_exit(end.test_summary, 0, end.zero_tests_fail).as_deref(), Some("149 tests, 0 failed, 1 skipped"));
+
+        // Nested column-0 fake cargo + inner unittest before outer unittest, plus FAILED/skipped/NO TESTS RAN, plus cargo child-fail and cargo-over-unittest.
+        for (log, want) in [
+            ("test result: ok. 2 passed; 0 failed\ntest result: FAILED. 0 passed; 1 failed\nRan 3 tests in 0.001s\n\nFAILED (failures=1)\n.\nRan 149 tests in 73.206s\n\nOK (skipped=1)\n", (149, 0, "149 tests, 0 failed, 1 skipped")),
+            ("Ran 10 tests in 0.250s\n\nFAILED (failures=1, errors=2)\n", (10, 3, "10 tests (3 failed)")),
+            ("Ran 10 tests in 0.250s\n\nFAILED (failures=1, errors=1, skipped=2)\n", (10, 2, "10 tests, 2 failed, 2 skipped")),
+            ("Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", (0, 0, "0 tests")),
+            ("     Running tests/suite.rs (/tmp/t/build/fleetd-fab/0123456789abcdef/out/suite-0123456789abcdef)\ntest result: FAILED. 0 passed; 1 failed; 0 ignored\ntest result: ok. 10 passed; 0 failed; 0 ignored\n", (10, 0, "10 tests in fleetd-fab")),
+            ("     Running tests/suite.rs (/tmp/t/build/fleetd-fab/0123456789abcdef/out/suite-0123456789abcdef)\nRan 3 tests in 0.001s\n\nOK\ntest result: ok. 5 passed; 0 failed; 0 ignored\n", (5, 0, "5 tests in fleetd-fab")),
+        ] {
+            let got = test_summary(log.as_bytes(), false).expect("summary");
+            assert_eq!((got.ran, got.failed, got.line.as_str()), want, "{log}");
+        }
+
+        // Exit-code reconciliation: contradictions say so in words and go by exit; agreements stay plain.
+        for (name, code, log, want) in [
+            ("fail-0.log", 0, "red on purpose: demo\ntest result: FAILED. 2 passed; 1 failed; 0 ignored\n", "log count contradicts exit 0 (parsed: 3 tests (1 failed)); going by exit 0"),
+            ("ok-1.log", 1, "Ran 149 tests in 73.206s\n\nOK (skipped=1)\n", "log count contradicts exit 1 (parsed: 149 tests, 0 failed, 1 skipped); going by exit 1"),
+            ("ok-101.log", 101, "test result: ok. 5 passed; 0 failed; 0 ignored\n", "log count contradicts exit 101 (parsed: 5 tests, 0 failed); going by exit 101"),
+            ("agree-1.log", 1, "Ran 10 tests in 0.250s\n\nFAILED (failures=2)\n", "10 tests (2 failed)"),
+            ("zero-5.log", 5, "Ran 0 tests in 0.000s\n\nNO TESTS RAN\n", "0 tests"),
+        ] {
+            let end = inspect(name, code, log.as_bytes());
+            let line = super::summary_for_exit(end.test_summary, code, end.zero_tests_fail);
+            assert_eq!(line.as_deref(), Some(want), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

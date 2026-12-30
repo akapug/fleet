@@ -40,10 +40,10 @@ const REFUSING_LISTS: [(&str, &str); 4] = [(ORDER_KEY, "the owner's burn order")
 pub const SHARED_KEY: &str = "autoswitch.account_copy_shared";
 /// The seat that fronts the owner: a question fleet leaves standing is told to it beside the seat's lead.
 pub const FRONT_KEY: &str = "console.voice_front_lead";
-/// The push-alarm class and settings shared by the autoswitch pass and the pane sensor when paging the owner's phone.
+/// The push-alarm class, classes, and title shared by the autoswitch pass and the pane sensor when paging the owner's phone.
 pub const ALARM_CLASS: &str = "account_question";
-pub const PUSH_CLASSES_KEY: &str = "autoswitch.push_alarm_classes";
-pub const PUSH_TITLE_KEY: &str = "autoswitch.push_title";
+pub const PUSH_ALARM_CLASSES: &[&str] = &["verify", "headroom", "account_question"];
+pub const PUSH_TITLE: &str = "fleet autoswitch";
 /// The autoswitch pass's name in [`note_told`].
 pub const AUTOSWITCH_TELLER: &str = "the autoswitch pass";
 /// The owner's burn order: the accounts he spends as his own.
@@ -51,7 +51,24 @@ const ORDER_KEY: &str = "switchrule.fallback_order";
 /// Why an account the owner names nowhere is closed: the one reason he can end himself, by naming it.
 pub const UNNAMED: &str = "is named neither in switchrule.fallback_order nor in autoswitch.account_copy_shared";
 /// The family a Claude Code account's pool is listed under in capacity.homed_pools.
-const CLAUDE_FAMILY: &str = "anthropic";
+pub(crate) const CLAUDE_FAMILY: &str = "anthropic";
+
+/// A seat record may carry a project name or its checkout path. Compare it the same way at start and at rehome.
+pub(crate) fn project_folder(p: &str) -> String {
+    Path::new(p.trim()).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase()
+}
+/// Between a project's name and the projects that have that name too and are not meant (`NAME!=PATH`).
+pub(crate) const APART: &str = "!=";
+/// Whether two words name one folder: as they are written, or by what stands on the disk.
+pub(crate) fn same_place(one: &str, other: &str) -> bool {
+    one == other || (one.starts_with('/') && other.starts_with('/') && crate::rehome::same_dir(Path::new(one), Path::new(other)))
+}
+/// Whether a word of `list` says that `project`, as a seat's record says it, is not the project of its name there: one that
+/// [`crate::ownaccount`] lays beside a bound project's words, never a person.
+pub(crate) fn apart(list: &[String], project: &str) -> bool {
+    let (own, folder) = (project.trim().trim_end_matches('/'), project_folder(project));
+    list.iter().filter_map(|w| w.split_once(APART)).any(|(name, others)| project_folder(name) == folder && others.split(APART).any(|other| same_place(other, own)))
+}
 /// Why a page is refused for how it is drawn, whatever its cursor: kept with the rows that were seen ([`drawn`]).
 pub const NOT_WHOLE: &str = "its question does not read whole";
 pub const NOT_KNOWN: &str = "its options are not the ones fleet knows, row for row";
@@ -510,15 +527,10 @@ pub fn front_target<'a>(front: &'a str, seat: &str, lead: Option<&str>) -> Optio
     (!front.is_empty() && front != seat && lead != Some(front)).then_some(front)
 }
 
-/// The `(title, body)` for an owner phone page on `seat`'s account question when `autoswitch.push_alarm_classes` names
-/// `account_question`, or Err saying why the phone is not paged.
-pub fn phone_alarm_target(settings: &dyn Settings, seat: &str, is_unknown: bool) -> Result<(String, String), String> {
-    if !settings.get(PUSH_CLASSES_KEY)?.as_array().is_some_and(|a| a.iter().any(|c| c == ALARM_CLASS)) {
-        return Err(format!("{PUSH_CLASSES_KEY} does not name {ALARM_CLASS}"));
-    }
-    let title = settings.text(PUSH_TITLE_KEY).unwrap_or_default();
+/// The `(title, body)` for an owner phone page on `seat`'s account question.
+pub fn phone_alarm_target(seat: &str, is_unknown: bool) -> (String, String) {
     let body = if is_unknown { phone_words_unknown(seat) } else { phone_words(seat) };
-    Ok((title, body))
+    (PUSH_TITLE.to_owned(), body)
 }
 
 /// Whether `screen` proves Claude Code came back live after the final Enter on "Continue": no account question stands
@@ -635,6 +647,8 @@ pub struct Closed {
     excluded: Vec<String>,
     never: Vec<String>,
     homed: Vec<(String, String, String)>,
+    /// The words `homed` was read from: some keep a project of the same name apart ([`apart`]).
+    pools: Vec<String>,
 }
 
 impl Closed {
@@ -646,8 +660,9 @@ impl Closed {
 
     /// The rule over the settings `words` reads by key; a list that does not read is [`lists_read`]'s to refuse first.
     pub fn read(words: impl Fn(&str) -> Vec<String>) -> Closed {
-        let homed = crate::rehome::homed_owners(Some(&json!(words("capacity.homed_pools"))));
-        Closed { open: [words(ORDER_KEY), words(SHARED_KEY)].concat(), excluded: words("switchrule.excluded_homes"), never: words(NEVER_KEY), homed }
+        let pools = words("capacity.homed_pools");
+        let homed = crate::rehome::homed_owners(Some(&json!(pools)));
+        Closed { open: [words(ORDER_KEY), words(SHARED_KEY)].concat(), excluded: words("switchrule.excluded_homes"), never: words(NEVER_KEY), homed, pools }
     }
 
     /// The projects Claude pools home `email` to, by its address or its m- measured key; another vendor's pool says nothing.
@@ -655,6 +670,9 @@ impl Closed {
         let key = crate::rehome::measured_key(email);
         self.homed.iter().filter(|(family, a, _)| family == CLAUDE_FAMILY && (*a == key || crate::rehome::measured_key(a) == key)).map(|(_, _, p)| p.as_str()).collect()
     }
+
+    /// Whether the owner names `email` as one every project may use.
+    pub fn shared(&self, email: &str) -> bool { named(&self.open, email) }
 
     /// Whether these settings name no account at all: nothing to hold a start against.
     pub fn names_nobody(&self) -> bool { self.open.is_empty() && self.never.is_empty() && self.homed.is_empty() }
@@ -664,8 +682,8 @@ impl Closed {
     /// owner shares. One homed to another project, or named by `autoswitch.account_copy_never`, is somebody else's. One no
     /// setting names is nobody's known: never refused on a guess.
     pub fn start_on(&self, project: Option<&str>, email: &str) -> StartOn {
-        let folder = |p: &str| Path::new(p.trim()).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
-        let own = project.map(folder).filter(|p| !p.is_empty());
+        let folder = project_folder;
+        let own = project.filter(|p| !apart(&self.pools, p)).map(folder).filter(|p| !p.is_empty());
         let owners: Vec<&str> = self.homed_to(email).into_iter().filter(|p| !folder(p).is_empty()).collect();
         if own.is_some_and(|own| owners.iter().any(|p| folder(p) == own)) { return StartOn::Open; }
         if !owners.is_empty() { return StartOn::Foreign(format!("the account of project {}", owners.join(" and "))); }
@@ -682,8 +700,8 @@ impl Closed {
         let Some(email) = email else {
             return (!(self.excluded.is_empty() && self.never.is_empty() && self.homed.is_empty())).then(|| "its account does not read".to_owned());
         };
-        let folder = |p: &str| Path::new(p.trim()).file_name().and_then(|n| n.to_str()).unwrap_or_default().to_lowercase();
-        if project.map(folder).is_some_and(|own| !own.is_empty() && self.homed_to(email).iter().any(|p| folder(p) == own)) { return None; }
+        let folder = project_folder;
+        if project.filter(|p| !apart(&self.pools, p)).map(folder).is_some_and(|own| !own.is_empty() && self.homed_to(email).iter().any(|p| folder(p) == own)) { return None; }
         if named(&self.excluded, email) { return Some(format!("switchrule.excluded_homes names {email}")); }
         match self.start_on(project, email) { StartOn::Foreign(whose) => Some(format!("{email} is {whose}")), _ => None }
     }
@@ -710,7 +728,7 @@ fn named(list: &[String], email: &str) -> bool {
 /// The word of `never` (`autoswitch.account_copy_never`) that names `seat`, its record's `project` or that project's last
 /// path part, in any case.
 pub fn never_names<'a>(seat: &str, project: Option<&str>, never: &'a [String]) -> Option<&'a String> {
-    let project = project.map(str::trim).filter(|p| !p.is_empty());
+    let project = project.map(str::trim).filter(|p| !p.is_empty() && !apart(never, p));
     let folder = project.and_then(|p| Path::new(p).file_name()).and_then(|n| n.to_str());
     never.iter().find(|w| [Some(seat), project, folder].into_iter().flatten().any(|n| n.eq_ignore_ascii_case(w.trim())))
 }

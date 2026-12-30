@@ -120,6 +120,25 @@ impl Speeds {
     }
 }
 
+/// The pass stamps every observed row with its own time. Older rows are history,
+/// not another observation, even when an old snapshot still says `dearer`.
+fn observed(row: &Value, at: Option<f64>) -> bool {
+    at.is_some() && row["at"].as_f64() == at
+}
+
+pub(crate) fn retire_missing(suites: &mut Value, at: Option<f64>) {
+    for (_, row) in suites.as_object_mut().into_iter().flatten() {
+        if row.is_object() && !observed(row, at) {
+            row["last_s"] = Value::Null;
+            row["times"] = Value::Null;
+            row["runs"] = Value::Null;
+            row["readings"] = json!(0);
+            row["evidenced"] = Value::Null;
+            row["status"] = json!("not observed");
+        }
+    }
+}
+
 /// Every suite after this reading, and the warnings owed. `old` is what this returned last; `runs` are the last day's.
 pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now: f64) -> (Value, Vec<Value>) {
     let mut by: BTreeMap<&str, Vec<(f64, f64)>> = BTreeMap::new();
@@ -151,7 +170,18 @@ pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now:
         }
         let small = is.is_some_and(|is| is < SUITE_MIN_S);
         let over = dearer(lowest).filter(|_| !small);
-        let readings = if over.is_some() { was["readings"].as_u64().unwrap_or(0) + 1 } else { 0 };
+        // A poll is not evidence: a reading counts only on a run newer than the newest one the last reading counted, so
+        // the same jobs read again an hour later do not confirm a rise themselves, and a page already sent stands.
+        // A row from before this holds no such time and counts its reading as before; back within the room, the streak
+        // starts over and so does the evidence with it.
+        let newest = runs.iter().map(|r| r.0).max_by(f64::total_cmp);
+        let newer = match (was["evidenced"].as_f64(), newest) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(was), Some(run)) => run > was,
+        };
+        let readings = over.as_ref().map_or(0, |_| was["readings"].as_u64().unwrap_or(0) + u64::from(newer));
+        let evidenced = over.as_ref().map(|_| newest);
         if let Some(times) = over.filter(|_| readings >= HOLD_READINGS) {
             warnings.push(json!({"key": format!("suite:{suite}"), "seat": Value::Null, "text": format!(
                 "the suite {suite} now uses {times:.2} times the least CPU it has used (compiling included, every node at one speed; {ROOM} is the room for noise). \
@@ -159,9 +189,11 @@ pub fn pass(old: &Value, runs: &[Run], speeds: &Speeds, reasons: &[Reason], now:
                  Nothing is stopped by this. See it: fab score", DANGERS.join(", "))}));
         }
         out.insert(suite.to_owned(), json!({"last_s": is.map(f64::round), "lowest_s": lowest.map(f64::round), "times": is.zip(lowest).map(|(is, low)| is / low), "runs": runs.len(), "set_at": set_at,
-            "raised": raised, "spent": spent, "readings": readings, "at": now, "status": if over.is_some() { "dearer" } else if is.is_none() { "too few runs" } else if small { "too small to judge" } else { "within" }}));
+            "raised": raised, "spent": spent, "readings": readings, "evidenced": evidenced, "at": now, "status": if over.is_some() { "dearer" } else if is.is_none() { "too few runs" } else if small { "too small to judge" } else { "within" }}));
     }
-    (Value::Object(out), warnings)
+    let mut suites = Value::Object(out);
+    retire_missing(&mut suites, Some(now));
+    (suites, warnings)
 }
 
 /// How many test programs cargo links for each crate, read from the tree with no build: its unit tests, each of its
@@ -250,8 +282,8 @@ pub fn program_line(doc: &Value) -> Option<String> {
 }
 
 /// The suites as `fab score` prints them, the dearest first.
-pub fn lines(doc: &Value) -> Vec<String> {
-    let mut suites: Vec<(&String, &Value)> = doc.as_object().into_iter().flatten().collect();
+pub fn lines(doc: &Value, at: f64) -> Vec<String> {
+    let mut suites: Vec<(&String, &Value)> = doc.as_object().into_iter().flatten().filter(|(_, row)| observed(row, Some(at))).collect();
     suites.sort_by(|a, b| b.1["last_s"].as_f64().unwrap_or(0.0).total_cmp(&a.1["last_s"].as_f64().unwrap_or(0.0)));
     if suites.is_empty() {
         return Vec::new();
@@ -259,10 +291,27 @@ pub fn lines(doc: &Value) -> Vec<String> {
     let mut out = vec!["  test suites, CPU seconds a run with compiling, every node at one speed (warns only):".to_owned()];
     for (name, s) in suites {
         let times = s["times"].as_f64().map_or_else(|| "UNKNOWN".to_owned(), |t| format!("x{t:.2} its lowest"));
+        // A suite with no median of its own (under RUNS_MIN runs, or one retired) says UNKNOWN, never 0 s: a zero here
+        // reads as a suite that costs nothing, and the run count and the status beside it are what is true.
+        let seconds = s["last_s"].as_f64().map_or_else(|| "UNKNOWN".to_owned(), |v| format!("{} s", v.round()));
         let raised = s["raised"]["why"].as_str().map_or_else(String::new, |why| format!("; raised by {}: {why}", s["raised"]["sha"].as_str().unwrap_or("?").get(..10).unwrap_or("?")));
-        out.push(format!("      {name}: {} s, {times}, {} runs: {}{raised}", s["last_s"].as_f64().unwrap_or(0.0).round(), s["runs"], s["status"].as_str().unwrap_or("unknown")));
+        out.push(format!("      {name}: {seconds}, {times}, {} runs: {}{raised}", s["runs"], s["status"].as_str().unwrap_or("unknown")));
     }
     out.push("      not in fab's record: the CPU of each test (so no list of the dearest), servers started, git repositories built, bytes written".to_owned());
     out
 }
 
+
+#[test]
+fn brief17137_a_missing_median_is_not_zero_cpu() {
+    let mut rs = Vec::new();
+    for (name, n) in [("toy/few", 9), ("toy/enough", 10)] {
+        rs.extend((0..n).map(|i| Run { suite:name.into(), node:"unit".into(), at:f64::from(i), cpu_s:120.0 }));
+    }
+    let (doc, pages) = pass(&Value::Null, &rs, &Speeds::read(&rs, &Value::Null), &[], 20.0);
+    assert!(pages.is_empty() && doc["toy/few"]["last_s"].is_null());
+    let text = lines(&doc, 20.0).join("\n");
+    assert!(text.contains("toy/enough: 120 s"), "{text}");
+    let few = text.lines().find(|s| s.contains("toy/few:")).unwrap();
+    assert!(few.contains("9 runs") && few.contains("too few runs") && !few.contains(": 0 s"), "{few}");
+}

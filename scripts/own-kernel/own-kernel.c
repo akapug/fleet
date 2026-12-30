@@ -2,7 +2,11 @@
  * Runs CMD in a small virtual machine of its own: the same files, folder, environment and user as here, another kernel.
  * The machine gets the processors and memory this process may use (its cgroup), and it ends with this process.
  * CMD's output, exit status and signals pass through; ended by signal N, the status is 128+N as in a shell.
+ * What CMD listens on stays in the machine (inside.patch, which build puts into libkrun); its calls out go as the job's.
  * -n: no network but the guest's own loopback. -r: CMD is root of the guest; what it writes to the system folders is thrown away at the end.
+ *     With -r two of this computer's mounts may show the same file numbers, and find -xdev crosses from one to the other.
+ * Inside a machine of own-kernel, CMD already has its own kernel and there is no second one: it runs in place, and one line on
+ * stderr says so. Where the outer machine gives less than asked (-r without its root, -n with its network), it ends with 125.
  * Needs /dev/kvm. No root, no setuid file, no namespace of the machine underneath. */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -25,6 +29,9 @@
 #ifndef VERSION
 #define VERSION "unnamed"
 #endif
+/* The mark of a machine, written by its root in its own /dev before CMD: "R N", the outer -r and -n. Root's own file, so no
+ * job on a computer's own kernel can leave one. */
+#define MARK "/dev/own-kernel-machine"
 extern char **environ;
 static bool put(void *u, KrunStr s) { (void)u; fwrite(s.data, 1, s.len, stderr); return true; }
 static KrunPushStrVtable vt = KRUN_VTABLE(KrunPushStrVtable, .drop = NULL, .push = put);
@@ -145,7 +152,8 @@ static int relay(bool one, char **argv) {
 }
 /* In the guest, as its root: what the job's own box had, then the job's user. */
 static const char *SETUP =
-    "u=$1 g=$2 d=$3 r=$4 k=$5 o=$6; shift 6\n[ $o = tty ] || set -- \"$k\" $o \"$@\"\n"
+    "u=$1 g=$2 d=$3 r=$4 k=$5 o=$6 n=$7; shift 7\n[ $o = tty ] || set -- \"$k\" $o \"$@\"\n"
+    "echo \"$r $n\" > " MARK " && chmod 644 " MARK " || exit 125\n"
     /* The box's mount is a setuid file of a user this job cannot see: without nnp it would drop root. */
     "mnt() { setpriv --nnp mount \"$@\"; }\n"
     "ip link set lo up 2>/dev/null\n"
@@ -180,6 +188,18 @@ int main(int argc, char **argv) {
         default: return 125;
     }
     if (optind >= argc) { fprintf(stderr, "own-kernel: no command\n"); return 125; }
+    struct stat mark;
+    FILE *m = fopen(MARK, "r");
+    int was_root = 0, was_cut = 0;
+    if (m && !fstat(fileno(m), &mark) && mark.st_uid == 0 && fscanf(m, "%d %d", &was_root, &was_cut) == 2) {
+        fclose(m);
+        if (root && !(was_root && !geteuid())) { fprintf(stderr, "own-kernel: -r: this is already a machine of own-kernel, whose CMD is not its root, and a machine holds no second one: make own-kernel -r the job's first word and build inside it\n"); return 125; }
+        if (!net && !was_cut) { fprintf(stderr, "own-kernel: -n: this is already a machine of own-kernel, which has the job's network, and a machine holds no second one: make own-kernel -n the job's first word\n"); return 125; }
+        fprintf(stderr, "own-kernel: already in a machine of own-kernel: the command runs here\n");
+        execvp(argv[optind], argv + optind);
+        fprintf(stderr, "own-kernel: %s: %s\n", argv[optind], strerror(errno)); return errno == ENOENT ? 127 : 126;
+    }
+    if (m) fclose(m);
     if (access("/dev/kvm", R_OK | W_OK)) { fprintf(stderr, "own-kernel: /dev/kvm: %s: ask for a box that has it\n", strerror(errno)); return 125; }
     long cpus = processors(), mib = mebibytes();
     if (mib < 256) { fprintf(stderr, "own-kernel: %ld MiB of memory are left for the machine, and it needs 256: ask for more\n", mib < 0 ? 0 : mib); return 125; }
@@ -200,7 +220,7 @@ int main(int argc, char **argv) {
     KrunFsOverlay over = krun_fs_overlay_new();
     KrunPayload kernel = krun_payload_load_krunfw(&e); ok("kernel");
     KrunInitBuilder b = krun_init_config_builder();
-    const char *pre[] = {"/bin/sh", "-c", SETUP, "own-kernel", u, g, cwd, root ? "1" : "0", self, how};
+    const char *pre[] = {"/bin/sh", "-c", SETUP, "own-kernel", u, g, cwd, root ? "1" : "0", self, how, net ? "0" : "1"};
     for (size_t i = 0; i < sizeof pre / sizeof *pre; i++) krun_init_builder_arg(b, KRUN_STR(pre[i]));
     for (int i = optind; i < argc; i++) krun_init_builder_arg(b, KRUN_STR(argv[i]));
     for (char **p = environ; *p; p++) krun_init_builder_env_var(b, KRUN_STR(*p));
@@ -217,6 +237,9 @@ int main(int argc, char **argv) {
     KrunConsoleDevice con = krun_console_builder_build(cb, &e); ok("console");
     krun_device_manager_add(dm, con);
     struct rlimit rl; getrlimit(RLIMIT_NOFILE, &rl); rl.rlim_cur = rl.rlim_max; setrlimit(RLIMIT_NOFILE, &rl);
+    /* -r puts overlays on the guest's folders, and those take none of the host's mounts (inside.patch). Set after CMD's
+     * environment is read, so CMD never sees it. */
+    if (root) setenv("OWN_KERNEL_ONE_FS", "1", 1); else unsetenv("OWN_KERNEL_ONE_FS");
     KrunFsDevice fs = krun_fs_device_new(KRUN_STR("/dev/root"), KRUN_PATH("/"), &e); ok("files");
     krun_fs_device_set_overlay(fs, over); krun_device_manager_add(dm, fs);
     krun_device_manager_add(dm, vs);

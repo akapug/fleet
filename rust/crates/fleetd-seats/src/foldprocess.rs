@@ -51,7 +51,7 @@ pub fn snapshot(path: &Path) -> Result<(Vec<Record>, Stamp), String> {
 /// the file had when it opened are read; what the seat appends meanwhile is the placement's sealed handoff tail.
 /// Returns the records (numbered from 1 within the window), their seal (the digest covers exactly the window's bytes
 /// `[start, size)`) and, for a windowed read, the [`SourceWindow`] it read.
-/// A source over `compaction.fold_child_memory_bytes`'s fold bound folds this tail instead of being refused: its records
+/// A source over the fold child memory bound folds this tail instead of being refused: its records
 /// are all inside the window, earlier owner words stay in their own records (named in the notice).
 pub fn snapshot_tail(path: &Path, tail_bytes: Option<u64>) -> Result<(Vec<Record>, Stamp, Option<crate::foldnotice::SourceWindow>), String> {
     use std::io::{BufRead, Seek, SeekFrom};
@@ -300,7 +300,7 @@ pub fn fold_source(
         ));
     }
     // ONE read of the source: the records and the seal of exactly the bytes they came from. An over-bound source names
-    // a tail window (`knobs.source_tail_bytes`, the front's compaction.fold_source_tail_bytes): the last that many
+    // a tail window (`knobs.source_tail_bytes`, the front's 1 GiB tail window): the last that many
     // bytes, cut at a line boundary, fold instead of the whole file, and the notice names where earlier owner words stay.
     let (mut recs, stamp, window) = snapshot_tail(path, knobs.source_tail_bytes).map_err(Refused::Why)?;
     if let Some(w) = &window {

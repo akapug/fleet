@@ -1,34 +1,9 @@
 
-use fleetd_store::settings::catalog::Catalog;
-use fleetd_store::settings::val::to_serde;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const MAX_BYTES: u64 = 12_000;
 const BRIEF_READ_MAX: u64 = 1024 * 1024;
-pub const PUBLIC_SLICE_MAX_BYTES: u64 = 8_500;
 const FILES: [&str; 3] = ["AGENTS.md", "culture/plain/rules.md", "culture/plain/agents.json"];
-
-pub fn public_slice_max_bytes() -> Result<u64, String> {
-    Ok(PUBLIC_SLICE_MAX_BYTES)
-}
-
-pub fn default_brief() -> Result<String, String> {
-    let cat = Catalog::shipped_fleet_arc();
-    let get = |k: &str| cat.default_of(k).map(to_serde).ok_or_else(|| format!("shipped catalog missing {k}"));
-    if get("fleet.culture")?.as_str() != Some("plain") { return Err("the core startup budget requires plain as the shipped default".into()); }
-    let sub = |s: &str| [("seat", "seat"), ("role", "lead"), ("room", "main"), ("room_flag", ""), ("arm", ""), ("expiry", ""), ("lanes", "")]
-        .iter().fold(s.to_owned(), |acc, (k, v)| acc.replace(&format!("{{{k}}}"), v));
-    let list = |k: &str| -> Result<Vec<String>, String> { get(k)?.as_array().ok_or_else(|| format!("{k} is not a list"))?.iter().map(|v| v.as_str().map(sub).ok_or_else(|| format!("{k} holds non-text"))).collect() };
-    let mut lines = list("seats.brief_steps")?;
-    let mid = vec![
-        get("seats.brief_pm_line")?.as_str().ok_or("seats.brief_pm_line")?.to_owned(),
-        "Delegate only when the task benefits; capacity never creates work.".to_owned(),
-        "Report what changed, the checks that ran, and any remaining uncertainty.".to_owned(),
-    ];
-    let at = lines.len().min(1);
-    lines.splice(at..at, mid);
-    Ok(lines.join("\n"))
-}
 
 pub fn check(root: &Path, brief: &str, extra: &str) -> Result<u64, String> {
     let mut total = (brief.len() as u64)
@@ -47,65 +22,6 @@ pub fn check(root: &Path, brief: &str, extra: &str) -> Result<u64, String> {
     Ok(total)
 }
 
-pub const USAGE: &str = "usage: fleetd brief-budget [--brief-file FILE]";
-
-#[derive(Debug, PartialEq, Eq)]
-enum CliAction<'a> {
-    Help,
-    Default,
-    BriefFile(&'a str),
-    Refuse(&'static str),
-}
-
-fn parse_cli_args(args: &[String]) -> CliAction<'_> {
-    // A split filename is data, even when it is literally `-h` or `--help`.
-    if let [f, p] = args {
-        if f == "--brief-file" && !p.is_empty() {
-            return CliAction::BriefFile(p.as_str());
-        }
-    }
-    if fleetd_infra::argv::asks_help(args) {
-        return CliAction::Help;
-    }
-    match args {
-        [] => CliAction::Default,
-        [single] => match single.strip_prefix("--brief-file=") {
-            Some(p) if !p.is_empty() => CliAction::BriefFile(p),
-            _ => CliAction::Refuse(USAGE),
-        },
-        _ => CliAction::Refuse(USAGE),
-    }
-}
-
-pub fn cli(args: &[String]) -> i32 {
-    let brief = match parse_cli_args(args) {
-        CliAction::Help => {
-            println!("{USAGE}");
-            return 0;
-        }
-        CliAction::Refuse(usage) => {
-            eprintln!("startup budget: {usage}");
-            return 2;
-        }
-        CliAction::Default => default_brief(),
-        CliAction::BriefFile(p) => fleetd_infra::fs::read_no_follow(Path::new(p), BRIEF_READ_MAX, false)
-            .map_err(|e| format!("{p}: {e}"))
-            .and_then(|(b, _)| String::from_utf8(b).map_err(|e| e.to_string())),
-    };
-    let root = std::env::current_exe().ok().and_then(|p| p.parent().and_then(|b| b.parent()).map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("."));
-    let bar = public_slice_max_bytes();
-    match (brief, bar) {
-        (Ok(b), Ok(bar)) => match check(&root, &b, "") {
-            Ok(bytes) => {
-                let doc = serde_json::json!({"bytes": bytes, "budget_tokens": bytes.div_ceil(4), "limit_bytes": MAX_BYTES, "bar_bytes": bar});
-                println!("{}", String::from_utf8_lossy(&fleetd_infra::json::encode(&doc).unwrap_or_default()));
-                0
-            }
-            Err(e) => { println!("startup budget: {e}"); 1 }
-        },
-        (Err(e), _) | (_, Err(e)) => { println!("startup budget: {e}"); 1 }
-    }
-}
 
 #[cfg(test)]
 mod hardening_tests {
@@ -133,25 +49,5 @@ mod hardening_tests {
             err.contains("bound"),
             "oversized file must be rejected by bounded read before full allocation: {err}"
         );
-    }
-
-    #[test]
-    fn cli_parses_help_inline_brief_file_and_exits_two_on_bad_args() {
-        let w = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
-        assert_eq!(parse_cli_args(&w(&[])), CliAction::Default);
-        assert_eq!(parse_cli_args(&w(&["--help"])), CliAction::Help);
-        assert_eq!(parse_cli_args(&w(&["-h"])), CliAction::Help);
-        assert_eq!(parse_cli_args(&w(&["--brief-file", "-h"])), CliAction::BriefFile("-h"));
-        assert_eq!(parse_cli_args(&w(&["--brief-file", "--help"])), CliAction::BriefFile("--help"));
-        assert_eq!(parse_cli_args(&w(&["--brief-file", "/tmp/b.txt"])), CliAction::BriefFile("/tmp/b.txt"));
-        assert_eq!(parse_cli_args(&w(&["--brief-file=/tmp/b.txt"])), CliAction::BriefFile("/tmp/b.txt"));
-        assert_eq!(parse_cli_args(&w(&["--brief-file="])), CliAction::Refuse(USAGE));
-        assert_eq!(parse_cli_args(&w(&["--brief-file", ""])), CliAction::Refuse(USAGE));
-        assert_eq!(parse_cli_args(&w(&["--brief-file"])), CliAction::Refuse(USAGE));
-        assert_eq!(parse_cli_args(&w(&["--bogus"])), CliAction::Refuse(USAGE));
-        assert_eq!(cli(&w(&["--help"])), 0);
-        assert_eq!(cli(&w(&["-h"])), 0);
-        assert_eq!(cli(&w(&["--bogus"])), 2);
-        assert_eq!(cli(&w(&["--brief-file="])), 2);
     }
 }

@@ -109,6 +109,11 @@ impl Write for TlsStream {
 }
 
 impl TlsStream {
+    /// How long one read waits for the peer's bytes.
+    pub(crate) fn set_read_timeout(&self, limit: std::time::Duration) -> io::Result<()> {
+        self.inner.sock.set_read_timeout(Some(limit))
+    }
+
     /// Send the TLS close_notify alert and flush it, so the peer sees a clean TLS shutdown rather
     /// than a bare TCP close. rustls does NOT send close_notify on drop: without this the peer's
     /// next read ends in `UnexpectedEof` instead of a clean end of stream. A failure here is not

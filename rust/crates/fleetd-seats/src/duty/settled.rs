@@ -2,6 +2,7 @@
 //! (crate::settled). It writes only the caller's own list. A helper runs as its seat, so this door cannot tell the two
 //! apart: rules/legacy_fence.ts refuses a helper's add, set or drop.
 
+use super::best::is_date;
 use super::*;
 use crate::settled::{block, entries, DEFAULT_BYTES, FIELD};
 
@@ -14,10 +15,6 @@ What you settled with the owner (one line each with the day), carried word for w
 
 fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn is_date(s: &str) -> bool {
-    s.len() == 10 && UtcTimestamp::parse_rfc3339(&format!("{s}T00:00:00Z")).is_some()
 }
 
 fn today_utc() -> String {
@@ -65,6 +62,71 @@ fn refresh_settled(duty: &SeatsDuty, raw: &Option<Map<String, Value>>, seat: &st
     refresh(&duty.global_dir, &map, seat, session);
 }
 
+/// Which arm of the door called [`settle_put`]: the word in the refusals, where the entry goes (`None` pushes at the end for
+/// `add`, `Some(at)` replaces in place for `set`), the typed number for `set`'s no-entry refusal, and the answer word.
+struct Put<'a> {
+    verb: &'a str,
+    place: Option<usize>,
+    entry_no: &'a str,
+    word: String,
+}
+
+/// The one writer `add` and `set` share: build the entry (text, date, at), measure the list, refuse over the cap, keep the
+/// session, write the field, refresh and answer. What the two arms differ in rides in [`Put`], so this takes five arguments
+/// rather than nine.
+fn settle_put(
+    duty: &SeatsDuty,
+    raw: &Option<Map<String, Value>>,
+    own: &str,
+    put: &Put<'_>,
+    text: String,
+    date: String,
+) -> CliAnswer {
+    let cap = DEFAULT_BYTES;
+    let verb = put.verb;
+    let entry_no = put.entry_no;
+    let word = put.word.as_str();
+    let mut refused = None;
+    let mut missing = false;
+    let mut size = 0;
+    let mut session = None;
+    let wrote = ownrecord::fenced_update(duty, "settled", own, |rec| {
+        let mut list = entries(rec);
+        let mut entry = Map::new();
+        entry.insert("text".into(), json!(text));
+        entry.insert("date".into(), json!(date));
+        entry.insert("at".into(), json!(UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)));
+        match put.place {
+            None => list.push(Value::Object(entry)),
+            Some(at) => {
+                if at >= list.len() {
+                    missing = true;
+                    return;
+                }
+                list[at] = Value::Object(entry);
+            }
+        }
+        size = block(&list, usize::MAX).len();
+        if size > cap {
+            refused = Some(format!(
+                "fleet seat settled {verb}: refused - the list would take {size} bytes, over {cap} bytes; shorten it or drop one first (fleet seat settled drop N); nothing was written"
+            ));
+            return;
+        }
+        session = rec.get("session").and_then(Value::as_str).map(str::to_owned);
+        rec.insert(FIELD.into(), Value::Array(list));
+    });
+    match (wrote, missing, refused) {
+        (Err(a), _, _) => a,
+        (_, true, _) => CliAnswer::refuse(1, format!("fleet seat settled {verb}: {own} has no entry {entry_no}; nothing was written")),
+        (_, _, Some(why)) => CliAnswer::refuse(1, why),
+        _ => {
+            refresh_settled(duty, raw, own, session.as_deref());
+            CliAnswer::out(0, vec![format!("fleet seat settled: {word}; {size} of {cap} bytes, carried at every compaction and fold of {own}")])
+        }
+    }
+}
+
 pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> CliAnswer {
     let usage = || CliAnswer::refuse(2, USAGE.to_owned());
     if asks_help(rest) {
@@ -78,34 +140,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
             let Some((text, date)) = parse_text_and_date(&rest[1..]) else {
                 return usage();
             };
-            let mut refused = None;
-            let mut size = 0;
-            let mut session = None;
-            let wrote = ownrecord::fenced_update(duty, "settled", &own, |rec| {
-                let mut list = entries(rec);
-                let mut entry = Map::new();
-                entry.insert("text".into(), json!(text));
-                entry.insert("date".into(), json!(date));
-                entry.insert("at".into(), json!(UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)));
-                list.push(Value::Object(entry));
-                size = block(&list, usize::MAX).len();
-                if size > cap {
-                    refused = Some(format!(
-                        "fleet seat settled add: refused - the list would take {size} bytes, over {cap} bytes; shorten it or drop one first (fleet seat settled drop N); nothing was written"
-                    ));
-                    return;
-                }
-                session = rec.get("session").and_then(Value::as_str).map(str::to_owned);
-                rec.insert(FIELD.into(), Value::Array(list));
-            });
-            match (wrote, refused) {
-                (Err(a), _) => a,
-                (_, Some(why)) => CliAnswer::refuse(1, why),
-                _ => {
-                    refresh_settled(duty, &raw, &own, session.as_deref());
-                    CliAnswer::out(0, vec![format!("fleet seat settled: written; {size} of {cap} bytes, carried at every compaction and fold of {own}")])
-                }
-            }
+            settle_put(duty, &raw, &own, &Put { verb: "add", place: None, entry_no: "", word: "written".to_owned() }, text, date)
         }
         Some("set") => {
             let Some(n) = rest.get(1) else {
@@ -117,40 +152,7 @@ pub(super) fn seat_settled(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -
             let Some((text, date)) = parse_text_and_date(&rest[2..]) else {
                 return usage();
             };
-            let mut refused = None;
-            let mut missing = false;
-            let mut size = 0;
-            let mut session = None;
-            let wrote = ownrecord::fenced_update(duty, "settled", &own, |rec| {
-                let mut list = entries(rec);
-                if at >= list.len() {
-                    missing = true;
-                    return;
-                }
-                let mut entry = Map::new();
-                entry.insert("text".into(), json!(text));
-                entry.insert("date".into(), json!(date));
-                entry.insert("at".into(), json!(UtcTimestamp::now().map_or(0.0, UtcTimestamp::as_unix_f64)));
-                list[at] = Value::Object(entry);
-                size = block(&list, usize::MAX).len();
-                if size > cap {
-                    refused = Some(format!(
-                        "fleet seat settled set: refused - the list would take {size} bytes, over {cap} bytes; shorten it or drop one first (fleet seat settled drop N); nothing was written"
-                    ));
-                    return;
-                }
-                session = rec.get("session").and_then(Value::as_str).map(str::to_owned);
-                rec.insert(FIELD.into(), Value::Array(list));
-            });
-            match (wrote, missing, refused) {
-                (Err(a), _, _) => a,
-                (_, true, _) => CliAnswer::refuse(1, format!("fleet seat settled set: {own} has no entry {n}; nothing was written")),
-                (_, _, Some(why)) => CliAnswer::refuse(1, why),
-                _ => {
-                    refresh_settled(duty, &raw, &own, session.as_deref());
-                    CliAnswer::out(0, vec![format!("fleet seat settled: updated {n}; {size} of {cap} bytes, carried at every compaction and fold of {own}")])
-                }
-            }
+            settle_put(duty, &raw, &own, &Put { verb: "set", place: Some(at), entry_no: n, word: format!("updated {n}") }, text, date)
         }
         Some("drop") => {
             let [_, n] = rest else {

@@ -9,9 +9,12 @@
 //!   pass `landmeter`         every 120 s: what main's new commits close or name on the task rows, the rows of
 //!                            dead seats, and the bands of `fleet land meter` (land/lander/meter.rs).
 //!   `past`                   in `stand`: a push past a landing engine, told in its project's room (past.rs).
+//!   `requests`               in `stand`: red checks of the customer on a request that a person merges, told to its author (requests.rs).
 
+mod lane_reds;
 pub mod lands;
 mod past;
+pub(crate) mod requests;
 pub mod stand;
 
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -127,7 +130,6 @@ impl Conf {
     }
 
     pub fn read(raw: &dyn Fn(&str) -> Option<Value>) -> Conf {
-        let num = |k: &str, d: f64, lo: f64, hi: f64| raw(k).and_then(|v| v.as_f64()).filter(|x| (lo..=hi).contains(x)).unwrap_or(d);
         let flag = |k: &str, d: bool| raw(k).and_then(|v| v.as_bool()).unwrap_or(d);
         let named = |k: &str| raw(k).and_then(|v| v.as_str().map(str::trim).map(str::to_owned)).filter(|s| !s.is_empty());
         let words = |k: &str, d: &[&str]| -> Vec<String> {
@@ -150,12 +152,13 @@ impl Conf {
         const BARS_NINE_MIN: f64 = 8.0;
         const BARS_NO_RED_PCT: f64 = 90.0;
         const BARS_SPELLS: u64 = 3;
+        const GIT_TIMEOUT_S: u64 = 60;
         Conf {
             retain_s: RETAIN_DAYS * DAY,
             read_timeout_s: READ_TIMEOUT_S,
             measured: named("land.meter.repo").or_else(|| named("keeper_lag.repo")),
             trunk_ref: "refs/remotes/origin/main".to_owned(),
-            git_timeout_s: num("keeper_lag.git_timeout_s", 60.0, 5.0, 600.0) as u64,
+            git_timeout_s: GIT_TIMEOUT_S,
             fetches: flag("bones.keeper_lag.enabled", true),
             fetch_every_s: FETCH_EVERY_S,
             left_after_s: LAND_LEFT_AFTER_S,

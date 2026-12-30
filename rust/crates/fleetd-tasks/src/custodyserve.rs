@@ -1482,10 +1482,7 @@ fn reading(estate: &Estate) -> Result<Value, String> {
     let names = register
         .names()
         .map_err(|e| format!("seat register unread: {e}"))?;
-    // Resolve the effective directory once: read_rest would reopen a recently changed
-    // settings file for every seat. The individual rest records still need fresh reads.
-    let setting = fleetd_infra::settings_until::over(&doc, lifecycle::REST_DIR_KEY, now);
-    let rest_dir = lifecycle::rest_dir_at(&estate.root, setting.and_then(Value::as_str));
+    let rest_dir = lifecycle::rest_dir(&estate.root);
     let slots_dir = crate::lane_census::slots_dir(&estate.root, &doc);
     let mut seats = Map::new();
     for name in names {
@@ -2252,7 +2249,7 @@ mod hardening_w3_tests {
         seed_claims_book(
             &global,
             &[
-                ("worktree:repo:helper-fleet-demoqc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
+                ("worktree:repo:helper-fleet-demotc-qwen-2-task-15102", "alice", Some("task/25102"), t + 600.0),
                 ("worktree:other:someone-else", "bob", None, t + 600.0),
             ],
         );
@@ -2264,7 +2261,7 @@ mod hardening_w3_tests {
         let row = &rows[0];
         assert_eq!(row["agent"].as_str(), Some("alice"), "{row:#?}");
         assert_eq!(row["row"].as_str(), Some("task/25102"), "{row:#?}");
-        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demoqc-qwen-2-task-15102"), "{row:#?}");
+        assert_eq!(row["lane"].as_str(), Some("helper-fleet-demotc-qwen-2-task-15102"), "{row:#?}");
         assert_eq!(row["running"].as_bool(), Some(true), "{row:#?}");
         assert!(alice["execution_why"].is_null(), "a read book leaves no why: {alice}");
         let _ = std::fs::remove_dir_all(&dir);

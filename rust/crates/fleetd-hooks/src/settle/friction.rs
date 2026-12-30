@@ -865,12 +865,12 @@ mod hardening_tests {
         );
 
         // Real seat refusal still records as expected.
-        committed(&dir, &make("fleet-demokc", "real-session", "toolu_real_1"), 240);
+        committed(&dir, &make("fleet-demomc", "real-session", "toolu_real_1"), 240);
         let raw = fs::read_to_string(&ledger).expect("real seat refusal must write friction.jsonl");
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), 1, "expected exactly 1 row for real seat: {raw}");
         let row: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(row["seat"], serde_json::json!("fleet-demokc"));
+        assert_eq!(row["seat"], serde_json::json!("fleet-demomc"));
         assert_eq!(row["facts"]["tool_use_id"], serde_json::json!("toolu_real_1"));
         let _ = fs::remove_dir_all(&dir);
     }

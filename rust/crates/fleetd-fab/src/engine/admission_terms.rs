@@ -41,13 +41,17 @@ pub(super) struct DiskOperands {
 pub(super) struct Weighed { pub(super) tightest: f64, pub(super) wins: f64, pub(super) share: f64, pub(super) cpus: f64, pub(super) mine: u64, pub(super) others: u64 }
 
 impl JobEngine {
+    /// Use the same slice for admission and for the running job's hard ceiling.
+    pub(super) fn slice_budget(&self, node: &NodeRecord) -> Option<u64> {
+        node.memory_slice_max_bytes.or_else(|| {
+            node_runner::memory_budget_bytes(node.memory_total_bytes, self.config.compute_memory_percent, node.reserve().effective().1)
+        })
+    }
+
     /// The memory operands of `needs` on `node`; None when the node reported no RAM (live then admits on memory).
     pub(super) fn mem_operands(&self, node: &NodeRecord, light: Option<&crate::light_node::Profile>, needs: &PlacementNeeds<'_>, booked: &booked_memory::BookedMemory) -> Option<MemOperands> {
         if node.memory_total_bytes == 0 && node.memory_available_bytes == 0 { return None; }
-        let reserve_ram = node.reserve().effective().1;
-        let slice_budget = node.memory_slice_max_bytes.or_else(|| {
-            node_runner::memory_budget_bytes(node.memory_total_bytes, self.config.compute_memory_percent, reserve_ram)
-        });
+        let slice_budget = self.slice_budget(node);
         let base_avail = if node.memory_available_bytes > 0 { node.memory_available_bytes } else { node.memory_total_bytes };
         let effective_avail = base_avail.saturating_sub(booked.unheld(node));
         // A light node charges each job crate::light_node::charge (its known need, else job_memory_gb_max) and keeps its own

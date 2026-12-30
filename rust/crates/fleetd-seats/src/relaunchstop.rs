@@ -43,6 +43,10 @@ pub struct Bounds {
 
 /// Shipped settle wait after interrupting a running turn on `relaunch --now` (1 s).
 const RELAUNCH_NOW_SETTLE_S: f64 = 1.0;
+/// Shipped drain wait for a queued relaunch's turn to end before reporting overdue (600 s).
+pub const RELAUNCH_DRAIN_DEFAULT_S: f64 = 600.0;
+/// Claude Code exit dialog confirmation option ("Exit and stop tasks").
+pub const RELAUNCH_NOW_DIALOG: &str = "Exit and stop tasks";
 
 impl Bounds {
     /// Every bound, or the first one that does not read (a relaunch then refuses, nothing typed).
@@ -56,7 +60,7 @@ impl Bounds {
             settle_s: RELAUNCH_NOW_SETTLE_S,
             exit_s: NOW_EXIT_DEFAULT_S,
             look_s: NOW_LOOK_DEFAULT_S,
-            dialog: settings.text("seats.relaunch_now_dialog")?,
+            dialog: RELAUNCH_NOW_DIALOG.to_owned(),
             tail_lines: crate::gather::PANE_TAIL_LINES_DEFAULT,
             presence_settle_s: finite("seats.presence_settle_s")?,
             questions: crate::cliprompt::guarding(settings),
@@ -67,7 +71,7 @@ impl Bounds {
 /// CLAUDE CODE'S EXIT DIALOG. It is a `seats.blocking_prompts` row, NAMED ONLY: whether an exit may end the seat's
 /// background work is the relaunch's call ([`crate::relaunchqueue`]), never a start watch's or the health sensor's,
 /// and while it shows every typed line is refused, as at every row. The page is known by its row's question AND by
-/// its menu drawing `option` (`seats.relaunch_now_dialog`, "Exit and stop tasks"), read as every question is read
+/// its menu drawing `option` ([`RELAUNCH_NOW_DIALOG`], "Exit and stop tasks"), read as every question is read
 /// (crate::cliprompt: its drawing stripped, wrapped lines joined, no input box under it), never by a bare
 /// substring. -> the question the screen waits on, and whether it is the exit dialog; None when no row's question
 /// shows.
@@ -332,6 +336,9 @@ pub const TURN_STARTED: &str = "a turn started, or its turn did not read, at its
 /// Heads the line of a stop's answer that names what still runs.
 pub(crate) const LEFT_RUNNING: &str = "still running, started under it";
 
+/// Programs that serve more than one agent, by `comm`: never ended for one, whosever words they carry.
+const SHARED: [&str; 4] = ["fleetd", "fabd", "sccache", "tmux: server"];
+
 /// What runs below a seat's processes, each with its birth, noted while they live: one that outlives its parent is under
 /// process 1, and nothing then says whose it was. What the census names another seat's or a stranger's is never signalled,
 /// and nothing below it is read.
@@ -348,7 +355,8 @@ impl<'a> Below<'a> {
         Below { seat, census, proc_root, own: BTreeMap::new(), theirs: BTreeMap::new() }
     }
 
-    fn another_s(&self, pid: i32) -> bool {
+    /// What is another seat's or a stranger's, and so is never signalled and nothing below it is read.
+    pub(crate) fn another_s(&self, pid: i32) -> bool {
         let named = |r: &crate::census::Row| r.pid == pid && r.seat.as_deref().is_some_and(|s| s != self.seat);
         self.census.stranger(pid) || self.census.rows.iter().any(named) || self.census.waiters.iter().any(|(s, pids)| s != self.seat && pids.contains(&pid))
     }
@@ -365,9 +373,33 @@ impl<'a> Below<'a> {
         }
     }
 
+    /// Adds what the seat started and left in the background: its parent has ended, so no walk of parents reaches it.
+    /// Proven this seat's only by all three words that what a start runs in its pane inherits: the seat's name, this
+    /// pane's `handle` and this fleet home. A person's own shell may carry the seat's name and is not it. An environ that
+    /// does not read proves nothing. Asked before the stop begins, so nothing a later start runs is taken.
+    pub(crate) fn left_behind(&mut self, handle: &str, global_dir: &Path) {
+        if self.proc_root != Path::new("/proc") { return; }
+        // fail-open-allow: a table that does not list finds nothing, and nothing is ended.
+        let Ok(listed) = std::fs::read_dir(self.proc_root) else { return };
+        for pid in listed.filter_map(|e| e.ok()?.file_name().to_str()?.parse::<i32>().ok()) {
+            let at = self.proc_root.join(pid.to_string());
+            // fail-open-allow: an environ that does not read proves nothing, so its process is left alone.
+            let Ok(raw) = std::fs::read(at.join("environ")) else { continue };
+            let env = crate::wake::waiters::env_of(&raw);
+            let says = |name: &str, word: &str| env.get(name).is_some_and(|v| v == word);
+            if !says("FLEET_CHAT_NAME", self.seat) || !says(crate::freezer::PANE_ENV, handle) || !crate::census::of_fleet_home(&env, global_dir) {
+                continue;
+            }
+            let Ok((_, born)) = crate::wake::relaunch::stat_info(self.proc_root, pid) else { continue };
+            // fail-open-allow: a name that does not read counts as shared, so its process is left alone.
+            let shared = std::fs::read_to_string(at.join("comm")).map_or(true, |c| SHARED.contains(&c.trim_end()));
+            if shared || self.another_s(pid) { &mut self.theirs } else { &mut self.own }.insert(pid, Some(born));
+        }
+    }
+
     /// Once the seat's processes have ended: what they left gets a moment to end itself, then SIGTERM, then SIGKILL. -> the
     /// line that names by pid what still runs, when anything does.
-    fn end(mut self, typed: &mut Vec<String>) -> Option<String> {
+    pub(crate) fn end(mut self, typed: &mut Vec<String>) -> Option<String> {
         use fleetd_infra::proc::{SIGKILL, SIGTERM};
         let proc_root = self.proc_root;
         let prune = |m: &mut BTreeMap<i32, Option<u64>>| m.retain(|p, b| !ended(proc_root, *p, *b));
@@ -457,6 +489,96 @@ fn still_running_err(verb: &str, seat: &str, how: &Stop<'_>, bounds: &Bounds, li
     )
 }
 
+/// The one wait a stop runs: while any pid of `live` still runs as the process seen born, note what runs below it,
+/// escalate `SIGTERM` then `SIGKILL` (its running commands first, spared what another seat runs) once
+/// `can_escalate`, and look again — inside `deadline`, or the `SIGKILL` reap window once a SIGKILL went. `typed`
+/// takes each escalation line as it goes. `after_each_sleep`, when given, runs after every sleep and its `Some(line)`
+/// joins `typed` (`stop_first`'s exit-dialog confirm). `Ok(())` only once every process is proven gone; `Err` names
+/// the processes still alive at the refusal, for [`still_running_err`].
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn wait_live_ended(
+    live: &mut BTreeMap<i32, Option<u64>>,
+    below: &mut Below<'_>,
+    typed: &mut Vec<String>,
+    proc_root: &Path,
+    bounds: &Bounds,
+    deadline: f64,
+    can_escalate: bool,
+    clock: &mut BoxClock<'_>,
+    mut after_each_sleep: Option<&mut dyn FnMut(&mut BoxClock<'_>, f64) -> Option<String>>,
+) -> Result<(), BTreeMap<i32, Option<u64>>> {
+    let look_s = if bounds.look_s.is_finite() { bounds.look_s.max(0.01) } else { 0.01 };
+    let wait_start = (clock.now)();
+    let remaining = (deadline - wait_start).max(0.0);
+    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * POST_CLOSE_SHARE);
+    let after_term = (remaining - post_close_grace).max(0.0);
+    let term_grace = SIGTERM_GRACE_S.min(after_term * SIGTERM_SHARE);
+    let term_at = wait_start + post_close_grace;
+    let kill_at = term_at + term_grace;
+    let mut sent_term = false;
+    let mut sent_kill = false;
+    let mut kill_deadline: Option<f64> = None;
+    loop {
+        live.retain(|pid, b| !ended(proc_root, *pid, *b));
+        if live.is_empty() {
+            break;
+        }
+        below.note(live);
+        let now = (clock.now)();
+        let left = deadline - now;
+        if can_escalate && !sent_term && now >= term_at {
+            sent_term = true;
+            if escalate_live(live, fleetd_infra::proc::SIGTERM) {
+                typed.push("SIGTERM".to_owned());
+            }
+            live.retain(|pid, b| !ended(proc_root, *pid, *b));
+            if live.is_empty() {
+                break;
+            }
+        }
+        if can_escalate && sent_term && !sent_kill && now >= kill_at {
+            sent_kill = true;
+            let shells: BTreeMap<i32, Option<u64>> = live.iter()
+                .filter(|&(&pid, &b)| signals(pid, b, 0))
+                .flat_map(|(pid, _)| crate::working::tool_trees(proc_root, i64::from(*pid))).filter(|(pid, _)| !below.another_s(*pid)).map(|(pid, born)| (pid, Some(born))).collect();
+            if escalate_live(&shells, fleetd_infra::proc::SIGKILL) {
+                typed.push(format!("SIGKILL to {} process(es) of its running commands", shells.len()));
+            }
+            if escalate_live(live, fleetd_infra::proc::SIGKILL) {
+                typed.push("SIGKILL".to_owned());
+                kill_deadline = Some((now + SIGKILL_REAP_S).min(deadline));
+            }
+            live.retain(|pid, b| !ended(proc_root, *pid, *b));
+            if live.is_empty() {
+                break;
+            }
+        }
+        let eff_deadline = kill_deadline.unwrap_or(deadline);
+        let eff_left = eff_deadline - now;
+        if !eff_left.is_finite() || eff_left <= 0.0 || !left.is_finite() || left <= 0.0 {
+            return Err(std::mem::take(live));
+        }
+        let next_step = if can_escalate {
+            let next_stage = if !sent_term {
+                (term_at - now).max(1e-6)
+            } else if !sent_kill {
+                (kill_at - now).max(1e-6)
+            } else {
+                eff_left
+            };
+            let poll_cap = if sent_term { look_s.min(0.25) } else { look_s };
+            eff_left.min(poll_cap).min(next_stage)
+        } else {
+            left.min(look_s)
+        };
+        (clock.sleep)(next_step);
+        if let Some(line) = after_each_sleep.as_mut().and_then(|after| (*after)(clock, look_s)) {
+            typed.push(line);
+        }
+    }
+    Ok(())
+}
+
 /// Wait for one pane leader `leader` (born at `born`) to exit after `host.stop(handle)` in the no-census-row
 /// fallback path of `fleet seat stop`/`close`, escalating `SIGTERM` -> `SIGKILL` within `bounds.exit_s`.
 /// Returns `Ok(())` only once the process is proven gone; else `Err` naming the surviving PID and `kill -9`.
@@ -473,78 +595,13 @@ pub(crate) fn wait_pane_leader_ended(
     mut below: Below<'_>,
 ) -> Result<Option<String>, String> {
     let exit_s = if bounds.exit_s.is_finite() { bounds.exit_s.max(0.0) } else { 0.0 };
-    let look_s = if bounds.look_s.is_finite() { bounds.look_s.max(0.01) } else { 0.01 };
-    let wait_start = (clock.now)();
-    let deadline = wait_start + exit_s;
-    let remaining = (deadline - wait_start).max(0.0);
-    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * POST_CLOSE_SHARE);
-    let after_term = (remaining - post_close_grace).max(0.0);
-    let term_grace = SIGTERM_GRACE_S.min(after_term * SIGTERM_SHARE);
-    let term_at = wait_start + post_close_grace;
-    let kill_at = term_at + term_grace;
+    let deadline = (clock.now)() + exit_s;
     let can_escalate = proc_root == Path::new("/proc") && exit_s > 0.0;
     let mut live = BTreeMap::from([(leader, Some(born))]);
     let mut typed = vec![format!("its pane {handle} closed")];
-    let mut sent_term = false;
-    let mut sent_kill = false;
-    let mut kill_deadline: Option<f64> = None;
-    loop {
-        live.retain(|pid, b| !ended(proc_root, *pid, *b));
-        if live.is_empty() {
-            break;
-        }
-        below.note(&live);
-        let now = (clock.now)();
-        let left = deadline - now;
-        if can_escalate && !sent_term && now >= term_at {
-            sent_term = true;
-            if escalate_live(&live, fleetd_infra::proc::SIGTERM) {
-                typed.push("SIGTERM".to_owned());
-            }
-            live.retain(|pid, b| !ended(proc_root, *pid, *b));
-            if live.is_empty() {
-                break;
-            }
-        }
-        if can_escalate && sent_term && !sent_kill && now >= kill_at {
-            sent_kill = true;
-            let shells: BTreeMap<i32, Option<u64>> = live
-                .iter()
-                .filter(|&(&pid, &b)| signals(pid, b, 0))
-                .flat_map(|(pid, _)| crate::working::tool_trees(proc_root, i64::from(*pid)))
-                .map(|(pid, b)| (pid, Some(b)))
-                .collect();
-            if escalate_live(&shells, fleetd_infra::proc::SIGKILL) {
-                typed.push(format!("SIGKILL to {} process(es) of its running commands", shells.len()));
-            }
-            if escalate_live(&live, fleetd_infra::proc::SIGKILL) {
-                typed.push("SIGKILL".to_owned());
-                kill_deadline = Some((now + SIGKILL_REAP_S).min(deadline));
-            }
-            live.retain(|pid, b| !ended(proc_root, *pid, *b));
-            if live.is_empty() {
-                break;
-            }
-        }
-        let eff_deadline = kill_deadline.unwrap_or(deadline);
-        let eff_left = eff_deadline - now;
-        if !eff_left.is_finite() || eff_left <= 0.0 || !left.is_finite() || left <= 0.0 {
-            return Err(still_running_err(verb, seat, &Stop::End, bounds, &live, &typed));
-        }
-        let next_step = if can_escalate {
-            let next_stage = if !sent_term {
-                (term_at - now).max(1e-6)
-            } else if !sent_kill {
-                (kill_at - now).max(1e-6)
-            } else {
-                eff_left
-            };
-            let poll_cap = if sent_term { look_s.min(0.25) } else { look_s };
-            eff_left.min(poll_cap).min(next_stage)
-        } else {
-            left.min(look_s)
-        };
-        (clock.sleep)(next_step);
+    let live_at_refusal = wait_live_ended(&mut live, &mut below, &mut typed, proc_root, bounds, deadline, can_escalate, clock, None).err();
+    if let Some(live) = live_at_refusal {
+        return Err(still_running_err(verb, seat, &Stop::End, bounds, &live, &typed));
     }
     Ok(below.end(&mut typed))
 }
@@ -650,84 +707,82 @@ pub fn stop_first(host: &dyn PaneHost, seat: &str, record: &Map<String, Value>, 
             });
         }
     }
-    let look_s = if bounds.look_s.is_finite() { bounds.look_s.max(0.01) } else { 0.01 };
-    let mut confirmed = bounds.dialog.is_empty() || !matches!(how, Stop::Interrupt { .. });
     let mut live = pids;
     let can_escalate = escalate && proc_root == Path::new("/proc") && exit_s > 0.0;
-    let wait_start = (clock.now)();
-    let remaining = (deadline - wait_start).max(0.0);
-    let post_close_grace = POST_CLOSE_GRACE_S.min(remaining * POST_CLOSE_SHARE);
-    let after_term = (remaining - post_close_grace).max(0.0);
-    let term_grace = SIGTERM_GRACE_S.min(after_term * SIGTERM_SHARE);
-    let term_at = wait_start + post_close_grace;
-    let kill_at = term_at + term_grace;
-    let mut sent_term = false;
-    let mut sent_kill = false;
-    let mut kill_deadline: Option<f64> = None;
-    loop {
-        live.retain(|pid, born| !ended(proc_root, *pid, *born));
-        let now = (clock.now)();
-        let left = deadline - now;
-        if live.is_empty() {
-            break;
-        }
-        below.note(&live);
-        if can_escalate && !sent_term && now >= term_at {
-            sent_term = true;
-            if escalate_live(&live, fleetd_infra::proc::SIGTERM) {
-                typed.push("SIGTERM".to_owned());
-            }
-            live.retain(|pid, born| !ended(proc_root, *pid, *born));
-            if live.is_empty() {
-                break;
-            }
-        }
-        if can_escalate && sent_term && !sent_kill && now >= kill_at {
-            sent_kill = true;
-            // Its helpers' and its own running commands go first, as its clean exit ends them (SIGKILL): left, they run on
-            // with nobody to read them. A fab job one of them follows is a job on its node and is not cancelled by it.
-            // A process a stop may not signal (our own, our group's leader) runs on, so its commands do too.
-            let shells: BTreeMap<i32, Option<u64>> = live.iter()
-                .filter(|&(&pid, &born)| signals(pid, born, 0))
-                .flat_map(|(pid, _)| crate::working::tool_trees(proc_root, i64::from(*pid))).filter(|(pid, _)| !below.another_s(*pid)).map(|(pid, born)| (pid, Some(born))).collect();
-            if escalate_live(&shells, fleetd_infra::proc::SIGKILL) {
-                typed.push(format!("SIGKILL to {} process(es) of its running commands", shells.len()));
-            }
-            if escalate_live(&live, fleetd_infra::proc::SIGKILL) {
-                typed.push("SIGKILL".to_owned());
-                kill_deadline = Some((now + SIGKILL_REAP_S).min(deadline));
-            }
-            live.retain(|pid, born| !ended(proc_root, *pid, *born));
-            if live.is_empty() {
-                break;
-            }
-        }
-        let eff_deadline = kill_deadline.unwrap_or(deadline);
-        let eff_left = eff_deadline - now;
-        if !eff_left.is_finite() || eff_left <= 0.0 || !left.is_finite() || left <= 0.0 {
-            return Err(still_running_err(verb, seat, how, bounds, &live, &typed));
-        }
-        let next_step = if can_escalate {
-            let next_stage = if !sent_term {
-                (term_at - now).max(1e-6)
-            } else if !sent_kill {
-                (kill_at - now).max(1e-6)
-            } else {
-                eff_left
-            };
-            let poll_cap = if sent_term { look_s.min(0.25) } else { look_s };
-            eff_left.min(poll_cap).min(next_stage)
-        } else {
-            left.min(look_s)
-        };
-        (clock.sleep)(next_step);
-        if !confirmed && confirm_exit_dialog(host, &handle, bounds, look_s, clock) {
-            typed.push(format!("Enter on {:?} (its exit dialog)", bounds.dialog));
+    let mut confirmed = bounds.dialog.is_empty() || !matches!(how, Stop::Interrupt { .. });
+    let mut confirm_after_sleep = |clock: &mut BoxClock<'_>, step_s: f64| -> Option<String> {
+        if confirmed { return None; }
+        if confirm_exit_dialog(host, &handle, bounds, step_s, clock) {
             confirmed = true;
-        }
+            Some(format!("Enter on {:?} (its exit dialog)", bounds.dialog))
+        } else { None }
+    };
+    if let Some(live) = wait_live_ended(&mut live, &mut below, &mut typed, proc_root, bounds, deadline, can_escalate, clock, Some(&mut confirm_after_sleep)).err() {
+        return Err(still_running_err(verb, seat, how, bounds, &live, &typed));
     }
     if let Some(left) = below.end(&mut typed) { typed.push(left); }
     Ok(typed)
+}
+
+#[cfg(test)]
+mod left_behind_tests {
+    use super::*;
+
+    /// A process whose parent has ended, as `setsid nohup sleep &` in an agent's tool shell leaves it.
+    /// `arg`: the seconds `sleep` waits, the pipe the script reads.
+    fn detached(program: &Path, arg: &str, vars: &[(&str, &str)]) -> i32 {
+        let mut sh = std::process::Command::new("/bin/sh");
+        sh.args(["-c", "setsid \"$0\" \"$1\" >/dev/null 2>&1 & echo $!"]).arg(program).arg(arg).env_clear().env("PATH", "/usr/bin:/bin").envs(vars.iter().copied());
+        let said = sh.output().expect("sh runs");
+        let pid: i32 = String::from_utf8_lossy(&said.stdout).trim().parse().expect("its pid");
+        let name = program.file_name().unwrap().to_string_lossy().into_owned();
+        crate::testwait::until("the detached program runs", || std::fs::read_to_string(format!("/proc/{pid}/comm")).is_ok_and(|c| c.trim_end() == name));
+        pid
+    }
+
+    /// What carries all three words is ended; a person's shell, another seat, another fleet home and a shared server
+    /// run on.
+    #[test]
+    fn a_stop_ends_what_the_seat_detached_and_nothing_else() {
+        if !Path::new("/proc/self/environ").exists() { return; }
+        let root = std::env::temp_dir().join(format!("left-behind-{}", std::process::id()));
+        let (global, other) = (root.join("home/_global"), root.join("other"));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let shared = root.join("sccache");
+        // A script that waits on a pipe nobody writes: a copy of `sleep` ends at once under this name where all of coreutils
+        // is one program that goes by its own name (Ubuntu 26.04).
+        std::fs::write(&shared, "#!/bin/sh\nread -r _ <\"$1\"\n").unwrap();
+        std::fs::set_permissions(&shared, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let pipe = root.join("pipe").to_string_lossy().into_owned();
+        assert!(std::process::Command::new("/usr/bin/mkfifo").arg(&pipe).status().unwrap().success());
+        let (home, other) = (root.join("home").to_string_lossy().into_owned(), other.to_string_lossy().into_owned());
+        let seat = format!("left-{}", std::process::id());
+        let ours = [("FLEET_CHAT_NAME", seat.as_str()), ("ORCA_TERMINAL_HANDLE", "seat-left"), ("FLEET_HOME", home.as_str())];
+        let sleep = Path::new("/bin/sleep");
+        let ended_one = detached(sleep, "120", &ours);
+        let kept = [
+            ("a person's shell with the seat's name", detached(sleep, "120", &[ours[0], ours[2]])),
+            ("another seat", detached(sleep, "120", &[("FLEET_CHAT_NAME", "somebody-else"), ours[1], ours[2]])),
+            ("another fleet home", detached(sleep, "120", &[ours[0], ours[1], ("FLEET_HOME", other.as_str())])),
+            ("a shared server", detached(&shared, &pipe, &ours)),
+        ];
+        let census = Census::default();
+        let mut below = Below::new(&seat, &census, Path::new("/proc"));
+        below.left_behind("seat-left", &global);
+        let said = below.end(&mut Vec::new());
+        let runs = |pid: i32| std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|s| !s.rsplit(')').next().unwrap().trim_start().starts_with('Z'));
+        let outcome: Vec<(&str, bool)> = kept.iter().map(|(who, pid)| (*who, runs(*pid))).collect();
+        let ours_runs = runs(ended_one);
+        for pid in kept.iter().map(|k| k.1).chain([ended_one]) {
+            let _ = std::process::Command::new("/bin/kill").args(["-9", &pid.to_string()]).status();
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!ours_runs, "what the seat detached still runs");
+        assert!(outcome.iter().all(|(_, runs)| *runs), "ended what was not proven the seat's: {outcome:?}");
+        let said = said.expect("the shared server is named");
+        assert!(said.contains(&format!("pid {} (not its own", kept[3].1)), "{said}");
+    }
 }
 
 #[cfg(test)]

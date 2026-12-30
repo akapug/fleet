@@ -21,10 +21,12 @@ pub const SDK_PIN_DEFAULT: &str = "bridge-mjs-v1";
 
 pub const LOCAL_MODEL_ARM: &str = "qwen4-35b-a3b";
 
+/// Model requests a trajectory may make; formerly `fire.budget_requests`.
+pub(crate) const BUDGET_REQUESTS: u64 = 12;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct FireConfig {
     pub(crate) budget_tokens: u64,
-    pub(crate) budget_requests: u64,
     pub(crate) budget_output_weight: f64,
     /// `fire.cures_per_day`: the cures that may ask the model in one UTC day.
     pub(crate) cures_per_day: u64,
@@ -32,7 +34,7 @@ pub(crate) struct FireConfig {
 
 impl Default for FireConfig {
     fn default() -> Self {
-        Self { budget_tokens: 60_000, budget_requests: 12, budget_output_weight: 5.0, cures_per_day: 200 }
+        Self { budget_tokens: 60_000, budget_output_weight: 5.0, cures_per_day: 200 }
     }
 }
 
@@ -42,7 +44,6 @@ impl FireConfig {
         let mut cfg = Self::default();
         let count = |key: &str, fallback: u64| get(key).as_u64().filter(|&n| n > 0).unwrap_or(fallback);
         cfg.budget_tokens = count("fire.budget_tokens", cfg.budget_tokens);
-        cfg.budget_requests = count("fire.budget_requests", cfg.budget_requests);
         cfg.cures_per_day = count("fire.cures_per_day", cfg.cures_per_day);
         cfg
     }

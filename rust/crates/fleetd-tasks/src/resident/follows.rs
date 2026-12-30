@@ -33,7 +33,7 @@ impl Body for Tail {
     }
 }
 
-/// Mount the follow tail on `ledger`, the ledger file `follow.ledger_file` names under the front's global dir.
+/// Mount the follow tail on `ledger`, the follow ledger (`follow.jsonl`) under the front's global dir.
 /// Starts at the current end of `ledger` so the first append after a restart reads only newly appended rows rather
 /// than replaying hundreds of megabytes of historical ledger entries on `bones-clock`.
 pub fn mount(bones: &Bones, ledger: PathBuf) -> Result<(), String> {

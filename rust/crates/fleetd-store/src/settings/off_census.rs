@@ -26,13 +26,11 @@ const UNTIL_GRANDFATHERED: &[(&str, &str)] = &[
     ("gcloop.worktree_auto_apply", "2026-12-15"),
     ("incidents.effects_enabled", "2026-12-15"),
     ("incidents.enabled", "2026-12-15"),
-    ("inject.context_preserving_sources", "2026-12-15"),
     ("inject.enabled", "2026-12-15"),
     ("launch.workspace_enabled", "2026-12-15"),
     ("notary.seats", "2026-12-15"),
     ("project:land.create_target", "2026-12-15"),
     ("seats.front_pilots", "2026-12-31"),
-    ("seats.wall_regex", "2026-12-15"),
     ("service:admit.allow_overcommit", "2026-12-15"),
     ("service:fab.learn_clamp_lists", "2026-12-15"),
     ("service:node.autosleep_enabled", "2026-12-15"),
@@ -46,6 +44,8 @@ pub struct CensusRow {
     pub product: String,
     pub key: String,
     pub why: String,
+    pub flip_row: String,
+    pub due: String,
 }
 
 /// What starts the readiness clock. Never export a live setting value to the pager.
@@ -239,6 +239,14 @@ fn is_not_a_switch(entry: &Value) -> bool {
         .is_some_and(|s| !s.trim().is_empty())
 }
 
+/// True when an `off_class: "site"` entry holds a value only a host can know (not a bool/choice switch):
+/// such a setting is never "turned on" in shipped defaults, so it carries no `until` and never counts as overdue.
+fn site_host_value(entry: &Value) -> bool {
+    let off_class = entry.get("off_class").and_then(Value::as_str).unwrap_or("");
+    let kind = entry.get("type").and_then(Value::as_str).unwrap_or("");
+    off_class == "site" && !matches!(kind, "bool" | "choice" | "")
+}
+
 pub fn record_error(key: &str, entry: &Value) -> Option<String> {
     if !matches!(entry, Value::Object(_)) {
         return Some(format!("{key} has no record"));
@@ -252,10 +260,17 @@ pub fn record_error(key: &str, entry: &Value) -> Option<String> {
             };
         }
     }
+    let site_no_until = site_host_value(entry);
+    let has_until = entry.get("until").is_some_and(|v| !matches!(v, Value::Null));
     let missing: Vec<&str> = FIELDS
         .iter()
         .copied()
-        .filter(|f| !entry.get(f).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()))
+        .filter(|&f| {
+            if f == "until" && site_no_until && !has_until {
+                return false;
+            }
+            !entry.get(f).and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+        })
         .collect();
     if !missing.is_empty() {
         return Some(format!("{key} ships off and its record lacks {}", missing.join(", ")));
@@ -269,7 +284,7 @@ pub fn record_error(key: &str, entry: &Value) -> Option<String> {
         return Some(format!("{key}: flip_row {flip_row:?} is not a row (<project>/N)"));
     }
     let until = entry.get("until").and_then(Value::as_str).unwrap_or("");
-    if !valid_day(until) {
+    if (!site_no_until || has_until) && !valid_day(until) {
         return Some(format!("{key}: until {until:?} is not a calendar day (YYYY-MM-DD)"));
     }
     if let Some(when) = entry.get("on_when").filter(|v| !matches!(v, Value::Null)) {
@@ -291,7 +306,7 @@ pub fn record_error(key: &str, entry: &Value) -> Option<String> {
         }
     }
     let on_test = entry.get("on_test").and_then(Value::as_str).unwrap_or("");
-    if on_test == OWED && until > OWED_BY {
+    if on_test == OWED && (until.is_empty() || until > OWED_BY) {
         return Some(format!("{key} owes its ON test past {OWED_BY}"));
     }
     None
@@ -342,6 +357,12 @@ pub fn evaluate_catalogs(
                     product: product.to_owned(),
                     key: key.clone(),
                     why: "no record".into(),
+                    flip_row: entry
+                        .get("flip_row")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned(),
+                    due: "no-record".into(),
                 });
                 continue;
             }
@@ -382,6 +403,9 @@ pub fn evaluate_catalogs(
             } else if !matches!(off_class, "owner" | "site" | "superseded") {
                 record(None, ReadySince::Landing);
             }
+            if site_host_value(entry) && until.is_empty() {
+                continue;
+            }
             if due >= today.as_str() {
                 continue;
             }
@@ -394,6 +418,8 @@ pub fn evaluate_catalogs(
                 product: product.to_owned(),
                 key: key.clone(),
                 why: format!("{off_class} since {due} ({flip_row}){tail}"),
+                flip_row: flip_row.to_owned(),
+                due: due.to_owned(),
             });
         }
     }
@@ -564,7 +590,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&global);
         std::fs::create_dir_all(&global).unwrap();
         let settings = global.join("settings.json");
-        let read = || evaluate_shipped(&SettingsDuty::with_homes(&global, None), 1_798_070_400.0).unwrap();
+        let read = || evaluate_shipped(&SettingsDuty::with_homes(&global, None), 1_806_537_600.0).unwrap();
         for (said, builds) in [
             (r#"{"release.follow.repo":"~/src/fleet"}"#, "names its checkout"),
             (r#"{"release.follow.repo":"~/src/fleet"}"#, "names it by the setting's old name"),
@@ -605,7 +631,7 @@ mod tests {
         let settings = global.join("settings.json");
         std::fs::write(&settings, r#"{"fleet.culture":"example","release.follow.repo":"~/fleet"}"#).unwrap();
         let duty = SettingsDuty::with_homes(&global, None);
-        let read = || evaluate_shipped(&duty, 1_797_724_800.0).unwrap();
+        let read = || evaluate_shipped(&duty, 1_806_537_600.0).unwrap();
         let before = read();
         std::fs::write(site.join("settings.json"), r#"{
             "adds":{"assistant.command":["checker","inspect"],"judge.pa_equivalents":["Grep=checker grep"]},
@@ -616,7 +642,12 @@ mod tests {
         let after = read();
         for key in keys {
             let overdue = |r: &CensusReading| r.overdue.iter().any(|row| row.product == "fleet" && row.key == key);
-            assert!(overdue(&before), "{key} must stay due at its shipped default");
+            assert!(!before.live.iter().any(|(p, k, w)| p == "fleet" && k == key && w.is_none()), "{key} must not count live at its shipped default");
+            if key == "hub_cost.rewrite_grep_to_pa" {
+                assert!(overdue(&before), "{key} must stay due at its shipped default");
+            } else {
+                assert!(!overdue(&before), "{key} is a host-only site value and must never count as overdue");
+            }
             assert!(!overdue(&after), "{key} is configured but still charged");
             assert!(after.live.iter().any(|(p, k, w)| p == "fleet" && k == key && w.is_none()), "{key} missing from live");
         }
@@ -633,7 +664,7 @@ mod tests {
         let global = dir.join("_global");
         std::fs::create_dir_all(&global).unwrap();
         std::fs::write(global.join("settings.json"), r#"{"release.follow.repo": "~/fleet"}"#).unwrap();
-        let now_s = 1_797_163_200.0;
+        let now_s = 1_806_537_600.0;
         let duty_off = SettingsDuty::with_homes(&global, None);
         let before = evaluate_shipped(&duty_off, now_s).unwrap();
         assert!(before.switches >= 100, "expected shipped switches: {}", before.switches);
@@ -672,7 +703,7 @@ mod tests {
         .unwrap();
         std::fs::write(global.join("settings.json"), &body).unwrap();
         let duty = SettingsDuty::with_homes(&global, None);
-        let now_s = 1_797_163_200.0;
+        let now_s = 1_806_537_600.0;
 
         let r0 = fleetd_infra::proc::thread_read_bytes().unwrap_or(0);
         let reading = evaluate_shipped(&duty, now_s).unwrap();
@@ -707,6 +738,60 @@ mod tests {
             unrecorded.is_empty(),
             "shipped catalogs (including settings_spec) have {} unrecorded falsy key(s): {unrecorded:?}",
             unrecorded.len()
+        );
+    }
+
+    #[test]
+    fn site_host_values_need_no_until_while_switches_still_do() {
+        let cat = catalog_from(
+            r#"{
+                "keys": {
+                    "map.box_map.url": {
+                        "type": "text", "default": "",
+                        "off_because": "host endpoint", "off_class": "site",
+                        "flip_row": "task/22364", "on_test": "tests/a.rs"
+                    },
+                    "console.tailnet_peers": {
+                        "type": "words", "default": [],
+                        "off_because": "host peer IPs", "off_class": "site",
+                        "flip_row": "task/22364", "on_test": "tests/a.rs"
+                    },
+                    "superfan.router_port": {
+                        "type": "int", "default": 0,
+                        "off_because": "host router port", "off_class": "site",
+                        "flip_row": "task/22364", "on_test": "tests/a.rs"
+                    },
+                    "site.bool_no_until": {
+                        "type": "bool", "default": false,
+                        "off_because": "feature switch", "off_class": "site",
+                        "flip_row": "task/22364", "on_test": "tests/a.rs"
+                    },
+                    "trial.no_until": {
+                        "type": "words", "default": [],
+                        "off_because": "pilot", "off_class": "trial",
+                        "flip_row": "task/22364", "on_test": "tests/a.rs"
+                    },
+                    "deliberate.past_until": {
+                        "type": "bool", "default": false,
+                        "off_because": "waiting", "off_class": "deliberate",
+                        "flip_row": "task/22364", "until": "2026-12-01", "on_test": "tests/a.rs"
+                    },
+                    "site.host_owed": {
+                        "type": "text", "default": "",
+                        "off_because": "host path", "off_class": "site",
+                        "flip_row": "task/22364", "on_test": "OWED"
+                    }
+                }
+            }"#,
+        );
+        let reading = evaluate_catalogs(&[("fleet", &cat)], &|_, _| None, 1_893_456_000.0, "test", "a tree").unwrap();
+        assert_eq!(reading.switches, 7);
+        let mut over: Vec<&str> = reading.overdue.iter().map(|r| r.key.as_str()).collect();
+        over.sort_unstable();
+        assert_eq!(
+            over,
+            vec!["deliberate.past_until", "site.bool_no_until", "site.host_owed", "trial.no_until"],
+            "host-only site values without until must never be overdue; switches and OWED must stay overdue"
         );
     }
 }

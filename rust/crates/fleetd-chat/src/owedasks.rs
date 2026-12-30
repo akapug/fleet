@@ -282,19 +282,40 @@ fn with_aliases(store: &ChatStore, seat: &str, names: &[String], now: i64) -> Ve
     out
 }
 
-/// What one of `names` still owes, as the index holds it: the rows `fleet chat pending` counts from, with a reply, a
-/// naming answer, a verdict or an ack already taken off each asked seat alone. THE judge of a look and of a due ask.
-fn open_to(store: &ChatStore, names: &[String], gate: &crate::ackop::AckGate<'_>, faults: &mut Vec<crate::pending::Fault>)
-    -> Vec<owedindex::OweMeta> {
+/// An id that stands in a lane of the seat's own is asked there, and ends there.
+fn own_copy(own_ids: &mut crate::span_index::RoomIdBatch<'_>, gate: &crate::ackop::AckGate<'_>, aid: &str) -> bool {
+    gate.my_lanes.iter().any(|own| own_ids.has_row_id(own, aid).unwrap_or(false))
+}
+
+/// Whether an ask [`Query::LaneAsks`] found stands in another agent's DM lane alone: the reminder and `fleet chat pending`
+/// both read it from there.
+pub(crate) fn in_anothers_lane(
+    own_ids: &mut crate::span_index::RoomIdBatch<'_>,
+    store: &ChatStore,
+    gate: &crate::ackop::AckGate<'_>,
+    owe: &owedindex::OweMeta,
+) -> bool {
+    owe.room.starts_with(DM_PREFIX)
+        && !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, &owe.room)
+        && !own_copy(own_ids, gate, &owe.rid)
+}
+
+/// What one of `names` still owes, as the index holds it: the rows `fleet chat pending` counts from, with a reply, a naming answer, a verdict or an ack already taken off each asked seat alone.
+fn open_to(
+    store: &ChatStore,
+    names: &[String],
+    gate: &crate::ackop::AckGate<'_>,
+    own_ids: &mut crate::span_index::RoomIdBatch<'_>,
+    faults: &mut Vec<crate::pending::Fault>,
+    mut keep_paged: impl FnMut(&owedindex::OweMeta) -> bool,
+) -> Vec<owedindex::OweMeta> {
     let mine: BTreeSet<String> = names.iter().filter_map(|n| canonical(n)).collect();
     let mut to = mine.clone();
     to.extend(gate.my_lanes.iter().map(|lane| format!("room:{lane}")));
     let queries = [Query::To { names: to.clone(), only_from_fold: None }, Query::LaneAsks(mine)];
     let mut open = owedindex::query_batch_meta_with(store, &queries, false, false, faults);
-    let others = |room: &str| room.starts_with(DM_PREFIX) && !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, room);
-    let own_copy = |aid: &str| gate.my_lanes.iter().any(|own| crate::span_index::has_row_id_fast(store, own, aid).unwrap_or(false));
     let mut paged = open.pop().unwrap_or_default();
-    paged.retain(|o| others(&o.room) && !own_copy(&o.rid));
+    paged.retain(|o| keep_paged(o) && in_anothers_lane(own_ids, store, gate, o));
     let mut put = open.pop().unwrap_or_default();
     // A row to many stays open for the rest: it is this seat's only while the seat is still among them.
     put.retain(|o| o.to.iter().any(|t| to.contains(t)));
@@ -314,11 +335,17 @@ fn refresh(store: &ChatStore, seat: &str, names: &[String], state: &Map<String, 
     let empty = Map::new();
     let held = ledger_map(state, "asks")?.unwrap_or(&empty);
     let gate = crate::ackop::AckGate::for_seat(store, seat);
+    let mut own_ids = crate::span_index::RoomIdBatch::new(store);
     let mut faults = Vec::new();
     let others = |room: &str| room.starts_with(DM_PREFIX) && !crate::readop::dm_lane_allowed_for(store, &gate.my_lanes, room);
-    // An id that stands in a lane of the seat's own is asked there, and ends there.
-    let own_copy = |aid: &str| gate.my_lanes.iter().any(|own| crate::span_index::has_row_id_fast(store, own, aid).unwrap_or(false));
-    let open = open_to(store, &names, &gate, &mut faults);
+    let open = open_to(store, &names, &gate, &mut own_ids, &mut faults, |o| {
+        o.explicit_ask
+            && !o.rid.is_empty()
+            && o.ts_epoch.is_some_and(|at| {
+                let at = at as f64;
+                at >= oldest && (at >= since || held.get(&o.rid).and_then(Value::as_object).is_some())
+            })
+    });
     let listed = !faults.iter().any(|f| f.kind.ends_with("-namespace"));
     let mut gaps: BTreeSet<String> = faults.into_iter().filter(|f| !f.kind.ends_with("-namespace")).map(|f| f.r#where).collect();
     let mut asks = Map::new();
@@ -360,7 +387,7 @@ fn refresh(store: &ChatStore, seat: &str, names: &[String], state: &Map<String, 
         let Some(a) = ask.as_object().filter(|a| epoch(a.get("ts")).unwrap_or(0) as f64 >= oldest) else { continue };
         let room = text_or(a.get("room"), "");
         let kept = !listed || gaps.contains(&room) || match gate_row_cached(store, &room, aid) {
-            Ok(Some(row)) if !others(&room) || own_copy(aid) || !gate.allows(&room, &row) => false,
+            Ok(Some(row)) if !others(&room) || own_copy(&mut own_ids, &gate, aid) || !gate.allows(&room, &row) => false,
             _ => !names.iter().any(|n| owedindex::answered(store, n, aid)),
         };
         if kept {
@@ -502,7 +529,7 @@ fn acked(by: Option<crate::pending::AckTokens<'_>>, sender: Option<&Value>, name
 
 /// `read._ROW_ID.fullmatch(aid)`: 8 to 64 lowercase hex digits.
 fn row_id(aid: &str) -> bool {
-    (8..=64).contains(&aid.len()) && aid.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    fleetd_infra::crypto::is_lower_hex_range(aid, 8, 64)
 }
 
 /// An invite to a meeting that has ended is not due: `meld::meeting_ended` reads the same lifecycle `fleet chat
@@ -673,7 +700,8 @@ pub fn due(store: &ChatStore, seat: &str, names: impl FnOnce() -> Vec<String>, n
                 let (open, short) = open.get_or_insert_with(|| {
                     let mut faults = Vec::new();
                     let names: Vec<String> = known.iter().cloned().chain([seat.to_string()]).collect();
-                    let open = open_to(store, &names, gate, &mut faults);
+                    let mut own_ids = crate::span_index::RoomIdBatch::new(store);
+                    let open = open_to(store, &names, gate, &mut own_ids, &mut faults, |o| asks.contains_key(&o.rid));
                     (open.into_iter().map(|o| (o.room, o.rid)).collect::<BTreeSet<_>>(), faults)
                 });
                 if !short.iter().any(|f| f.kind.ends_with("-namespace") || f.r#where == room) && !open.contains(&(room.clone(), aid.clone())) {

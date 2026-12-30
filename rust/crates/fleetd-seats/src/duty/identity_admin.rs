@@ -335,11 +335,11 @@ fn key_names(between: &str) -> String {
 }
 fn key_apply() -> String {
     let word = super::fleetd_word();
-    format!("fleet seat key --apply: not in 0.1 as its own verb; `{word} tick seat_keys --enrol-missing --apply` mints and enrols a key for every catalog seat with no enrolled key, and `{word} tick seat_keys --seat <seat> --enrol-only --public-half FILE --apply` enrols an existing public key file")
+    format!("fleet seat key --apply: not in 0.1 as its own verb; `{word} tick seat_keys --enrol-missing --apply` mints and enrols a key for every catalog seat with no enrolled key, and `{word} tick seat_keys --seat <seat> --enrol-only --public-half FILE --apply` enrols an existing public key file; `fleet seat key-renew <seat>` gives an enrolled seat a new key")
 }
 const IDENTITY_STATUS_USAGE: &str = "usage: fleet seat identity-status [--json]";
 
-fn seat_key_dir(global_dir: &Path) -> Result<Option<PathBuf>, String> {
+pub(super) fn seat_key_dir(global_dir: &Path) -> Result<Option<PathBuf>, String> {
     let doc = read_settings_map(global_dir)?;
     let dir = match doc.get("seats.key_dir") {
         Some(Value::String(raw)) if raw.is_empty() => return Ok(None),
@@ -426,7 +426,11 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     };
     let host = match resolve_host(duty, record.get("pane_host").and_then(Value::as_str), "key") { Ok(h) => h, Err(e) => return Ok(CliAnswer::refuse(1, e)) };
     // A key a person names is their own answer to whatever the pane shows, its CLI's question among them.
-    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
+    let hs = TimedHostSettings {
+        inner: DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root },
+        pane_tail_ttl_s: duty.timings.pane_tail_ttl_s,
+        submit_settle_s: duty.timings.submit_settle_s,
+    };
     let questions = crate::cliprompt::guarding(&hs);
     let screen_now = host.tail(handle, crate::host::SUBMIT_TAIL_LINES).map_err(|e| e.to_string());
     if let Ok(Some(page)) = screen_now.as_deref().map(crate::cliprompt::no_key_page) {
@@ -459,7 +463,7 @@ pub(super) fn seat_key(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Re
     Ok(match host.answer(handle, &crate::host::keys::text_of(data)) {
         Ok(()) => {
             let mut lines = vec![format!("fleet seat key: typed {name} ({} byte{}) into {handle} ({seat})", data.len(), if data.len() == 1 { "" } else { "s" })];
-            let settle_s = if questions.is_empty() { 0.0 } else { crate::host::Submit::from_settings(&hs).settle_s };
+            let settle_s = if questions.is_empty() { 0.0 } else { duty.timings.submit_settle_s.unwrap_or(crate::host::SUBMIT_SETTLE_S_DEFAULT) };
             let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
             let now = crate::cliprompt::after_key(&questions, &before, settle_s, &read, &mut sleep);
             lines.extend(cursor_line(name, &before, &now));
@@ -560,7 +564,7 @@ impl SeatsDuty {
         }
     }
 
-    fn write_enrolled_public_half(&self, kept: &Path, name: &str, pk: &str) -> Result<(), Refusal> {
+    pub(super) fn write_enrolled_public_half(&self, kept: &Path, name: &str, pk: &str) -> Result<(), Refusal> {
         use std::os::unix::fs::DirBuilderExt;
         let Some(pub_dir) = kept.parent() else { return Ok(()); };
         if let Some(key_dir) = pub_dir.parent() {

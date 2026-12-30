@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 pub const SENDER: &str = "goal-rearm";
 pub const RECORD: &str = "goal-rearm.json";
 const CLEAR_PREFIX: &str = "Goal cleared after an unrecoverable error";
+/// Git's racy-clean window (2 s): a stat younger than this is never trusted for caching.
 const RACY_WINDOW_NS: i64 = 2_000_000_000;
 const MAX_SEEN_ENTRIES: usize = 2048;
 const MAX_DONE_ENTRIES: usize = 4096;

@@ -18,7 +18,7 @@ pub const BUILT_IN: [&str; 5] = ["events", "subscriptions", "obligations", "sour
 
 pub const USAGE: &str = "usage: fleet q [PROJECTION [FILTER...]]
   One read over fleetd's kernel (docs/duty5-bones.md). No PROJECTION lists them with their owner and runs. events
-  [--since SEQ] [--type PREFIX], subscriptions, obligations [--all], sources and clock [--top N] are the kernel's own.
+  [--since SEQ] [--type PREFIX] [--full], subscriptions, obligations [--all], sources and clock [--top N] are the kernel's own.
   clock ranks the clock's jobs by CPU, with each one's last trigger, and says what the clock spends at rest.";
 
 const JOBS_USAGE: &str = "usage: fleet jobs [list] [--json]
@@ -142,7 +142,6 @@ fn q(
         "clock" => clock(shared, rest),
         "loops" => return loops_section(shared, regs, loops, rest),
         "heal" => return heal_section(shared, kernel, regs, (loops, healing), rest),
-        crate::rollout::Alias::PROJECTION => return projection(shared, crate::rollout::PROJECTION, rest),
         _ => return projection(shared, name, rest),
     };
     CliAnswer {
@@ -263,17 +262,24 @@ fn projection(shared: &Shared, name: &str, args: &[String]) -> CliAnswer {
     }
 }
 
-fn short(data: &Value, cap: usize) -> String {
+fn short(data: &Value, cap: Option<usize>) -> String {
     let Some(map) = data.as_object() else {
-        return String::new();
+        return if cap.is_none() && !data.is_null() {
+            crate::tails::py_str(data)
+        } else {
+            String::new()
+        };
     };
     let text = map
         .iter()
-        .filter(|(_, v)| !v.is_array() && !v.is_object())
+        .filter(|(_, v)| cap.is_none() || (!v.is_array() && !v.is_object()))
         .map(|(k, v)| format!("{k}={}", crate::tails::py_str(v)))
         .collect::<Vec<_>>()
         .join(" ");
-    text.chars().take(cap).collect()
+    match cap {
+        Some(n) => text.chars().take(n).collect(),
+        None => text,
+    }
 }
 
 fn events(shared: &Shared, args: &[String]) -> Vec<String> {
@@ -281,6 +287,7 @@ fn events(shared: &Shared, args: &[String]) -> Vec<String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let kind = flag(args, "--type");
+    let cap = (!args.iter().any(|a| a == "--full")).then_some(EVENT_DATA_CHARS);
     let book = hold(&shared.book);
     let rows: Vec<_> = book
         .ring
@@ -297,7 +304,7 @@ fn events(shared: &Shared, args: &[String]) -> Vec<String> {
                 clock_hm(Some(secs(e.at))),
                 e.etype,
                 e.key,
-                short(&e.data, EVENT_DATA_CHARS)
+                short(&e.data, cap)
             )
         })
         .collect()

@@ -27,7 +27,7 @@ pub(super) struct Request {
 }
 
 fn clean(text: &str) -> String {
-    text.split(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+    text.split(fleetd_infra::shell::is_py_space)
         .filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" ")
 }
 

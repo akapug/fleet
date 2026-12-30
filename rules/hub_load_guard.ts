@@ -8,9 +8,7 @@ export const descriptor: RungDescriptor = {
   facts: [
     "setting:hub_load_guard.enabled",
     "setting:hub_load_guard.words",
-    "setting:hub_load_guard.roles",
     "setting:hub_load_guard.seats",
-    "setting:hub_load_guard.command",
     "setting:hub_load_guard.ledger_path",
     "payload:stop_hook_active",
     "payload:last_assistant_message",
@@ -35,6 +33,7 @@ const SHELL_TOOLS: readonly string[] = ["Bash", "Monitor"];
 const SHELL_ACTS: readonly string[] = ["fleet chat post", "fleet chat dm"];
 // The reaper ledger the refusal names, read from hub_load_guard.ledger_path (a local override on the hub sets the
 // real path; the shipped default is neutral, no hard-coded host path). The command is tail -n 3 of that path.
+const GUARDED_ROLES: readonly string[] = ["lead", "hubkeeper"];
 const DEFAULT_LEDGER_PATH = "~/.local/state/fleet/runaway-reaper/hub-load-ledger.tsv";
 const TURN_SCAN_BYTES = 262144;
 
@@ -88,8 +87,6 @@ function settingLedgerPath(host: Host): string {
 }
 
 function settingCommand(host: Host): string {
-  const raw = host.fact("setting", "hub_load_guard.command");
-  if (typeof raw === "string" && raw.trim() !== "") return raw.trim();
   return `tail -n 3 ${settingLedgerPath(host)}`;
 }
 
@@ -214,11 +211,11 @@ function chatPostText(host: Host, acts: readonly string[]): string | null {
   return joined !== "" ? joined : null;
 }
 
-/** Resolve whether this caller is covered by `hub_load_guard.roles` / `hub_load_guard.seats`. */
+/** Resolve whether this caller is covered by `GUARDED_ROLES` / `hub_load_guard.seats`. */
 function isGuardedSeat(host: Host): boolean {
-  const roles = settingWords(host, "hub_load_guard.roles").map((r) => r.toLowerCase());
+  const roles = GUARDED_ROLES;
   const seats = settingWords(host, "hub_load_guard.seats").map((s) => s.toLowerCase());
-  if (roles.includes("*") || seats.includes("*")) return true;
+  if (seats.includes("*")) return true;
 
   const envRole = host.fact("env", "FLEET_SEAT_ROLE");
   if (typeof envRole === "string" && roles.includes(envRole.trim().toLowerCase())) return true;

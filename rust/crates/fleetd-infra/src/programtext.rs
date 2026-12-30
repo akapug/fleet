@@ -2,7 +2,7 @@
 //! keys. One list for every reader of the owner's words: the writers of his record and the compaction carry
 //! (fleetd-hooks `settle::owner_provenance`), and [`typed_part`], by which [`crate::ownerwords::attributed`] reads the record as proof.
 
-use crate::attribution::py_space;
+use crate::shell::is_py_space as py_space;
 use std::borrow::Cow;
 use std::sync::OnceLock;
 

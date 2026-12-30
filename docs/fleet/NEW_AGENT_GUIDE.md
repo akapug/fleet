@@ -47,7 +47,7 @@ The reviewer runs `fleet chat meld join <room>`, reads the commit and runs the s
 
 `fab test` runs your folder as it stands: edits and new uncommitted files (it names them) go into the job, and so to the machine that runs it. Untracked files your `.gitignore` names stay out, as does one whose name reads as a secret's (`.env`, `*.key`) unless you say `--send FILE`. Past 1 GB of new files it sends nothing without `--send-loose`. Tracked files go, also when a later `.gitignore` names them, so keep secrets outside the checkout. To test just your commit: `fab test --ref HEAD -- COMMAND`.
 
-`fleet land enter` doesn't check the agreement, so wait for it yourself. Then run it from your lane. It merges your lane into the newest main, tests the result and pushes only if the test passes. If it says `no answer yet`, run it again. If it refuses, main has not moved: read the reason, fix your lane, commit and run it again.
+`fleet land enter` doesn't check the agreement, so wait for it yourself. Then run it from your lane. It merges your lane into the newest main, checks the result and pushes it only if that is good; the tests run on main right behind it, or before it in a project that wants that. If it says `no answer yet`, run it again. If it refuses, main has not moved: read the reason, fix your lane, commit and run it again.
 
 ## Write to others
 
@@ -55,7 +55,7 @@ The reviewer runs `fleet chat meld join <room>`, reads the commit and runs the s
 - Start a message with `[ACT]` when you need an answer. It stays open until the other seat replies. `fleet chat pending` lists yours.
 - Use single quotes or standard input for chat text. Inside double quotes your shell runs backticks and expands `$`, which can leak secrets into chat.
 - Need a choice from a person? `fleet decide file "<what to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`, with the context and one line `* LABEL :: WHAT IT MEANS` for each option on standard input. Without all three flags it is refused with an example.
-- Need something only a person has, such as a password? `fleet asks add "<text>" --needs "<what only they can supply>" --do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`.
+- Need something only a person has, such as a password? `fleet asks add "<text>" --needs "<what only they can supply>" --do "<the one thing to do>" --where "<place>" --takes "<how long>" --if-not "<what happens if they do nothing>"`. Card review is off by default (it runs when `inject.aftlog_model` names a reader and `asks.read_back_s` is above `0`); when on, that model reads the card as it is filed and tells you where a newcomer did not understand it; the card is filed all the same.
 - A person's console session is theirs. No agent opens or uses one, on any machine. To press the console's buttons yourself, [start a toy fleet and be its owner](../two-agents.md#press-the-buttons-as-a-toys-owner).
 
 ## Your context

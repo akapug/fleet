@@ -6,17 +6,20 @@ license.workspace = true
 autotests = false
 description = "Leaf Class A source- and docs-reading checks with zero workspace crate dependencies."
 
+[lints]
+workspace = true
+
 # The library is empty (src/lib.rs says why); built as a test it is a second test program that runs nothing.
 [lib]
 test = false
 doctest = false
 
 [build-dependencies]
-serde_json = "=1.0.154"
+serde_json.workspace = true
 
 [dev-dependencies]
 # Unified with fleetd-infra / --workspace features so `-p fleetd-source-checks` shares the warm target slot.
-regex-lite = { version = "=0.1.9" }
-serde = { version = "1", features = ["derive", "rc"] }
-serde_json = { version = "=1.0.154", features = ["float_roundtrip"] }
-toml = "=0.8.23"
+regex-lite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

@@ -343,3 +343,51 @@ func TestMaintFullFlagAndSubverbParity(t *testing.T) {
 		}
 	}
 }
+
+// `fab maint reboot` answers with the policy fabd reads for it: which boxes may restart, which are report only, the
+// windows, the defers and the limits. A fabd with no policy to give leaves the list as it was.
+func TestMaintRebootAnswersThePolicyItReads(t *testing.T) {
+	const policyLine = "POLICY auto=box-a=2026-12-20; report=box-b; windows=06:00-14:00 America/Los_Angeles; defer paths=/run/fab-reboot-hold,~/.fab-reboot-hold; defer procs=none; drain<=3600s; back<=900s"
+	rootDir := t.TempDir()
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		if req["op"] != "node.reboot" || req["action"] != "status" {
+			return map[string]any{"ok": false, "error": "UNEXPECTED"}, true
+		}
+		return map[string]any{"ok": true, "read_at": 1, "nodes": []any{map[string]any{"node": "box-a", "line": "reboot auto: needs none (kernel 7)"}},
+			"policy": map[string]any{"read": "ok", "line": policyLine}}, true
+	})
+
+	code, stdout, stderr := captureRun([]string{"maint", "reboot", "--client-root", rootDir})
+	if code != 0 || stderr != "" {
+		t.Fatalf("maint reboot: code=%d stderr=%q", code, stderr)
+	}
+	if !strings.Contains(stdout, "REBOOT box-a") {
+		t.Fatalf("the box list is gone: %q", stdout)
+	}
+	if !strings.Contains(stdout, policyLine) {
+		t.Fatalf("the answer says nothing of the policy it reads: %q", stdout)
+	}
+	if i, j := strings.Index(stdout, "REBOOT box-a"), strings.Index(stdout, policyLine); i > j {
+		t.Fatalf("the policy stands before the boxes it is read for: %q", stdout)
+	}
+
+	// The same, with no node read: the policy is what fabd reads, whatever the boxes say.
+	rootDir = t.TempDir()
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, _ map[string]any) (map[string]any, bool) {
+		return map[string]any{"ok": true, "read_at": 1, "nodes": []any{}, "policy": map[string]any{"read": "ok", "line": policyLine}}, true
+	})
+	code, stdout, stderr = captureRun([]string{"maint", "reboot", "--client-root", rootDir})
+	if code != 0 || stderr != "" || !strings.Contains(stdout, policyLine) || !strings.Contains(stdout, "no node is read for reboots") {
+		t.Fatalf("maint reboot, no node: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+
+	// A fabd that gives no policy leaves the list as it was.
+	rootDir = t.TempDir()
+	startFakeServer(t, rootDir, "demo", "repo", func(_ net.Conn, _ map[string]any) (map[string]any, bool) {
+		return map[string]any{"ok": true, "read_at": 1, "nodes": []any{map[string]any{"node": "box-a", "line": "reboot report: needs none (kernel 7)"}}, "policy": nil}, true
+	})
+	code, stdout, stderr = captureRun([]string{"maint", "reboot", "--client-root", rootDir})
+	if code != 0 || stderr != "" || strings.TrimSpace(stdout) != "REBOOT box-a      reboot report: needs none (kernel 7)" {
+		t.Fatalf("a fabd with no policy: code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+}

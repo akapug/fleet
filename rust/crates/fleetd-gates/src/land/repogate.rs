@@ -1,8 +1,9 @@
 
-use super::git::{is_oid, py_strip, short};
+use super::git::{is_oid, py_strip, short, Git};
 use super::shared::realpath;
-use fleetd_infra::crypto::{hex_encode, hmac_sha256_hex, random_bytes, sha256_hex};
+use fleetd_infra::crypto::{hex_encode, random_bytes, sha256_hex};
 use fleetd_infra::fs::{read_no_follow, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::notary_receipt;
 use fleetd_store::settings::{catalog::Catalog, products::Product};
 use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
@@ -12,11 +13,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const KEY_CMD: &str = "land.gate_cmd";
 const KEY_BUDGET: &str = "land.gate_budget_s";
-const KEY_CORES: &str = "land.gate_cores";
+const GATE_CORES: i64 = 24;
 const KEY_INPUT: &str = "land.gate_input";
 const KEY_TOOLS: &str = "land.gate_trusted_paths";
 const KEY_TOOLS_SHA: &str = "land.gate_tools_sha";
-const KEYS: [&str; 6] = [KEY_CMD, KEY_BUDGET, KEY_CORES, KEY_INPUT, KEY_TOOLS, KEY_TOOLS_SHA];
+const KEYS: [&str; 5] = [KEY_CMD, KEY_BUDGET, KEY_INPUT, KEY_TOOLS, KEY_TOOLS_SHA];
 
 const REQUIRE_CONFIG: &str = "fleet.landGate";
 const REQUIRED: &str = "required";
@@ -60,18 +61,8 @@ fn git_scrubbed_with_timeout(
     input: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<(bool, String, String), String> {
-    let mut cmd = Command::new(git_exe);
-    cmd.arg("-C").arg(dir).args(args);
-    for key in REPO_ENV {
-        cmd.env_remove(key);
-    }
-    cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    for (k, v) in extra {
-        cmd.env(k, v);
-    }
-    let out = fleetd_infra::child::capped(&mut cmd, input, timeout, REPOGATE_GIT_MAX_BYTES)
+    let out = Git::RepoGate(git_exe)
+        .capped(dir, args, timeout, REPOGATE_GIT_MAX_BYTES, extra, input)
         .map_err(|e| format!("git {}: {e}", args.first().copied().unwrap_or("")))?;
     if !out.finished() {
         return Err(format!(
@@ -102,7 +93,7 @@ fn required(top: &Path) -> bool {
         .is_ok_and(|(ok, out, _)| ok && py_strip(&out) == REQUIRED)
 }
 
-fn read_strict_object(path: &Path, what: &str) -> Result<Map<String, Value>, String> {
+pub(super) fn read_strict_object(path: &Path, what: &str) -> Result<Map<String, Value>, String> {
     let raw = match read_regular(path) {
         Ok(b) => b,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Map::new()),
@@ -153,12 +144,17 @@ pub(crate) fn registered_settings(top: &Path, fleet_home: &Path, fab_home: &Path
         let Some(rec) = projects.get(name).and_then(Value::as_object) else { continue };
         let Some(rec_path) = rec.get("path").and_then(Value::as_str) else { continue };
         let settings_path = fab_home.join(name).join("settings.json");
-        let doc = read_strict_object(&settings_path, &format!("project {name}'s settings"))?;
-        if !keys.is_empty() && !keys.iter().any(|k| doc.contains_key(*k)) {
+        let doc = read_strict_object(&settings_path, &format!("project {name}'s settings"));
+        if !keys.is_empty() && doc.as_ref().is_ok_and(|doc| !keys.iter().any(|k| doc.contains_key(*k))) {
             continue;
         }
-        let Some(other_common) = common_dir_scrubbed(Path::new(rec_path)) else { continue };
-        if !want.contains(&other_common) {
+        // A broken file can be disregarded only when Git proves it belongs to some other repository.
+        let common = common_dir_scrubbed(Path::new(rec_path));
+        if common.as_ref().is_some_and(|dir| !want.contains(dir)) {
+            continue;
+        }
+        let doc = doc?;
+        if common.is_none() {
             continue;
         }
         // Resolve every requested catalog key through the same `Product::fab` resolver `fab settings get` uses
@@ -241,7 +237,7 @@ pub(crate) fn policy_by(top: &Path, fleet_home: &Path, fab_home: &Path, pinned: 
 
     let command = pick_str(KEY_CMD, "")?.trim().to_owned();
     let budget_s = pick_int(KEY_BUDGET, 2400, 60, 7200)?;
-    let cores = pick_int(KEY_CORES, 24, 1, 64)?;
+    let cores = GATE_CORES;
     let input = pick_str(KEY_INPUT, "")?.trim().to_owned();
     let tools_sha = pick_str(KEY_TOOLS_SHA, "")?.trim().to_owned();
 
@@ -376,13 +372,6 @@ pub(in crate::land) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-pub(in crate::land) fn receipt_mac(key: &[u8], doc: &Map<String, Value>) -> String {
-    let mut body = doc.clone();
-    body.remove("mac");
-    let canonical = fleetd_infra::pyjson::dumps_value(&Value::Object(body), None, true);
-    hmac_sha256_hex(key, canonical.as_bytes())
-}
-
 pub(in crate::land) fn host_verdict_key(fab_home: &Path) -> Result<Vec<u8>, String> {
     let dir = fab_home.join("_global").join(".state");
     let path = dir.join("push-verdict.key");
@@ -414,7 +403,7 @@ fn find_receipt(fab_home: &Path, key: &[u8], bound: &Value) -> Option<Value> {
     }
     let Value::Object(doc) = serde_json::from_slice(&raw).ok()? else { return None };
     let mac = doc.get("mac").and_then(Value::as_str)?;
-    let want = receipt_mac(key, &doc);
+    let want = notary_receipt::legacy_mac(key, &doc);
     if !constant_time_eq(mac.as_bytes(), want.as_bytes()) {
         return None;
     }
@@ -437,7 +426,7 @@ fn keep_receipt(fab_home: &Path, key: &[u8], bound: &Value, job: &str, seconds: 
     doc.insert("rc".into(), json!(0));
     doc.insert("at".into(), json!(at));
     doc.insert("seconds".into(), json!((seconds * 10.0).round() / 10.0));
-    let mac = receipt_mac(key, &doc);
+    let mac = notary_receipt::legacy_mac(key, &doc);
     doc.insert("mac".into(), json!(mac));
     let doc_val = Value::Object(doc);
     if !fleetd_infra::json::encode(&doc_val).is_ok_and(|row| (row.len() as u64) < RECEIPT_BYTES) {

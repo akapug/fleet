@@ -1,6 +1,6 @@
 
 use crate::capacity::{Cap, Door, Inputs, Limit, Raised};
-use crate::settings;
+use crate::settings::{self, Settings};
 use crate::words::{self, State};
 use crate::Verb;
 use fleetd_infra::duty::{Call, CliAnswer};
@@ -12,7 +12,7 @@ pub const USAGE: &str = "capacity [board [--seat NAME | --mine] [--project P] [-
 probe [--dry] [--json] | lanes [--json] | standby [--json] [BATCH ROOT]... | set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] \
 [--premise <store-id>] | stated [--json] | stated add ... | stated paste ...]";
 const SET_USAGE: &str =
-    "capacity set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] [--premise <store-id>] [--ceiling]";
+    "capacity set <seat-or-family> (<n>|default) --because TEXT [--until YYYY-MM-DD] [--premise <store-id>] [--ceiling] [--burst]";
 pub const STATED_USAGE: &str = "capacity stated [--json] | stated add --family F --account A --window \
 5h|daily|weekly|monthly --used PCT [--resets-at ISO | --resets-in \"16d 8h\"] [--seat S ...] [--source \
 owner|owner-paste|programmatic] [--read-at ISO] [--note T] | stated paste --family F --account A [--seat S ...] \
@@ -28,6 +28,7 @@ ledger's live folds instead: the board's opencode-go usage and api-credit lines 
 for what tokens cost";
 const SHARE_LEVERS: &str = "the family share binds, so raising this word changes nothing; the levers are that budget's N or its split weights (subagent_cap.family_lanes, a settings.set holder's write)";
 const UNCHANGED_TAIL: &str = "nothing was written and nobody was told";
+const BURST_KEY: &str = "pace.main_burst";
 
 fn ceiling_levers(inputs: &Inputs, door: &Door, asked: i64) -> Option<String> {
     let held = door.evidence["ceiling_word"].as_str()?;
@@ -101,6 +102,48 @@ pub(crate) fn refuse(rc: i32, error: &str, detail: String, json_out: bool) -> Cl
     }
     let doc = json!({"ok": false, "error": error, "detail": detail});
     CliAnswer::out(rc, vec![String::from_utf8_lossy(&fleetd_infra::json::encode(&doc).unwrap_or_default()).into()])
+}
+
+fn write_burst(call: &Verb, s: &Settings, name: &str, word: &str, reason: &str) -> Result<(), String> {
+    let standing = s.words(BURST_KEY);
+    let mut new: Vec<String> = standing
+        .iter()
+        .filter(|w| w.split_once('=').map(|(h, _)| h.trim()) != Some(name))
+        .cloned()
+        .collect();
+    new.push(word.to_owned());
+    if new == standing {
+        return Ok(());
+    }
+    settings::write_words(call.state_root, BURST_KEY, &standing, &new, call.caller.who(), reason).map(|()| ())
+}
+
+fn pace_warning(call: &Verb, name: &str, lanes: Option<i64>, until: Option<&str>, burst_stands: bool) -> Option<String> {
+    if burst_stands {
+        return None;
+    }
+    let modes = crate::reading::modes_at(call.state_root, call.now).ok()?;
+    let settings = settings::Settings::load(call.state_root).ok()?;
+    for mode in modes.values() {
+        for mp in &mode.paces {
+            if !mp.seats.iter().any(|seat| seat == name) {
+                continue;
+            }
+            if crate::modes::main_burst(name, &settings, call.now).is_some() {
+                continue;
+            }
+            match mp.verdict(name, &settings, call.now, lanes) {
+                crate::modes::Verdict::Trim { .. } | crate::modes::Verdict::Rest { .. } => {
+                    return Some(match until {
+                        Some(day) => format!("the pace keeper may still stop it before {day}; --burst holds it off"),
+                        None => "the pace keeper may still stop it; --burst holds it off".to_owned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    None
 }
 
 pub(crate) fn guard(
@@ -221,15 +264,16 @@ pub(crate) fn op_sign(op: &str) -> &'static str {
     }
 }
 
-const METRICS: [(&str, &[&str]); 3] = [
+const METRICS: [(&str, &[&str]); 4] = [
     (
         "codex-pool",
         &["bonus_credits", "longest_pct", "reset_credits"],
     ),
     ("native", &["longest_pct", "window_5h_pct"]),
     ("proxy", &["refusals"]),
+    ("walls", &["hourly_wall"]),
 ];
-/// The cap a rule over proxy seats writes: one `capacity.refusal_step_lanes` under the seat's width (probe.rs).
+/// The cap a rule over proxy or walled seats writes: a place under the seat's width (probe.rs, probe/walled.rs).
 pub(crate) const STEP: &str = "step";
 
 pub fn parse_rule(word: &str) -> Result<Value, String> {
@@ -270,7 +314,7 @@ pub fn parse_rule(word: &str) -> Result<Value, String> {
     }
     let Some((_, metrics)) = METRICS.iter().find(|(s, _)| *s == get("source")) else {
         return Err(format!(
-            "the source {:?} is none of codex-pool, native, proxy",
+            "the source {:?} is none of codex-pool, native, proxy, walls",
             get("source")
         ));
     };
@@ -300,13 +344,16 @@ pub fn parse_rule(word: &str) -> Result<Value, String> {
             .filter(|n| *n >= -1 && n.to_string() == raw)
             .map(Value::from)
     };
-    // `step` reads a width only the proxy source's group target names; any other rule takes a count.
-    let stepped = get("target") == crate::probe::PROXY_SEATS;
-    if stepped != (get("source") == "proxy") {
-        return Err(format!("the target {} reads the source proxy, and the source proxy reads only the target {}", crate::probe::PROXY_SEATS, crate::probe::PROXY_SEATS));
+    // `step` reads a width only a source's own group target names; any other rule takes a count.
+    let groups = [("proxy", crate::probe::PROXY_SEATS), ("walls", crate::probe::WALLED_SEATS)];
+    for (source, target) in groups {
+        if (get("target") == target) != (get("source") == source) {
+            return Err(format!("the target {target} reads the source {source}, and the source {source} reads only the target {target}"));
+        }
     }
+    let stepped = groups.iter().any(|(_, target)| get("target") == *target);
     let cap = if stepped {
-        (get("cap") == STEP).then(|| Value::from(STEP)).ok_or_else(|| format!("the cap {:?} over {} is not '{STEP}'", get("cap"), crate::probe::PROXY_SEATS))?
+        (get("cap") == STEP).then(|| Value::from(STEP)).ok_or_else(|| format!("the cap {:?} over {} is not '{STEP}'", get("cap"), get("target")))?
     } else {
         count(&get("cap")).ok_or_else(|| {
             format!(
@@ -343,7 +390,7 @@ fn set_in(call: &Verb, rest: &[String], store: Option<(&SettingsDuty, &Call)>) -
     let (mut operands, mut flags) = (Vec::new(), Map::new());
     let mut it = rest.iter();
     while let Some(a) = it.next() {
-        if a == "--ceiling" {
+        if a == "--ceiling" || a == "--burst" {
             if flags.contains_key(a) {
                 return bad(format!("duplicate {a}"));
             }
@@ -393,7 +440,30 @@ fn set_in(call: &Verb, rest: &[String], store: Option<(&SettingsDuty, &Call)>) -
                 .into(),
         );
     }
+    let burst = flags.contains_key("--burst");
+    let ceiling = flags.contains_key("--ceiling");
+    if burst {
+        if until.is_none() {
+            return bad("--burst wants --until YYYY-MM-DD: fleet capacity set SEAT N --until DATE --burst --because TEXT".into());
+        }
+        if ceiling {
+            return bad("--burst cannot ride --ceiling: the burst holds the pace off a seat's width, never a ceiling".into());
+        }
+        if value == "default" {
+            return bad("--burst wants a count: 'default' removes the width, and a removed width has no end to hold off the pace".into());
+        }
+        if !call.caller.holds("settings.set") {
+            return CliAnswer::refuse(2, format!(
+                "fleet capacity set: REFUSED; nothing written: --burst writes {BURST_KEY}, which needs the settings.set grant: {} holds none, and a seat's own word never gives itself a burst",
+                call.caller.who()
+            ));
+        }
+    }
     let inputs = Inputs::load(call.state_root, call.now);
+    // A burst writes a seat's count, never a family's: the pace keys on seats (modes.rs `main_burst`).
+    if burst && inputs.register.as_ref().ok().is_some_and(|r| !r.contains_key(name)) {
+        return bad(format!("{name:?} is no seat: the register holds no record for it, and a family has no burst"));
+    }
     let s = match &inputs.settings {
         Ok(s) => s.clone(),
         Err(why) => {
@@ -406,7 +476,6 @@ fn set_in(call: &Verb, rest: &[String], store: Option<(&SettingsDuty, &Call)>) -
         }
     };
     let caller = &call.caller;
-    let ceiling = flags.contains_key("--ceiling");
     // A ceiling bounds a seat whatever its own word says, so neither a seat's right to its own word nor a scoped grant
     // writes, raises or drops one: each covers one word of subagent_cap.by_family.
     if ceiling && !caller.holds("settings.set") {
@@ -462,6 +531,16 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
     };
     let reason = because.as_deref().unwrap_or_default();
     let key = if ceiling { crate::capacity::CEILING_KEY } else { BY_FAMILY };
+    let burst_word = if burst {
+        let day = until.as_deref().unwrap_or_default();
+        let Some(end) = inputs.clock.day_end(day) else {
+            return CliAnswer::refuse(2, format!("fleet capacity set: REFUSED; nothing written: --until {day:?} is no YYYY-MM-DD calendar day"));
+        };
+        let why: String = reason.chars().map(|c| if c.is_whitespace() || c == ':' { '_' } else { c }).collect();
+        Some(format!("{name}=burst:until={}:because={why}", crate::clock::instant(end)))
+    } else {
+        None
+    };
     let written = if let Some((duty, original)) = scoped {
         // Even a repeat must pass the store's scope and key checks before reporting success.
         duty.set_scoped_cap(original, name, word, reason, &s.get(key))
@@ -480,10 +559,21 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
                 .map(|()| true)
         }
     };
-    match written {
-        Ok(false) => return CliAnswer::out(0, repeat_lines(name, n, &inputs)),
+    let repeat = match written {
+        Ok(false) => true,
         Err(why) => return CliAnswer::refuse(1, format!("fleet capacity set: REFUSED; nothing written: {why}")),
-        Ok(true) => {}
+        Ok(true) => false,
+    };
+    let burst_said = match burst_word.as_deref().map(|word| (word, write_burst(call, &s, name, word, reason))) {
+        None => None,
+        Some((word, Ok(()))) => Some(format!("  the pace keeper's word {word} written ({BURST_KEY}): the pace stands off until it ends")),
+        Some((_, Err(why))) => return CliAnswer::refuse(1, format!("fleet capacity set: cap written, burst NOT written: {why}")),
+    };
+    if repeat {
+        let mut out = repeat_lines(name, n, &inputs);
+        out.extend(burst_said);
+        out.extend(pace_warning(call, name, n, until.as_deref(), burst));
+        return CliAnswer::out(0, out);
     }
     let mut out = vec![format!(
         "fleet capacity set: {name} -> {}",
@@ -492,6 +582,7 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
             Some(n) => cap_word_said(&inputs, n),
         }
     )];
+    out.extend(burst_said);
     let standing_now = if ceiling { &inputs.ceilings } else { &inputs.words };
     if let Some(old) = standing_now.get(name).filter(|w| w.state == State::Active) {
         let mut said = vec![format!("{}={}", old.name, old.cap.unwrap_or_default())];
@@ -549,6 +640,9 @@ a seat's own word and a scoped grant ({SCOPED_CAP}) each cover one word in {BY_F
             }
         }
     }
+    if let Some(line) = pace_warning(call, name, n, until.as_deref(), burst) {
+        out.push(line);
+    }
     CliAnswer::out(0, out)
 }
 
@@ -560,8 +654,8 @@ fn cap_word_said(inputs: &Inputs, n: i64) -> String {
     }
     let s = inputs.settings.as_ref().ok();
     match s.and_then(|s| inputs.word_width(s, n)) {
-        Some(w) => format!("cap {w}, uncapped (-1, judged at declared uncapped width)"),
-        None => "uncapped (-1), its width unread".to_owned(),
+        Some(w) => format!("cap {w}, uncapped (-1, judged at subagent_cap.declared_uncapped_width)"),
+        None => "uncapped (-1), its width unread (subagent_cap.declared_uncapped_width is no count)".to_owned(),
     }
 }
 

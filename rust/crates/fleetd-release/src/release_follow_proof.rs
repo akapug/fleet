@@ -67,6 +67,42 @@ fn run_row(record: &Path, release: &str, since: u64) -> Option<Value> {
         .find(|r| r["release"] == release && r["end"] != "passed_over" && r["end"] != "paged" && r["at"].as_u64().is_some_and(|at| at >= since))
 }
 
+/// The run of releases the record's tail passed over, and the row of the last proof that ran before them: the count of
+/// trailing "passed_over" rows, and the first row behind them whose end is a run's own. A "paged" row is only the
+/// receipt of a page already sent — it neither counts nor ends the run, else this feature's own page would restart
+/// every count and page on the second pass-over of every run, not once a run.
+fn passed_over_run(record: &Path) -> (u64, Option<Value>) {
+    let Ok(body) = fleetd_infra::fs::read_regular(record) else { return (0, None) };
+    let (mut over, mut ran) = (0, None);
+    for row in String::from_utf8_lossy(&body).lines().rev().filter_map(|l| serde_json::from_str::<Value>(l).ok()) {
+        match row["end"].as_str() {
+            Some("passed_over") => over += 1,
+            Some("paged") => {}
+            Some(_) => { ran = Some(row); break; }
+            None => break,
+        }
+    }
+    (over, ran)
+}
+
+/// The last release the record proves — its newest "pass" row — and how many releases' outcomes stand after it: every
+/// distinct release with a run's own row or a passed-over one since, a "paged" receipt counting for nothing. `None`
+/// when no row proves a release.
+fn last_proven(record: &Path) -> Option<(String, u64)> {
+    let body = fleetd_infra::fs::read_regular(record).ok()?; // fail-open-allow: no record proves nothing to name
+    let rows: Vec<Value> = String::from_utf8_lossy(&body).lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok()).collect();
+    let at = rows.iter().rposition(|r| r["end"].as_str() == Some("pass"))?;
+    let mut ago: Vec<&str> = Vec::new();
+    for row in &rows[at + 1..] {
+        if !matches!(row["end"].as_str(), Some("pass" | "red" | "none" | "passed_over")) { continue; }
+        if let Some(release) = row["release"].as_str() {
+            if !ago.contains(&release) { ago.push(release); }
+        }
+    }
+    rows[at]["release"].as_str().map(|sha| (sha.to_owned(), ago.len() as u64))
+}
+
 /// The newest answer the staging proof of `release` left in `RECORD` at or after `since`, as its `end` and the fab job
 /// that ran it: `pass (job_…)`, `red (job_…)`. `None` when the record holds no such row, which is a proof still running,
 /// a proof that was paged, or one that left no record at all — the state's own `settled` says settled for all three, so
@@ -100,7 +136,7 @@ fn append(record: &Path, row: &Value) -> Result<(), String> {
 }
 
 /// What a tick proves: the live release, or the one it rehearses while a row holds every version back, which spends nothing of
-/// the day's limit (its own is release.follow.hold_rehearsal_s) and whose newest answer every line says.
+/// the day's limit (its own is 7200 s) and whose newest answer every line says.
 #[derive(Clone, Copy)]
 pub enum Of<'a> { Live(&'a str), Held(&'a str) }
 
@@ -163,6 +199,24 @@ fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleasePro
         let row = serde_json::json!({"release": live, "at": now, "end": "passed_over"});
         append(record, &row)?;
         state.passed_over = live.to_owned();
+        // The second pass-over of a run pages once, naming the last release proven and how many releases ago, with the
+        // last run beside it when that run was red or left no verdict; the count is exact, so a third pass-over derives
+        // more and a fresh run after any verdict counts anew.
+        let (over, ran) = passed_over_run(record);
+        if over == 2 {
+            if let Some(ran) = ran {
+                let mut words = match last_proven(record) {
+                    Some((proven, ago)) => format!("the release proof has passed over {over} releases in a row; last proven release {}, {ago} releases ago", short(&proven)),
+                    None => format!("the release proof has passed over {over} releases in a row; no release proven yet"),
+                };
+                if ran["end"].as_str() != Some("pass") {
+                    let sha = ran["release"].as_str().unwrap_or("no release named");
+                    let end = ran["end"].as_str().unwrap_or("no end named");
+                    words.push_str(&format!("; last run {} was {end}", short(sha)));
+                }
+                *page = Some((live.to_owned(), words));
+            }
+        }
         return Ok(format!("{} is passed over: {limit}", short(live)));
     }
     if active(s, host) { return Ok(format!("{} waits for the run of {}", short(live), short(&state.release))); }

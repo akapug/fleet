@@ -1,14 +1,16 @@
 //! `fleet land where SHA|LANE...`: whether a change is on main and live, one line each. Reads only.
 
+use super::kept_main;
 use fleetd_infra::duty::CliAnswer;
-use fleetd_land::{desk::{branch_of, log_of, store_of, DIR}, heads, kinds::Landed, log::{Entry, Event}};
+use fleetd_land::{desk::{branch_of, log_of, store_of, DIR}, heads, kinds::{ChangeId, Landed}, log::{Entry, Event}};
+use fleetd_release::release_follower;
 use fleetd_tasks::{fabd_follows, live_estate_root, live_release_commit};
 use std::{collections::BTreeMap, path::Path, sync::mpsc, time::{Duration, Instant}};
 
 /// What one ask may take in all: the client waits 30 s.
 const ASK: Duration = Duration::from_secs(8);
 
-const USAGE: &str = "usage: fleet land where SHA|LANE [SHA|LANE...]\nOne line each: landed as what and when, on main or taken out by what, live since when or in no version yet, the tests behind it. Exit 0 all on main, 3 one not yet, 4 one taken out. Reads only, from any folder.";
+const USAGE: &str = "usage: fleet land where SHA|LANE [SHA|LANE...]\nOne line each: landed as what and when, on main or taken out by what, live since when in which version, on trial since when in which version, or waiting, the tests behind it. Exit 0 all on main, 3 one not yet, 4 one taken out. Reads only, from any folder.";
 
 pub(super) fn say(home: &Path, asked: &[String]) -> CliAnswer {
     if asked.is_empty() || asked.iter().any(|w| w.starts_with('-')) {
@@ -23,13 +25,25 @@ pub(super) fn say(home: &Path, asked: &[String]) -> CliAnswer {
     let (mut lines, mut rc, until) = (Vec::new(), 0, Instant::now() + ASK);
     let (mut read, mut unread) = (BTreeMap::new(), String::new());
     for word in asked {
+        let handed = kept_main::find(home, word);
         let found = logs.iter().find_map(|(_, name)| {
-            let rows = read.entry(name).or_insert_with(|| heads::landings(&log_of(home, name)).unwrap_or_else(|e| {
+            let rows = read.entry(name).or_insert_with(|| heads::landings_shared(&log_of(home, name)).unwrap_or_else(|e| {
                 unread = format!("; not read: {}", e.0);
-                Vec::new()
+                std::sync::Arc::default()
             }));
-            one(home, name, rows, word, until)
+            // A lane that was handed to people last is on main by their hand, and no log of ours says so.
+            let ours = |h: &kept_main::Handed| !rows.iter().rev().take_while(|e| e.at_ms > h.at_ms).any(|e| match &e.event {
+                Event::Asked(c) => c.tip == h.tip || branch_of(&c.id) == h.branch,
+                Event::Landed(l) => branch_of(&l.change) == h.branch,
+                _ => false,
+            });
+            match &handed {
+                Some((of, h)) if of == name && ours(h) => Some(kept_main::say_where(h)),
+                _ => one(home, name, rows, word, until),
+            }
         });
+        // A project where nothing landed yet has no log at all.
+        let found = found.or_else(|| handed.as_ref().map(|(_, h)| kept_main::say_where(h)));
         let (code, line) = found.unwrap_or_else(|| (3, format!("not on main: no landing knows a commit or lane of this name{unread}")));
         lines.push(format!("{word}: {line}"));
         rc = rc.max(code);
@@ -40,14 +54,20 @@ pub(super) fn say(home: &Path, asked: &[String]) -> CliAnswer {
 /// The exit code and line for `word` in one project's log; None: this project does not know it.
 fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> Option<(i32, String)> {
     let store = store_of(home, name);
-    let ask = |args: &[&str]| super::git::run(&store, args, Duration::from_secs(10), &[]);
-    let under = |a: &str, b: &str| ask(&["merge-base", "--is-ancestor", a, b]).code;
-    let lane = |id: &str| id == word || id.ends_with(&format!("/{word}"));
+    let bound = Duration::from_secs(10);
+    let ask = |args: &[&str]| super::git::run(&store, args, bound, &[]);
+    let under = |a: &str, b: &str| super::git::ancestor(&store, a, b, bound, &[]);
+    let under_real = |a: &str, b: &str| super::git::ancestor(&store, a, b, bound, &[("GIT_NO_REPLACE_OBJECTS", "1")]);
+    // A word with its number means that one hand-in; without one, the branch.
+    let lane = |id: &ChangeId| {
+        let id = if word.contains('~') { id.0.as_str() } else { branch_of(id) };
+        id == word || id.ends_with(&format!("/{word}"))
+    };
     let hex = word.len() >= 7 && word.bytes().all(|b| b.is_ascii_hexdigit());
     // A lane stands for the newest commit it handed in or landed.
     let tip = if hex { word.to_owned() } else { rows.iter().rev().find_map(|e| match &e.event {
-        Event::Asked(c) if lane(branch_of(&c.id)) => Some(c.tip.as_str().to_owned()),
-        Event::Landed(l) if l.undoes.is_none() && lane(branch_of(&l.change)) => Some(l.place.commit.as_str().to_owned()),
+        Event::Asked(c) if lane(&c.id) => Some(c.tip.as_str().to_owned()),
+        Event::Landed(l) if l.undoes.is_none() && lane(&l.change) => Some(l.place.commit.as_str().to_owned()),
         _ => None,
     })? };
     let seen = ask(&["rev-parse", "--verify", "--quiet", &format!("{tip}^{{commit}}")]);
@@ -57,20 +77,51 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
     let newest = landings.last()?.2.place.commit.as_str();
     let trunk = "refs/remotes/origin/main";
     // A copy that has not fetched its own landing yet: the newest landing is main then.
-    let main = if under(newest, trunk) == 0 { trunk } else { newest };
-    let landing = if under(full, main) == 0 {
+    let unknown = |ran: super::git::Ran| Some((3, format!("UNKNOWN: ancestry did not read: {}", ran.said(256))));
+    let main = match under(newest, trunk) {
+        Ok(true) => trunk,
+        Ok(false) => newest,
+        Err(_) if ask(&["rev-parse", "--verify", "--quiet", trunk]).code == 1 => newest,
+        Err(ran) => return unknown(ran),
+    };
+    let on_main = match under(full, main) { Ok(held) => held, Err(ran) => return unknown(ran) };
+    // Handed in when main had all of it already: the engine names the landing that brought it, and that one answers.
+    let through = rows.iter().rev().find_map(|e| match &e.event { Event::Asked(c) if c.tip.as_str() == full => Some(c.through.as_ref()), _ => None }).flatten();
+    let landing = if let Some(found) = through.and_then(|t| landings.iter().rev().find(|(.., l)| l.place.commit == t.commit)) {
+        found
+    } else if on_main {
         let after = ask(&["rev-list", "--topo-order", "--reverse", "--ancestry-path", &format!("{full}..{main}")]).out;
         let brought = std::iter::once(full).chain(after.lines()).find_map(|c| landings.iter().find(|(.., l)| l.place.commit.as_str() == c));
         // One whose parent has the commit already did not bring it: the commit is older than this log.
-        let Some(found) = brought.filter(|(.., l)| l.place.commit.as_str() == full || under(full, l.place.parent.as_str()) != 0) else {
-            return Some((0, "on main, landed before the landing log begins".into()));
-        };
+        let earlier = || Some((0, "on main, landed before the landing log begins".into()));
+        let Some(found) = brought else { return earlier() };
+        if found.2.place.commit.as_str() != full {
+            match under(full, found.2.place.parent.as_str()) {
+                Ok(true) => return earlier(),
+                Ok(false) => {}
+                Err(ran) => return unknown(ran),
+            }
+        }
+        let real = match under_real(full, main) { Ok(held) => held, Err(ran) => return unknown(ran) };
+        if !real {
+            if let Some(c) = rows[..found.0].iter().rev().find_map(|e| match &e.event {
+                Event::Asked(c) if c.tip.as_str() == full => Some(c),
+                _ => None,
+            }) {
+                let l = found.2;
+                if l.change != c.id || l.asked_at_ms != c.asked_at_ms {
+                    return Some((3, "not on main: handed in, not landed".into()));
+                }
+            }
+        }
         found
     } else {
-        // A project that squashes: the handed-in commit is not on main, its change is.
-        let id = rows.iter().rev().find_map(|e| match &e.event { Event::Asked(c) if c.tip.as_str() == full => Some(&c.id), _ => None });
-        let Some(found) = id.and_then(|id| landings.iter().rev().find(|(.., l)| l.change == *id)) else {
-            return Some((3, format!("not on main: {}", if id.is_some() { "handed in, not landed" } else { "never handed in" })));
+        let last_ask = rows.iter().rposition(|e| matches!(&e.event, Event::Asked(c) if c.tip.as_str() == full));
+        let Some(found) = last_ask.and_then(|ask| match &rows[ask].event {
+            Event::Asked(c) => landings.iter().rev().find(|(pos, .., l)| *pos > ask && l.change == c.id && l.asked_at_ms == c.asked_at_ms),
+            _ => None,
+        }) else {
+            return Some((3, format!("not on main: {}", if last_ask.is_some() { "handed in, not landed" } else { "never handed in" })));
         };
         found
     };
@@ -78,20 +129,49 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
     let commit = l.place.commit.as_str();
     let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     let ago = |s: u64| match now_s.saturating_sub(s) / 60 { m if m < 120 => format!("{m} min ago"), m => format!("{} h ago", m / 60) };
+    let zone = fleetd_infra::time::Zone::local();
+    let clock = |s: u64| format!("{} {}", zone.clock_12h(s as i64), zone.abbr_at(s as i64));
     let landed = format!("landed as {} ({}) {}", &commit[..12], l.change.0, ago(at_ms / 1000));
     let global = home.join("_global");
     let version = live_release_commit(&global);
     // None: this project has no versions here.
     let live = version.as_deref().and_then(|v| match under(commit, v) {
-        0 => {
+        Ok(true) => {
             let since = live_estate_root(&global).and_then(|root| {
                 let state: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join("follow-state.json")).ok()?).ok()?; // fail-open-allow: with no record it is said as live, without a time
                 state["landed_to_live"][commit][1].as_f64()
             });
-            let said = since.map_or_else(|| "live".into(), |s| format!("live since {}", ago(s as u64)));
+            let said = since.map_or_else(|| format!("live in {}", &v[..12]), |s| format!("live since {} in {}", clock(s as u64), &v[..12]));
             Some((true, fabd_follows(&global, &store, commit).map_or(said.clone(), |fabd| format!("{said}, {fabd}"))))
         }
-        1 => Some((false, "in no version yet".into())),
+        Ok(false) => {
+            // The follower holds one release on trial (`release_follower::on_trial`): the front runs `to` since `at`, and
+            // live moves to it when it passed. A commit that release holds is on trial, not in no version yet; one it does
+            // not hold stays a no. A record that stands but does not read, or an ancestry git will not answer, says UNKNOWN
+            // rather than a no. No record at all, and the `null` a finished flip leaves, are the ordinary state: a no.
+            let root = live_estate_root(&global);
+            let held = root.as_deref().and_then(release_follower::on_trial);
+            let unread = match root.as_deref().map(|r| r.join("follow-activation.json")) {
+                Some(path) => match fleetd_infra::fs::read_regular(&path) {
+                    Ok(raw) => !serde_json::from_slice::<serde_json::Value>(&raw).is_ok_and(|v| v.is_object() || v.is_null()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(_) => true,
+                },
+                None => false,
+            };
+            let said = match held {
+                Some((_, to, at)) => match under(commit, &to) {
+                    // `to` is read from a record on disk, so a short one is said as it stands, never sliced past its end.
+                    Ok(true) => format!("on trial since {} in {}", clock(at), to.get(..12).unwrap_or(&to)),
+                    Ok(false) => "waiting: in no version yet".into(),
+                    // The trial is not a newer version than one that runs: two releases hold it, and which says so is not read here.
+                    _ => "on trial: UNKNOWN".into(),
+                },
+                None if unread => "on trial: UNKNOWN".into(),
+                _ => "waiting: in no version yet".into(),
+            };
+            Some((false, said))
+        }
         _ => None,
     });
     // The newest row for the change after this landing decides, as the engine's own follow reads it (fleetd-land bad.rs
@@ -112,7 +192,7 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
         _ => None,
     };
     if let Some((by, because, out_ms)) = out {
-        let has = live.is_some_and(|(has, _)| has) && version.is_some_and(|v| under(by.as_str(), &v) == 1);
+        let has = live.is_some_and(|(has, _)| has) && version.is_some_and(|v| matches!(under(by.as_str(), &v), Ok(false)));
         let still = if has { "; the live version still has it" } else { "" };
         return Some((4, format!("taken out of main by {} {} ({because}); it was {landed}{still}", &by.as_str()[..12], ago(out_ms / 1000))));
     }

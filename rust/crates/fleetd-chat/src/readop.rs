@@ -239,7 +239,18 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
     let v = Verifier::new(r.store);
     let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
     let mut lines = Vec::new();
-    if names.is_empty() {
+    let shared_home = crate::shared_rooms::SharedRooms::open_with_settings(r.store, r.settings);
+    let shared_names: Vec<(String, String)> = match &shared_home {
+        Some(home) => {
+            let _ = home.change();
+            home.projects()
+                .into_iter()
+                .flat_map(|p| home.rooms_of(&p).into_iter().map(move |rm| (p.clone(), rm)))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    if names.is_empty() && shared_names.is_empty() {
         lines.push("fleet chat: no rooms yet \u{2014} fleet chat post <text> starts main".into());
     }
     for (idx, name) in names.iter().enumerate() {
@@ -258,6 +269,21 @@ pub fn rooms_answer(r: &Reader, show_last: bool, deadline: Option<Instant>) -> M
         let n = src.total;
         let name = crate::roomname::shown(r.settings, name);
         lines.push(format!("  {name}  {n} msg{}{unread}{tail}", if n == 1 { "" } else { "s" }));
+    }
+    if let Some(home) = &shared_home {
+        for (project, name) in &shared_names {
+            if let Some(why) = home.shut(project) {
+                lines.push(format!("  {}  {why}", crate::roomname::shown(r.settings, name)));
+                continue;
+            }
+            let checked = home.read_checked_room(project, name);
+            let n = checked.total();
+            let tail = match checked.rows.last() {
+                Some(last) if show_last => format!("  last: {}", fmt(last, &v, None, None)),
+                _ => String::new(),
+            };
+            lines.push(format!("  {name}  {n} msg{} [shared:{project}]{tail}", if n == 1 { "" } else { "s" }));
+        }
     }
     let mut notes = Vec::new();
     if rooms(r.store, true).is_ok_and(|d| !d.is_empty()) {
@@ -596,6 +622,7 @@ pub(crate) fn receipt(printed: &[(usize, &Row, Option<Line>)]) -> Value {
 
 /// delivery.py remember: the [n] -> row id pairs one read printed, for the seat it ran as. Never fails the read.
 fn remember(r: &Reader, room: &str, prefix: &Prefix, printed: &[(usize, &Row, Option<Line>)], session: Option<&str>) {
+    crate::delivery::hand_outside(r.store, r.settings, r.seat, room, printed.iter().map(|p| p.1), false, false);
     let mut ords = std::collections::BTreeMap::new();
     let mut items = Vec::new();
     for (i, m, line) in printed {
@@ -658,7 +685,7 @@ pub(crate) fn resolve_room_auth(
 ) -> Result<AuthorizedRoom, crate::error::ChatError> {
     let requested = slug(room);
     if !requested.starts_with(DM_PREFIX) {
-        let path = store.room_key_path(&requested);
+        let path = crate::shared_rooms::effective_room_path(store, &store.settings(), &requested);
         return Ok(AuthorizedRoom { requested: requested.clone(), target: requested, path, own_lane: true });
     }
     let target = store.resolve_dm_target(&requested)?;
@@ -883,7 +910,7 @@ pub fn read_op(
     }
     let lines: Vec<String> =
         data["lines"].as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let budget = r.settings.usize("fleetd.max_response_bytes").saturating_sub(FRAME_MARGIN);
+    let budget = (16usize << 20).saturating_sub(FRAME_MARGIN);
     let (kept, omitted) = fit(lines, budget);
     // A frame cut can remove bodies from any of the per-room receipts. The
     // client cannot reconstruct those boundaries; never claim the original page.
@@ -1032,6 +1059,13 @@ pub fn read_answer(
     if present(req, "output").is_some() && present(req, "artifact").is_none() {
         return artifact_refused("fleet chat: --output requires --artifact and a verified exact row");
     }
+    let newer = (!room.starts_with(DM_PREFIX))
+        .then(|| crate::shared_rooms::project_for(r.settings, &room))
+        .flatten()
+        .and_then(|project| crate::shared_rooms::SharedRooms::for_store(r.store).shut(&project));
+    if let Some(why) = newer {
+        return Ok(refused(format!("fleet chat: {why}")));
+    }
     if let Some(id) = ref_id {
         return read_row(
             r,
@@ -1042,8 +1076,12 @@ pub fn read_answer(
             present(req, "artifact").is_some(),
             read_any_lane,
             already_gated,
+            flag(req, "json"),
         );
     }
+    let shared_project = (!room.starts_with(DM_PREFIX))
+        .then(|| crate::shared_rooms::project_for(r.settings, &room))
+        .flatten();
     let for_move = crate::look::ForAfterMove::of(r.store, r.settings, r.seat);
     if let Some(spec) = text(req, "seq") {
         if ref_id.is_some() || flag(req, "short") || present(req, "since").is_some() || present(req, "limit").is_some()
@@ -1059,9 +1097,12 @@ pub fn read_answer(
                 )));
             }
         };
-        let src = match &pinned_auth {
-            Some(auth) => read_checked_path(r.store, &auth.path),
-            None => read_checked(r.store, &room),
+        let src = match (&shared_project, &pinned_auth) {
+            (Some(project), _) => {
+                crate::shared_rooms::SharedRooms::for_store(r.store).read_checked_room(project, &room)
+            }
+            (None, Some(auth)) => read_checked_path(r.store, &auth.path),
+            (None, None) => read_checked(r.store, &room),
         };
         let total = src.total();
         if n > total {
@@ -1137,23 +1178,27 @@ pub fn read_answer(
     let anchor_opt = if need_cursor && own { cursor_row.as_ref().and_then(cursor_anchor) } else { None };
     let check_no_cursor =
         need_cursor && !r.settings.flag("chat.lean") && cursor_row.is_none() && cursor_fault.is_none();
-    let span_view = crate::span_index::read_window_for_display_path(
-        &room_path,
-        &crate::span_index::WindowQuery {
-            after,
-            since,
-            had_since,
-            limit,
-            recent,
-            is_dm_lane: lane.is_some(),
-            cursor_anchor: anchor_opt.as_deref(),
-            check_no_cursor,
-            room_default_last: ROOM_DEFAULT_LAST,
-            max_forward_rows: crate::render::FULL_LINES + 1,
-        },
-    )
-    .ok()
-    .flatten();
+    let span_view = if shared_project.is_some() {
+        None
+    } else {
+        crate::span_index::read_window_for_display_path(
+            &room_path,
+            &crate::span_index::WindowQuery {
+                after,
+                since,
+                had_since,
+                limit,
+                recent,
+                is_dm_lane: lane.is_some(),
+                cursor_anchor: anchor_opt.as_deref(),
+                check_no_cursor,
+                room_default_last: ROOM_DEFAULT_LAST,
+                max_forward_rows: crate::render::FULL_LINES + 1,
+            },
+        )
+        .ok()
+        .flatten()
+    };
     let mut notes: Vec<String> = Vec::new();
     let with = |mut a: Map<String, Value>, extra: &[(&str, Value)]| {
         for (k, v) in extra {
@@ -1192,9 +1237,12 @@ pub fn read_answer(
             _parents_owner.iter().map(|(k, v)| (k.clone(), v)).collect();
         idx = Index::sparse(parent_refs, view.reply_counts);
     } else {
-        fallback_src = match &pinned_auth {
-            Some(auth) => crate::rows::read_checked_path(r.store, &auth.path),
-            None => read_checked(r.store, &room),
+        fallback_src = match (&shared_project, &pinned_auth) {
+            (Some(project), _) => {
+                crate::shared_rooms::SharedRooms::for_store(r.store).read_checked_room(project, &room)
+            }
+            (None, Some(auth)) => crate::rows::read_checked_path(r.store, &auth.path),
+            (None, None) => read_checked(r.store, &room),
         };
         total = fallback_src.total();
         fault = fallback_src.fault.clone();
@@ -1412,7 +1460,7 @@ pub fn read_answer(
     if flag(req, "json") {
         let mut rows: Vec<Value> = printed.iter().map(|(_, m, _)| json_row(&room, m)).collect();
         if stop < total {
-            let left = total.saturating_sub(printed.len() + waiting);
+            let left = selected_total.saturating_sub(printed.len() + waiting);
             rows.push(json!({"unprinted": left, "next": next_page}));
         }
         lines = rows.into_iter().map(|o| o.to_string()).collect();
@@ -1431,7 +1479,7 @@ pub fn read_answer(
 /// whom its lead acts on. The row's own fields, nothing inferred from how they render.
 fn json_row(room: &str, m: &Row) -> Value {
     let text = field(m, "text", "");
-    let (act, fyi) = crate::address::lead_act_fyi(&text);
+    let (act, fyi) = crate::address::lead_act_fyi(fleetd_infra::chat_lead::heard(m).unwrap_or_default());
     json!({"id": field(m, "id", ""), "room": room, "from": field(m, "from", ""), "at": field(m, "ts", ""),
            "text": text, "reply-to": m.get("reply_to").cloned().unwrap_or(Value::Null), "acts": {"act": act, "fyi": fyi}})
 }
@@ -1522,6 +1570,7 @@ fn read_row(
     artifact: bool,
     read_any_lane: bool,
     already_gated: bool,
+    as_json: bool,
 ) -> Result<Map<String, Value>, Refusal> {
     let ids: Vec<String> = refs.split(',').map(str::to_string).collect();
     if (offset.is_some() || artifact) && ids.len() != 1 {
@@ -1719,13 +1768,18 @@ fn read_row(
         }
         // Shown for the asking, but not handed over: after the move it comes as if never read.
         let kept = for_move.as_ref().filter(|kept| kept.keeps(&here));
-        lines.extend(kept.map(|kept| kept.said_first()));
-        lines.push(out.clone());
+        if as_json {
+            notes.extend(kept.map(|kept| kept.said_first()));
+            lines.push(json_row(room, &here).to_string());
+        } else {
+            lines.extend(kept.map(|kept| kept.said_first()));
+            lines.push(out.clone());
+        }
         if let Some(proof) = offset.is_none().then(|| crate::ownerproof::shown(r.store, r.settings, &here, &may)).flatten() {
             let proof = if full { crate::render::wrap(&proof, FULL_WRAP_COLS) } else { proof };
             // One row's proof is always printed; in a list it takes its place in the page as a row does.
             if resolved_items.len() == 1 || page.admit(&proof) {
-                lines.push(proof);
+                if as_json { notes.push(proof) } else { lines.push(proof) }
             } else {
                 notes.push(format!("fleet chat: {id} quotes the owner; fleet chat read --id {id} prints the proof"));
             }
@@ -1733,12 +1787,18 @@ fn read_row(
         printed.push((room.clone(), i, here.clone(), Line { text: out, partial: line.partial }, *own_room && kept.is_none()));
     }
     if !left.is_empty() {
-        lines.push(page.more(left.len(), "row", &format!("fleet chat read --id {}", left.join(","))));
+        let next = format!("fleet chat read --id {}", left.join(","));
+        lines.push(if as_json {
+            json!({"unprinted": left.len(), "next": format!("{next} --json")}).to_string()
+        } else {
+            page.more(left.len(), "row", &next)
+        });
     }
     let texts: Vec<Option<&str>> = printed.iter().map(|p| Some(p.3.text.as_str())).collect();
     let shown = &printed[..whole(&texts)];
     let mut receipts = Vec::new();
     if own {
+        for p in shown { crate::delivery::hand_outside(r.store, r.settings, r.seat, &p.0, [&p.2], false, false); }
         let mut rooms: Vec<&String> = printed.iter().filter(|p| p.4).map(|p| &p.0).collect();
         rooms.sort();
         rooms.dedup();

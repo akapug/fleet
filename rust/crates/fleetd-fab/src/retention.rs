@@ -51,6 +51,8 @@ pub const MODE: &str = "retention.mode";
 pub const DEFAULT_MODE: &str = "count";
 /// Days the saved first pass is kept: a month in which someone may still ask for a row back.
 const SAVED_DAYS: i64 = 30;
+/// Bytes from which a closed log is packed: smaller ones hold little together.
+const PACK_MIN_BYTES: u64 = 64 << 10;
 /// Bytes from which a command argument is long: seven times the note that stands in its place.
 const SPEC_TEXT_MIN_BYTES: usize = 1024;
 /// `count` says what a cut would take, `cut` cuts, `restore` puts every text back, `off` nothing. It writes only while
@@ -77,12 +79,16 @@ pub struct Pace {
     pub outbox_min: u64,
     /// Days a finished job's long command texts stay in its spec; then each is kept once (spec_text.rs). 0 leaves them.
     pub spec_text_days: u64,
+    /// Seconds after its last write from which a finished job's log is packed (fleetd_infra::joblog).
+    pub pack_after_s: u64,
+    /// The most logs one round packs, the largest first.
+    pub pack_files: usize,
     /// Whether a new fabd's clock needs the kernel's word that a time source steers it. A box with none sets retention.mode.
     pub clock_sync: bool,
 }
 
 impl Default for Pace {
-    fn default() -> Self { Self { sweep_s: 3600, round_s: 30, batch_rows: 100, outbox_min: 43_200, spec_text_days: 14, clock_sync: true } }
+    fn default() -> Self { Self { sweep_s: 3600, round_s: 30, batch_rows: 100, outbox_min: 43_200, spec_text_days: 14, pack_after_s: 86_400, pack_files: 2000, clock_sync: true } }
 }
 
 /// Every setting read here, each live (server.rs reads_live).
@@ -138,6 +144,9 @@ pub struct Swept {
     /// Specs whose long texts were cut or put back; counting, all that a cut would change.
     pub specs: u64,
     pub spec_bytes: u64,
+    /// Logs packed, and the bytes that gave back.
+    pub packed_logs: u64,
+    pub packed_bytes: u64,
     /// The longest one write transaction held fabd's store.
     pub longest_hold_us: u64,
     /// Work was left when the round's time ended.
@@ -255,6 +264,7 @@ impl Retention {
                     eprintln!("fabd: retention: {verb} {} result row(s), {} result folder(s) ({} bytes), {} outbox row(s), {} source store(s) ({} bytes); {end}",
                         did.result_rows, did.result_dirs, did.result_bytes, did.outbox_rows, did.repos, did.repo_bytes);
                 }
+                if did.packed_logs > 0 { eprintln!("fabd: retention: packed {} log(s), {} bytes smaller", did.packed_logs, did.packed_bytes); }
                 if did.specs > 0 {
                     let verb = match (policy.mode.as_str(), policy.spec_mode.as_str()) {
                         ("remove", "cut") => "cut",
@@ -350,12 +360,62 @@ impl Retention {
             self.sources.retire_repos(now, policy.repo_s, &|project| idle_since(&db, project, now), &over, &mut did);
         }
         if (policy.spec_s > 0 || policy.spec_mode == "restore") && matches!(policy.spec_mode.as_str(), "count" | "cut" | "restore") { self.sweep_specs(policy, &db, now.saturating_sub(policy.spec_s), &over, &mut saved, &mut did)?; }
+        // Last: a backlog of logs takes the whole of a round's time, and no other bound waits for it.
+        self.pack_logs(&db, now, &over, &mut did)?;
         did.more = over() && !halted();
         if halted() { return Ok(did); }
         if let Some(list) = &did.list {
             replace_atomic(&self.dir().join(LIST), list.as_bytes(), ReplaceOptions { mode: 0o600 }).map_err(|e| FabError::internal(format!("{LIST}: {e}")))?;
         } else if !did.more && whole { saved.end()?; }
         Ok(did)
+    }
+
+    /// Pack the logs of finished jobs that nothing wrote for pack_after_s, the largest first. A log that does not pack stays
+    /// as it is and is named. Every reader opens a log through fleetd_infra::joblog.
+    fn pack_logs(&self, db: &Connection, now: i64, over: &dyn Fn() -> bool, did: &mut Swept) -> Result<(), FabError> {
+        let dir = self.config.data_dir.join("results");
+        let before = now.saturating_sub(i64::try_from(self.config.retention.pack_after_s).unwrap_or(i64::MAX));
+        let ctx = |e: rusqlite::Error| FabError::internal(format!("retention reads the ended attempts: {e}"));
+        // Packed only on the store's own word: the job's result is past the age, and this attempt's row says it ended.
+        let mut ended = db.prepare(&format!("SELECT 1 FROM projects p CROSS JOIN job_results r CROSS JOIN jobs j CROSS JOIN attempts a
+            WHERE r.project_id=p.project_id AND r.job_id=?1 AND r.finished_at<?3 AND j.project_id=p.project_id AND j.job_id=?1 AND j.state IN {FINISHED}
+            AND a.project_id=p.project_id AND a.job_id=?1 AND a.attempt_id=?2 AND a.state IN ('FINISHED','ABORTED')")).map_err(ctx)?;
+        let jobs = match std::fs::read_dir(&dir) {
+            Ok(jobs) => jobs,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(e) => { did.kept.push(format!("no log is packed, {} does not open: {e}", dir.display())); return Ok(()); }
+        };
+        let mut logs = Vec::new();
+        for job in jobs.flatten() {
+            if over() { break; }
+            let name = job.file_name();
+            if !name.to_str().is_some_and(|n| n.starts_with("job_")) || !job.file_type().is_ok_and(|t| t.is_dir()) { continue; }
+            let Ok(files) = std::fs::read_dir(job.path()) else { continue };
+            for file in files.flatten() {
+                if !file.file_name().to_str().is_some_and(|n| n.starts_with("att_") && n.ends_with(".log")) { continue; }
+                let Ok(m) = file.metadata() else { continue };
+                if m.is_file() && m.len() >= PACK_MIN_BYTES && m.mtime() < before { logs.push((m.len(), m.mtime(), file.path())); }
+            }
+        }
+        logs.sort_unstable_by(|a, b| b.cmp(a));
+        let mut failed = 0u64;
+        let mut taken = 0;
+        for (bytes, mtime, path) in logs {
+            if over() || taken >= self.config.retention.pack_files { break; }
+            let job = path.parent().and_then(Path::file_name).and_then(|n| n.to_str());
+            let (Some(job), Some(attempt)) = (job, path.file_stem().and_then(|n| n.to_str())) else { continue };
+            if !ended.exists(params![job, attempt, before]).map_err(ctx)? { continue; }
+            taken += 1;
+            let name = path.strip_prefix(&dir).unwrap_or(&path).display().to_string();
+            if did.listed(&["log to pack", "", &name, &fleetd_infra::time::epoch_ts(mtime), &bytes.to_string()]) { continue; }
+            match fleetd_infra::joblog::pack(&path) {
+                Ok(Some(packed)) => { did.packed_logs += 1; did.packed_bytes += bytes.saturating_sub(packed); }
+                Ok(None) => {}
+                Err(e) => { if failed == 0 { did.kept.push(format!("results/{name} stays plain: {e}")); } failed += 1; }
+            }
+        }
+        if failed > 1 { did.kept.push(format!("{failed} logs stay plain")); }
+        Ok(())
     }
 
     /// Remove the outbox's oldest rows past the bound, but never its newest, which the next one links to.

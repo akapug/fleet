@@ -5,7 +5,8 @@ use crate::citations::cites;
 use crate::gitread::git;
 use fleetd_infra::regex::Regex;
 
-const SETTING_DISSENT: &str = "meld.round_pack_dissent";
+/// Order of a converge-meld round pack's dissent section: HOLDs first (newest first), then all other takes newest first.
+const ROUND_PACK_DISSENT: &str = "holds-newest-first";
 /// Maximum estimated tokens in a converge-meld round pack before dropping oldest cited spans.
 const ROUND_PACK_MAX_TOKENS: i64 = 40_000;
 /// Regex patterns marking rows that carry verbatim owner words in a round pack.
@@ -250,8 +251,6 @@ fn fmt_take(t: &Take) -> String {
 }
 
 impl Door<'_> {
-    fn pack_setting(&self, key: &str) -> Value { self.poster.settings.value(key) }
-
     /// `_is_owner_row`: a row the owner wrote, or one a seat marked as his words.
     /// Only genuine owner origins (`web`, `tui`, `telegram`, `approved-window`) count — never
     /// daemon rows like `origin: "fleetd"` (`ask-close`, `auto-meld`, `meetings`), nor by itself what came by phone.
@@ -381,8 +380,7 @@ impl Door<'_> {
             None => winner(&takes, &got.parties),
         };
         let (win, rest): (Vec<Take>, Vec<Take>) = takes.iter().cloned().partition(|t| chosen.as_deref().is_some_and(|c| cf(&t.seat) == cf(c)));
-        let dissent_rule = match self.pack_setting(SETTING_DISSENT) { Value::String(s) => s, other => other.to_string() };
-        let rest = order_dissent(rest, &dissent_rule);
+        let rest = order_dissent(rest, ROUND_PACK_DISSENT);
         let root = cwd.unwrap_or("").to_string();
         let base = ROUND_PACK_BASE_REF.to_string();
         let tips: Vec<&Bound> = got.bounds.iter().filter(|b| b.tip.is_some() && inside(b.i)).collect();
@@ -434,7 +432,7 @@ impl Door<'_> {
                 ("problem", format!("## Problem: symptom, repro, bar (the seed, verbatim)\n{}", got.seed)),
                 ("owner", format!("## Owner words (verbatim)\n{}", if owners.is_empty() { "none in this room (rows the owner wrote, or rows that begin with OWNER WORDS, PRIOR ASKS or Owner ... verbatim)".to_string() } else { owners.join("\n\n") })),
                 ("winner", format!("## Winning take ({why})\n{}", if w.is_empty() { "none named".into() } else { w.join("\n\n") })),
-                ("dissent", format!("## Every other take and every HOLD, whole (order: {dissent_rule})\n{}", if r.is_empty() { "none".into() } else { r.join("\n\n") })),
+                ("dissent", format!("## Every other take and every HOLD, whole (order: {ROUND_PACK_DISSENT})\n{}", if r.is_empty() { "none".into() } else { r.join("\n\n") })),
                 ("tip", tip_part),
                 ("receipts", format!("## Fab receipts cited\n{}", if receipts.is_empty() { "none".into() } else { receipts.join("\n") })),
             ]);

@@ -172,7 +172,7 @@ impl Ledger {
     pub fn open_bounded(path: PathBuf, bounds: Bounds, max_bytes: Option<usize>) -> Result<Ledger, Fault> {
         let began = Instant::now();
         let mut ledger = Self::empty(path, bounds);
-        if let Some(file) = ledger.file()? {
+        if let Some(file) = ledger.mounted(max_bytes)? {
             let (seal, bytes) = chain::verify_collect_bounded(&file, &ledger.path, &ledger.chain, max_bytes)
                 .map_err(Fault::Read)?;
             ledger.verified = bytes.len() as u64;
@@ -284,7 +284,7 @@ impl Ledger {
     ) -> Result<(Ledger, bool), Fault> {
         let began = Instant::now();
         let mut ledger = Self::empty(path, bounds);
-        let Some(file) = ledger.file()? else {
+        let Some(file) = ledger.mounted(None)? else {
             return Ok((ledger, false));
         };
         let mut tap = chain::PrefixTap::new(dev, ino, offset);
@@ -323,6 +323,12 @@ impl Ledger {
     /// Run on under `bounds` from here on (the settings as they read at this call); the file and its seal stay as opened.
     pub fn set_bounds(&mut self, bounds: Bounds) {
         self.bounds = bounds;
+    }
+
+    /// [`Self::file`] for a cold open: whoever has the writer lock first renumbers a chain whose disk has a new number.
+    fn mounted(&self, max_bytes: Option<usize>) -> Result<Option<File>, Fault> {
+        if chain::renumbered(&self.path).is_some() { drop(self.lock_bounded(max_bytes)?); }
+        self.file()
     }
 
     fn file(&self) -> Result<Option<File>, Fault> {
@@ -516,6 +522,12 @@ impl Ledger {
         true
     }
 
+    /// The last seal for this exact file. A later device change must still prove every segment.
+    pub fn chain_head(&self, meta: &std::fs::Metadata) -> Option<String> {
+        let seal = self.seal.as_ref()?;
+        seal.holds(meta).then(|| crate::crypto::hex_encode(&seal.mark))
+    }
+
     /// The byte offset folded to — the cursor a checkpoint names.
     pub fn offset(&self) -> u64 {
         self.offset
@@ -534,9 +546,17 @@ impl Ledger {
     /// The writer lock every writer of this ledger takes, held until the guard drops. [`Fault::Busy`] is another writer;
     /// a lock file no wait can get is [`Fault::Open`], in words.
     pub fn lock(&self) -> Result<LockGuard, Fault> {
+        self.lock_bounded(None)
+    }
+
+    fn lock_bounded(&self, max_bytes: Option<usize>) -> Result<LockGuard, Fault> {
         let deadline = Instant::now() + self.bounds.lock_wait;
-        chain::lock_said(&self.path, deadline, self.bounds.lock_poll, "")
-            .map_err(|why| if why.is_empty() { Fault::Busy } else { Fault::Open(why) })
+        chain::lock_bounded(&self.path, deadline, self.bounds.lock_poll, max_bytes).map_err(|e| {
+            let why = chain::lock_error(&self.path, &e, "");
+            if why.is_empty() { Fault::Busy }
+            else if max_bytes.is_some() && e.kind() == std::io::ErrorKind::InvalidData { Fault::Read(why) }
+            else { Fault::Open(why) }
+        })
     }
 
     pub fn append(&mut self, row: &Row) -> Result<(), Fault> {
@@ -739,4 +759,128 @@ mod hardening_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_chain_follows_its_disk_to_a_new_number_only_by_its_volume_witness() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("g5ledger-volume-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("cards.jsonl");
+        let (chain, note, copy) = (chain::chain_path(&path), dir.join("cards.jsonl.volume"), dir.join("copy"));
+        let bounds = Bounds { lock_wait: Duration::from_secs(20), ..Bounds::default() };
+        for n in 0..3 {
+            let mut writer = Ledger::open(path.clone(), bounds).unwrap();
+            let _held = writer.lock().unwrap();
+            writer.append_line(format!("{{\"id\":\"{n}\"}}\n").as_bytes()).unwrap();
+        }
+        let file = File::open(&path).unwrap();
+        let meta = file.metadata().unwrap();
+        let (dev, ino, volume) = (meta.dev(), meta.ino(), chain::volume_id(&file).expect("a volume id in this fixture"));
+        let words = |device: u64, inode: u64, volume: u64| serde_json::json!({"device": device, "inode": inode, "volume": volume}).to_string().into_bytes();
+        let put = |at: &Path, bytes: &[u8]| {
+            let _ = std::fs::remove_file(at);
+            std::fs::write(at, bytes).unwrap();
+            std::fs::set_permissions(at, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        let (rows, now, here, was) = (std::fs::read(&path).unwrap(), std::fs::read(&chain).unwrap(), words(dev, ino, volume), words(dev ^ 1, ino, volume));
+        let mut old = now.clone();
+        for record in old[chain::MAGIC.len()..].as_chunks_mut::<{ chain::RECORD }>().0 {
+            record[..8].copy_from_slice(&(dev ^ 1).to_le_bytes());
+        }
+        // A bounded cold read must refuse before either sidecar moves, even when the web fold locks first.
+        let cap = Some(rows.len() - 1);
+        for locked in [false, true] {
+            put(&chain, &old);
+            put(&note, &was);
+            if locked {
+                assert!(matches!(chain::lock_bounded(&path, Instant::now(), bounds.lock_poll, cap),
+                    Err(e) if e.kind() == std::io::ErrorKind::InvalidData && e.to_string().contains("byte limit")));
+            } else {
+                assert!(matches!(Ledger::open_bounded(path.clone(), bounds, cap), Err(Fault::Read(why)) if why.contains("byte limit")));
+            }
+            assert_eq!(std::fs::read(&chain).unwrap(), old);
+            assert_eq!(std::fs::read(&note).unwrap(), was);
+        }
+        assert_eq!(Ledger::open(path.clone(), bounds).unwrap().read().unwrap().rows.len(), 3);
+        // Six open it at once, half of them under the lock, as the cards and the dispatch record do.
+        for _ in 0..20 {
+            put(&chain, &old);
+            put(&note, &was);
+            std::thread::scope(|s| for n in 0..6 {
+                let path = &path;
+                s.spawn(move || {
+                    let _held = (n % 2 == 0).then(|| chain::lock(path, Instant::now() + bounds.lock_wait, bounds.lock_poll).unwrap());
+                    assert_eq!(Ledger::open(path.clone(), bounds).unwrap().read().unwrap().rows.len(), 3);
+                });
+            });
+            assert_eq!((std::fs::read(&chain).unwrap(), std::fs::read(&note).unwrap()), (now.clone(), here.clone()));
+        }
+        // It stopped between the chain and its witness; and a witness that was never there, or is another file's, is learned.
+        for before in [&was[..], b"", &words(dev, ino ^ 1, volume)] {
+            put(&note, before);
+            Ledger::open(path.clone(), bounds).unwrap();
+            assert_eq!(std::fs::read(&note).unwrap(), here);
+        }
+        let flip = |bytes: &[u8], at: usize| { let mut bytes = bytes.to_vec(); bytes[at] ^= 1; bytes };
+        let (last, one) = (old.len(), chain::RECORD);
+        // A new number changes nothing about what is accepted: each damage is judged under both, with and without the lock.
+        let row = |more: &str| [&rows[..], more.as_bytes()].concat();
+        for (name, records, rows, opens) in [
+            ("one record less", last - one, rows.clone(), true), ("one byte less", last - 1, rows.clone(), true),
+            ("no whole record", 8 + one - 1, rows.clone(), true), ("an unsealed row", last, row("{}\n"), true), ("half a row", last, row("{\"i"), true),
+            ("another byte", last, flip(&rows, 7), false), ("rows cut", last, rows[..rows.len() / 3].to_vec(), false),
+        ] {
+            for (records, note_of) in [(&now[..records], &here), (&old[..records], &was)] {
+                for locked in [false, true] {
+                    put(&chain, records);
+                    put(&note, note_of);
+                    std::fs::write(&path, &rows).unwrap();
+                    let held = locked.then(|| chain::lock(&path, Instant::now(), bounds.lock_poll));
+                    let opened = !matches!(held, Some(Err(_))) && Ledger::open(path.clone(), bounds).is_ok();
+                    assert_eq!(opened, opens, "{name}, {}, locked {locked}", if note_of == &was { "a new number" } else { "the same number" });
+                    assert_eq!(std::fs::read(&path).unwrap(), rows, "{name}");
+                    if !opens { assert_eq!(std::fs::read(&chain).unwrap(), records, "{name}"); }
+                    drop(held);
+                    if opens && rows.ends_with(b"\n") {
+                        let mut writer = Ledger::open(path.clone(), bounds).unwrap();
+                        let _held = writer.lock().unwrap();
+                        writer.append_line(b"{\"id\":\"next\"}\n").unwrap();
+                        Ledger::open(path.clone(), bounds).unwrap();
+                        assert_eq!(std::fs::read(&note).unwrap(), here, "{name}");
+                    }
+                }
+            }
+        }
+        let refused = |name: &str, records: &[u8], rows: &[u8]| {
+            put(&chain, records);
+            std::fs::write(&path, rows).unwrap();
+            // Busy would be an opener that waited for the lock its own caller holds.
+            let open = |held: &str| assert!(matches!(Ledger::open(path.clone(), bounds), Err(Fault::Read(_) | Fault::Open(_))), "{name}{held}");
+            open("");
+            if let Ok(_held) = chain::lock(&path, Instant::now(), bounds.lock_poll) { open(", under the lock"); }
+            assert_eq!((std::fs::read(&chain).unwrap(), std::fs::read(&path).unwrap()), (records.to_vec(), rows.to_vec()), "{name}");
+        };
+        for (name, witness) in [
+            ("no witness", None), ("torn", Some(was[..was.len() - 1].to_vec())), ("this device", Some(here.clone())), ("a third device", Some(words(dev ^ 2, ino, volume))),
+            ("another inode", Some(words(dev ^ 1, ino ^ 1, volume))), ("no volume", Some(words(dev ^ 1, ino, 0))), ("another volume", Some(words(dev ^ 1, ino, volume ^ 2))),
+        ] {
+            let _ = std::fs::remove_file(&note);
+            if let Some(bytes) = &witness { put(&note, bytes); }
+            refused(name, &old, &rows);
+            assert_eq!(std::fs::read(&note).ok(), witness, "{name}");
+        }
+        put(&note, &was);
+        refused("another seal", &flip(&old, last - 1), &rows);
+        refused("one record of this device", &[&old[..last - one], &now[last - one..]].concat(), &rows);
+        std::fs::set_permissions(&note, std::fs::Permissions::from_mode(0o644)).unwrap();
+        refused("a witness others read", &old, &rows);
+        put(&note, &was);
+        std::fs::hard_link(&note, &copy).unwrap();
+        refused("a witness of two names", &old, &rows);
+        std::fs::remove_file(&note).unwrap();
+        std::os::unix::fs::symlink(&copy, &note).unwrap();
+        refused("a linked witness", &old, &rows);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

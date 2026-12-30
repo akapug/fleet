@@ -66,21 +66,38 @@ impl JobEngine {
     /// and one that is gone, as after a reboot, goes back to the queue. A cancel asked meanwhile ends.
     pub fn settle_silent(&self, host: &str) {
         if self.is_draining() { return; }
-        let (mut lost, mut cancelled) = (Vec::new(), Vec::new());
+        let (mut lost, mut cancelled, mut changed) = (Vec::new(), Vec::new(), Vec::new());
         {
             let Ok(guard) = self.lock_store() else { return };
             let snap = guard.snapshot();
+            let boot = snap.nodes.get(host).and_then(crate::probe::boot_id_of).filter(|b| !b.trim().is_empty());
             for job in self.live_job_ids(snap).iter(snap) {
-                if job.assigned_host.as_deref() != Some(host) || !stop_was_unconfirmed(job) { continue; }
+                if job.assigned_host.as_deref() != Some(host) { continue; }
                 let Some(attempt) = job.current_attempt_id.clone() else { continue };
                 // A run its node knows by another key too is not taken over (`reconcile_jobs` asks for that one, and stops it).
                 if self.persisted_stop_target(snap, job).is_none_or(|(_, keys, _)| keys != [attempt.as_str()]) { continue; }
-                if self.attempts_in_flight.lock().map_or(true, |set| set.contains(&attempt)) { continue; }
+                if matches!(job.state, JobState::Running | JobState::CancelRequested) {
+                    if let Some(now) = &boot {
+                        let start = snap.attempts.get(&attempt).filter(|a| a.host == host && a.job_id == job.job_id)
+                            .and_then(|a| a.extra.get("contention")).and_then(|c| c.get("node_boot_id")).and_then(Value::as_str);
+                        if start.is_some_and(|old| !old.trim().is_empty() && old != now) {
+                            changed.push((job.job_id.clone(), attempt.clone(), now.clone()));
+                        }
+                    }
+                }
+                if !stop_was_unconfirmed(job) || self.attempts_in_flight.lock().map_or(true, |set| set.contains(&attempt)) { continue; }
                 match job.state {
                     JobState::Unknown => lost.push((job.job_id.clone(), Some(attempt), host.to_owned())),
                     JobState::CancelRequested => cancelled.push(job.job_id.clone()),
                     _ => {}
                 }
+            }
+        }
+        // A stuck SSH session can outlive the computer. Do not adopt beside it: prove the
+        // remote launch was on another boot, then fence its callback in the same commit.
+        for (id, attempt, boot) in changed {
+            if self.executor.lost_to_reboot(host, &attempt, &boot) {
+                if let Err(e) = self.settle_reboot(host, &id, &attempt, &boot) { eprintln!("fabd: {host}: cannot settle {id} after reboot: {e}"); }
             }
         }
         if lost.is_empty() && cancelled.is_empty() { return; }
@@ -89,6 +106,25 @@ impl JobEngine {
         for id in cancelled {
             if let Err(e) = self.cancel_job(&id) { eprintln!("fabd: {host}: {id} is not stopped yet: {e}"); }
         }
+    }
+
+    fn settle_reboot(&self, host: &str, id: &str, attempt: &str, boot: &str) -> Result<(), crate::FabError> {
+        let mut guard = self.lock_store()?;
+        let snap = guard.snapshot();
+        if self.is_draining() || snap.nodes.get(host).and_then(crate::probe::boot_id_of).as_deref() != Some(boot)
+            || !snap.jobs.get(id).is_some_and(|j| matches!(j.state, JobState::Running | JobState::CancelRequested)
+                && j.current_attempt_id.as_deref() == Some(attempt) && j.assigned_host.as_deref() == Some(host)) { return Ok(()); }
+        let ts = super::now_ms();
+        Self::close_lost_run(guard.snapshot_mut(), id, attempt, host, false, "node rebooted", &self.config, ts);
+        Self::end_differing_incremental(guard.snapshot_mut(), id, &self.config);
+        crate::fabtest_trial::finish(guard.snapshot_mut(), id, &self.config);
+        self.sync_active_job(guard.snapshot(), id, false);
+        Self::advance_bookings(guard.snapshot_mut(), &self.active_jobs, &self.freed_hosts, ts, &self.config);
+        self.commit_store(guard.as_mut())?;
+        self.unplace_job_claims(id);
+        if let Ok(mut quiet) = self.job_quiet.lock() { quiet.remove(attempt); }
+        self.dispatch_wake.ring();
+        Ok(())
     }
 }
 

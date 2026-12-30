@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::CommandOutput;
+use fleetd_store::store_retag::kw_list;
 
 const STEM_COMMON_FLOOR: usize = 4;
 const SALAD_MIN_WORDS: usize = 4;
@@ -74,7 +75,7 @@ pub struct StoreDoctorReport {
     pub files_total: usize,
     #[serde(default)]
     pub files_scanned: usize,
-    /// Entry files left unread when `store.doctor_deadline_ms` ran out: no verdict covers them.
+    /// Entry files left unread when the doctor scan deadline ran out: no verdict covers them.
     #[serde(default)]
     pub unscanned: usize,
     /// A file (or directory) that is there and would not read.
@@ -89,7 +90,7 @@ pub struct StoreDoctorReport {
     /// Statement pairs the near-duplicate check compared word by word (the rest share no prefix word).
     #[serde(default)]
     pub dup_compared: usize,
-    /// The deadline the audit ran under (`store.doctor_deadline_ms`); 0 when it ran unbounded.
+    /// The deadline the audit ran under (ms); 0 when it ran unbounded.
     #[serde(default)]
     pub deadline_ms: u64,
     /// The deadline cut the audit: some files or live entries carry no verdict.
@@ -341,18 +342,6 @@ fn statement_words(statement: &str) -> BTreeSet<String> {
     out
 }
 
-fn kw_list(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for part in raw.split(',') {
-        let collapsed: String = part.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !collapsed.is_empty() && seen.insert(collapsed.to_lowercase()) {
-            out.push(collapsed);
-        }
-    }
-    out
-}
-
 fn weak_shape(w: &str) -> bool {
     w.chars().count() <= 2 || !w.chars().any(|c| c.is_ascii_alphabetic())
 }
@@ -567,6 +556,21 @@ fn parse_doctor(args: &[&str]) -> Result<bool, String> {
 }
 
 pub fn serve_store_doctor(args: &[&str], store_dirs: &[PathBuf], fleet_global: &Path) -> CommandOutput {
+    serve_store_doctor_with_deadline(
+        args,
+        store_dirs,
+        fleet_global,
+        fleetd_store::store_verbs::DEFAULT_DOCTOR_DEADLINE_MS,
+    )
+}
+
+/// [`serve_store_doctor`] with an explicit scan deadline in milliseconds.
+pub fn serve_store_doctor_with_deadline(
+    args: &[&str],
+    store_dirs: &[PathBuf],
+    fleet_global: &Path,
+    deadline_ms: u64,
+) -> CommandOutput {
     let fix = match parse_doctor(args) {
         Ok(fix) => fix,
         Err(why) => {
@@ -580,7 +584,6 @@ pub fn serve_store_doctor(args: &[&str], store_dirs: &[PathBuf], fleet_global: &
             json!({ "error": "fix_unavailable" }),
         );
     }
-    let deadline_ms = fleetd_store::store_verbs::doctor_deadline_ms(fleet_global);
     let deadline = Instant::now() + Duration::from_millis(deadline_ms);
     let scan = scan_store(store_dirs, Some(deadline));
     let report = audit_scan(store_dirs, &scan, fleet_global, Some(deadline), deadline_ms);
@@ -608,7 +611,7 @@ pub fn serve_store_doctor(args: &[&str], store_dirs: &[PathBuf], fleet_global: &
     let mut lines: Vec<String> = Vec::new();
     if report.partial {
         lines.push(format!(
-            "fleet store doctor: PARTIAL — stopped at store.doctor_deadline_ms {} ms: read {} of {} entry files in {} store dirs; the near-duplicate check covered {} of {} live entries",
+            "fleet store doctor: PARTIAL — stopped at doctor deadline {} ms: read {} of {} entry files in {} store dirs; the near-duplicate check covered {} of {} live entries",
             report.deadline_ms,
             report.files_scanned,
             report.files_total,

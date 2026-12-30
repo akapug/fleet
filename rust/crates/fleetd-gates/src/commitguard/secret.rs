@@ -8,7 +8,6 @@ pub use fleetd_infra::shell::quote as shell_quote;
 
 use super::git::{self, show, Repo, GITLINK};
 
-pub const SKIP_ENV: &str = "FAB_SECRET_SKIP";
 const TAG: &str = "[fab secret]";
 pub(crate) const ADMIT_FILE: &str = ".fab/secret-admit";
 const ADMIT_ID_LEN: usize = 12;
@@ -88,7 +87,7 @@ fn staged_look(repo: &Repo, pats: &[(String, Regex)]) -> Result<(Vec<Hit>, Vec<S
 /// The 64 lower-case hex digits a line holds and nothing else: a sha256 checksum with no file name, or a bare token.
 fn bare_digest(line: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(line).ok()?.trim();
-    (text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))).then(|| text.to_owned())
+    fleetd_infra::crypto::is_lower_hex(text, 64).then(|| text.to_owned())
 }
 
 /// How many files of one folder are hashed to tell a checksum from a token; past it nothing is told and the refusal stands.

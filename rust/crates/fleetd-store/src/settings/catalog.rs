@@ -200,6 +200,13 @@ impl Catalog {
                         }
                     }
                 }
+                if let Some(fp) = new_entry.get("fabd_policy").and_then(Value::as_str) {
+                    if let Value::Object(pairs) = existing {
+                        if !pairs.iter().any(|(k, _)| k == "fabd_policy") {
+                            pairs.push(("fabd_policy".to_owned(), Value::Str(fp.to_owned())));
+                        }
+                    }
+                }
                 register_was(&key, &new_entry, &mut self.aliases);
                 continue;
             }
@@ -281,6 +288,14 @@ impl Catalog {
     /// host's override. None: the key is read here.
     pub fn fabd_reads(&self, key: &str) -> Option<&str> {
         self.entry(key).and_then(|e| e.get("fabd_reads")).and_then(Value::as_str)
+    }
+
+    /// How fabd reads any key whose live value can live in `fabd.json`: either `fabd_reads` (fabd-only) or
+    /// `fabd_policy` (`fabd.json` overlaid by `_global/settings.json`). `fab settings get` and `fab settings explain`
+    /// route every such key to `fabd`'s single `config.get` resolver.
+    pub fn fabd_policy_reads(&self, key: &str) -> Option<&str> {
+        self.fabd_reads(key)
+            .or_else(|| self.entry(key).and_then(|e| e.get("fabd_policy")).and_then(Value::as_str))
     }
 
     /// True when the key is read once at process start (`reads: "start"` or `fabd_reads: "start"`).
@@ -442,6 +457,9 @@ pub fn entry_error(key: &str, entry: &Value) -> Option<String> {
     if entry.get("fabd_reads").is_some_and(|r| !matches!(r.as_str(), Some("live" | "start"))) {
         return Some(format!("{key} fabd_reads must be live or start"));
     }
+    if entry.get("fabd_policy").is_some_and(|r| !matches!(r.as_str(), Some("live" | "start"))) {
+        return Some(format!("{key} fabd_policy must be live or start"));
+    }
     if entry.get("reads").is_some_and(|r| !matches!(r.as_str(), Some("live" | "start"))) {
         return Some(format!("{key} reads must be live or start"));
     }
@@ -589,7 +607,7 @@ pub fn write_error_against(
     }
     if entry.get("full_sha").is_some() {
         if let Value::Str(text) = value {
-            if !text.is_empty() && !is_full_sha(text) {
+            if !text.is_empty() && !fleetd_infra::crypto::is_lower_hex(text, 40) {
                 let or_empty = if entry.get("empty_ok").and_then(val::as_bool) == Some(true) {
                     " or empty"
                 } else {
@@ -612,13 +630,6 @@ pub fn write_error_against(
         }
     }
     None
-}
-
-fn is_full_sha(text: &str) -> bool {
-    text.len() == 40
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn type_error(key: &str, value: &Value, entry: &Value) -> Option<String> {

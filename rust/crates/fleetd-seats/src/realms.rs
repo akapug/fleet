@@ -12,8 +12,8 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 const RECORD_MAX_BYTES: u64 = 1 << 20;
-/// Where a crate named without its folder is looked for; the spawn door's own setting.
-const CRATE_DIRS: &str = "spawn_door.lastgood.crate_dirs";
+/// Where a crate named without its folder is looked for.
+const CRATE_DIRS: &[&str] = &["rust/crates", "crates"];
 /// The last builders read out of a repository's history: the newest `HOLDER_WINDOW` commits, bounded so a
 /// pathological repository never swells the read.
 const HOLDER_WINDOW: usize = 5000;
@@ -332,8 +332,7 @@ impl Realms<'_> {
         let top = cwd.and_then(top_of);
         let named = top.as_ref().and_then(|top| {
             let here = cwd.and_then(|c| std::fs::canonicalize(c).ok()).and_then(|c| Some(c.strip_prefix(top).ok()?.to_string_lossy().into_owned()));
-            let dirs = (self.setting)(CRATE_DIRS).and_then(|v| v.as_array().cloned()).unwrap_or_default();
-            [String::new()].into_iter().chain(here).chain(dirs.iter().filter_map(Value::as_str).map(str::to_owned))
+            [String::new()].into_iter().chain(here).chain(CRATE_DIRS.iter().map(|d| (*d).to_owned()))
                 .map(|dir| if dir.is_empty() { ask.to_owned() } else { format!("{}/{ask}", dir.trim_end_matches('/')) })
                 .find(|rel| top.join(rel).exists())
         });
@@ -518,7 +517,7 @@ mod tests {
     }
 
     fn setting(key: &str) -> Option<Value> {
-        match key { "seats.integrator_seat" => Some(json!("lead")), CRATE_DIRS => Some(json!(["crates"])), _ => None }
+        match key { "seats.integrator_seat" => Some(json!("lead")), _ => None }
     }
 
     const AREAS: [(&str, &str); 5] = [
@@ -719,8 +718,8 @@ mod tests {
     #[test]
     fn a_tie_in_words_goes_to_the_seat_holding_the_last_word() {
         const LIVE: &[(&str, &str)] = &[
-            ("fleet-demotb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
-            ("demofd-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
+            ("fleet-demowb-claude", "rust/crates/fleetd-console | the console, every page, chat and melds, the voice call and its page, notify; programs: ask-close voice-front"),
+            ("demokd-claude", "local models, their engines and gates, training, speech engines: hearing, speaking, and their server; programs: gpu-seat-watch vllm-canary"),
         ];
         let who = |realms: &Realms, claims: &[Claim], ask: &str| match realms.keeper(claims, ask, None) {
             Keeper::One { seat, .. } => seat,
@@ -732,8 +731,8 @@ mod tests {
         let realms = Realms { global: &live_home.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
         let claims = realms.claims();
         assert_eq!(claims.len(), 2, "the two live records must be read");
-        for (ask, seat) in [("voice models", "demofd-claude"), ("voice", "fleet-demotb-claude"), ("voice call", "fleet-demotb-claude"),
-            ("voice page", "fleet-demotb-claude"), ("speech engine", "demofd-claude")] {
+        for (ask, seat) in [("voice models", "demokd-claude"), ("voice", "fleet-demowb-claude"), ("voice call", "fleet-demowb-claude"),
+            ("voice page", "fleet-demowb-claude"), ("speech engine", "demokd-claude")] {
             assert_eq!(who(&realms, &claims, ask), seat, "{ask}");
         }
 
@@ -752,21 +751,21 @@ mod tests {
         let h = home(
             "keeps-area",
             &[
-                ("fleet-demotb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
-                ("fleet-demokc", "rust/crates/fleetd-hooks | hook facts"),
+                ("fleet-demowb-claude", "rust/crates/fleetd-console rust/crates/fleetd-actuators/src/notify | the console, notify"),
+                ("fleet-demomc", "rust/crates/fleetd-hooks | hook facts"),
                 ("no-area-seat", ""),
             ],
         );
         let state_root = h.0.join("state");
         let realms = Realms { global: &h.0, state_root: &state_root, chat_dir: None, setting: &setting, now: 0.0 };
-        assert!(realms.keeps_area("fleet-demotb-claude", "console"));
-        assert!(realms.keeps_area("FLEET-DEMOTB-CLAUDE", "console"));
-        assert!(realms.keeps_area("fleet-demotb-claude", "notify"));
-        assert!(realms.keeps_area("fleet-demokc", "hooks"));
-        assert!(!realms.keeps_area("fleet-demokc", "console"));
+        assert!(realms.keeps_area("fleet-demowb-claude", "console"));
+        assert!(realms.keeps_area("FLEET-DEMOWB-CLAUDE", "console"));
+        assert!(realms.keeps_area("fleet-demowb-claude", "notify"));
+        assert!(realms.keeps_area("fleet-demomc", "hooks"));
+        assert!(!realms.keeps_area("fleet-demomc", "console"));
         assert!(!realms.keeps_area("no-area-seat", "console"));
-        assert!(!realms.keeps_area("fleet-demotb-claude", "hooks"));
-        assert!(!realms.keeps_area("fleet-demotb-claude", "../console"));
+        assert!(!realms.keeps_area("fleet-demowb-claude", "hooks"));
+        assert!(!realms.keeps_area("fleet-demowb-claude", "../console"));
         assert!(!realms.keeps_area("", "console"));
 
         // Tie on the same crate path fails closed for BOTH claimants.
@@ -782,16 +781,16 @@ mod tests {
         assert!(!tied_realms.keeps_area("seat-b", "console"));
 
         // Archived keeper fails closed.
-        let arch = home("keeps-area-arch", &[("fleet-demotb-claude", "rust/crates/fleetd-console | console")]);
-        let arch_path = crate::record::archive_path(&arch.0, "fleet-demotb-claude");
+        let arch = home("keeps-area-arch", &[("fleet-demowb-claude", "rust/crates/fleetd-console | console")]);
+        let arch_path = crate::record::archive_path(&arch.0, "fleet-demowb-claude");
         std::fs::create_dir_all(arch_path.parent().unwrap()).unwrap();
         std::fs::write(
             &arch_path,
-            json!({"v": 1, "seat": "fleet-demotb-claude", "by": "admin", "because": "retired", "at": 1}).to_string(),
+            json!({"v": 1, "seat": "fleet-demowb-claude", "by": "admin", "because": "retired", "at": 1}).to_string(),
         )
         .unwrap();
         let arch_realms = Realms { global: &arch.0, state_root: &arch.0.join("state"), chat_dir: None, setting: &setting, now: 0.0 };
-        assert!(!arch_realms.keeps_area("fleet-demotb-claude", "console"));
+        assert!(!arch_realms.keeps_area("fleet-demowb-claude", "console"));
     }
 
     /// One commit in `repo`, stamped with `seat`'s `Fleet-Seat` trailer, over a file named `name`.

@@ -24,7 +24,7 @@ pub(super) fn read(rows: &Rows, seat: &str, verb: &str, args: &[String], melds_w
         (op, rest) => (op, rest),
     };
     match op {
-        "list" => list(rows, seat, rest),
+        "list" => list(None, rows, seat, rest),
         "show" | "triage" => show(rows, rest),
         "weekly" => weekly(rows, rest, crate::clock::now()),
         "melds" => melds(rows, rest, crate::clock::now(), melds_window_h),
@@ -36,6 +36,7 @@ pub(super) fn read(rows: &Rows, seat: &str, verb: &str, args: &[String], melds_w
 /// rehydrates only matching cold entries for `show`/`--id-prefix`/`weekly`/`melds`, and materializes
 /// a temporary full view only for unfiltered historical `list` without pinning cold rows in RAM.
 pub(super) fn read_book(
+    root: &std::path::Path,
     book: &super::dispatch::Book,
     seat: &str,
     verb: &str,
@@ -47,7 +48,7 @@ pub(super) fn read_book(
         (op, rest) => (op, rest),
     };
     match op {
-        "list" => list_book(book, seat, rest),
+        "list" => list_book(root, book, seat, rest),
         "show" | "triage" => Ok(show_book(book, rest)),
         "weekly" => weekly_book(book, rest, crate::clock::now()),
         "melds" => melds_book(book, rest, crate::clock::now(), melds_window_h),
@@ -199,7 +200,7 @@ fn state(row: &Value, elapsed: Option<f64>) -> String {
     }.into()
 }
 
-fn list(rows: &Rows, seat: &str, args: &[String]) -> Say {
+fn list(root: Option<&std::path::Path>, rows: &Rows, seat: &str, args: &[String]) -> Say {
     let opts = match options(args, LIST_FLAGS) {
         Ok(opts) => opts,
         Err(why) => return Say::default().fail(2, &format!("fab dispatch: {why}")),
@@ -208,12 +209,15 @@ fn list(rows: &Rows, seat: &str, args: &[String]) -> Say {
     let prefixes = items(&opts["prefix"]);
     let to = text(&opts, "to");
     let lane = text(&opts, "lane");
+    let front = root.map(|r| r.join("fleetd-front"));
+    let seats = root.zip(front.as_deref()).map(|(g, f)| fleetd_seats::record::SameSeats::new(g, f));
+    let same = |a: &str, b: &str| seats.as_ref().map_or_else(|| recipient_matches(a, b), |s| s.same(a, b));
     let mut selected: Vec<_> = rows.values().filter(|r| {
         (prefixes.is_empty() || prefixes.iter().any(|p| text(r, "id").starts_with(p.as_str().unwrap_or_default())))
             && (opts["held"] != true || r["status"] == "held")
-            && (opts["mine"] != true || recipient_matches(seat, text(r, "recipient")))
-            && (opts["issued"] != true || recipient_matches(seat, text(r, "sender")))
-            && (to.is_empty() || recipient_matches(to, text(r, "recipient")))
+            && (opts["mine"] != true || same(seat, text(r, "recipient")))
+            && (opts["issued"] != true || same(seat, text(r, "sender")))
+            && (to.is_empty() || same(to, text(r, "recipient")))
             && (lane.is_empty() || r["lane"] == lane)
             && open.as_ref().is_none_or(|chains| chains.owed(r))
     }).collect();
@@ -230,13 +234,13 @@ fn list(rows: &Rows, seat: &str, args: &[String]) -> Say {
     say
 }
 
-fn list_book(book: &super::dispatch::Book, seat: &str, args: &[String]) -> Result<Say, String> {
+fn list_book(root: &std::path::Path, book: &super::dispatch::Book, seat: &str, args: &[String]) -> Result<Say, String> {
     let opts = match options(args, LIST_FLAGS) {
         Ok(opts) => opts,
         Err(why) => return Ok(Say::default().fail(2, &format!("fab dispatch: {why}"))),
     };
     if book.cold.is_empty() || opts["open"] == true || opts["held"] == true {
-        return Ok(list(&book.rows, seat, args));
+        return Ok(list(Some(root), &book.rows, seat, args));
     }
     let prefixes = items(&opts["prefix"]);
     if !prefixes.is_empty() {
@@ -250,10 +254,10 @@ fn list_book(book: &super::dispatch::Book, seat: &str, args: &[String]) -> Resul
         for row in cold {
             subset.insert(text(&row, "id").to_owned(), row);
         }
-        return Ok(list(&subset, seat, args));
+        return Ok(list(Some(root), &subset, seat, args));
     }
     let full = book.materialize_full()?;
-    Ok(list(&full, seat, args))
+    Ok(list(Some(root), &full, seat, args))
 }
 
 fn format_show_row(say: &mut Say, row: &Value, now: f64) {

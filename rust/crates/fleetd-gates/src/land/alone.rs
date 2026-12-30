@@ -85,6 +85,20 @@ fn asks_of(project: &Project) -> Asks {
     }
 }
 
+/// What stood before a change that this row let through, in words for who has never seen Fleet.
+pub(super) fn what_ran(project: &Project) -> &'static str {
+    match asks_of(project) {
+        Asks::Tests => "the project's tests: passed",
+        Asks::Quick => "the project's quick check: passed; it has no test command",
+        Asks::Merge => "it merges cleanly; the project has no test command and no quick check",
+    }
+}
+
+/// Whether this row names a command of the project's at all.
+pub(super) fn has_command(project: &Project) -> bool {
+    asks_of(project) != Asks::Merge
+}
+
 /// Whether the project declares pinned `land.gate_trusted_paths`.
 pub(super) fn has_trusted_paths(root: &Path, fleet_home: &Path, fab_home: &Path) -> bool {
     policy(root, fleet_home, fab_home).ok().flatten().is_some_and(|p| !p.tools.is_empty())
@@ -250,6 +264,10 @@ pub(super) fn engine_project(name: &str, entry: &Entry, fleet_home: &Path, facts
     };
     let quick = own(root, fleet_home, facts.fab_home, QUICK).map_err(Fault)?;
     let quick = quick.as_str().map(str::trim).filter(|q| !q.is_empty());
+    // Its jobs know neither the project's folder nor that name, and each change would be red for it.
+    if let Some((key, _)) = [("land.gate_cmd", gate.command.as_str()), (QUICK, quick.unwrap_or_default())].into_iter().find(|(_, command)| command.contains("LAND_HEAD")) {
+        return Err(Fault(format!("{key} of {name} sends a job of its own for the commit in LAND_HEAD, and a landing engine sends that job itself. Next: give it the plain commands: fleet projects add {} --name {name} --test COMMAND --quick COMMAND --apply", root.display())));
+    }
     let mut made = project(name, entry, fleet_home, facts)?;
     let id = json!([name, "tests", "all"]).to_string();
     let passed = [r#"{"test":"#, &id, r#","passed":true"#].concat();
@@ -319,6 +337,12 @@ pub(super) fn looked(store: &Path, tree: &Oid) -> PathBuf {
     store.with_extension("gate").join(format!("{tree}.keys.txt"))
 }
 
+/// Message and file scans use the same configured shapes, or the shipped defaults.
+pub(super) fn key_shapes(fab_home: &Path) -> Vec<(String, fleetd_infra::regex::Regex)> {
+    let set = super::shared::override_doc(fab_home);
+    set.get(fleetd_infra::regex::SECRET_PATTERNS_KEY).and_then(|v| fleetd_infra::regex::secret_patterns(v.as_str()?).ok()).unwrap_or_else(fleetd_infra::regex::secret_patterns_default) // fail-open-allow: the shipped shapes still look
+}
+
 impl ByGate {
     /// The look for keys in all that the commits of a change add. What goes out of main adds nothing that main has not had.
     fn keys(&self, ask: &Ask) -> Proof {
@@ -337,9 +361,7 @@ impl ByGate {
     fn look(&self, place: &Place) -> Result<(bool, String), String> {
         let there = git::run(&self.root, &["cat-file", "-e", &format!("{}^{{commit}}", place.commit)], FETCH, &[]).ok();
         let repo = Repo::at(if there { &self.root } else { &self.store });
-        let set = super::shared::override_doc(&self.fab_home);
-        // As every other reader of the setting: a list that does not read is the shipped one.
-        let shapes = set.get(fleetd_infra::regex::SECRET_PATTERNS_KEY).and_then(|v| fleetd_infra::regex::secret_patterns(v.as_str()?).ok()).unwrap_or_else(fleetd_infra::regex::secret_patterns_default); // fail-open-allow: the shipped shapes still look
+        let shapes = key_shapes(&self.fab_home);
         let (found, notes) = secret::look(&repo, place.parent.as_str(), place.commit.as_str(), &shapes)?;
         let at = |a: &secret::Added| format!("{} line {} looks like a key ({}), in commit {}", show(&a.path), a.line, a.label, &a.commit[..12]);
         let (let_in, keys): (Vec<_>, Vec<_>) = found.iter().partition(|a| a.admitted.is_some());
@@ -458,8 +480,8 @@ pub(super) fn said(project: &Project, entered: &Entered, trusted_paths: bool, mu
             }
             lines.insert(lines.len().min(1), before.into());
             lines.push(format!(
-                "landed as {}; no tests run behind it, for no engine stands for {name}. To undo it: fleet land undo {} WHY. For an engine, which tests behind every landing and takes a bad one out: keep fleet-land run {name} running, and: fleet settings set {} --add {name} --because TEXT",
-                l.place.commit, l.change.0, fleetd_land::project::ON
+                "landed as {}; no tests run behind it, for no engine stands for {name}. To undo it: fleet land undo {} WHY. For tests behind main, which take a bad change out by themselves: fleet projects add CHECKOUT --name {name} --tests behind --apply",
+                l.place.commit, l.change.0
             ));
         }
     }

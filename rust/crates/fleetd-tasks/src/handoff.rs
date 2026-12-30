@@ -1,12 +1,5 @@
 //! Native handoffs revise the owner under the custody fence, then the record CAS. Returning a forced claim can move
 //! custody even when the nominal owner never changed. Notices run after both locks have been released.
-//!
-//! Two rules the oracle states and this keeps:
-//! * a batch ("more than one id") refuses WHOLE with `voluntary owner handoff accepts exactly one task revision per act`
-//!   when any named row's current owner is the actor — a batch does not quietly keep the id the actor already holds
-//!   (`handoff_many`); and
-//! * a batch sends ONE notice to the new owner (naming every row it took) and ONE to each previous holder (naming every
-//!   row it gave up), never one DM per row.
 
 mod rename;
 pub use rename::{plan_seat_rename, SeatRenamePlan, SeatRenameUndo};
@@ -123,16 +116,25 @@ pub(crate) fn start_note(t: &Tasks, to: &str, by: &str, state: Option<&str>) -> 
         return None;
     }
     let now = crate::clock::now();
-    let (why, until) = held_now(t.root(), to, now).or_else(|| Some((match state {
-        word::PAUSED => "is resting",
-        word::ASLEEP => "is asleep",
-        word::SAVED_ONLY | word::CRASHED | word::GONE => "has ended",
-        word::CUT_OFF => "is cut off",
-        word::PARKED => "is parked",
-        word::RETIRED => "is retired",
-        word::ARCHIVED => "is archived",
-        _ => return None,
-    }, None)))?;
+    let (why, until) = match held_now(t.root(), to, now) {
+        Some((w, end)) => (w.to_owned(), end),
+        None => match state {
+            word::PAUSED => ("is resting".to_owned(), None),
+            word::ASLEEP => ("is asleep".to_owned(), None),
+            word::SAVED_ONLY | word::CRASHED => ("has ended".to_owned(), None),
+            // Only GONE asks not_started_past: a seat that reads Gone with a young record and no memo has not
+            // started yet, but a Saved-only or Crashed seat has run and ended.
+            word::GONE => match not_started_past(t, to, now) {
+                Some(why) => (why, None),
+                None => ("has ended".to_owned(), None),
+            },
+            word::CUT_OFF => ("is cut off".to_owned(), None),
+            word::PARKED => ("is parked".to_owned(), None),
+            word::RETIRED => ("is retired".to_owned(), None),
+            word::ARCHIVED => ("is archived".to_owned(), None),
+            _ => return None,
+        },
+    };
     let clock = fleetd_chat::ownerclock::OwnerClock::of(&fleetd_chat::settings::Settings::new(t.root()));
     let until = until.map(|end| format!(" until {}", clock.when_epoch(end as i64))).unwrap_or_default();
     let others = match awake_same_strength(t, to, now) {
@@ -176,6 +178,80 @@ fn awake_same_strength(t: &Tasks, to: &str, now: f64) -> Option<Vec<String>> {
     with_room.sort_by_key(|seat| at(seat) != Some(word::LISTENING));
     with_room.truncate(2);
     Some(with_room)
+}
+
+/// What `add` tells the seat that filed a row for itself and now holds `tasks.load_note_min` or more (0 turns it off): at
+/// most two lines, its own count and who could take `id` now. It moves nothing and refuses nothing, and says nothing
+/// where a source did not read or the filer has no seat.
+pub(crate) fn load_note(t: &Tasks, owner: &str, id: &str, routed: &crate::union::Rows) -> Vec<String> {
+    use crate::health::{tally, Tallies};
+    let (root, state_root) = (t.root(), t.seat_domain().state_root);
+    let now = crate::clock::now();
+    let Ok((min, seats, project)) = t.with_record(|record| {
+        let mut seats = Tallies::new();
+        for row in crate::health::listed(record, routed) {
+            // Another seat's ended rows say nothing here.
+            if !crate::record::closed(row) || crate::record::owner_of(row) == owner {
+                tally(row, now, &mut seats);
+            }
+        }
+        let project = record.get(id).and_then(|row| crate::verbs::tagged_project(row)).map(str::to_owned);
+        Ok((record.settings.load_note_min, seats, project))
+    }) else {
+        return Vec::new();
+    };
+    let mine = seats.get(owner).copied().unwrap_or_default();
+    let register = fleetd_seats::record::Register::new(state_root.join("seats"), root.join("seats"));
+    let record_of = |seat: &str| register.peek_map(seat).ok().flatten();
+    let Some(own) = record_of(owner).filter(|_| min > 0 && mine.open >= min) else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!("  you hold {} open rows, {} of them late; in 24 h: {} opened, {} closed", mine.open, mine.late, mine.opened_24h, mine.ended_24h)];
+    let (Ok(names), Some(project)) = (register.names(), project.or_else(|| own.get("project").and_then(Value::as_str).map(str::to_owned))) else {
+        return lines;
+    };
+    let ours = crate::health::known(root, &project);
+    let values = crate::resident::values_arc(root);
+    let memo_s = values.get("stopguard.slots_memo_s").and_then(Value::as_f64).unwrap_or(300.0);
+    let traits: Vec<String> = values.get(fleetd_infra::role_traits::KEY).and_then(Value::as_array).into_iter().flatten()
+        .filter_map(Value::as_str).map(str::to_owned).collect();
+    let (mut peers, mut experts, mut company) = (Vec::new(), Vec::new(), false);
+    for seat in names.into_iter().filter(|seat| !seat.eq_ignore_ascii_case(owner)) {
+        // Only a seat whose count of free places is fresh is an agent at work now; the count leaves running helpers out.
+        let Some(free) = crate::custodyserve::slots_memo(root, &seat, now, memo_s).0.and_then(|m| m["free"].as_i64()) else { continue };
+        let Some(record) = record_of(&seat) else { continue };
+        let same = record.get("project").and_then(Value::as_str).is_some_and(|p| crate::health::known(root, p) == ours);
+        company |= same;
+        let Ok(role) = fleetd_seats::keycheck::recorded_role(root, &state_root, &seat) else { continue };
+        let role = role.as_deref();
+        if free <= 0
+            || role == Some("representative")
+            || !fleetd_infra::role_traits::Traits::new(&traits, &seat, role).on(fleetd_infra::role_traits::OFFERS)
+            || fleetd_seats::duty::leads(root, &seat, &record)
+            || held_now(root, &seat, now).is_some()
+        {
+            continue;
+        }
+        if role == Some("expert") {
+            experts.push(seat);
+        } else if same {
+            peers.push(seat);
+        }
+    }
+    let mut room = if !company { Vec::new() } else if peers.is_empty() { experts } else { peers };
+    let rationed = t.seat_rations(&room);
+    room.retain(|seat| !matches!(rationed.get(seat), Some(Ok(Some(_)))));
+    let open = |seat: &String| seats.get(seat).map_or(0, |held| held.open);
+    room.sort_by_key(|seat| (open(seat), seat.clone()));
+    room.truncate(3);
+    lines.push(match room.first() {
+        Some(first) => format!(
+            "  with room: {}; to hand it over: fab task handoff {id} {first} --because TEXT",
+            room.iter().map(|seat| format!("{seat} ({} open)", open(seat))).collect::<Vec<_>>().join(", ")
+        ),
+        None => format!("  no other agent of {project} has room: give {id} to a helper of your own now (the row stays yours)"),
+    });
+    lines
 }
 
 /// Whether `seat`'s record names the role expert. A record that does not read says nothing here.
@@ -702,20 +778,134 @@ fn resolve_owner(roster: &dyn Roster, to: &str) -> Result<String, String> {
     }
 }
 
-fn lends(t: &Tasks, row: &Row, by: &str, to: &str) -> Option<(String, String)> {
-    let key = |p: &str| crate::custodyserve::project_key(t.root(), Some(p)).unwrap_or_else(|| p.to_owned());
+fn lends(t: &Tasks, st: &Settings, row: &Row, by: &str, to: &str) -> Option<(String, String)> {
     let state_root = t.seat_domain().state_root;
-    let home = |seat: &str| fleetd_seats::keycheck::recorded_lending_facts(t.root(), &state_root, seat).ok().flatten()?.0.map(|p| key(&p));
-    let project = verbs::tagged_project(row)?;
-    let theirs = home(to).filter(|p| *p != key(project))?;
+    let (project, key_of_row, theirs) = abroad(t, row, to)?;
     let lead = t.project_lead(project).ok()?;
+    let integrator = !st.integrator_seat.is_empty() && seat_matches(&st.integrator_seat, by, t.root());
     let seats_lead = || {
         let role = fleetd_seats::keycheck::recorded_role(t.root(), &state_root, by).ok().flatten()?;
         let words = crate::resident::values(t.root()).get("seats.role_grants").cloned();
         let gives = fleetd_seats::identity::role_grants(words.as_ref(), &role).ok()?;
-        (gives.contains(&fleetd_seats::identity::DELEGATE_BY) && home(by) == Some(theirs)).then_some(())
+        (gives.contains(&fleetd_seats::identity::DELEGATE_BY) && home_of(t, by) == Some(theirs)).then_some(())
     };
-    (by != to && (by.eq_ignore_ascii_case(&lead) || seats_lead().is_some())).then(|| (lead, key(project)))
+    (by != to && (by.eq_ignore_ascii_case(&lead) || integrator || seats_lead().is_some())).then_some((lead, key_of_row))
+}
+
+pub const HANDED_LAND: &str = "handed_land";
+
+fn seat_matches(a: &str, b: &str, root: &Path) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let names = fleetd_seats::record::current_names(root);
+    let a_now = names.get(&a.to_ascii_lowercase()).map(String::as_str).unwrap_or(a);
+    let b_now = names.get(&b.to_ascii_lowercase()).map(String::as_str).unwrap_or(b);
+    a_now.eq_ignore_ascii_case(b_now)
+}
+
+fn on_project_team(root: &Path, key: &str, seat: &str) -> bool {
+    let team = fleetd_seats::team::home_policy(root).and_then(|p| fleetd_seats::team::team_of(root, key, &p));
+    team.ok().flatten().is_some_and(|t| {
+        t.members.iter().any(|m| m["seat"].as_str().is_some_and(|s| seat_matches(s, seat, root)))
+    })
+}
+
+fn is_lead_or_integrator(root: &Path, st: &Settings, project_key: &str, seat: &str) -> bool {
+    if seat.trim().is_empty() {
+        return false;
+    }
+    if !st.integrator_seat.is_empty() && seat_matches(&st.integrator_seat, seat, root) {
+        return true;
+    }
+    let team = fleetd_seats::team::home_policy(root).and_then(|p| fleetd_seats::team::team_of(root, project_key, &p));
+    team.ok().flatten().and_then(|t| t.lead()).is_some_and(|lead| seat_matches(&lead, seat, root))
+}
+
+fn grants_land_for(t: &Tasks, st: &Settings, row: &Row, by: &str, to: &str) -> Option<(String, String, String)> {
+    if to.eq_ignore_ascii_case("unowned") || seat_matches(by, to, t.root()) {
+        return None;
+    }
+    let project = verbs::tagged_project(row)?;
+    let key = crate::custodyserve::project_key(t.root(), Some(project)).unwrap_or_else(|| project.to_owned());
+    if !is_lead_or_integrator(t.root(), st, &key, by) || on_project_team(t.root(), &key, to) {
+        return None;
+    }
+    Some((to.to_owned(), by.to_owned(), key))
+}
+
+pub fn project_lead_for(root: &Path, project: &str) -> Option<String> {
+    let key = crate::custodyserve::project_key(root, Some(project)).unwrap_or_else(|| project.trim().to_owned());
+    let team = fleetd_seats::team::home_policy(root).and_then(|p| fleetd_seats::team::team_of(root, &key, &p));
+    team.ok().flatten().and_then(|t| t.lead())
+}
+
+/// Whether `row` carries a genuine cross-project landing handoff from `project`'s lead or integrator to `seat`
+/// (checked even after the row closes so post-land notifications still reach `project`'s lead). Returns the granter.
+pub fn row_handed_land_by(root: &Path, row: &Row, project: &str, seat: &str) -> Option<String> {
+    let grant = row.get(HANDED_LAND)?.as_object()?;
+    let h_to = grant.get("to")?.as_str()?.trim();
+    let h_by = grant.get("by")?.as_str()?.trim();
+    let h_proj = grant.get("project")?.as_str()?.trim();
+    if h_to.is_empty() || h_by.is_empty() || h_proj.is_empty() || seat_matches(h_by, h_to, root) {
+        return None;
+    }
+    let canon = |raw: &str| crate::custodyserve::project_key(root, Some(raw)).unwrap_or_else(|| raw.trim().to_owned());
+    let target = canon(project);
+    let tagged = verbs::tagged_project(row).map(canon)?;
+    if target.is_empty() || tagged != target || canon(h_proj) != target {
+        return None;
+    }
+    if !seat_matches(h_to, seat, root) {
+        return None;
+    }
+    let st = Settings::load(root).ok()?;
+    is_lead_or_integrator(root, &st, &target, h_by).then(|| h_by.to_owned())
+}
+
+pub fn row_grants_land(root: &Path, row: &Row, project: &str, seat: &str) -> bool {
+    if closed(row) || !seat_matches(owner_of(row), seat, root) {
+        return false;
+    }
+    let claimed_by_other = row.get("refs").and_then(Value::as_array).is_some_and(|refs| {
+        refs.iter()
+            .filter_map(Value::as_str)
+            .filter_map(|r| r.strip_prefix(CLAIM_REF))
+            .any(|holder| !seat_matches(holder, seat, root))
+    });
+    if claimed_by_other {
+        return false;
+    }
+    row_handed_land_by(root, row, project, seat).is_some()
+}
+
+/// The key of the project `seat`'s record names.
+fn home_of(t: &Tasks, seat: &str) -> Option<String> {
+    let home = fleetd_seats::keycheck::recorded_lending_facts(t.root(), &t.seat_domain().state_root, seat).ok().flatten()?.0?;
+    Some(crate::custodyserve::project_key(t.root(), Some(&home)).unwrap_or(home))
+}
+
+/// Where `to` is an agent of another project than `row`'s: the row's project, its key and the agent's project's key.
+fn abroad<'r>(t: &Tasks, row: &'r Row, to: &str) -> Option<(&'r str, String, String)> {
+    let project = verbs::tagged_project(row)?;
+    let key = crate::custodyserve::project_key(t.root(), Some(project)).unwrap_or_else(|| project.to_owned());
+    let theirs = home_of(t, to).filter(|p| *p != key)?;
+    Some((project, key, theirs))
+}
+
+/// One line to the lead of the row's project when its row goes to an agent of another one by somebody else's hand.
+fn tell_lead(t: &Tasks, row: &Row, by: &str, to: &str) {
+    let Some((project, ..)) = abroad(t, row, to) else { return };
+    let Ok(lead) = t.project_lead(project) else { return };
+    if lead.eq_ignore_ascii_case(by) || lead.eq_ignore_ascii_case(to) {
+        return;
+    }
+    let lander = Some(s(row, "lander")).filter(|l| !l.is_empty()).map_or_else(|| "nobody is named to land it".to_owned(), |l| format!("{l} is its lander"));
+    post_with(t, &lead, &format!("[FYI] {} of your project {project} is {to}'s now, handed by {by}; {lander}.", s(row, "id")));
 }
 
 /// Single, bulk, mixed and sweep writes all take custody before the record. The snapshot used for routing or
@@ -754,7 +944,9 @@ fn move_native_with_lander(
     if let Some(why) = (authority == Authority::Caller).then(|| grant_refusal(t.root(), st, rec, by, to)).flatten() {
         return Err(why);
     }
-    Store::open(t.root(), st).task_handoff(rid, by, to, || {
+    let lent = (authority == Authority::Caller).then(|| lends(t, st, rec, by, to)).flatten();
+    let land_grant = (authority == Authority::Caller).then(|| grants_land_for(t, st, rec, by, to)).flatten();
+    let moved = Store::open(t.root(), st).task_handoff(rid, by, to, || {
         let mut new = rec.clone();
         // A forced claim changes the exclusive mark, not `owner`. Returning it to the nominal owner is
         // therefore a real move. Retire its witness with the mark so a later plain claim stays ordinary.
@@ -772,7 +964,11 @@ fn move_native_with_lander(
                 new.remove("force_receipt");
             }
         }
-        if s(rec, "owner") == to && !released {
+        // A row already the agent's is written again only to mark a loan or landing grant it does not carry yet.
+        let grant_doc = land_grant.as_ref().map(|(gt, gb, gp)| json!({"to": gt, "by": gb, "project": gp}));
+        let unmarked = lent.as_ref().is_some_and(|(_, project)| s(rec, "lent") != format!("{to}@{project}"))
+            || grant_doc.as_ref().is_some_and(|g| rec.get(HANDED_LAND) != Some(g));
+        if s(rec, "owner") == to && !released && !unmarked {
             // No publish CAS on this path: don't report "already yours" if a force won the lock first.
             return t.with_record(|record| {
                 record.refresh()?;
@@ -783,10 +979,13 @@ fn move_native_with_lander(
             });
         }
         revise_owner(&mut new, to, by, note, now)?;
-        let lent = (authority == Authority::Caller).then(|| lends(t, rec, by, to)).flatten();
         match &lent {
             Some((_, project)) => { new.insert("lent".into(), Value::from(format!("{to}@{project}"))); }
             None => { new.remove("lent"); }
+        }
+        match grant_doc {
+            Some(doc) => { new.insert(HANDED_LAND.into(), doc); }
+            None => { new.remove(HANDED_LAND); }
         }
         match lent.as_ref().map(|(lead, _)| lead.as_str()).or(lander).map(str::trim).filter(|l| !l.is_empty()) {
             Some(lead) => { new.insert("lander".into(), Value::from(lead)); }
@@ -807,7 +1006,11 @@ fn move_native_with_lander(
         crate::automeld::prepare(&mut new, "handoff", by, st);
         let row = t.with_record(|record| record.locked(|r| r.publish(new, Expect::Row(rec))))?;
         Ok((Some(row), true))
-    })
+    })?;
+    if let Some(row) = &moved {
+        tell_lead(t, row, by, to);
+    }
+    Ok(moved)
 }
 
 /// Shared owner revision: the state stays put, `rev` rises, `touched` moves.
@@ -851,12 +1054,6 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
         record.refresh()?;
         rids.iter().map(|rid| record.full(rid)).collect::<Result<Vec<_>, _>>()
     })?;
-    if rows.iter().flatten().any(|r| s(r, "kind") == "task" && s(r, "owner") == by) {
-        return Ok((
-            say.fail(2, "fab task handoff: voluntary owner handoff accepts exactly one task revision per act"),
-            Vec::new(),
-        ));
-    }
     let now = crate::clock::now();
     let mut errs: Vec<(String, String)> = Vec::new();
     let mut moved: Vec<Row> = Vec::new();
@@ -1309,6 +1506,14 @@ pub fn dead_seat_sweep(t: &Tasks, roster: &dyn Roster) -> Result<SweepReport, St
                             continue;
                         }
                     }
+                    // A seat added less than tasks.new_seat_rows_h ago that never ran is new, not dead: it keeps its rows
+                    // and the report says why (`not_started_past`).
+                    if state.eq_ignore_ascii_case(fleetd_seats::state::GONE) {
+                        if let Some(phrase) = not_started_past(t, owner, now) {
+                            report.stayed.push((id.to_owned(), phrase));
+                            continue;
+                        }
+                    }
                     format!("is {state}")
                 }
                 // A live or rested seat's carried-over rows stay put: the rest hand-off and its return read the native record.
@@ -1480,6 +1685,40 @@ fn stopped_past(t: &Tasks, st: &Settings, seat: &str, state: &str, now: f64) -> 
         fleetd_bones::seat_passes::format_span(now - at),
         st.stopped_seat_rows_h
     ))
+}
+
+/// Whether `seat` was added less than `tasks.new_seat_rows_h` ago and has never run: its record file stands under the
+/// state root (`fleetd_seats::record::record_path`), is younger than the setting, the record carries no STARTED field
+/// (`fleetd_seats::record::never_started`), and no slots memo is there (`custodyserve::slots_memo` answers "missing").
+/// A seat of the estate is "not started yet"; its rows stay with it (`dead_seat_sweep`) and `fab task add`'s note says
+/// so rather than "has ended". None: the setting is 0 (off), no record stands, the file's time is a time in the future
+/// or does not read, the record carries a STARTED field (the seat ran — an absent memo is its normal state for every
+/// OpenCode seat, `lane_census::seat_writes_slots_memo`), or a memo is there but damaged or names another seat
+/// (`named_slots_memo`'s "other", which counts as "has run").
+fn not_started_past(t: &Tasks, seat: &str, now: f64) -> Option<String> {
+    let hours = Settings::load(t.root()).ok()?.new_seat_rows_h;
+    if hours <= 0.0 {
+        return None;
+    }
+    let path = fleetd_seats::record::record_path(&t.seat_domain().state_root, seat);
+    let stamp = fleetd_infra::filecache::FileStamp::of_file(&path)?;
+    let born = stamp.mtime_ns() as f64 * 1e-9;
+    let fresh = born.is_finite() && born >= 0.0 && born <= now && now - born < hours * 3600.0;
+    if fresh {
+        // The record itself answers whether the seat ever ran: a record carrying any STARTED field (session,
+        // started_at, ...) counts as started, so a seat that ran with no slots memo (every OpenCode seat:
+        // lane_census.rs seat_writes_slots_memo — an absent memo is its normal state) is swept, not kept.
+        // The memo state word then distinguishes missing (no memo, and the record says never started) from
+        // other (a memo that is there but damaged or names another seat — the seat ran once the resident
+        // wrote or touched its memo).
+        let record = fleetd_seats::record::record_read(&t.seat_domain().state_root, seat).ok().flatten();
+        let started = record.as_ref().is_some_and(|r| !fleetd_seats::record::never_started(r));
+        let (_, _, state_word) = crate::custodyserve::slots_memo(t.root(), seat, now, 300.0);
+        if !started && state_word == "missing" {
+            return Some(format!("has not started yet (added {}, new_seat_rows_h {})", fleetd_bones::seat_passes::format_span(now - born), hours));
+        }
+    }
+    None
 }
 
 /// The words between a seat and its rest-giver in the sweep's hand-off note (`ordered_rest`): `rests on X's order`.

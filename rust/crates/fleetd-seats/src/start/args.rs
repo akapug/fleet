@@ -212,19 +212,19 @@ pub fn start_model(
     // The setting may name a tier (`opus`): the one list `seat.model_tier_models` gives its current exact id, so a
     // shipped word follows the tier mapping instead of freezing one model id.
     let tier_models = crate::recipe::words_from(settings, super::model::TIER_MODELS_KEY, false).unwrap_or_default();
-    let suffix = settings.setting(crate::recipe::MODEL_WINDOW_SUFFIX_KEY).text().unwrap_or_default();
-    let start = super::model::tier_model_id(&tier_models, &suffix, start);
-    Some(same_tier_variant(settings, text("model"), &start))
+    let suffix = crate::recipe::MODEL_WINDOW_SUFFIX;
+    let start = super::model::tier_model_id(&tier_models, suffix, start);
+    Some(same_tier_variant(text("model"), &start))
 }
 
 /// `start` with the recorded model's window suffix when both are one tier: the suffix is a 1M window against the
 /// bare id's 200k, so dropping it would shrink the seat's window on every relaunch.
-fn same_tier_variant(settings: &dyn Settings, recorded: Option<&str>, start: &str) -> String {
-    let suffix = settings.setting(crate::recipe::MODEL_WINDOW_SUFFIX_KEY).text().unwrap_or_default();
-    let tiers = crate::recipe::words_from(settings, super::model::TIERS_KEY, false).unwrap_or_default();
+fn same_tier_variant(recorded: Option<&str>, start: &str) -> String {
+    let suffix = crate::recipe::MODEL_WINDOW_SUFFIX;
+    let tiers: Vec<String> = super::model::MODEL_TIERS.iter().map(|w| (*w).to_owned()).collect();
     let tier = |model: &str| super::model::tier(&tiers, model);
-    let wide = !suffix.is_empty() && !start.ends_with(&suffix)
-        && recorded.is_some_and(|r| r.ends_with(&suffix) && tier(r).is_some() && tier(r) == tier(start));
+    let wide = !suffix.is_empty() && !start.ends_with(suffix)
+        && recorded.is_some_and(|r| r.ends_with(suffix) && tier(r).is_some() && tier(r) == tier(start));
     if wide { format!("{start}{suffix}") } else { start.to_owned() }
 }
 

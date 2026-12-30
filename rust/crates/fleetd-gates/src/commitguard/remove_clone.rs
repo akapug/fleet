@@ -590,6 +590,13 @@ fn whole_clone(at: &Path, known: &Path, ctx: &Context<'_>) -> Result<bool, Strin
     Ok(remnant)
 }
 
+#[cfg(target_os = "linux")]
+fn child_of_ours(at: &Path) -> bool {
+    // fail-open-allow: no answer is no child of ours, and then what it has open refuses at once
+    let parent = fs::read_to_string(at.join("stat")).ok().and_then(|s| s.rsplit_once(") ")?.1.split(' ').nth(1)?.parse::<u32>().ok());
+    parent == Some(std::process::id())
+}
+
 /// Refuse while somebody else's data is mounted in the folder (a recursive delete walks into it), and while a process stands in
 /// it, runs a program from it or holds a file of it open. Another user's process does not read, and is not seen.
 fn not_in_use(real: &Path) -> Result<(), String> {
@@ -605,10 +612,20 @@ fn not_in_use(real: &Path) -> Result<(), String> {
         }
         for at in entries(Path::new("/proc"))? {
             let Some(pid) = at.file_name().and_then(|n| n.to_str()).filter(|n| n.bytes().all(|b| b.is_ascii_digit())) else { continue };
-            let mut links = vec![at.join("cwd"), at.join("root"), at.join("exe")];
-            // fail-open-allow: another user's process, or one that ended
-            links.extend(fs::read_dir(at.join("fd")).into_iter().flatten().flatten().map(|fd| fd.path()));
-            if let Some(to) = links.iter().filter_map(|l| fs::read_link(l).ok()).find(|to| within(to, real)) {
+            let held = || {
+                let mut links = vec![at.join("cwd"), at.join("root"), at.join("exe")];
+                // fail-open-allow: another user's process, or one that ended
+                links.extend(fs::read_dir(at.join("fd")).into_iter().flatten().flatten().map(|fd| fd.path()));
+                links.iter().filter_map(|l| fs::read_link(l).ok()).find(|to| within(to, real))
+            };
+            let mut open = held();
+            // A child of ours has copies of what we had open until its own program has started: it is looked at again, for 5 s.
+            for _ in 0..500 {
+                if open.is_none() || !child_of_ours(&at) { break; }
+                std::thread::sleep(Duration::from_millis(10));
+                open = held();
+            }
+            if let Some(to) = open {
                 // fail-open-allow: the name only helps the reader; the refusal stands without it
                 let comm = fs::read_to_string(at.join("comm")).unwrap_or_default();
                 return Err(format!("process {pid} ({}) has {} open", comm.trim(), to.display()));

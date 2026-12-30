@@ -5,7 +5,8 @@ use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
-pub const STRIPPED: [&str; 6] = ["CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"];
+pub const STRIPPED: [&str; 7] = ["CLAUDE_CODE_CHILD_SESSION", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_BRIDGE_SESSION_ID", "ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN"];
 pub const SCRUBBED: [&str; 5] = ["FLEET_FOLLOW_ACCOUNT", "FLEET_WORK_INTEGRATOR", "FAB_WORK_INTEGRATOR", "MELD_WORK_INTEGRATOR", crate::harnesskeys::ACCOUNT_DIALOG_OFF];
 /// The ambient vendor keys, builders MCP keys, inherited profiles, room pins and leak surfaces a host unsets at every start.
 pub const LAUNCH_UNSET_KEY: &str = "seats.launch_unset";
@@ -329,37 +330,15 @@ pub fn merge_saved_plugin_dirs(ours: &[String], saved: &str) -> String {
     dirs.join(":")
 }
 
-#[cfg(test)]
-fn carry_selected(selection: &PluginDirs, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
-    carry_selected_for(selection, global, global, settings)
-}
-
-/// Whether the selected plugin list contains the carry folder, resolving a sealed carry plugin's
-/// writable copy under `copy_global` (e.g. an isolated OS user's own `~/.cache/fleet`).
-pub fn carry_selected_for(
-    selection: &PluginDirs,
-    source_global: &std::path::Path,
-    copy_global: &std::path::Path,
-    settings: &Map<String, Value>,
-) -> bool {
+pub fn carry_selected(selection: &PluginDirs, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
     let PluginDirs::Set(dirs) = selection else { return false; };
-    carry_in_dirs_for(dirs, source_global, copy_global, settings)
+    carry_in_dirs(dirs, global, settings)
 }
 
 /// Exact membership in a colon-separated plugin list, not a path prefix. The carry folder resolves through
 /// [`carry_folder`] (named setting, else the shipped fallback), so a seat loading the shipped plugin counts.
 pub fn carry_in_dirs(dirs: &str, global: &std::path::Path, settings: &Map<String, Value>) -> bool {
-    carry_in_dirs_for(dirs, global, global, settings)
-}
-
-/// [`carry_in_dirs`] resolving sealed-release copies under `copy_global`.
-pub fn carry_in_dirs_for(
-    dirs: &str,
-    source_global: &std::path::Path,
-    copy_global: &std::path::Path,
-    settings: &Map<String, Value>,
-) -> bool {
-    let carry = out_of_seal(copy_global, carry_source(source_global, settings));
+    let carry = carry_folder(global, settings);
     !carry.is_empty() && dirs.split(':').any(|dir| dir == carry)
 }
 
@@ -748,6 +727,14 @@ mod tests {
         assert!(unset_names(&Map::new(), &record).iter().any(|n| n == off));
         assert_eq!(crate::recipe::adopted_env(&record).into_keys().collect::<Vec<_>>(), ["MINE"]);
         assert!(crate::recipe::SEAT_ENV_REFUSED.contains(&off));
+    }
+
+    #[test]
+    fn no_start_hands_on_a_sign_in_of_the_launching_shell() {
+        let record = serde_json::json!({"launch_env": {"CLAUDE_CODE_OAUTH_TOKEN": "t", "MINE": "y"}}).as_object().unwrap().clone();
+        assert!(unset_names(&Map::new(), &record).iter().any(|n| n == "CLAUDE_CODE_OAUTH_TOKEN"));
+        assert_eq!(crate::recipe::adopted_env(&record).into_keys().collect::<Vec<_>>(), ["MINE"]);
+        for name in STRIPPED { assert!(crate::recipe::SEAT_ENV_REFUSED.contains(&name), "{name}"); }
     }
     use serde_json::json;
 

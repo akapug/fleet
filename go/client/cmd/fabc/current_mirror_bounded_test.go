@@ -16,16 +16,14 @@ import (
 )
 
 func mirrorTestCatalog(full bool) string {
-	extra := ""
 	if full {
-		extra = `,
+		return `{"keys": {
   "fab.store.refresh_timeout_s": {"type": "int", "default": 120, "min": 1, "max": 7200},
   "fab.store.low_speed_limit_bytes": {"type": "int", "default": 1000, "min": 0, "max": 1000000000},
-  "fab.store.low_speed_time_s": {"type": "int", "default": 60, "min": 0, "max": 3600}`
-	}
-	return `{"keys": {
-  "fab.store.root": {"type": "text", "default": "{state}/store"}` + extra + `
+  "fab.store.low_speed_time_s": {"type": "int", "default": 60, "min": 0, "max": 3600}
 }}`
+	}
+	return `{"keys": {}}`
 }
 
 func setupMirrorTestEnv(t *testing.T, fullCatalog bool, settingsJSON string) (tree, fabHome, store string) {
@@ -33,7 +31,7 @@ func setupMirrorTestEnv(t *testing.T, fullCatalog bool, settingsJSON string) (tr
 	base := t.TempDir()
 	tree = filepath.Join(base, "release")
 	fabHome = filepath.Join(base, "fab")
-	store = filepath.Join(base, "store")
+	store = filepath.Join(fabHome, "_global", ".state", "store")
 	if err := os.MkdirAll(filepath.Join(tree, "fleetd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +42,7 @@ func setupMirrorTestEnv(t *testing.T, fullCatalog bool, settingsJSON string) (tr
 		t.Fatal(err)
 	}
 	if settingsJSON == "" {
-		settingsJSON = fmt.Sprintf(`{"fab.store.root": %q}`, store)
+		settingsJSON = `{}`
 	}
 	if err := os.WriteFile(filepath.Join(fabHome, "_global", "settings.json"), []byte(settingsJSON), 0o644); err != nil {
 		t.Fatal(err)
@@ -197,14 +195,12 @@ func TestMirrorRefreshStalledOriginBoundedAndDegradedInAll(t *testing.T) {
 	goodBare, _ := makeBareOrigin(t, "good")
 	stallBare, _ := makeBareOrigin(t, "stall")
 	base := t.TempDir()
-	store := filepath.Join(base, "store")
-	settings := fmt.Sprintf(`{
-		"fab.store.root": %q,
+	settings := `{
 		"fab.store.refresh_timeout_s": 1,
 		"fab.store.low_speed_limit_bytes": 500,
 		"fab.store.low_speed_time_s": 15
-	}`, store)
-	tree, fabHome, _ := setupMirrorTestEnv(t, true, settings)
+	}`
+	tree, fabHome, store := setupMirrorTestEnv(t, true, settings)
 
 	// Create both mirrors cleanly first.
 	m := &mirrorPass{fabHome: fabHome, settings: fabsettings.New(tree, fabHome)}
@@ -297,9 +293,7 @@ exec %q "$@"
 }
 
 func TestMirrorBudgetFallbackWhenCatalogOmitsNewKeys(t *testing.T) {
-	base := t.TempDir()
-	store := filepath.Join(base, "store")
-	tree, fabHome, _ := setupMirrorTestEnv(t, false, fmt.Sprintf(`{"fab.store.root": %q, "fab.store.refresh_timeout_s": 45}`, store))
+	tree, fabHome, _ := setupMirrorTestEnv(t, false, `{"fab.store.refresh_timeout_s": 45}`)
 	m := &mirrorPass{fabHome: fabHome, settings: fabsettings.New(tree, fabHome)}
 	b, err := m.budget(false)
 	if err != nil {

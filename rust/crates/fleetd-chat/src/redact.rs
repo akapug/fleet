@@ -50,7 +50,12 @@ fn parse_args(args: &[String]) -> Result<(String, String), String> {
     Ok((target.text.trim().to_string(), reason))
 }
 
+/// The row without its words; one that has none already stays as it is.
 fn tombstone(orig: &Row, actor: &str, reason: &str, when: &str) -> Row {
+    let bare = orig.get("text").and_then(Value::as_str).is_some_and(|text| text.starts_with("[redacted by "));
+    if bare || orig.get("redacted").is_some_and(Value::is_object) {
+        return orig.clone();
+    }
     let mut tomb = orig.clone();
     tomb.insert(
         "text".into(),
@@ -67,8 +72,16 @@ fn tombstone(orig: &Row, actor: &str, reason: &str, when: &str) -> Row {
 }
 
 fn quote_scrubbed(row: &Row) -> Row {
+    with(row, "rtext", json!("[redacted]"))
+}
+
+/// The row with `value` in the place of what stood in `field`. No signature is left that was made over the old words.
+pub fn with(row: &Row, field: &str, value: Value) -> Row {
+    if row.get(field) == Some(&value) {
+        return row.clone();
+    }
     let mut patched = row.clone();
-    patched.insert("rtext".into(), json!("[redacted]"));
+    patched.insert(field.into(), value);
     patched.insert("redacted_quote".into(), json!(true));
     patched.remove("ksig");
     patched.remove("payload");
@@ -113,6 +126,7 @@ fn stage_file(path: &Path, prefix: &str, bytes: &[u8]) -> std::io::Result<(PathB
 enum Rewrite {
     Done(Row, Row, (u64, u64), Offsets),
     Already(Row),
+    /// The row is not there, and the rows that quote it are clean.
     Absent,
     Denied(Refusal),
 }
@@ -184,7 +198,7 @@ impl Redactor<'_> {
             .then_some((settings, root));
         let when = crate::store::now_ts();
         let rewrite = match self.store.room_lock(&room) {
-            Ok(_lock) => self.rewrite_room(&room, &exact, actor, &reason, &when, dm_gate),
+            Ok(_lock) => self.rewrite_room(&room, &exact, actor, &|row| tombstone(row, actor, &reason, &when), dm_gate),
             Err(e) => return Ok((vec![], vec![format!("fleet chat redact: the room stayed locked and nothing was redacted; retry ({e})")], 1, none())),
         };
         let (orig, tomb, old_ident, off_map) = match rewrite {
@@ -238,36 +252,7 @@ impl Redactor<'_> {
         };
         let meta = tomb.get("redacted").cloned().unwrap_or(Value::Null);
         let id8: String = exact.chars().take(8).collect();
-        let settings = self.store.settings();
-        let where_ = if room.starts_with(crate::store::DM_PREFIX) {
-            " dm".to_string()
-        } else if room == "main" {
-            String::new()
-        } else {
-            format!(" #{room}")
-        };
-        let tomb_line = crate::wake::delivery_line(&tomb, &where_, "", &[], &settings);
-        crate::doorbell::redact_room(
-            self.store,
-            &settings,
-            &room,
-            &exact,
-            &tomb,
-            &tomb_line,
-            old_ident,
-            |s| off_map.start(s),
-            |e| off_map.end(e),
-        );
-        // Every store that holds the row's words: a seat's owed-ask ledger caches its text (redactrow.scrub).
-        let tomb_text = tomb.get("text").and_then(Value::as_str).unwrap_or("[redacted]");
-        let owed_settings = crate::owedasks::Settings::of(self.store);
-        let errors: Vec<String> = [
-            crate::owedasks::redact_ask(self.store, &owed_settings, &exact, tomb_text),
-            self.rewrite_journal(&room, &exact, &orig, &tomb),
-        ]
-        .into_iter()
-        .filter_map(Result::err)
-        .collect();
+        let errors = self.settle(&room, &exact, &orig, &tomb, old_ident, &off_map);
         if !errors.is_empty() {
             let e = errors.join("; ");
             let extra = json!({"room": room, "id": exact, "redacted": meta, "status": "PARTIAL/INCOMPLETE", "partial": true, "errors": errors});
@@ -291,14 +276,88 @@ impl Redactor<'_> {
         ))
     }
 
+    /// The row stands in its room as `tomb` now: every other place that held its words follows. -> what failed.
+    fn settle(&self, room: &str, exact: &str, orig: &Row, tomb: &Row, old_ident: (u64, u64), off_map: &Offsets) -> Vec<String> {
+        let settings = self.store.settings();
+        let where_ = if room.starts_with(crate::store::DM_PREFIX) {
+            " dm".to_string()
+        } else if room == "main" {
+            String::new()
+        } else {
+            format!(" #{room}")
+        };
+        let tomb_line = crate::wake::delivery_line(tomb, &where_, "", &[], &settings);
+        crate::doorbell::redact_room(
+            self.store,
+            &settings,
+            room,
+            exact,
+            tomb,
+            &tomb_line,
+            old_ident,
+            |s| off_map.start(s),
+            |e| off_map.end(e),
+        );
+        // Every store that holds the row's words: a seat's owed-ask ledger caches its text (redactrow.scrub).
+        let tomb_text = tomb.get("text").and_then(Value::as_str).unwrap_or("[redacted]");
+        let owed_settings = crate::owedasks::Settings::of(self.store);
+        [
+            crate::owedasks::redact_ask(self.store, &owed_settings, exact, tomb_text),
+            self.rewrite_journal(room, exact, orig, &|_| tomb.clone()),
+        ]
+        .into_iter()
+        .filter_map(Result::err)
+        .collect()
+    }
+
+    /// The words of row `id`, which was written to `room` in second `at`, go as [`Self::answer`] makes them go.
+    pub fn take_back(&self, room: &str, id: &str, at: i64, actor: &str, reason: &str) -> Result<(), String> {
+        let when = crate::store::now_ts();
+        self.rewrite(room, id, at, actor, reason, &|row| tombstone(row, actor, reason, &when))
+    }
+
+    /// Row `id`, which was written to `room` in second `at`, becomes what `change` makes of it wherever it stands: in the
+    /// room, in what waits to be typed, in the owed asks and in the disk journal, which alone holds a row that has left the
+    /// room file since. Rows that quote it keep no quote. What `change` leaves as it is stays so; no such row: no error.
+    pub fn rewrite(&self, room: &str, id: &str, at: i64, actor: &str, reason: &str, change: &dyn Fn(&Row) -> Row) -> Result<(), String> {
+        let room = self.store.resolve_dm_target(room).map_err(|e| e.to_string())?;
+        let found = {
+            let _lock = self.store.room_lock(&room).map_err(|e| e.to_string())?;
+            match self.rewrite_room(&room, id, actor, change, None) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Rewrite::Absent,
+                found => found.map_err(|e| e.to_string())?,
+            }
+        };
+        let errors: Vec<String> = match &found {
+            Rewrite::Done(orig, new, old_ident, off_map) => self.settle(&room, id, orig, new, *old_ident, off_map),
+            // It may stand in the journal still: it has left the room, or an earlier try got no further than this.
+            _ => {
+                let orig = json!({"id": id, "ts": fleetd_infra::time::epoch_ts(at)}).as_object().cloned().unwrap_or_default();
+                let asks = match &found {
+                    Rewrite::Already(row) => crate::owedasks::redact_ask(self.store, &crate::owedasks::Settings::of(self.store), id, row.get("text").and_then(Value::as_str).unwrap_or_default()),
+                    _ => Ok(()),
+                };
+                [asks, self.rewrite_journal(&room, id, &orig, change)].into_iter().filter_map(Result::err).collect()
+            }
+        };
+        if !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        // A node's copy of the room learns that the row it holds is no longer the row.
+        if matches!(found, Rewrite::Done(..)) {
+            let mark = json!({"id": id, "redacted": {"by": actor, "at": crate::store::now_ts(), "because": reason}});
+            self.record(&room, &mark.as_object().cloned().unwrap_or_default())?;
+        }
+        Ok(())
+    }
+
     /// redactrow._rewrite_room, under the room lock the caller holds.
     fn rewrite_room(
         &self,
         room: &str,
         exact: &str,
         actor: &str,
-        reason: &str,
-        when: &str,
+        change: &dyn Fn(&Row) -> Row,
         dm_gate: Option<(&Settings, &Path)>,
     ) -> std::io::Result<Rewrite> {
         let dm_auth = dm_gate.map(|(settings, root)| {
@@ -329,7 +388,7 @@ impl Redactor<'_> {
         };
         let (mut orig, mut tomb): (Option<Row>, Option<Row>) = (None, None);
         let mut kept: Vec<(String, u64, u64)> = Vec::new();
-        let mut start = 0usize;
+        let (mut start, mut quoted) = (0usize, false);
         while start < data.len() {
             let end = data[start..]
                 .iter()
@@ -355,15 +414,16 @@ impl Redactor<'_> {
                             return Ok(Rewrite::Denied(refusal));
                         }
                     }
-                    if o.get("redacted").is_some_and(Value::is_object) {
-                        return Ok(Rewrite::Already(o.clone()));
+                    let t = change(o);
+                    if t == *o {
+                        return Ok(Rewrite::Already(t));
                     }
-                    let t = tombstone(o, actor, reason, when);
                     out = line_of(&t);
                     orig.get_or_insert_with(|| o.clone());
                     tomb.get_or_insert(t);
                 } else if quotes(o, exact) {
                     out = line_of(&quote_scrubbed(o));
+                    quoted |= out != raw;
                 }
             }
             let ns = off.new_size;
@@ -383,7 +443,8 @@ impl Redactor<'_> {
             chunks.push(out);
             start = end;
         }
-        let (Some(orig), Some(tomb)) = (orig, tomb) else {
+        let found = orig.zip(tomb);
+        if found.is_none() {
             if let Some((settings, root, _, own_lane)) = dm_auth {
                 if let Err(refusal) =
                     crate::readop::enforce_lane_gate(settings, root, own_lane, false)
@@ -391,8 +452,10 @@ impl Redactor<'_> {
                     return Ok(Rewrite::Denied(refusal));
                 }
             }
-            return Ok(Rewrite::Absent);
-        };
+            if !quoted {
+                return Ok(Rewrite::Absent);
+            }
+        }
         let (tmp, new) = stage_file(&path, &format!(".redact-{}-", slug(room)), &chunks.concat())?;
         let receipts = Receipts {
             root: self.store.chat_dir.join(RECEIPTS),
@@ -444,7 +507,7 @@ impl Redactor<'_> {
         if marked {
             receipts.finish(&retained);
         }
-        Ok(Rewrite::Done(orig, tomb, old, off))
+        Ok(found.map_or(Rewrite::Absent, |(orig, tomb)| Rewrite::Done(orig, tomb, old, off)))
     }
 
     fn remap_cursors(
@@ -494,7 +557,7 @@ impl Redactor<'_> {
         room: &str,
         exact: &str,
         orig: &Row,
-        tomb: &Row,
+        tomb: &dyn Fn(&Row) -> Row,
     ) -> Result<(), String> {
         let rd = match fs::read_dir(self.store.journal_dir()) {
             Ok(rd) => rd,
@@ -747,7 +810,7 @@ fn rewrite_journal_file(
     room: &str,
     exact: &str,
     orig: &Row,
-    tomb: &Row,
+    tomb: &dyn Fn(&Row) -> Row,
 ) -> std::io::Result<bool> {
     let text = String::from_utf8(read_regular(path)?)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -790,8 +853,20 @@ fn rewrite_journal_file(
         let body = c.body.join("\n");
         let body = body.trim_end();
         if matches(&c, body) {
-            out.push(journal_line(tomb, room, framed_file));
-            changed = true;
+            // A line without its row, of a row that has left the room, says who and what and no more.
+            let row = trailer(body).0.unwrap_or_else(|| {
+                let (from, text) = restored(body);
+                let mut row = json!({"from": from, "text": text}).as_object().cloned().unwrap_or_default();
+                row.extend(orig.clone());
+                row
+            });
+            let new = tomb(&row);
+            if new != row {
+                out.push(journal_line(&new, room, framed_file));
+                changed = true;
+                return;
+            }
+            out.extend(c.raw);
             return;
         }
         if c.room == room {

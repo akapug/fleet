@@ -166,7 +166,7 @@ impl Git {
                     let ran = self.spawn_call(dir, args, how);
                     if ran.code == 0 {
                         let trimmed = ran.out.trim();
-                        if is_hex_oid(trimmed) {
+                        if crate::gitread::oid(trimmed) {
                             return Ok(Some(trimmed.to_ascii_lowercase()));
                         }
                     } else if ran.code == 1 && ran.out.trim().is_empty() {
@@ -240,10 +240,6 @@ fn command(dir: &Path, args: &[&str], remote: bool, caller_global: Option<&std::
 
 /// Whether a `GIT_CONFIG_GLOBAL` value is the sandbox override that hides the stored credential helper.
 fn hides_credentials(value: Option<&std::ffi::OsStr>) -> bool { value.is_some_and(|v| v == "/dev/null") }
-
-fn is_hex_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 fn has_merge_base_steering_env(how: How) -> bool {
     const VARS: [&str; 8] = [

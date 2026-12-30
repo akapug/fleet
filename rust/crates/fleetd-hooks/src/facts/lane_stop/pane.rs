@@ -64,11 +64,11 @@ pub(super) fn read_pane_target(_: &LiveFactContext, args: &Value) -> Result<Valu
        else { json!({ "handle": null, "why": "its target flag names no pane (the host refuses the send)" }) })
 }
 
-/// How long a row the producer wrote answers before [`read_pane_meta`] asks the host again, when `seats.pane_list_ttl_s` names no number.
+/// How long a row the producer wrote answers before [`read_pane_meta`] asks the host again (2 s).
 const PANE_STATE_TTL_S: f64 = 2.0;
 
-fn pane_state_ttl(settings: &BTreeMap<String, Value>) -> f64 {
-    settings.get("seats.pane_list_ttl_s").and_then(Value::as_f64)
+fn pane_state_ttl(ctx: &LiveFactContext) -> f64 {
+    ctx.caps.pane_state_ttl_s
         .filter(|s| s.is_finite() && *s >= 0.0)
         .unwrap_or(PANE_STATE_TTL_S)
 }
@@ -96,7 +96,7 @@ fn read_pane_meta(ctx: &LiveFactContext, args: &Value) -> Option<Value> {
     match read_json_opt(&path) {
         // A row that reads and is still held is the answer, whatever wrote it: a test's bed, a
         // producer's write, an earlier host read. Nothing changes the reader.
-        Ok(Some(row)) if pane_row_held(&row, pane_state_ttl(&ctx.settings)) => Some(row),
+        Ok(Some(row)) if pane_row_held(&row, pane_state_ttl(ctx)) => Some(row),
         _ => produce_pane_state(ctx, h, &path),
     }
 }

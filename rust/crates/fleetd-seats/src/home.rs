@@ -549,18 +549,18 @@ pub const FIRST_RUN_THEME_DEFAULT: &str = "dark";
 /// `gh pr view` poll behind it, run again and again for every worktree branch a seat or its helpers sit on.
 pub const PR_STATUS_FOOTER: &str = "prStatusFooterEnabled";
 
-/// `seats.claude_pr_status_footer` when unread (the setting's shipped default): off.
+/// Shipped PR status footer preference (off).
 pub const PR_STATUS_FOOTER_DEFAULT: bool = false;
 
 /// The preferences a start seeds into a Claude home's `.claude.json`: they grant nothing. The theme is written only where
 /// absent (the home's own answer is kept); the PR status footer is written only where the home holds no answer of its own,
 /// so a home that sets the key itself keeps its value, and a home that never set it is held at fleet's value
-/// (`seats.claude_pr_status_footer`), keeping the vendor's pull-request poll out of the seat.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// ([`PR_STATUS_FOOTER_DEFAULT`], off), keeping the vendor's pull-request poll out of the seat.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClaudePrefs {
     /// `seats.claude_first_run_theme`.
     pub theme: String,
-    /// `seats.claude_pr_status_footer`.
+    /// `prStatusFooterEnabled` seed value (off).
     pub pr_status_footer: bool,
 }
 
@@ -583,6 +583,11 @@ fn trust_answered(doc: &Value, path: &Path) -> bool {
         doc.get("projects").and_then(Value::as_object).and_then(|p| p.get(key))
             .and_then(Value::as_object).is_some_and(|r| r.contains_key("hasTrustDialogAccepted"))
     })
+}
+
+/// Whether `doc` has a project row for `path` that recorded `hasTrustDialogAccepted` as anything other than `true`.
+pub(crate) fn trust_declined(doc: &Value, path: &Path) -> bool {
+    trust_answered(doc, path) && !trusted(doc, path)
 }
 
 /// Read the trust document at `path`.
@@ -2006,7 +2011,7 @@ fn notary_block(seat: &str, dir: &Path, fleet_home: &Path, settings: &serde_json
     let own = dir.join("notary");
     let key = own.join("box-key.json");
     let paths = fleetd_infra::settings_read::ShippedView::fleet(settings);
-    let core = notary_home_path(&paths.text("notary.core"), fleet_home);
+    let core = notary_home_path("{fleet_home}/_global/notary/core", fleet_home);
     if core.is_empty() || !key.is_file() { return None; }
     // Proxies require a positive periodic interval (>= 5 s); values < 5 (including 0, the
     // non-proxy hook per-entry rollback) fall back to the shipped catalog default (60 s).
@@ -2205,7 +2210,8 @@ pub fn set_aside_homes(register: &crate::record::Register, global_dir: &Path, ve
 }
 
 
-pub const IDLE_COMPACTION_KEY: &str = "seat.idle_compaction_off_roles";
+/// The roles whose config home renders `idleCompaction: false` (inlined constant: `["lead"]`).
+pub const IDLE_COMPACTION_OFF_ROLES: &[&str] = &["lead"];
 pub const IDLE_COMPACTION_FIELD: &str = "idleCompaction";
 
 pub fn idle_compaction_role(global: &Path, record: &serde_json::Map<String, Value>) -> String {

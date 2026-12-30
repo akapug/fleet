@@ -128,17 +128,19 @@ With `--harness`, `--endpoint` or a proxy flag, only `--config-home` is taken fo
 A server that speaks the OpenAI API should work, with a model that can call tools. Save its address and the model's name as `~/local-model.json`:
 
 ```json
-{"model": "local/MODEL", "small_model": "local/MODEL", "share": "disabled",
+{"model": "local/MODEL", "small_model": "local/MODEL", "share": "disabled", "enabled_providers": ["local"],
  "provider": {"local": {"npm": "@ai-sdk/openai-compatible", "name": "Local",
    "options": {"baseURL": "http://127.0.0.1:8080/v1", "apiKey": "none"},
    "models": {"MODEL": {"name": "My model", "tool_call": true, "limit": {"context": 131072, "output": 8192}}}}}}
 ```
 
+Keep `"enabled_providers": ["local"]`, and `OPENCODE_DISABLE_FREE_MODELS=1` in the start line below. Without them OpenCode 2.5.1 sometimes begins with a free model on its own servers instead of yours, and says so only in the line under its input box: what your agent reads then leaves your network. If you set this up before 0.1.12, add both and start your agents again.
+
 Fleet expects OpenCode's own free models, so tell it four things once: where the program is, how to start it, how to see that the server answers, and which model names to accept.
 
 ```sh
 fleet settings set seats.vendor_cli_bin '["opencode=/path/to/opencode"]' --because "where I put it"
-fleet settings set seats.vendor_cli_cmd '["opencode=cd {worktree} && OC={seatdir}/opencode && mkdir -p \"$OC/config\" && export OPENCODE_CONFIG_DIR=\"$OC/config\" XDG_DATA_HOME=\"$OC/data\" XDG_STATE_HOME=\"$OC/state\" XDG_CACHE_HOME=\"$OC/cache\" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_CONFIG_CONTENT=\"$(cat $HOME/local-model.json)\" && exec {bin} --standalone --auto"]' --because "my own model"
+fleet settings set seats.vendor_cli_cmd '["opencode=cd {worktree} && OC={seatdir}/opencode && mkdir -p \"$OC/config\" && export OPENCODE_CONFIG_DIR=\"$OC/config\" XDG_DATA_HOME=\"$OC/data\" XDG_STATE_HOME=\"$OC/state\" XDG_CACHE_HOME=\"$OC/cache\" OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_FREE_MODELS=1 OPENCODE_CONFIG_CONTENT=\"$(cat $HOME/local-model.json)\" && exec {bin} --standalone --auto"]' --because "my own model"
 fleet settings set seats.vendor_cli_login_check '["opencode=curl -s -m 8 -o /dev/null http://127.0.0.1:8080/v1/models"]' --because "my own model"
 fleet settings set seats.vendor_cli_model_regex '["opencode=[A-Za-z0-9][A-Za-z0-9._-]*"]' --because "my own model"
 fleet seat add NAME --harness vendor-cli --cli opencode --family FAMILY --model MODEL --project P --cwd DIR --room ROOM

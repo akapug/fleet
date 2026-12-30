@@ -25,7 +25,6 @@ pub mod pressure;
 pub mod q;
 pub mod registry;
 pub mod rollout;
-mod rollout_alias;
 pub mod row_block;
 pub mod say;
 pub mod seat_passes;
@@ -53,7 +52,7 @@ use std::time::{Duration, Instant};
 pub const DUTY: &str = "bones kernel + timers";
 
 /// The `cli.run` verbs this duty answers (their CLI ledger rows name duty 5: ledger/duty5.jsonl).
-pub const VERBS: [&str; 3] = ["q", "jobs", "heal"];
+pub const VERBS: &[&str] = &["q", "jobs", "heal"];
 
 /// The clock's counters, for a reader that is not `fleet q clock`.
 #[derive(Clone, Copy, Debug)]
@@ -787,7 +786,7 @@ impl Duty for Bones {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {

@@ -670,32 +670,17 @@ impl MapIndex {
     }
 
     fn commit_repos(&self) -> Vec<(Option<String>, String, Option<String>, bool)> {
-        let projects = self.projects();
         let mut out = Vec::new();
-        for entry in self.words_setting("map.commits_repos") {
-            if entry == "@release" {
-                if let Some(rel) = &self.release_root {
-                    out.push((None, rel.to_string_lossy().into_owned(), None, false));
-                }
-            } else if entry == "@projects" {
-                for (n, rec) in self.active_projects(None) {
-                    let path = rec
-                        .get("path")
-                        .and_then(JsonValue::as_str)
-                        .unwrap_or("")
-                        .to_string();
-                    out.push((Some(n.clone()), path, Some(n), false));
-                }
-            } else if let Some(rec) = projects.get(&entry) {
-                let path = rec
-                    .get("path")
-                    .and_then(JsonValue::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                out.push((Some(entry.clone()), path, Some(entry), true));
-            } else {
-                out.push((Some(entry.clone()), entry, None, true));
-            }
+        if let Some(rel) = &self.release_root {
+            out.push((None, rel.to_string_lossy().into_owned(), None, false));
+        }
+        for (n, rec) in self.active_projects(None) {
+            let path = rec
+                .get("path")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.push((Some(n.clone()), path, Some(n), false));
         }
         out
     }

@@ -47,8 +47,7 @@ const SELECTION_ENV: [&str; 7] = [
 ];
 
 pub fn is_sha(word: &str) -> bool {
-    (word.len() == 40 || word.len() == 64)
-        && word.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    crate::crypto::is_full_sha(word)
 }
 
 /// One receipt read: its state, the record when one was read and trusted enough to show, why, and the raw bytes when
@@ -221,17 +220,21 @@ fn duplicate(v: &PyJson) -> Option<String> {
     }
 }
 
+/// Legacy gate receipts and partial retries sign sorted, spaced, ASCII-escaped JSON bytes
+/// directly. This is not the NOTARY v1 digest format; readers never try both.
+pub fn legacy_mac(key: &[u8], doc: &serde_json::Map<String, serde_json::Value>) -> String {
+    let mut body = doc.clone();
+    body.remove("mac");
+    let canonical = pyjson::dumps_value(&serde_json::Value::Object(body), None, true);
+    crate::crypto::hmac_sha256_hex(key, canonical.as_bytes())
+}
+
 /// verdictstore._verdict_mac: HMAC-SHA256 of the sha256 hex of the record (less its mac) in sorted compact UTF-8 JSON.
-fn mac(key: &[u8], record: &PyJson) -> String {
+pub fn sign_mac(key: &[u8], record: &PyJson) -> String {
     let PyJson::Object(pairs) = record else { return String::new() };
     let body = PyJson::Object(pairs.iter().filter(|(k, _)| k != "mac").cloned().collect());
     let digest = crate::crypto::sha256_hex(pyjson::dumps_canon(&body).as_bytes());
     crate::crypto::hmac_sha256_hex(key, digest.as_bytes())
-}
-
-/// Compute the v1 NOTARY receipt MAC over `record` (excluding any `"mac"` field).
-pub fn sign_mac(key: &[u8], record: &PyJson) -> String {
-    mac(key, record)
 }
 
 fn sha_field(record: &PyJson, field: &str) -> bool {
@@ -299,7 +302,7 @@ fn verify_pre_tree(common_dir: &Path, sha: &str, key: Option<&[u8]>) -> PreTree 
             raw: None,
         });
     };
-    let want = mac(key, &record);
+    let want = sign_mac(key, &record);
     if stored.len() != want.len() || stored.bytes().zip(want.bytes()).fold(0u8, |d, (a, b)| d | (a ^ b)) != 0 {
         return PreTree::Done(Read::is("altered", "MAC mismatch"));
     }
@@ -363,38 +366,6 @@ pub fn read(repository: &Path, sha: &str, fab_home: &Path) -> Read {
     }
 }
 
-/// Verify many receipts in one resolved `common_dir` with one pre-loaded MAC key and at most one `git cat-file` spawn
-/// per 256 MAC-verified receipts (zero spawns when all receipts are absent or fail before the tree check).
-pub fn read_batch(common_dir: &Path, shas: &[&str], key: Option<&[u8]>) -> Vec<Read> {
-    let mut results: Vec<Option<Read>> = (0..shas.len()).map(|_| None).collect();
-    let mut pending: Vec<(usize, &str, PyJson, String)> = Vec::new();
-    for (idx, sha) in shas.iter().enumerate() {
-        match verify_pre_tree(common_dir, sha, key) {
-            PreTree::Done(r) => results[idx] = Some(r),
-            PreTree::NeedTree { record, raw } => pending.push((idx, *sha, record, raw)),
-        }
-    }
-    if !pending.is_empty() {
-        let pending_shas: Vec<&str> = pending.iter().map(|(_, sha, _, _)| *sha).collect();
-        match batch_trees(common_dir, &pending_shas) {
-            Ok(trees) => {
-                for ((idx, _, record, raw), tree) in pending.into_iter().zip(trees) {
-                    results[idx] = Some(finish_post_tree(record, raw, tree.as_deref()));
-                }
-            }
-            Err(why) => {
-                for (idx, _, _, _) in pending {
-                    results[idx] = Some(Read::is("unreadable", why.clone()));
-                }
-            }
-        }
-    }
-    results
-        .into_iter()
-        .map(|slot| slot.unwrap_or_else(|| Read::is("unreadable", "missing result")))
-        .collect()
-}
-
 pub fn line(read: &Read) -> String {
     if read.state == "absent" {
         return "notary: no receipt".into();
@@ -432,21 +403,13 @@ pub fn line(read: &Read) -> String {
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn read_batch_absent_needs_no_key_or_git_objects() {
-        let dir = std::env::temp_dir().join(format!("g5notarybatch-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let sha = "a".repeat(40);
-        let got = read_batch(&dir, &[sha.as_str(), "not-a-sha"], None);
-        assert_eq!(got.len(), 2);
-        assert_eq!(got[0].state, "absent");
-        assert_eq!(got[1].state, "usage");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
+/// danger: refusal: changing either signed format rejects existing receipts even if new ones round-trip.
+#[test]
+fn legacy_and_notary_v1_match_distinct_python_vectors() {
+    // Independent Python json.dumps + hashlib/hmac vectors. Only the outer mac is excluded.
+    let raw = r#"{"z":{"mac":"nested","a":"café"},"mac":"ignored","at":1.5}"#;
+    let doc: serde_json::Value = serde_json::from_str(raw).unwrap();
+    let key = [0; 32];
+    assert_eq!(legacy_mac(&key, doc.as_object().unwrap()), "8bc26a78af8a6e3f48ada3afae296e9439fd821b1872517d2b9212b6d818565d");
+    assert_eq!(sign_mac(&key, &pyjson::loads(raw).unwrap()), "b6441cf81d1d2a085e2cf2a71e22c6548907980c27cfa8469f32429b5eb3d93f");
 }

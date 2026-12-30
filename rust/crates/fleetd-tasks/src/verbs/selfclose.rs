@@ -1,5 +1,5 @@
 
-use super::close::{ready_command, reverted};
+use super::close::{ready_command, reverted, SEEN_BLANK};
 use super::{s, Row};
 use crate::{
     commitproof,
@@ -20,7 +20,8 @@ fn own_is_row(repo: &Path, sha: &str, git: &Git, row: &Map<String, Value>, id: &
     if is_row.is_none() {
         is_row = commitproof::subject_names_another_row(repo, sha, git, id).map(|named_another| !named_another);
     }
-    is_row.unwrap_or(false)
+    // A message that did not read is judged: left out, an older live commit could close over this row's un-live fix.
+    is_row.unwrap_or(true)
 }
 
 fn is_program(path: &str, row: &Row) -> bool {
@@ -390,7 +391,7 @@ fn verify_live_in(
             Ok(false) if on_main(git, call.root, &repo, sha) => {
                 return Err(format!("{short} is on main, not live yet (live is {}). {}", &live[..10.min(live.len())], wait_way(id, sha)))
             }
-            Ok(false) => return Err(format!("{short} is not in the live version ({})", &live[..10.min(live.len())])),
+            Ok(false) => return Err(not_live_word(live, &repo, sha, git, &wait_way(id, sha))),
             Err(why) => return Err(format!("whether {short} is in the live version is UNKNOWN ({why})")),
         }
     }
@@ -419,13 +420,28 @@ fn wait_way(id: &str, sha: &str) -> String {
 }
 pub(super) const NOT_LIVE_WAY: &str = "Do not close yet";
 
+fn not_live_word(live: &str, repo: &Path, sha: &str, git: &Git, tail: &str) -> String {
+    let short: String = sha.chars().take(10).collect();
+    let live_short: String = live.chars().take(10).collect();
+    let head = format!("{short} is not in Fleet's live version ({live_short}), read from {}.", repo.display());
+    if !commit_exists(git, repo, sha) {
+        format!("{head} It is no commit of that repository: a commit of another repository closes with --repo /path/of/it. {tail}")
+    } else {
+        format!("{head} {tail}")
+    }
+}
+
+pub(super) const ABANDON_WAY: &str = " Nothing landed for it? fleet step ";
+
+pub(super) const BEFORE_SEEN: &str = "Put the work commit SHA before SEEN: in the close note. A SHA after SEEN: counts only as part of the observation.";
+
 fn abandon_way(root: &Path, row: &Row, id: &str) -> String {
     use crate::resident::{ownerwait, values};
     let label = ownerwait::Knobs::of(&values(root)).label;
     if ownerwait::is_owner_ask(row, &label) {
         String::new()
     } else {
-        format!(" Nothing landed for it? fleet step {id} --abandon 'WHY' ends it.")
+        format!("{ABANDON_WAY}{id} --abandon 'WHY' ends it.")
     }
 }
 
@@ -506,6 +522,9 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
     let mut since = None;
     if shas.is_empty() {
         if missing.is_empty() {
+            if call.inline_seen.and_then(|(_, note)| crate::text::seen_tail(note)).is_some_and(|tail| !hexes(tail).is_empty()) {
+                return Some(Err(format!("{id} is not closed. {BEFORE_SEEN}")));
+            }
             missing.push("a commit of this row (none is cited and the row records none)".into());
         }
     } else {
@@ -582,7 +601,7 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
         };
         return Some(Ok(Judged { value, shas, since, repo, look_event }));
     }
-    let close = ready_command(&Map::from_iter([("id".to_owned(), json!(id))]), shas.first().map(String::as_str), None, None);
+    let close = ready_command(&Map::from_iter([("id".to_owned(), json!(id))]), shas.first().map(String::as_str), Some(SEEN_BLANK), None);
     let look = format!(
         "fab task comment {id} 'SEEN: I ran <what you typed>, it said \"<what came back>\"'"
     );
@@ -593,11 +612,23 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
             if on_main(&git, call.root, &repo, &unlive) {
                 format!("{id} landed, look owed: {sha} is on main, not live yet. Nobody is asked.{also} {}: {look}", wait_way(id, &unlive))
             } else {
-                format!("{id} is not closed: {sha} is not in the live version. Nobody is asked.{also} When it is live, try it, then: {look} and then: {close}")
+                not_live_word(
+                    &live,
+                    &repo,
+                    &unlive,
+                    &git,
+                    &format!("{id} is not closed. Nobody is asked.{also} When it is live, try it, then: {close}"),
+                )
             }
         }
         None => {
-            let first = if seen.is_none() && since.is_some() { format!("{look} and then: ") } else { String::new() };
+            let ends = |lack: &str| {
+                if missing.iter().any(|m| m.contains(lack)) {
+                    abandon_way(call.root, call.row, id)
+                } else {
+                    String::new()
+                }
+            };
             // No close of this seat's takes a commit made before the row: name who can end it, never the same command.
             if missing.iter().any(|m| m.contains(" predates ")) {
                 let lead = call.project.and_then(|key| {
@@ -606,9 +637,12 @@ pub(super) fn judge(call: &Call<'_>) -> Option<Result<Judged, String>> {
                 });
                 let who = lead.map_or(String::new(), |lead| format!(" ({lead})"));
                 let shas = shas.first().map_or("FULL-SHA", String::as_str);
-                format!("{id} is not closed, missing: {}. If a commit made after the row did this work, cite that one. If this one did it, the project's lead closes it{who}: fab task close {id} {shas}", missing.join("; "))
+                format!("{id} is not closed, missing: {}. If a commit made after the row did this work, cite that one. If this one did it, the project's lead closes it{who}: fab task close {id} {shas}\n{}", missing.join("; "), ends(" predates "))
+            } else if missing.iter().any(|m| m.contains("a commit of this row")) {
+                // No commit at all is known: `Ready: fab task close task/N FULL-SHA` is no command, so it is left out.
+                format!("{id} is not closed, missing: {}.{}", missing.join("; "), ends("a commit of this row"))
             } else {
-                format!("{id} is not closed, missing: {}. {first}{close}", missing.join("; "))
+                format!("{id} is not closed, missing: {}. {close}", missing.join("; "))
             }
         }
     }))
@@ -639,6 +673,21 @@ mod tests {
         std::fs::create_dir_all(&rel_live).unwrap();
         symlink(&rel_live, estate.join("live")).unwrap();
         std::fs::write(root.join("settings.json"), serde_json::to_vec(&json!({ fleetd_seats::seathooks::ESTATE_ROOT_KEY: estate.to_string_lossy() })).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn own_commit_is_judged_when_its_message_does_not_read_and_left_out_only_for_another_row() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let repo = std::env::temp_dir().join(format!("selfclose-own-is-row-{}-{nanos}", std::process::id()));
+        let named_none = init_commit(&repo, "fix the meter");
+        git_cmd(&repo, &["commit", "--allow-empty", "-m", "fix(tasks): cure of task/99"]);
+        let named_other = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        let git = Git { timeout: Duration::from_secs(10) };
+        let row = Map::new();
+        assert!(own_is_row(&repo, &named_none, &git, &row, "task/1"), "a subject that names no row is judged");
+        assert!(!own_is_row(&repo, &named_other, &git, &row, "task/1"), "another row's cure is left out");
+        assert!(own_is_row(&repo, &"0".repeat(40), &git, &row, "task/1"), "a message that does not read is judged, never let through");
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -674,6 +723,109 @@ mod tests {
         assert_eq!(commitproof::resolve(&repo, &fix_sha, &git).unwrap(), fix_sha);
         assert_eq!(commitproof::resolve(&repo, &live_sha, &git).unwrap(), live_sha);
         assert_eq!(crate::git::thread_git_execs() - before, 0, "repeat selfclose/resolve spawned git");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_row_with_no_commit_to_cite_is_told_the_way_that_ends_it() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("selfclose-nocommit-{}-{nanos}", std::process::id()));
+        let (repo, estate) = (root.join("repo"), root.join("estate"));
+        let live_sha = init_commit(&repo, "live");
+        make_live(&root, &estate, &live_sha);
+        let timeout = Duration::from_secs(10);
+        macro_rules! call {
+            ($row:expr) => {
+                Call {
+                    root: &root, chat_dir: PathBuf::new(), row: $row, git_timeout: timeout, cited: Vec::new(),
+                    repo: Some(repo.to_string_lossy().as_ref()), project: None, union_fab_home: "",
+                    inline_seen: None, allow_not_seen_event: true,
+                }
+            };
+        }
+        let bare = json!({"id": "task/99904", "status": "open", "created": 1_000_000_000.0});
+        let why = judge(&call!(bare.as_object().unwrap())).unwrap().err().unwrap();
+        assert!(why.contains("a commit of this row") && why.contains("fleet step task/99904 --abandon 'WHY'"), "{why}");
+        assert!(!why.contains("FULL-SHA"), "{why}");
+        let made: f64 = git_cmd(&repo, &["show", "-s", "--format=%at", &live_sha]).parse().unwrap();
+        let older = json!({"id": "task/99904", "status": "open", "created": made + 60.0,
+            "observed": {"by": "trunk-meter", "rank": "measured", "ts": 1_800_000_000.0,
+                "commit": {"repo": repo.to_string_lossy(), "sha": live_sha, "trunk": "origin/main"}}});
+        let why = judge(&call!(older.as_object().unwrap())).unwrap().err().unwrap();
+        assert!(why.contains("predates task/99904") && why.contains("fleet step task/99904 --abandon 'WHY'"), "{why}");
+        // The control: an ask of the owner's names NEITHER way. He ends his own row alone.
+        let owned = json!({"id": "task/99904", "status": "open", "created": 1_000_000_000.0,
+            "labels": [fleetd_infra::owner_wait::OWNER_ASK_LABEL]});
+        let why = judge(&call!(owned.as_object().unwrap())).unwrap().err().unwrap();
+        assert!(!why.contains("--abandon") && !why.contains("FULL-SHA"), "{why}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sha_only_after_seen_needs_the_work_commit_before_seen() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("selfclose-before-seen-{}-{nanos}", std::process::id()));
+        let repo = root.join("repo");
+        init_commit(&repo, "base");
+        git_cmd(&repo, &["checkout", "-b", "lane/fix"]);
+        git_cmd(&repo, &["commit", "--allow-empty", "-m", "fix"]);
+        git_cmd(&repo, &["checkout", "main"]);
+        git_cmd(&repo, &["merge", "--no-ff", "lane/fix", "-m", "land lane/fix"]);
+        let landed = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        make_live(&root, &root.join("estate"), &landed);
+        let row = json!({"id": "task/99906", "status": "open", "created": 1_000_000_000.0});
+        let chat_dir = root.join("chat");
+        let close = |note: &str| judge(&Call {
+            root: &root, chat_dir: chat_dir.clone(), row: row.as_object().unwrap(), git_timeout: Duration::from_secs(10),
+            cited: super::super::close::first_close_sha(&chat_dir, note).into_iter().collect(),
+            repo: repo.to_str(), project: None, union_fab_home: "", inline_seen: Some(("seat-a", note)), allow_not_seen_event: true,
+        }).unwrap();
+        let seen = format!("SEEN: I ran `fleet status --json`, it said \"ok: true, live: {landed}\"");
+        let proved = close(&format!("{landed} {seen}")).unwrap();
+        assert_eq!(proved.shas, [landed]);
+        let why = close(&seen).err().unwrap();
+        assert!(why.contains("work commit") && why.contains("before SEEN:"), "{why}");
+        assert!(!why.contains("--abandon") && !why.contains("fab task close") && !why.contains("FULL-SHA"), "{why}");
+        assert!(super::super::close::faults_the_note(&why), "would append a guessed Ready command: {why}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_close_refused_for_a_missing_seen_names_the_one_close_command() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("selfclose-seen-{}-{nanos}", std::process::id()));
+        let (repo, estate) = (root.join("repo"), root.join("estate"));
+        let fix_sha = init_commit(&repo, "fix");
+        git_cmd(&repo, &["commit", "--allow-empty", "-m", "live"]);
+        let live_sha = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        make_live(&root, &estate, &live_sha);
+        let row_val = json!({"id": "task/99905", "status": "open", "created": 1_000_000_000.0,
+            "observed": {"by": "trunk-meter", "rank": "measured", "ts": 1_800_000_000.0,
+                "commit": {"repo": repo.to_string_lossy(), "sha": fix_sha, "trunk": "origin/main"}}});
+        let row = row_val.as_object().unwrap();
+        macro_rules! call {
+            ($seen:expr) => {
+                Call {
+                    root: &root, chat_dir: PathBuf::new(), row, git_timeout: Duration::from_secs(10),
+                    cited: Vec::new(), repo: None, project: None, union_fab_home: "",
+                    inline_seen: $seen, allow_not_seen_event: true,
+                }
+            };
+        }
+        let ready = format!("Ready: fab task close task/99905 {fix_sha} 'SEEN: I ran \"...\", it said \"...\"'");
+
+        // Missing outright: the one command is the close itself, its SEEN slots to fill.
+        let why = judge(&call!(None)).unwrap().err().unwrap();
+        assert!(why.contains("missing: a SEEN") && why.contains(&ready), "{why}");
+        assert_eq!(why.matches("Ready: ").count(), 1, "{why}");
+        assert!(!why.contains("fab task comment") && !why.contains("and then:"), "{why}");
+
+        // A faulted SEEN keeps the sentence of what it lacks, with the same one command after it.
+        let note = format!("{fix_sha} SEEN: I ran \"...\", it said \"...\"");
+        let why = judge(&call!(Some(("seat-a", note.as_str())))).unwrap().err().unwrap();
+        assert!(why.contains("missing: the command and its answer") && why.contains(&ready), "{why}");
+        assert_eq!(why.matches("Ready: ").count(), 1, "{why}");
+        assert!(!why.contains("fab task comment") && !why.contains("and then:"), "{why}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -778,5 +930,30 @@ mod tests {
         let git = Git { timeout: Duration::from_secs(10) };
         assert!(own_is_row(&repo, &sha, &git, &row, "task/7"), "the row's own landed fix is left out");
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn not_live_refusal_names_the_live_sha_and_the_checkout_and_repo_for_another_repos_commit() {
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("selfclose-notlive-{}-{nanos}", std::process::id()));
+        let (repo, estate) = (root.join("repo"), root.join("estate"));
+        let live_sha = init_commit(&repo, "live");
+        make_live(&root, &estate, &live_sha);
+        let git = Git { timeout: Duration::from_secs(10) };
+        let repo_text = repo.to_string_lossy().into_owned();
+        let short_live: String = live_sha.chars().take(10).collect();
+        // A sha the checkout does not hold: not_live_word names the live sha, the checkout read and --repo.
+        let elsewhere = root.join("other");
+        let theirs = init_commit(&elsewhere, "their fix");
+        let why = not_live_word(&live_sha, &repo, &theirs, &git, "the tail");
+        assert!(why.contains(&short_live) && why.contains("Fleet's live version") && why.contains(&repo_text), "{why}");
+        assert!(why.contains("--repo /path/of/it"), "{why}");
+        // A sha the checkout holds, not live: the live sha and the checkout, and no --repo.
+        git_cmd(&repo, &["commit", "--allow-empty", "-m", "fix"]);
+        let held = git_cmd(&repo, &["rev-parse", "HEAD"]);
+        let why = not_live_word(&live_sha, &repo, &held, &git, "the tail");
+        assert!(why.contains(&short_live) && why.contains("Fleet's live version") && why.contains(&repo_text), "{why}");
+        assert!(!why.contains("--repo"), "{why}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

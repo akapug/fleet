@@ -589,11 +589,11 @@ impl SayBook {
         }
     }
 
-    /// Apply `clear_after_s` to every active `about` under `kind` not present in `standing`.
-    pub fn reconcile_missing(
+    /// Clear every active `about` under `kind` that `gone` selects, giving each `clear_after_s`.
+    fn clear_selected(
         &self,
         kind: &str,
-        standing: &BTreeSet<String>,
+        gone: impl Fn(&str) -> bool,
         now: f64,
         clear_after_s: f64,
     ) -> Result<usize, String> {
@@ -604,7 +604,7 @@ impl SayBook {
                 .doc
                 .episodes
                 .get(kind)
-                .is_some_and(|m| m.keys().any(|about| !standing.contains(about)));
+                .is_some_and(|m| m.keys().any(|about| gone(about)));
             if !any_missing {
                 return Ok(0);
             }
@@ -612,15 +612,15 @@ impl SayBook {
         let _guard = self.lock_file()?;
         let mut cache = hold(&self.0.cache);
         self.load_into(&mut cache)?;
-        let missing: Vec<String> = cache
+        let victims: Vec<String> = cache
             .doc
             .episodes
             .get(kind)
-            .map(|m| m.keys().filter(|about| !standing.contains(*about)).cloned().collect())
+            .map(|m| m.keys().filter(|about| gone(about)).cloned().collect())
             .unwrap_or_default();
         let mut dirty = false;
         let mut cleared = 0usize;
-        for about in missing {
+        for about in victims {
             let (out, changed) = apply_clear(&mut cache.doc, kind, &about, now, clear_after_s);
             dirty |= changed;
             if matches!(out, SayOutcome::Clear { over: true }) {
@@ -633,47 +633,25 @@ impl SayBook {
         Ok(cleared)
     }
 
+    /// Apply `clear_after_s` to every active `about` under `kind` not present in `standing`.
+    pub fn reconcile_missing(
+        &self,
+        kind: &str,
+        standing: &BTreeSet<String>,
+        now: f64,
+        clear_after_s: f64,
+    ) -> Result<usize, String> {
+        self.clear_selected(kind, |about| !standing.contains(about), now, clear_after_s)
+    }
+
     /// Immediately clear every active `about` under `kind` starting with `prefix` (except `except`, if set).
     pub fn clear_prefix(&self, kind: &str, prefix: &str, except: Option<&str>, now: f64) -> Result<usize, String> {
-        {
-            let mut cache = hold(&self.0.cache);
-            self.load_into(&mut cache)?;
-            let any = cache
-                .doc
-                .episodes
-                .get(kind)
-                .is_some_and(|m| m.keys().any(|a| a.starts_with(prefix) && except != Some(a.as_str())));
-            if !any {
-                return Ok(0);
-            }
-        }
-        let _guard = self.lock_file()?;
-        let mut cache = hold(&self.0.cache);
-        self.load_into(&mut cache)?;
-        let victims: Vec<String> = cache
-            .doc
-            .episodes
-            .get(kind)
-            .map(|m| {
-                m.keys()
-                    .filter(|a| a.starts_with(prefix) && except != Some(a.as_str()))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut dirty = false;
-        let mut cleared = 0usize;
-        for about in victims {
-            let (out, changed) = apply_clear(&mut cache.doc, kind, &about, now, 0.0);
-            dirty |= changed;
-            if matches!(out, SayOutcome::Clear { over: true }) {
-                cleared += 1;
-            }
-        }
-        if dirty {
-            self.save_from(&mut cache)?;
-        }
-        Ok(cleared)
+        self.clear_selected(
+            kind,
+            |about| about.starts_with(prefix) && except != Some(about),
+            now,
+            0.0,
+        )
     }
 
     /// Read the active episode for `(kind, about)`, if any.

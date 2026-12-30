@@ -470,6 +470,71 @@ pub fn has_file_line_citation(text: &str) -> bool {
     false
 }
 
+const PROSE_AFTER_FN: [&str; 16] = [
+    "of", "is", "the", "a", "an", "in", "for", "to", "on", "at", "as", "it", "be", "this", "that", "with",
+];
+
+fn has_path_fn_citation(text: &str) -> bool {
+    let mut saw_path = false;
+    let mut tokens = text
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '[' | ']' | '<' | '>' | '"' | '\'' | '`'))
+        .peekable();
+    while let Some(token) = tokens.next() {
+        let tok = token.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'));
+        if !saw_path {
+            let bare = tok.trim_matches(|c: char| matches!(c, '(' | ')'));
+            if is_place_path(bare) {
+                saw_path = true;
+            }
+            if fn_or_kw(tok) {
+                let mut ahead = tokens.clone();
+                let name = ahead
+                    .next()
+                    .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')))
+                    .unwrap_or("");
+                if name.chars().next().is_some_and(|c| c.is_alphabetic())
+                    && !PROSE_AFTER_FN.contains(&name.to_ascii_lowercase().as_str())
+                {
+                    let in_word = ahead
+                        .next()
+                        .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')))
+                        .unwrap_or("");
+                    if in_word.eq_ignore_ascii_case("in") {
+                        if let Some(path) = ahead.next() {
+                            let path = path.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?' | '(' | ')'));
+                            if is_place_path(path) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if fn_or_kw(tok) {
+            let next = tokens
+                .peek()
+                .map(|t| t.trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?')))
+                .unwrap_or("");
+            if next.chars().next().is_some_and(|c| c.is_alphabetic())
+                && !PROSE_AFTER_FN.contains(&next.to_ascii_lowercase().as_str())
+            {
+                return true;
+            }
+        } else if let Some(name) = tok.strip_suffix("()") {
+            if name.chars().next().is_some_and(|c| c.is_alphabetic()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether a token is one of the function keywords a cause may cite (`fn`, `func`, `def`).
+fn fn_or_kw(tok: &str) -> bool {
+    tok.eq_ignore_ascii_case("fn") || tok.eq_ignore_ascii_case("func") || tok.eq_ignore_ascii_case("def")
+}
+
 /// Whether `text` or `refs` names a test file path (e.g. `tests/foo.rs`, `bar_test.go`, `test_baz.py`).
 fn has_test_file(blocks: &[String], refs: &[&str]) -> bool {
     let ref_is_test = |r: &str| {
@@ -799,6 +864,9 @@ fn inspect_with_authors(
     let fields: Vec<_> = blocks.iter().flat_map(|block| brief_fields(block))
         .filter(|(_, value)| !value.is_empty()).collect();
     let field = |name: &str| fields.iter().find_map(|&(key, value)| (key == name).then_some(value));
+    let any_cause_field = |pred: fn(&str) -> bool| {
+        fields.iter().any(|&(key, value)| key == "cause" && pred(value))
+    };
     let has_input_path = field("input").is_some_and(|v| has_path_token(v) || v.contains('/'))
         || has_path_token(&all_text);
 
@@ -806,7 +874,7 @@ fn inspect_with_authors(
         || (title.chars().count() >= 15 && next.chars().count() >= 15);
 
     let has_cause_file_line = has_file_line_citation(&all_text)
-        || field("cause").is_some_and(has_file_line_citation);
+        || any_cause_field(|v| has_file_line_citation(v) || has_path_fn_citation(v));
 
     let has_must_not_change = field("keep").is_some()
         || [
@@ -919,6 +987,79 @@ pub fn live_since(global: &Path, now: f64) -> f64 {
     now
 }
 
+/// The full 40-hex sha a `live:SHA` wait item carries, when it is one. A short sha never satisfies a look.
+fn live_item_sha(item: &str) -> Option<&str> {
+    let sha = item.strip_prefix("live:")?;
+    fleetd_seats::record::is_release_commit(sha).then_some(sha)
+}
+
+/// Whether the wait `row` stands on has freed (its `after_freed` stamp, the one the after-free tick writes).
+fn freed_now(row: &Map<String, Value>) -> bool {
+    row.get("after_freed").and_then(Value::as_f64).is_some_and(|t| t.is_finite())
+}
+
+/// Whether any comment after the landing of `row` names more work: a `PART:` header line, or a `cause:` / `change:`
+/// line that stands at the start of one. A landing that was one part of several keeps its brief; a landing that
+/// ended the row owes none.
+fn names_more_work_after(row: &Map<String, Value>, at: f64) -> bool {
+    let parse = fleetd_bones::seat_passes::parse_ts_epoch;
+    let comments = row.get("comments").and_then(Value::as_array).into_iter().flatten();
+    comments
+        .filter_map(|c| Some((parse(c.get("at")?)?, c.get("text").and_then(Value::as_str))))
+        .filter(|(ts, _)| *ts > at)
+        .filter_map(|(_, text)| text)
+        .flat_map(|text| text.split('\n'))
+        .any(|line| {
+            let trimmed = line.trim();
+            fleetd_infra::helperplaces::stated_part(trimmed).is_some()
+                || trimmed.to_ascii_lowercase().starts_with("cause:")
+                || trimmed.to_ascii_lowercase().starts_with("change:")
+        })
+}
+
+/// The live sha of `row` when the row owes only a look and close: it waited on `live:SHA`, its wait freed, its
+/// commit on main and inside the live release, and no later comment names more work. None for a row of any other
+/// shape, a short sha, a landing git cannot read, or one whose landing was one part of several.
+pub fn live_look_sha<'a>(global: &Path, row: &'a Map<String, Value>) -> Option<&'a str> {
+    if !freed_now(row) {
+        return None;
+    }
+    let repo = row
+        .get("after_repo")
+        .and_then(Value::as_str)
+        .filter(|r| !r.is_empty())
+        .or_else(|| row.get("observed").and_then(|o| o.pointer("/commit/repo")).and_then(Value::as_str))
+        .unwrap_or("");
+    if repo.is_empty() {
+        return None;
+    }
+    let freed = row.get("after_freed").and_then(Value::as_f64)?;
+    if row
+        .get("reopened_wrong_end")
+        .and_then(|r| r.get("at"))
+        .and_then(Value::as_f64)
+        .is_some_and(|reopened_at| reopened_at >= freed)
+    {
+        return None;
+    }
+    let sha = crate::resident::after::items_of(row).iter().filter_map(|i| live_item_sha(i)).next()?;
+    let git = crate::git::Git { timeout: std::time::Duration::from_secs(30) };
+    let live = fleetd_seats::duty::live_release_commit(global)?;
+    let on_main = fleetd_infra::revlist_cache::is_ancestor(Path::new(repo), sha, &live, || {
+        let ran = git.run(Path::new(repo), &["merge-base", "--is-ancestor", sha, &live]);
+        match ran.code {
+            0 => Ok(true),
+            1 => Ok(false),
+            _ => Err(ran.err),
+        }
+    })
+    .unwrap_or(false);
+    if !on_main || names_more_work_after(row, freed) {
+        return None;
+    }
+    Some(sha)
+}
+
 /// Evaluate whether `row` may start on a seat of `family` at `now`, reusing `finished` and `cache` across a pass.
 #[allow(clippy::too_many_arguments)]
 pub fn gate_row_cached(
@@ -935,6 +1076,7 @@ pub fn gate_row_cached(
     if policy_for_family(family, words) != Policy::Brief
         || finished.row(row)
         || crate::finished::trunk_commit(row).is_some()
+        || live_look_sha(global, row).is_some()
     {
         return (check, GateVerdict::Allow);
     }
@@ -979,8 +1121,13 @@ pub fn gate_row(
     gate_row_cached(global, row, family, words, grace_h, now, &finished, &mut cache)
 }
 
-/// Who owes the brief for a row: the row maker (`add` event's `by`) if it is a non-system seat
-/// outside tier 2/3 and not the row's own owner, else the project lead.
+fn writer_word(tier_words: &[String]) -> Option<&str> {
+    tier_words.iter().find_map(|w| {
+        let (lhs, rhs) = w.split_once('=')?;
+        (lhs.trim().eq_ignore_ascii_case("writer")).then(|| rhs.trim()).filter(|s| !s.is_empty())
+    })
+}
+
 pub fn owed_by(
     maker: Option<&str>,
     project_lead: Option<&str>,
@@ -991,14 +1138,19 @@ pub fn owed_by(
     const SYSTEM: [&str; 7] = [
         "", "admin", "fleetd", "goal-steps", "auto-land", "unknown", "the daily sweep",
     ];
-    if let Some(m) = maker.map(str::trim) {
-        let lower = m.to_ascii_lowercase();
-        let is_sys = SYSTEM.contains(&lower.as_str());
+    let is_system = |name: &str| SYSTEM.contains(&name.to_ascii_lowercase().as_str());
+    if let Some(m) = maker.map(str::trim).filter(|m| !m.is_empty()) {
         let is_owner = !row_owner.is_empty() && m.eq_ignore_ascii_case(row_owner);
         let maker_needs_brief = policy_for_family(maker_family, tier_words) == Policy::Brief;
         let known_seat = maker_family.is_some() || project_lead.is_none();
-        if !is_sys && !is_owner && !maker_needs_brief && known_seat {
+        if !is_system(m) && !is_owner && !maker_needs_brief && known_seat {
             return m.to_owned();
+        }
+    }
+    if let Some(w) = writer_word(tier_words) {
+        let is_owner = !row_owner.is_empty() && w.eq_ignore_ascii_case(row_owner);
+        if !is_system(w) && !is_owner {
+            return w.to_owned();
         }
     }
     if let Some(lead) = project_lead.map(str::trim).filter(|l| !l.is_empty()) {
@@ -1011,6 +1163,8 @@ pub fn owed_by(
 pub fn format_age(secs: f64) -> String {
     fleetd_infra::time::ago_words((secs as u64).max(60))
 }
+
+pub const BRIEF_LIST_MIN_AGE_S: f64 = 600.0;
 
 /// Hand-off note when handing a row to `to` (family `family`), or None when `Policy::None`/`Off`
 /// or nothing to say.
@@ -1292,6 +1446,12 @@ pub fn daily_line(s: &DailySummary) -> String {
             s.day, s.min_pct
         );
     }
+    if s.owing == 0 {
+        return format!(
+            "  tier 2/3 code jobs today ({}): {} begun, none owes a brief",
+            s.day, s.begun
+        );
+    }
     let pct = s.brief_pct.unwrap_or(0);
     let floor_flag = if s.below_floor {
         format!(" [BELOW {}% FLOOR]", s.min_pct)
@@ -1471,6 +1631,45 @@ mod tests {
             assert_eq!(has_file_line_citation(text), counts, "text: {text}");
         }
 
+        let fn_cause = row_map(json!({
+            "id": "task/9009", "kind": "task", "title": "Fix the wall front", "next": "patch",
+            "comments": [{"by": "lead-a", "text": "wrong: drift names a release that is none\ncause: rust/crates/fleetd-seats/src/wallfront.rs, fn drift, the line \"if resolved.is_dir() && resolved.parent()? != releases.as_path() { return None; }\" and the one like it above for releases\nkeep: the same-release answer\ntest: fab test --crate fleetd-seats\nask: if the live estate has no releases folder"}]
+        }));
+        assert!(inspect(&fn_cause).has_cause_file_line, "the 16675 sentence (path + fn, no line) must count as the cause place");
+        let bare_path_cause = row_map(json!({
+            "id": "task/9010", "kind": "task", "title": "Fix the wall front", "next": "patch",
+            "comments": [{"by": "lead-a", "text": "wrong: drift names a release that is none\ncause: the path a/b.rs is wrong\nkeep: the same-release answer\ntest: fab test --crate fleetd-seats\nask: if the live estate has no releases folder"}]
+        }));
+        assert!(!inspect(&bare_path_cause).has_cause_file_line, "a cause with a path alone does not count");
+        assert!(inspect(&bare_path_cause).missing().contains(&"cause at file:line"), "the bare path must leave the cause missing");
+
+        let weak_then_good = row_map(json!({
+            "id": "task/9011", "kind": "task", "title": "Fix the wall front", "next": "patch",
+            "comments": [
+                {"by": "lead-a", "text": "wrong: drift names a release that is none\ncause: the release lookup\nkeep: the same-release answer\ntest: fab test --crate fleetd-seats\nask: if the live estate has no releases folder"},
+                {"by": "lead-b", "text": "cause: rust/crates/fleetd-seats/src/wallfront.rs, fn drift\nkeep: the same-release answer"}
+            ]
+        }));
+        assert!(inspect(&weak_then_good).has_cause_file_line, "a good cause in a later comment must count even when the first cause line names no place");
+        for (text, counts) in [
+            ("rust/crates/fleetd-seats/src/wallfront.rs, fn drift, the line", true),
+            ("rust/crates/foo/src/bar.rs func bar", true),
+            ("rust/crates/foo/src/bar.rs def bar", true),
+            ("rust/crates/foo/src/bar.rs, def of the release pin is wrong", false),
+            ("rust/crates/foo/src/bar.rs bar()", true),
+            ("board.rs fn drift", true),
+            ("a/b.rs", false),
+            ("the path a/b.rs is wrong", false),
+            ("http://x/y.md fn drift", false),
+            ("see 12:30 fn drift", false),
+            ("host:80 fn drift", false),
+            ("fn drift", false),
+            ("fn drift in rust/crates/foo/src/bar.rs", true),
+            ("rust/crates/foo/src/bar.rs, fn drift (the pinned line)", true),
+        ] {
+            assert_eq!(has_path_fn_citation(text), counts, "text: {text}");
+        }
+
         for (title, criterion, hinted) in [
             ("Fix the page", "red first on the empty list", true),
             ("Failing test first: the page", "it shows", true),
@@ -1581,14 +1780,26 @@ mod tests {
         assert!(line.contains("1 of 2 owing a brief with one (50%"), "the line names begun, owing and with one: {line}");
         assert!(line.contains("2 begun owed no brief"), "the line says how many owed none: {line}");
         let _ = std::fs::remove_dir_all(&dir);
+        let quiet = std::env::temp_dir().join(format!("g5-16676-quiet-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&quiet);
+        record_code_start(&quiet, now, "worker-q", "qwen4", "project-a", "task/205", &with_brief, false).unwrap();
+        record_code_start(&quiet, now + 1.0, "worker-q", "qwen4", "project-a", "task/206", &with_brief, false).unwrap();
+        let none = daily_summary(&quiet, now + 120.0, 80, Some(&[]));
+        assert_eq!((none.begun, none.owing, none.owing_none), (2, 0, 2));
+        assert_eq!(none.brief_pct, None, "nothing owed a brief: there is no share");
+        assert!(!none.below_floor, "a day with nothing owed keeps the alarm quiet");
+        let quiet_line = daily_line(&none);
+        assert!(quiet_line.contains("2 begun, none owes a brief"), "the line names the day and that nothing owed: {quiet_line}");
+        assert!(!quiet_line.contains('%'), "a day with nothing owed prints no percent: {quiet_line}");
+        let _ = std::fs::remove_dir_all(&quiet);
     }
 
     #[test]
     fn draft_only_comment_markers_and_frontier_digit_families() {
         let words = tier_brief_words(&Map::new());
-        // Frontier digit-suffixed families (e.g. live demond seat, gpt5) stay tier 1 (Policy::None),
+        // Frontier digit-suffixed families (e.g. live demosd seat, gpt5) stay tier 1 (Policy::None),
         // while gptoss must NOT match gpt and stays Policy::Brief.
-        assert_eq!(policy_for_family(Some("demond"), &words), Policy::None);
+        assert_eq!(policy_for_family(Some("demosd"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gpt5"), &words), Policy::None);
         assert_eq!(policy_for_family(Some("gptoss"), &words), Policy::Brief);
 
@@ -1652,7 +1863,7 @@ mod tests {
             "id": "task/25058",
             "kind": "task",
             "state": "open",
-            "owner": "fleet-demoqc-qwen-2",
+            "owner": "fleet-demotc-qwen-2",
             "priority": "P2",
             "created": now,
             "title": "Switches that ship off, first 35: does the help text say what ends that?",
@@ -1660,7 +1871,7 @@ mod tests {
             "criterion": "python3 /srv/fleet/journal/2026-12-25-qwen-supply/grade.py 08-off-switches-a ends with both parts kept, and one comment on task/24079 names the findings file and the counts",
             "refs": ["task/24079"],
             "comments": [{
-                "by": "fleet-demobd-expert",
+                "by": "fleet-demogd-expert",
                 "at": now,
                 "text": "ROW: task/25058. task/24079 waits: 71 overdue switches, \"end\" = check whether it has happened, \"nothing\" = delete or turn on.\n\
 INPUT: /srv/fleet/journal/2026-12-25-qwen-supply/jobs/08-off-switches-a/input.md, 35 items in parts A and B. All you need stands in it; run none of the commands in it.\n\
@@ -1681,7 +1892,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_ok = row_map(json!({
             "id": "task/25059",
             "kind": "task",
-            "owner": "fleet-demoqc-qwen-2",
+            "owner": "fleet-demotc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1697,7 +1908,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let kind_read_missing_stuck = row_map(json!({
             "id": "task/25060",
             "kind": "task",
-            "owner": "fleet-demoqc-qwen-2",
+            "owner": "fleet-demotc-qwen-2",
             "created": now,
             "title": "Classify 40 items",
             "next": "follow comment",
@@ -1726,29 +1937,29 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let self_briefed = row_map(json!({
             "id": "task/25061",
             "kind": "task",
-            "owner": "fleet-demoqc-qwen-2",
+            "owner": "fleet-demotc-qwen-2",
             "created": now,
             "title": "Fix parser",
             "next": "patch it",
             "comments": [{
-                "by": "fleet-demoqc-qwen-2",
+                "by": "fleet-demotc-qwen-2",
                 "at": now + 1.0,
                 "text": "wrong: parser drops blank lines\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags must not change\nrun: cargo test -p foo\nstuck: if schema differs"
             }]
         }));
         let (ck_self, v_self) = gate_row(&dir, &self_briefed, Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_self.self_brief_ignored, "cheap seat self-briefing must set self_brief_ignored");
-        assert!(v_self.blocks_start(), "fleet-demoqc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
-        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demoqc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
+        assert!(v_self.blocks_start(), "fleet-demotc-qwen-2 writing the 5 labels on its own row must STILL stop: {v_self:?}");
+        let self_note = handoff_note("task/25061", &self_briefed, "fleet-demotc-qwen-2", Some("qwen4"), &words, "lead-a").unwrap();
         assert!(
             self_note.contains("do not count until a stronger seat answers"),
             "handoff note must explain why cheap-seat lines did not count: {self_note}"
         );
 
-        // Once a stronger seat answers on the row AFTER fleet-demoqc-qwen-2's brief comment, it counts and passes!
+        // Once a stronger seat answers on the row AFTER fleet-demotc-qwen-2's brief comment, it counts and passes!
         let mut endorsed = self_briefed.clone();
         endorsed.get_mut("comments").unwrap().as_array_mut().unwrap().push(json!({
-            "by": "fleet-demobd-expert",
+            "by": "fleet-demogd-expert",
             "at": now + 5.0,
             "text": "confirmed, go ahead"
         }));
@@ -1766,7 +1977,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let now = 1_800_000_000.0;
         let _ = live_since(&dir, now - 60.0);
         let mk = |id: &str, crit: Option<&str>, by: &str, text: &str| {
-            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demoqc-qwen-2", "created": now,
+            let mut m = json!({"id": id, "kind": "task", "owner": "fleet-demotc-qwen-2", "created": now,
                 "title": "Fix parser timeout", "next": "patch parser", "comments": [{"by": by, "at": now, "text": text}]});
             if let Some(c) = crit { m["criterion"] = json!(c); }
             row_map(m)
@@ -1774,9 +1985,9 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
 
         // (1) Prose criterion alone must stop code jobs; concrete command in criterion passes.
         let base_txt = "wrong: loops on trailing bytes\ncause: rust/crates/foo/src/bar.rs:42\nkeep: CLI flags\nask: if schema differs";
-        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demobd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1, v1) = gate_row(&dir, &mk("task/25062", Some("parser stops timing out"), "fleet-demogd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1.read_only && v1.blocks_start() && ck1.missing() == vec!["the test or command that decides"]);
-        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demobd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck1_ok, v1_ok) = gate_row(&dir, &mk("task/25062", Some("cargo test -p fleetd-tasks passes"), "fleet-demogd-expert", base_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(!ck1_ok.read_only && ck1_ok.complete() && !v1_ok.blocks_start());
 
         // (2) KIND: cure/long-build, change:, or "no build on the hub" must stay a CODE job; KIND: read (no build) stays read.
@@ -1787,11 +1998,11 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
             ("task/25066", "change: update bar.rs\nINPUT: /srv/jobs/bar.rs\nRUN: fab test -p fleetd-tasks (no build on the hub)\nSTUCK: ask"),
             ("task/25069", "wrong: bug\ncause: rust/crates/foo/src/bar.rs:42\nrun: fab test -p foo (no build on the hub)\nask: if unclear"),
         ] {
-            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demobd-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
+            let (ck, v) = gate_row(&dir, &mk(id, None, "fleet-demogd-expert", body), Some("qwen4"), &words, 48.0, now + 10.0);
             assert!(!ck.read_only && v.blocks_start(), "{id} must stay a stopped CODE job: {ck:?} {v:?}");
         }
         let read_txt = "KIND: read (no build)\nINPUT: /srv/jobs/items.md\nDONE WHEN: counts printed\nSTUCK: ask";
-        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demobd-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
+        let (ck_rp, v_rp) = gate_row(&dir, &mk("task/25067", None, "fleet-demogd-expert", read_txt), Some("qwen4"), &words, 48.0, now + 10.0);
         assert!(ck_rp.read_only && ck_rp.complete() && !v_rp.blocks_start());
 
         // (3) PassCache reads each author seat at most once per pass (and pre-seeded hits memory directly).
@@ -1825,7 +2036,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let claude_seat = dir.join("seats").join("claude-writer.json");
         std::fs::write(&claude_seat, json!({"seat": "claude-writer", "family": "anthropic"}).to_string()).unwrap();
         let claude_row = row_map(json!({
-            "id": "task/25167", "kind": "task", "owner": "fleet-demoqc-qwen-2", "created": now,
+            "id": "task/25167", "kind": "task", "owner": "fleet-demotc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "claude-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1839,7 +2050,7 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let qwen_seat = dir.join("seats").join("qwen-writer.json");
         std::fs::write(&qwen_seat, json!({"seat": "qwen-writer", "family": "qwen4"}).to_string()).unwrap();
         let qwen_row = row_map(json!({
-            "id": "task/25168", "kind": "task", "owner": "fleet-demoqc-qwen-2", "created": now,
+            "id": "task/25168", "kind": "task", "owner": "fleet-demotc-qwen-2", "created": now,
             "title": "Fix parser", "next": "patch it",
             "comments": [{"by": "qwen-writer", "at": now + 1.0, "text": brief}]
         }));
@@ -1855,8 +2066,8 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
     fn a_read_only_row_is_a_read_job_and_its_owners_brief_counts() {
         let words = tier_brief_words(&Map::new());
         let row = |title: &str, next: &str, text: &str| {
-            row_map(json!({"id": "task/25723", "kind": "task", "owner": "fleet-demoqc-qwen-2", "title": title, "next": next,
-                "comments": [{"by": "fleet-demoqc-qwen-2", "text": text}]}))
+            row_map(json!({"id": "task/25723", "kind": "task", "owner": "fleet-demotc-qwen-2", "title": title, "next": next,
+                "comments": [{"by": "fleet-demotc-qwen-2", "text": text}]}))
         };
         let check = |r: &Map<String, Value>| inspect_with_authors(r, Some("qwen4"), &words, &mut |_| None);
         let read = check(&row(
@@ -1884,25 +2095,25 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         let _ = live_since(&dir, now - 60.0);
 
         let held_close = row_map(json!({
-            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demoqc-qwen-2", "project": "proj",
+            "id": "task/25071", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
-            "ev": "close_proposal", "by": "fleet-demoqc-qwen-2", "at": now,
-            "close_proposal": {"by": "fleet-demoqc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "ev": "close_proposal", "by": "fleet-demotc-qwen-2", "at": now,
+            "close_proposal": {"by": "fleet-demotc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(matches!(gate_row(&dir, &held_close, Some("qwen4"), &words, 48.0, now + 10.0).1, GateVerdict::Allow));
 
         let superseded = row_map(json!({
-            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demoqc-qwen-2", "project": "proj", "lead": "lead-a",
+            "id": "task/25072", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2", "project": "proj", "lead": "lead-a",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [],
             "ev": "comment", "by": "lead-a", "at": now + 5.0,
             "comments": [{"by": "lead-a", "at": now + 5.0, "text": "needs fix"}],
-            "close_proposal": {"by": "fleet-demoqc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
+            "close_proposal": {"by": "fleet-demotc-qwen-2", "project": "proj", "at": now, "reason": "met", "hold_until": 1e15},
         }));
         assert!(gate_row(&dir, &superseded, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start());
 
         let sha = "c".repeat(40);
         let cured = row_map(json!({
-            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demoqc-qwen-2", "project": "proj",
+            "id": "task/25073", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2", "project": "proj",
             "created": now, "title": "Fix bug", "next": "fix", "refs": [], "comments": [],
             "observed": {"by": "trunk-meter", "rank": "measured", "ts": now,
                          "commit": {"repo": "/repo", "sha": sha, "trunk": "origin/main"}},
@@ -1916,5 +2127,132 @@ RETURN: the grader's lines, then one comment on task/24079: findings/08-off-swit
         assert!(matches!(gate_row_cached(&dir, &cured, Some("qwen4"), &words, 48.0, now + 10.0, &live, &mut cache).1, GateVerdict::Allow));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An estate whose `live` release link names `sha` of `repo`, with `repo` holding that commit.
+    fn estate_with_live(root: &Path, repo: &Path) -> String {
+        let sha = {
+            let out = std::process::Command::new("git").current_dir(repo).args(["rev-parse", "HEAD"]).output().unwrap();
+            assert!(out.status.success(), "git rev-parse: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        let estate = root.join("estate");
+        let rel_live = estate.join("releases").join(&sha);
+        std::fs::create_dir_all(&rel_live).unwrap();
+        std::os::unix::fs::symlink(&rel_live, estate.join("live")).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            json!({fleetd_seats::seathooks::ESTATE_ROOT_KEY: estate.to_string_lossy()}).to_string(),
+        )
+        .unwrap();
+        sha
+    }
+
+    fn git_repo(root: &Path) -> std::path::PathBuf {
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git").current_dir(&repo).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        run(&["init", "-q"]);
+        run(&["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "cure"]);
+        repo
+    }
+
+    #[test]
+    fn a_row_freed_by_a_live_commit_owes_no_brief_and_a_later_comment_restores_it() {
+        let words = tier_brief_words(&Map::new());
+        let dir = std::env::temp_dir().join(format!("g5-16691-live-look-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = 1_800_000_000.0;
+        let _ = live_since(&dir, now - 60.0);
+        let repo = git_repo(&dir);
+        let sha = estate_with_live(&dir, &repo);
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let row = |extra: Value| {
+            let mut m = json!({"id": "task/26691", "kind": "task", "state": "open", "owner": "fleet-demotc-qwen-2",
+                "project": "fleet", "created": now, "title": "Fix", "next": "fix", "refs": [], "comments": []});
+            for (k, v) in extra.as_object().cloned().unwrap_or_default() { m[k] = v; }
+            row_map(m)
+        };
+
+        // Waits on live:SHA, freed, commit on main and live: no brief owed.
+        let freed_live = row(json!({"after": [format!("live:{sha}")], "after_repo": repo_str, "after_freed": now - 10.0}));
+        assert_eq!(live_look_sha(&dir, &freed_live).map(str::to_owned), Some(sha.clone()));
+        assert!(!gate_row(&dir, &freed_live, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start(),
+            "a row freed by a live commit owes no brief");
+
+        // The same row with a later comment that names a new part: the brief is owed again.
+        let later = row(json!({"after": [format!("live:{sha}")], "after_repo": repo_str, "after_freed": now - 10.0,
+            "comments": [{"by": "lead-a", "at": now - 5.0, "text": "PART: second-half still to build"}]}));
+        assert!(live_look_sha(&dir, &later).is_none(), "a later comment naming a part restores the brief");
+        assert!(gate_row(&dir, &later, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start(),
+            "the same row with a later part comment must still stop");
+
+        // Not freed: no look, the brief is owed.
+        let not_freed = row(json!({"after": [format!("live:{sha}")], "after_repo": repo_str}));
+        assert!(live_look_sha(&dir, &not_freed).is_none(), "an unfreed row owes its brief");
+
+        let reopened_after_free = row(json!({
+            "after": [format!("live:{sha}")],
+            "after_repo": repo_str,
+            "after_freed": now - 10.0,
+            "reopened_wrong_end": {"by": "reviewer-codex", "at": now - 5.0, "reason": "still broken"},
+        }));
+        assert!(
+            live_look_sha(&dir, &reopened_after_free).is_none(),
+            "a wait freed before a wrong-end reopening owes no live look"
+        );
+        assert!(
+            gate_row(&dir, &reopened_after_free, Some("qwen4"), &words, 48.0, now + 10.0).1.blocks_start(),
+            "a row reopened as a wrong end after its free must still stop for a brief"
+        );
+
+        // A NEW live wait freed strictly after an earlier wrong-end reopening still gives its look.
+        let newer_wait_after_reopen = row(json!({
+            "after": [format!("live:{sha}")],
+            "after_repo": repo_str,
+            "after_freed": now - 5.0,
+            "reopened_wrong_end": {"by": "reviewer-codex", "at": now - 20.0, "reason": "earlier wrong end"},
+        }));
+        assert_eq!(
+            live_look_sha(&dir, &newer_wait_after_reopen).map(str::to_owned),
+            Some(sha.clone()),
+            "a newer wait freed after an earlier wrong-end reopening still gives its sha"
+        );
+
+        let legacy_note_only = row(json!({
+            "after": [format!("live:{sha}")],
+            "after_repo": repo_str,
+            "after_freed": now - 10.0,
+            "note": format!("free: live:{sha} was taken out of main, so it is not live"),
+        }));
+        assert_eq!(
+            live_look_sha(&dir, &legacy_note_only).map(str::to_owned),
+            Some(sha.clone()),
+            "legacy rows still carrying live:SHA behave as today without parsing note"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owed_by_writer_word_over_lead_and_policy_passes_writer_over() {
+        // A `writer=SEAT` word in `tasks.tier_briefs` names the brief writer; no word falls to the lead.
+        let mut words = tier_brief_words(&Map::new());
+        words.push("writer=fleet-demorc".to_owned());
+        assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &words, "worker-q"), "fleet-demorc",
+            "a service maker with a writer word owes the writer");
+        assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &[], "worker-q"), "lead-a",
+            "a service maker with no writer word owes the lead");
+        // The writer rests when it is the row's own owner or a system seat: fall to the lead.
+        assert_eq!(owed_by(Some("admin"), Some("lead-a"), None, &words, "fleet-demorc"), "lead-a",
+            "a writer that is the row's own owner rests, falling to the lead");
+        // policy_for_family passes a `writer=` word over without a complaint: the families still read.
+        assert_eq!(policy_for_family(Some("qwen4"), &words), Policy::Brief);
+        assert_eq!(policy_for_family(Some("codex"), &words), Policy::None);
     }
 }

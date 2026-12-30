@@ -8,13 +8,18 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "setting:spawn_door.lastgood.enabled", "payload:tool_input", "setting:spawn_door.lastgood.agent_types",
-    "setting:spawn_door.lastgood.paths", "setting:spawn_door.lastgood.crate_dirs", "setting:spawn_door.lastgood.commits",
-    "setting:spawn_door.lastgood.budget_ms", "git.path_log", "realm.of",
+    "setting:spawn_door.lastgood.enabled", "payload:tool_input", "git.path_log", "realm.of",
   ],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
+/** Agent subagent_type values whose every spawn is treated as a change brief. */
+const AGENT_TYPES: readonly string[] = ["builder", "fixer"];
+/** Maximum named repository paths one last-good note reads, commits per path, crate roots, and wall budget. */
+const PATHS_LIMIT = 3;
+const CRATE_DIRS: readonly string[] = ["rust/crates"];
+const COMMITS_PER_PATH = 2;
+const BUDGET_MS = 300;
 /** class_brief.READ_ONLY_TYPES after the two reader kinds (Python `READ_TYPES`). */
 const READ_TYPES: readonly string[] = ["reviewer", "fleet-scoped-reader", "explorer", "Explore", "research"];
 const VERBS = /(?<![a-z0-9_])(?:fix|fixes|fixing|fixed|cure|cures|curing|repair|repairs|repairing|convert|converts|converting|port|ports|porting|build|builds|building|implement|implements|implementing|make[^\n]{0,40}?(?<![a-z0-9_])(?:fast|faster|native|quicker))(?![a-z0-9_])/u;
@@ -49,24 +54,8 @@ function truthy(value: Json | undefined): boolean {
   return value !== false && value !== 0 && value !== "";
 }
 
-/** Python's `int()` of a setting the catalog types as an int. */
-function int(value: Json | undefined, what: string): number {
-  if (typeof value === "number") return Math.trunc(value);
-  if (typeof value === "boolean") return value ? 1 : 0;
-  throw new TypeError(what + " is not a number: " + JSON.stringify(value ?? null));
-}
-
-/** `x or ()` as a list of its items. */
-function words(value: Json | undefined): readonly Json[] {
-  if (!truthy(value)) return [];
-  if (Array.isArray(value)) return value;
-  if (typeof value === "string") return Array.from(value);
-  if (typeof value === "object" && value !== null) return Object.keys(value);
-  throw new TypeError("object is not iterable");
-}
-
-function changeBrief(host: Host, kind: string, description: string): boolean {
-  if (words(host.fact("setting", "spawn_door.lastgood.agent_types")).some((k) => k === kind)) return true;
+function changeBrief(kind: string, description: string): boolean {
+  if (AGENT_TYPES.includes(kind)) return true;
   if (READ_TYPES.includes(kind)) return false;
   return VERBS.test(lower(description));
 }
@@ -139,15 +128,13 @@ export function judge(facts: Facts, host: Host): Verdict {
   const description = text(inputs["description"]);
   const prompt = text(inputs["prompt"]);
   // A brief that already carries the mark (a parent handing on a brief it was given) is left as it is.
-  if (!changeBrief(host, text(inputs["subagent_type"]), description) || facts.cwd === null || prompt.includes(MARK)) return ABSTAIN;
-  const limit = int(host.fact("setting", "spawn_door.lastgood.paths"), "spawn_door.lastgood.paths");
-  const names = candidates(description + "\n" + prompt,
-    words(host.fact("setting", "spawn_door.lastgood.crate_dirs")), limit * CANDIDATES_PER_PATH);
-  if (!names.length || limit <= 0) return ABSTAIN;
+  if (!changeBrief(text(inputs["subagent_type"]), description) || facts.cwd === null || prompt.includes(MARK)) return ABSTAIN;
+  const names = candidates(description + "\n" + prompt, CRATE_DIRS, PATHS_LIMIT * CANDIDATES_PER_PATH);
+  if (!names.length) return ABSTAIN;
   const rows = host.fact("git.path_log", {
-    at: facts.cwd, paths: names, limit,
-    commits: int(host.fact("setting", "spawn_door.lastgood.commits"), "spawn_door.lastgood.commits"),
-    budget_ms: int(host.fact("setting", "spawn_door.lastgood.budget_ms"), "spawn_door.lastgood.budget_ms"),
+    at: facts.cwd, paths: names, limit: PATHS_LIMIT,
+    commits: COMMITS_PER_PATH,
+    budget_ms: BUDGET_MS,
   });
   const realm = realmLine(host, facts.cwd, names);
   // A call with no brief in words has no end to add to.

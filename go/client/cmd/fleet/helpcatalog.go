@@ -183,6 +183,66 @@ func helpCatalogWithCache(table *routeTable, release string, cache cachedHelp) [
 	return rows
 }
 
+// chatHelpVerbs is the chat verbs whose words are no text: a help ask anywhere behind the verb (before --) is help.
+// The map value is each verb's flags that take a value: --help as the value of such a flag is a value, not a help ask.
+// The lists are the parsers' own valued-flag maps (chatScan's valued, parseChatReadArgs's valued, parseChatReactArgs's
+// valueFlags, and the Go flag package's valued flags in runChatPending/runChatWait/runChatJoin/runChatRooms), not a
+// third copy. chatHelpEat is the flag that eats the rest of the line as text (ack's --note).
+var chatHelpVerbs = map[string]map[string]bool{
+	"fleet chat read":    {"--room": true, "--seat": true, "--last": true, "--limit": true, "--since": true, "--after": true, "--recent": true, "--id": true, "--seq": true, "--offset": true, "--artifact": true, "--reviewed-tip": true, "--output": true, "--sock": true, "--key-file": true, "--timeout": true},
+	"fleet chat pending": {"--seat": true, "--withdraw": true, "--expire-older": true, "--sock": true, "--key-file": true, "--timeout": true},
+	"fleet chat wait":    {"--sock": true, "--key-file": true, "--timeout": true, "--hold-ms": true, "--room": true, "--seat": true, "--waiter": true, "--bundle": true},
+	"fleet chat ack":     {"--seat": true, "--sock": true, "--key-file": true, "--timeout": true},
+	"fleet chat react":   {"--sock": true, "--key-file": true, "--timeout": true, "--room": true, "--sha": true, "--task": true, "--reply": true, "--seat": true},
+	"fleet chat redact":  {"--because": true, "--sock": true, "--key-file": true, "--timeout": true},
+	"fleet chat join":    {"--seat": true, "--room": true, "--sock": true, "--key-file": true, "--timeout": true},
+	"fleet chat rooms":   {"--sock": true, "--key-file": true, "--timeout": true},
+	"fleet chat search":  {"--room": true, "--seat": true, "--since": true, "--until": true, "--count": true, "--limit": true},
+	"fleet chat seats":   {},
+	"fleet chat roster":  {},
+}
+
+// chatHelpEat is the flag whose value is the rest of the line: a help ask after it is text, not help (ack's --note).
+var chatHelpEat = map[string]string{"fleet chat ack": "--note"}
+
+// chatHelpAsk is a help ask (--help or -h) in args that is not the value of a valued flag and is before any --.
+// The walk mirrors chatScan's own rules: -- ends the options (words after are text), a valued flag's next word is its
+// value (so --room --help is a value, not help), and --help=VALUE is a value. The eat flag ends the scan: what follows
+// it is text (ack's --note eats the rest of the line).
+func chatHelpAsk(args []string, verb string) bool {
+	return chatHelpAskWith(args, chatHelpVerbs[verb], chatHelpEat[verb])
+}
+
+// chatHelpAskWith is chatHelpAsk over an explicit valued map and eat flag.
+func chatHelpAskWith(args []string, valued map[string]bool, eat string) bool {
+	for i := 0; i < len(args); i++ {
+		word := args[i]
+		if word == "--" {
+			return false // past --, words are text
+		}
+		if eat != "" && word == eat {
+			return false // the eat flag's value is the rest of the line: a help ask after it is text
+		}
+		name := word
+		if eq := strings.IndexByte(word, '='); eq > 0 {
+			name = word[:eq]
+		}
+		if name == "--help" || name == "-h" {
+			if eq := strings.IndexByte(word, '='); eq > 0 {
+				continue // --help=VALUE is a value, not a help ask
+			}
+			if i > 0 && valued[args[i-1]] {
+				continue // --help is a valued flag's value, not a help ask
+			}
+			return true
+		}
+		if valued[word] && i+1 < len(args) {
+			i++ // a valued flag's next word is its value
+		}
+	}
+	return false
+}
+
 // A help flag is considered only before --, as in the existing dispatcher. A
 // leaf still owns positional data: do not nearest-match arbitrary arguments.
 func offlineHelp(table *routeTable, release, product, verb string, args []string) bool {
@@ -191,6 +251,35 @@ func offlineHelp(table *routeTable, release, product, verb string, args []string
 	}
 	asked := product + " " + strings.Join(helpless(args), " ")
 	pages := readHelpPages(release)
+	// Chat verbs whose words are no text: a help ask before -- anywhere behind the verb is help.
+	// dm is a help ask only with --read; with text, --help is text.
+	if _, ok := chatHelpVerbs[verb]; ok {
+		if chatHelpAsk(args, verb) {
+			page, _ := sourceHelpPage(table, release, verb, pages)
+			fmt.Print(commandhelp.Render(page))
+			return true
+		}
+		return false
+	}
+	// fleet chat dm and fleet dm: a help ask is help only with --read.
+	if verb == "fleet chat dm" || verb == "fleet dm" {
+		hasRead := false
+		for _, w := range args {
+			if w == "--read" {
+				hasRead = true
+				break
+			}
+		}
+		if hasRead {
+			readValued := map[string]bool{"--last": true, "--limit": true, "--since": true, "--after": true, "--recent": true, "--id": true, "--seat": true}
+			if chatHelpAskWith(args, readValued, "") {
+				page, _ := sourceHelpPage(table, release, verb, pages)
+				fmt.Print(commandhelp.Render(page))
+				return true
+			}
+		}
+		return false
+	}
 	// Keep native payload words, option values and literal text with the parser;
 	// only an exact grammar-derived subverb may select a cached usage page.
 	if localUsage(verb) != "" && len(args)-(len(strings.Fields(verb))-1) != 1 && localUsage(asked) == "" && pages[asked] == "" {

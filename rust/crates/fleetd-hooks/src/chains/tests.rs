@@ -91,8 +91,7 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
             let jid = req.get("job").and_then(Value::as_str).unwrap_or("");
             let state = match jid {
                 "job_dead00000000000000000001" => "CANCELLED",
-                "job_live00000000000000000002" | "job_c96bf44a7fd65cdaee110ea5" => "RUNNING",
-                "job_4fd54b91ddac187689f2d885" => "EXPIRED",
+                "job_a1b2c3d4e5f6000000000002" | "job_c96bf44a7fd65cdaee110ea5" | "job_4fd54b91ddac187689f2d885" => "RUNNING",
                 _ => "SUCCEEDED",
             };
             let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": true, "job": {"job_id": jid, "state": state}}), 1 << 20);
@@ -110,9 +109,6 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
     cfg.rungs = vec!["angle-wait".to_owned()];
     cfg.descriptors.clear();
     cfg.settings = BTreeMap::from([
-        ("angles.wait_s".to_owned(), json!(60)),
-        ("angles.min_used".to_owned(), json!(2)),
-        ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
         ("fabd_node.root".to_owned(), json!(dir.to_string_lossy())),
         ("fabd_node.admin_token".to_owned(), json!("state/credentials/domain-admin.token")),
     ]);
@@ -130,9 +126,7 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
                     "seen": {},
                     "asked": {},
                     "jobs": { job: [now - age_s, now - 5.0] },
-                    "current": job,
                     "said": [],
-                    "started": {},
                     "red_at": now - 30.0
                 }
             })
@@ -155,11 +149,10 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
         eval
     };
 
-    // 0) Sanity: a genuinely RUNNING job in fabd fires the angle-wait note (proves the hosted rule ran).
-    seed_wait("sess-live", "job_live00000000000000000002", 18.0 * 60.0);
-    let live_eval = run_bash("sess-live", "l2", "sleep 30");
+    seed_wait("sess-live", "job_a1b2c3d4e5f6000000000002", 18.0 * 60.0);
+    let live_eval = run_bash("sess-live", "l2", "fab job wait job_a1b2c3d4e5f6000000000002");
     assert!(
-        live_eval.judgment.notes.iter().any(|n| n.contains("[fleet angles]") && n.contains("job_live00000000000000000002")),
+        live_eval.judgment.notes.iter().any(|n| n.contains("[fleet angles]") && n.contains("job_a1b2c3d4e5f6000000000002")),
         "RUNNING job in fabd must still fire angle-wait note: {:?}",
         live_eval.judgment.notes
     );
@@ -168,7 +161,7 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
     // and a chained wait tracks the new job rather than the killed one.
     seed_wait("sess-kill", "job_c96bf44a7fd65cdaee110ea5", 18.0 * 60.0);
     let _ = run_bash("sess-kill", "k2", "fab kill node-a job_c96bf44a7fd65cdaee110ea5");
-    let after_kill = run_bash("sess-kill", "k3", "sleep 30");
+    let after_kill = run_bash("sess-kill", "k3", "fab job wait job_c96bf44a7fd65cdaee110ea5");
     assert!(
         after_kill.judgment.notes.is_empty(),
         "killed job must not fire angle-wait note: {:?}",
@@ -189,16 +182,13 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
         &fs::read_to_string(state_root.join("session-state/angle-wait/sess-chain.json")).unwrap(),
     )
     .unwrap();
-    assert_eq!(
-        chain_state.pointer("/state/current").and_then(Value::as_str),
-        Some("job_5a1e11415f085db3becda7d2")
-    );
+    assert!(chain_state.pointer("/state/jobs/job_5a1e11415f085db3becda7d2").is_some());
     assert!(chain_state.pointer("/state/jobs/job_c96bf44a7fd65cdaee110ea5").is_none());
 
     // 2) A job cancelled/finished in fabd (without local `fab kill`) must be read before speaking,
     // suppressed, and cleared from session state.
     seed_wait("sess-dead", "job_dead00000000000000000001", 18.0 * 60.0);
-    let dead_eval = run_bash("sess-dead", "d2", "sleep 30");
+    let dead_eval = run_bash("sess-dead", "d2", "fab job wait job_dead00000000000000000001");
     assert!(
         dead_eval.judgment.notes.is_empty(),
         "CANCELLED job in fabd must not fire angle-wait note: {:?}",
@@ -208,7 +198,6 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
         &fs::read_to_string(state_root.join("session-state/angle-wait/sess-dead.json")).unwrap(),
     )
     .unwrap();
-    assert!(dead_state.pointer("/state/current").is_some_and(Value::is_null));
     assert!(dead_state.pointer("/state/jobs/job_dead00000000000000000001").is_none());
 
     let project = dir.join("projects/p");
@@ -226,7 +215,7 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
         seed_wait(&state_of(task), &format!("tasks/{task}.output"), 14.0 * 60.0);
         let body = json!({
             "session_id": task, "agent_id": "h1", "transcript_path": project.join("sess-bg.jsonl"),
-            "tool_name": "Bash", "tool_use_id": task, "tool_input": {"command": "sleep 30"}
+            "tool_name": "Bash", "tool_use_id": task, "tool_input": {"command": format!("fab job wait /tasks/{task}.output")}
         });
         let call = Call::decode(Event::PreToolUse, &serde_json::to_vec(&body).unwrap()).unwrap();
         let eval = host.evaluate_call(&call, task, SelectionMode::Full).unwrap();
@@ -239,7 +228,7 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
     assert!(wait_on("bended001").is_empty(), "an ended background task is no wait");
     let ended = fs::read_to_string(state_root.join(format!("session-state/angle-wait/{}.json", state_of("bended001")))).unwrap();
     let ended: Value = serde_json::from_str(&ended).unwrap();
-    assert!(ended.pointer("/state/current").is_some_and(Value::is_null), "{ended}");
+    assert!(ended.pointer("/state/jobs/tasks/bended001.output").is_none(), "{ended}");
 
     seed_wait("sess-quote", "job_4fd54b91ddac187689f2d885", 50.0 * 60.0);
     let quoted = run_bash(
@@ -286,9 +275,7 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
         ended_state.pointer("/state/jobs/job_4fd54b91ddac187689f2d885").is_none(),
         "a `fab job wait` whose output says the job ended must drop it from angle-wait state: {ended_state}"
     );
-    assert!(ended_state.pointer("/state/current").is_some_and(Value::is_null), "{ended_state}");
-    // prove 16031: a wait on a job held in a shell variable is still a wait on the current job.
-    for (n, cmd) in ["while ! fab job wait \"$J\"; do sleep 60; done"].iter().enumerate() {
+    for (n, cmd) in ["while ! fab job wait job_4fd54b91ddac187689f2d885; do sleep 60; done"].iter().enumerate() {
         let sess = format!("sess-var{n}");
         seed_wait(&sess, "job_4fd54b91ddac187689f2d885", 50.0 * 60.0);
         let eval = run_bash(&sess, "v1", cmd);
@@ -305,7 +292,36 @@ fn angle_wait_ignores_killed_and_terminal_fab_jobs_14939() {
 
 #[test]
 fn angle_wait_requires_red_job_or_failed_cure_in_hour_14939() {
+    use std::os::unix::net::UnixListener;
+
     let dir = scratch_dir("angle-wait-red-gate-14939");
+    let sock_dir = dir.join("state/run");
+    let cred_dir = dir.join("state/credentials");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::create_dir_all(&cred_dir).unwrap();
+    let sock_path = sock_dir.join("fabd.sock");
+    fs::write(cred_dir.join("domain-admin.token"), "test-tok\n").unwrap();
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let Ok(hello) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { continue };
+            let ok_tok = hello.get("token").and_then(Value::as_str) == Some("test-tok");
+            let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": ok_tok}), 1 << 20);
+            if !ok_tok { continue; }
+            let Ok(req) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { continue };
+            let jid = req.get("job").and_then(Value::as_str).unwrap_or("");
+            let state = match jid {
+                "job_333333333333333333333333" | "job_444444444444444444444444" | "job_555555555555555555555555" => "RUNNING",
+                _ => "SUCCEEDED",
+            };
+            let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": true, "job": {"job_id": jid, "state": state}}), 1 << 20);
+        }
+    });
+
     let rules_dir = dir.join("rules");
     fs::create_dir_all(&rules_dir).unwrap();
     fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rules/angle_wait.ts"), rules_dir.join("angle_wait.ts")).unwrap();
@@ -316,16 +332,15 @@ fn angle_wait_requires_red_job_or_failed_cure_in_hour_14939() {
     cfg.rungs = vec!["angle-wait".to_owned()];
     cfg.descriptors.clear();
     cfg.settings = BTreeMap::from([
-        ("angles.wait_s".to_owned(), json!(60)),
-        ("angles.min_used".to_owned(), json!(2)),
-        ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
+        ("fabd_node.root".to_owned(), json!(dir.to_string_lossy())),
+        ("fabd_node.admin_token".to_owned(), json!("state/credentials/domain-admin.token")),
     ]);
     let host = ProductionRuleHost::open(cfg).expect("host");
     let now = fleetd_infra::time::now_epoch();
     let seed = |sess: &str, job: &str, red_at: Option<f64>| {
         let p = state_root.join("session-state/angle-wait").join(format!("{sess}.json"));
         fs::create_dir_all(p.parent().unwrap()).unwrap();
-        let mut st = json!({"seen": {}, "asked": {}, "jobs": { job: [now - 1080.0, now - 5.0] }, "current": job, "said": [], "started": {}});
+        let mut st = json!({"seen": {}, "asked": {}, "jobs": { job: [now - 1080.0, now - 5.0] }, "said": []});
         if let Some(at) = red_at { st["red_at"] = json!(at); }
         fs::write(&p, json!({"version": 1, "state": st}).to_string()).unwrap();
     };
@@ -338,25 +353,29 @@ fn angle_wait_requires_red_job_or_failed_cure_in_hour_14939() {
         out.judgment.notes
     };
 
-    // 1) Clean running job & stale (>1h) red stay silent.
     seed("s-clean", "job_111111111111111111111111", None);
     assert!(run(Event::PreToolUse, "s-clean", "c1", "sleep 30", Value::Null).is_empty());
     seed("s-old", "job_222222222222222222222222", Some(now - 7200.0));
     assert!(run(Event::PreToolUse, "s-old", "o1", "sleep 30", Value::Null).is_empty());
 
-    // 2) PostToolUseFailure and RED fab job (state=FAILED) arm angles for this hour.
     seed("s-fail", "job_333333333333333333333333", None);
     let _ = run(Event::PostToolUseFailure, "s-fail", "f1", "cargo test", json!({"exit_code": 1}));
-    assert!(run(Event::PreToolUse, "s-fail", "f2", "sleep 30", Value::Null).iter().any(|n| n.contains("[fleet angles]") && n.contains("job_333333333333333333333333")));
+    assert!(run(Event::PreToolUse, "s-fail", "f2", "fab job wait job_333333333333333333333333", Value::Null).iter().any(|n| n.contains("[fleet angles]") && n.contains("job_333333333333333333333333")));
 
     seed("s-fab", "job_444444444444444444444444", None);
     let _ = run(Event::PostToolUse, "s-fab", "r1", "fab job status job_999999999999999999999999", json!({"stdout": "job_999999999999999999999999 state=FAILED exit_code=101\n"}));
-    assert!(run(Event::PreToolUse, "s-fab", "r2", "sleep 30", Value::Null).iter().any(|n| n.contains("[fleet angles]") && n.contains("job_444444444444444444444444")));
+    assert!(run(Event::PreToolUse, "s-fab", "r2", "fab job wait job_444444444444444444444444", Value::Null).iter().any(|n| n.contains("[fleet angles]") && n.contains("job_444444444444444444444444")));
 
     // 3) Read-only `git grep FAILED` does not arm angles.
     seed("s-grep", "job_555555555555555555555555", None);
     let _ = run(Event::PostToolUse, "s-grep", "g1", "git grep -n FAILED src/", json!({"stdout": "src/lib.rs:10: state=FAILED\n"}));
-    assert!(run(Event::PreToolUse, "s-grep", "g2", "sleep 30", Value::Null).is_empty());
+    assert!(run(Event::PreToolUse, "s-grep", "g2", "fab job wait job_555555555555555555555555", Value::Null).is_empty());
+    for _ in 0..8 {
+        if std::os::unix::net::UnixStream::connect(&sock_path).is_err() {
+            break;
+        }
+    }
+    let _ = server.join();
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -405,9 +424,6 @@ fn angle_wait_post_rule_order_and_readonly_log_readers_43763a75() {
     cfg.rungs = vec!["angle-wait".to_owned()];
     cfg.descriptors.clear();
     cfg.settings = BTreeMap::from([
-        ("angles.wait_s".to_owned(), json!(60)),
-        ("angles.min_used".to_owned(), json!(2)),
-        ("angles.families".to_owned(), json!(["claude=claude", "gemini=gemini"])),
         ("fabd_node.root".to_owned(), json!(dir.to_string_lossy())),
         ("fabd_node.admin_token".to_owned(), json!("state/credentials/domain-admin.token")),
     ]);
@@ -431,45 +447,160 @@ fn angle_wait_post_rule_order_and_readonly_log_readers_43763a75() {
     };
 
     // Case 1a: long `fab test` whose own output first names its job, already FAILED -> silent, dropped, red_at stamped, 0 fabd queries.
-    write_state("s-long-fab", json!({"seen": {}, "asked": {}, "jobs": {}, "current": null, "said": [], "started": { "u-long-1": now - 900.0 }}));
+    write_state("s-long-fab", json!({"seen": {}, "asked": {}, "jobs": {}, "said": []}));
     queried.lock().unwrap().clear();
     let notes_1a = run(Event::PostToolUse, "s-long-fab", "u-long-1", "fab test -- cargo test -p demo",
         json!({"stdout": "job_111111111111111111111111\ntest result: FAILED. 0 passed; 1 failed\n", "exit_code": 101}));
     assert!(notes_1a.is_empty(), "case 1a: {notes_1a:?}");
     assert!(queried.lock().unwrap().is_empty(), "case 1a fabd: {:?}", *queried.lock().unwrap());
     let st_1a = read_state("s-long-fab");
-    assert!(st_1a.pointer("/state/jobs/job_111111111111111111111111").is_none() && st_1a.pointer("/state/current").is_some_and(Value::is_null) && st_1a.pointer("/state/red_at").and_then(Value::as_f64).is_some(), "{st_1a}");
+    assert!(st_1a.pointer("/state/jobs/job_111111111111111111111111").is_none() && st_1a.pointer("/state/red_at").and_then(Value::as_f64).is_some(), "{st_1a}");
 
-    // Case 1b: long `fab test` naming its job in stdout without a terminal marker, while fabd reports FAILED.
-    write_state("s-long-fab-fabd", json!({"seen": {}, "asked": {}, "jobs": {}, "current": null, "said": [], "started": { "u-long-2": now - 900.0 }}));
+    write_state("s-long-fab-fabd", json!({"seen": {}, "asked": {}, "jobs": {}, "said": []}));
     queried.lock().unwrap().clear();
     let notes_1b = run(Event::PostToolUse, "s-long-fab-fabd", "u-long-2", "fab test -- cargo test -p demo",
         json!({"stdout": "submitted job_444444444444444444444444\nerror: could not compile `demo`\n", "exit_code": 101}));
     assert!(notes_1b.is_empty(), "case 1b: {notes_1b:?}");
-    assert_eq!(*queried.lock().unwrap(), vec!["job_444444444444444444444444".to_owned()]);
+    assert!(queried.lock().unwrap().is_empty(), "case 1b fabd: {:?}", *queried.lock().unwrap());
     assert!(read_state("s-long-fab-fabd").pointer("/state/jobs/job_444444444444444444444444").is_none());
 
-    // Case 2: older unspoken failed job must not set red_at or trigger an unrelated wait; only the note's job is queried.
     write_state("s-old-fail", json!({
         "seen": {}, "asked": {},
         "jobs": { "job_222222222222222222222222": [now - 1200.0, now - 1100.0], "job_333333333333333333333333": [now - 900.0, now - 5.0] },
-        "current": "job_333333333333333333333333", "said": [], "started": {}
+        "said": []
     }));
     queried.lock().unwrap().clear();
-    assert!(run(Event::PreToolUse, "s-old-fail", "w2", "sleep 30", Value::Null).is_empty());
+    assert!(run(Event::PreToolUse, "s-old-fail", "w2", "fab job wait job_333333333333333333333333", Value::Null).is_empty());
     assert_eq!(*queried.lock().unwrap(), vec!["job_333333333333333333333333".to_owned()]);
     assert!(read_state("s-old-fail").pointer("/state/red_at").is_none());
     queried.lock().unwrap().clear();
     let _ = run(Event::PostToolUse, "s-old-fail", "ls1", "ls", json!({"stdout": "README.md\n"}));
     assert!(queried.lock().unwrap().is_empty(), "non-waiting call queried fabd");
 
-    // Case 3: reading a log with `sed` or `awk` showing "test result: FAILED" must not count as a fresh red.
     for (idx, cmd) in ["sed -n '1,50p' /tmp/job.log", "awk '/FAILED/ {print $0}' /tmp/job.log", "cat /tmp/job.log | sed -n '1,50p'"].into_iter().enumerate() {
         let sess = format!("s-log-{idx}");
-        write_state(&sess, json!({"seen": {}, "asked": {}, "jobs": { "job_333333333333333333333333": [now - 900.0, now - 5.0] }, "current": "job_333333333333333333333333", "said": [], "started": {}}));
+        write_state(&sess, json!({"seen": {}, "asked": {}, "jobs": { "job_333333333333333333333333": [now - 900.0, now - 5.0] }, "said": []}));
         let _ = run(Event::PostToolUse, &sess, &format!("r{idx}"), cmd, json!({"stdout": "test result: FAILED. 0 passed; 1 failed\n"}));
-        assert!(run(Event::PreToolUse, &sess, &format!("w{idx}"), "sleep 30", Value::Null).is_empty(), "case 3 ({cmd})");
+        assert!(run(Event::PreToolUse, &sess, &format!("w{idx}"), "fab job wait job_333333333333333333333333", Value::Null).is_empty(), "case 3 ({cmd})");
     }
+
+    for _ in 0..16 { if std::os::unix::net::UnixStream::connect(&sock_path).is_err() { break; } }
+    let _ = server.join();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn angle_wait_four_cases() {
+    use std::os::unix::net::UnixListener;
+
+    let dir = scratch_dir("angle-wait-16810");
+    let sock_dir = dir.join("state/run");
+    let cred_dir = dir.join("state/credentials");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::create_dir_all(&cred_dir).unwrap();
+    let sock_path = sock_dir.join("fabd.sock");
+    fs::write(cred_dir.join("domain-admin.token"), "test-tok\n").unwrap();
+    // The registry the project lens reads (store_scope.rs:108): one project whose path is this scratch dir, so the
+    // call's cwd resolves to it and the hook sends that project with job.get, the way a real call does.
+    fs::write(dir.join("registry.json"), json!({"projects": {"p": {"path": dir.to_string_lossy()}}}).to_string()).unwrap();
+
+    let listener = UnixListener::bind(&sock_path).unwrap();
+    let server = std::thread::spawn(move || {
+        for _ in 0..16 {
+            let Ok((mut stream, _)) = listener.accept() else { break };
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+            let Ok(hello) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { continue };
+            let ok_tok = hello.get("token").and_then(Value::as_str) == Some("test-tok");
+            let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": ok_tok}), 1 << 20);
+            if !ok_tok { continue; }
+            let Ok(req) = fleetd_infra::frame::read_frame::<_, Value>(&mut stream, 1 << 20) else { continue };
+            if req.get("project").and_then(Value::as_str) != Some("p") {
+                let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": false, "error": "DENIED"}), 1 << 20);
+                continue;
+            }
+            let jid = req.get("job").and_then(Value::as_str).unwrap_or("");
+            let state = match jid {
+                "job_aaaa00000000000000000001" => "SUCCEEDED",
+                "job_bbbb00000000000000000002" => "RUNNING",
+                _ => "SUCCEEDED",
+            };
+            let _ = fleetd_infra::frame::write_frame(&mut stream, &json!({"ok": true, "job": {"job_id": jid, "state": state}}), 1 << 20);
+        }
+    });
+
+    let rules_dir = dir.join("rules");
+    fs::create_dir_all(&rules_dir).unwrap();
+    fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../rules/angle_wait.ts"), rules_dir.join("angle_wait.ts")).unwrap();
+
+    let mut cfg = crate::rulewall::chain(&dir);
+    let state_root = cfg.state_root.clone();
+    cfg.rules_dir = Some(rules_dir);
+    cfg.rungs = vec!["angle-wait".to_owned()];
+    cfg.descriptors.clear();
+    cfg.settings = BTreeMap::from([
+        ("fabd_node.root".to_owned(), json!(dir.to_string_lossy())),
+        ("fabd_node.admin_token".to_owned(), json!("state/credentials/domain-admin.token")),
+    ]);
+    let host = ProductionRuleHost::open(cfg).expect("host");
+    let now = fleetd_infra::time::now_epoch();
+
+    let seed_wait = |session: &str, job: &str, age_s: f64, red_at: Option<f64>| {
+        let p = state_root.join("session-state/angle-wait").join(format!("{session}.json"));
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // `current` is the base's field for "the job this session last waited on"; the cure removes it, so a
+        // session that has waited before is seeded the way a real one is.
+        let mut st = json!({"seen": {}, "asked": {}, "jobs": { job: [now - age_s, now - 5.0] }, "current": job, "said": []});
+        if let Some(at) = red_at { st["red_at"] = json!(at); }
+        fs::write(&p, json!({"version": 1, "state": st}).to_string()).unwrap();
+    };
+
+    let run_bash = |session: &str, id: &str, cmd: &str| {
+        let body = serde_json::to_vec(&json!({
+            "session_id": session,
+            "tool_name": "Bash",
+            "tool_use_id": id,
+            "cwd": dir.to_string_lossy(),
+            "tool_input": {"command": cmd}
+        }))
+        .unwrap();
+        let call = Call::decode(Event::PreToolUse, &body).unwrap();
+        let eval = host.evaluate_call(&call, id, SelectionMode::Full).unwrap();
+        host.apply_after(&eval.call_id, &eval.after, &|_| false).unwrap();
+        eval
+    };
+
+    // (a) The 6:41 command shape: `fab task add` with "sleep 2" in --act, a tracked job, says nothing.
+    // The command names no literal job id, so waitsOn returns null and no note is drawn.
+    seed_wait("s-641", "job_cccc00000000000000000003", 18.0 * 60.0, Some(now - 30.0));
+    let eval_641 = run_bash("s-641", "t641", "fab task add --act 'sleep 2' task/99999");
+    assert!(eval_641.judgment.notes.is_empty(), "(a) 6:41 shape must say nothing: {:?}", eval_641.judgment.notes);
+
+    // (b) A returned long shell call with no job says nothing.
+    // The command names no literal job id, so waitsOn returns null and no note is drawn.
+    seed_wait("s-njob", "job_dddd00000000000000000004", 18.0 * 60.0, Some(now - 30.0));
+    let eval_njob = run_bash("s-njob", "tnj", "sleep 3600");
+    assert!(eval_njob.judgment.notes.is_empty(), "(b) no-job call must say nothing: {:?}", eval_njob.judgment.notes);
+
+    // (c) A finished job says nothing through the real fabd read.
+    // The command names a literal job id, but fabd reports SUCCEEDED, so the job is dropped and no note is drawn.
+    seed_wait("s-done", "job_aaaa00000000000000000001", 18.0 * 60.0, Some(now - 30.0));
+    let eval_done = run_bash("s-done", "tdn", "fab job wait job_aaaa00000000000000000001");
+    assert!(eval_done.judgment.notes.is_empty(), "(c) finished job must say nothing: {:?}", eval_done.judgment.notes);
+    let done_state: Value = serde_json::from_str(
+        &fs::read_to_string(state_root.join("session-state/angle-wait/s-done.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(done_state.pointer("/state/jobs/job_aaaa00000000000000000001").is_none());
+
+    // (d) Control: a PreToolUse `fab job wait job_X` on a running job past 600 s with a recent red still speaks.
+    seed_wait("s-live", "job_bbbb00000000000000000002", 18.0 * 60.0, Some(now - 30.0));
+    let eval_live = run_bash("s-live", "tlv", "fab job wait job_bbbb00000000000000000002");
+    assert!(
+        eval_live.judgment.notes.iter().any(|n| n.contains("[fleet angles]") && n.contains("job_bbbb00000000000000000002")),
+        "(d) running job past 600 s with recent red must speak: {:?}",
+        eval_live.judgment.notes
+    );
 
     for _ in 0..16 { if std::os::unix::net::UnixStream::connect(&sock_path).is_err() { break; } }
     let _ = server.join();

@@ -143,13 +143,20 @@ fn validate_team(said: &PyJson, min: i64, max: i64, roles: &[String]) -> Result<
     Ok(out)
 }
 
-pub fn teams(registry: Option<&Registry>, lookup: &dyn Fn(&str) -> LookupResult) -> Vec<(String, Vec<TeamMember>)> {
+/// Authored team roles recognized by the metadata reader.
+const TEAM_ROLES: [&str; 4] = ["lead", "builder", "reviewer", "checker"];
+
+#[cfg(test)]
+thread_local! {
+    static TEAMS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub fn teams(registry: Option<&Registry>, _lookup: &dyn Fn(&str) -> LookupResult) -> Vec<(String, Vec<TeamMember>)> {
+    #[cfg(test)]
+    TEAMS_CALLS.with(|c| c.set(c.get() + 1));
     let Some(rows) = registry.and_then(|r| r.authored_snapshot().ok()).filter(|r| !r.is_empty()) else { return Vec::new() };
     let (min, max) = (0, 100);
-    let roles_res = lookup("project_state.team_roles");
-    let roles: Vec<String> = roles_res.policy_value().and_then(val::as_list)
-        .map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
-    if roles.is_empty() { return Vec::new(); }
+    let roles: Vec<String> = TEAM_ROLES.iter().map(|r| (*r).to_string()).collect();
     rows.into_iter().filter_map(|(key, _, authored)| {
         let said = authored.filter(|s| matches!(s, PyJson::Object(_)) && s.get("team").is_some())?;
         validate_team(&said, min, max, &roles).ok().map(|m| (key, m))
@@ -811,15 +818,6 @@ mod tests {
 
     fn default_policy_lookup(key: &str) -> LookupResult {
         match key {
-            "project_state.team_roles" => LookupResult::Qualified(
-                Value::Array(vec![
-                    Value::Str("lead".into()),
-                    Value::Str("builder".into()),
-                    Value::Str("reviewer".into()),
-                    Value::Str("checker".into()),
-                ]),
-                "default".into(),
-            ),
             "capacity.provider_families" => LookupResult::Qualified(Value::Array(vec![]), "default".into()),
             MEMBER_POLICY => LookupResult::Qualified(Value::Bool(true), "default".into()),
             _ => LookupResult::Unavailable,
@@ -934,18 +932,12 @@ mod tests {
         )
         .unwrap();
         let reg = Registry::new(&reg_p, &auth_p).unwrap();
-        let team_roles_calls = RefCell::new(0usize);
-        let lookup = |k: &str| {
-            if k == "project_state.team_roles" {
-                *team_roles_calls.borrow_mut() += 1;
-            }
-            default_policy_lookup(k)
-        };
-        let (allowed, roster_seats) = write_scope(Some(&reg), "lead-a", &lookup, "fleet", None, Some(BY_FAMILY));
+        TEAMS_CALLS.with(|c| c.set(0));
+        let (allowed, roster_seats) = write_scope(Some(&reg), "lead-a", &default_policy_lookup, "fleet", None, Some(BY_FAMILY));
         assert!(allowed);
         assert!(roster_seats.contains("lead-a"));
         assert!(roster_seats.contains("peer-b"));
-        assert_eq!(*team_roles_calls.borrow(), 1, "write_scope must fold teams once instead of 3x");
+        assert_eq!(TEAMS_CALLS.with(std::cell::Cell::get), 1, "write_scope must fold teams once instead of 3x");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -968,7 +960,7 @@ mod tests {
 
         assert!(area_key_refusal("console.voice_kokoro_url", &plain).is_none());
         assert!(area_key_refusal("console.voice_front_timeout_s", &plain).is_none());
-        assert!(area_key_refusal("console.chat_rooms_shown", &with_steers_nothing).is_none());
+        assert!(area_key_refusal("stack.look_s", &with_steers_nothing).is_none());
 
         for (key, entry, want_cat) in [
             ("console.fabd_client_root", &with_write_auth, "rights"),

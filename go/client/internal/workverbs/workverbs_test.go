@@ -146,6 +146,10 @@ var helpCures = [][2]string{
 		"release LANE --stale",
 		"release LANE --stale | release BRANCH --superseded REASON --tip SHA --by SHA",
 	},
+	{
+		"gc [--apply]\n",
+		"gc [--apply] | clone SRC [DST]\n",
+	},
 }
 
 // correctedHelpPage is the usage page as this tree prints it: the pre-move page with each named cure applied.

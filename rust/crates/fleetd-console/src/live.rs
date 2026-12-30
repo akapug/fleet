@@ -1,6 +1,7 @@
 
 use crate::backing::{PageData, SourceReport};
 use crate::settings::ConsoleSettings;
+use fleetd_store::settings::look::Look;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -12,7 +13,8 @@ use std::time::{Duration, Instant};
 
 pub type LocalOp = Arc<dyn Fn(&str, Map<String, Value>) -> Result<Value, String> + Send + Sync>;
 
-pub type SettingsRead = Arc<dyn Fn(&str, &str, usize) -> Result<Value, String> + Send + Sync>;
+/// The settings product's read for the Settings page: `(product, what is asked, rows cap) -> page data`.
+pub type SettingsRead = Arc<dyn Fn(&str, &Look<'_>, usize) -> Result<Value, String> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct BoardRead {
@@ -314,7 +316,7 @@ pub(crate) fn tasks(op: &LocalOp) -> Result<(Vec<Value>, Vec<String>), String> {
 }
 
 pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
-    let Some(op) = sources.op.as_ref() else { return unbound("task ledger", "duty 8's task.list") };
+    let Some(op) = sources.op.as_ref() else { return unbound("task ledger", "the task record") };
     let (rows, notes) = match tasks(op) {
         Ok(got) => got,
         Err(why) => return failed("task ledger", "fab task list --json --all-projects", why),
@@ -346,7 +348,7 @@ pub fn work(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<Strin
     }).collect();
     let facts = json_map(json!({
         "total": rows.len(), "matched": current.len(), "gate": crate::home_work::gate_open(&rows, settings),
-        "gate_projects": settings.ledger_projects,
+        "gate_projects": crate::home_work::own_lists(&rows, settings),
         "gate_why": Value::Null,
         "lineage_on": lineage_on, "q": q_raw, "label": wanted, "lineage_n": lineage.len(),
         "exceptions": exceptions.iter().take(cap).collect::<Vec<_>>(), "exception_n": exceptions.len(),
@@ -759,7 +761,7 @@ pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, t
     let what = format!("fleet {}", CAPACITY_WORDS.join(" "));
     let read = match sources.op.as_ref() {
         Some(op) => cache.get_or_refresh(op, ttl_s),
-        None => Err("duty 10's fleet capacity board is not bound to this console".to_owned()),
+        None => Err("the board that shares out helpers is not connected to this console".to_owned()),
     };
     if let Some(pools) = base.facts.get_mut("supply").and_then(|s| s.get_mut("pools")).and_then(Value::as_array_mut) {
         replace_weekly(pools, read.as_ref().map_err(String::as_str));
@@ -805,24 +807,20 @@ pub fn capacity(mut base: PageData, sources: &LiveSources, cache: &BoardCache, t
     base
 }
 
+/// What the address of the Settings page asks its list for. A page number alone is of the list of what was changed here.
+pub(crate) fn settings_look(query: &Map<String, Value>) -> Look<'_> {
+    let text = |k: &str| query.get(k).and_then(Value::as_str).unwrap_or_default().trim();
+    Look { words: text("q"), area: text("area"), changed: !text("changed").is_empty() || text("q").is_empty() && text("area").is_empty() && !text("page").is_empty(), key: text("setting") }
+}
+
+/// The Settings page through the settings product the front binds. What answers his words stops at a number; an area and
+/// what was changed here are whole.
 pub fn settings_page(sources: &LiveSources, settings: &ConsoleSettings, query: &Map<String, Value>) -> PageData {
-    let Some(read) = sources.settings.as_ref() else { return unbound("settings product", "duty 11's settings product") };
+    let Some(read) = sources.settings.as_ref() else { return unbound("settings product", "the settings product") };
     let product = if query.get("product").and_then(Value::as_str) == Some("fab") { "fab" } else { "fleet" };
-    let q = query.get("q").and_then(Value::as_str).unwrap_or_default();
-    match read(product, q, settings.settings_rows_shown) {
-        Ok(Value::Object(mut facts)) => {
-            // The setting the address opens, when this list does not hold it: it comes last, with the value it has.
-            let asked = query.get("setting").and_then(Value::as_str).unwrap_or_default().trim();
-            let is = |row: &Value| row["key"] == asked;
-            let rows = facts.get_mut("rows").and_then(Value::as_array_mut).filter(|rows| !asked.is_empty() && !rows.iter().any(is));
-            if let Some(rows) = rows {
-                let found = read(product, asked, usize::MAX).ok().and_then(|all| all["rows"].as_array()?.iter().find(|r| is(r)).cloned());
-                let apart = found.is_some();
-                rows.extend(found);
-                facts.insert("apart".into(), json!(apart));
-            }
-            ok("settings product", product, facts)
-        }
+    let look = settings_look(query);
+    match read(product, &look, if look.words.is_empty() { usize::MAX } else { settings.settings_rows_shown }) {
+        Ok(Value::Object(facts)) => ok("settings product", product, facts),
         Ok(_) => failed("settings product", product, "the product answered no object".into()),
         Err(why) => failed("settings product", product, why),
     }

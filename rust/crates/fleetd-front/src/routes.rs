@@ -58,24 +58,15 @@ impl Table {
     pub fn is_empty(&self) -> bool { self.routes.is_empty() }
     pub fn iter(&self) -> impl Iterator<Item = &Route> { self.routes.values() }
 
-    /// Effective client read deadline in ms for `op` from `client.op_deadline_ms`, floored at the
-    /// op's handler deadline (`route.deadline_s` or `handler_default`) so a write is never cut
-    /// while its handler still runs (parity with kept Go client `go/client/internal/sock/opdeadline.go`).
+    /// Effective client read deadline in ms for `op`, floored at the op's handler deadline
+    /// (`route.deadline_s` or `handler_default`) so a write is never cut while its handler still
+    /// runs (parity with kept Go client `go/client/internal/sock/opdeadline.go`).
     pub(crate) fn client_op_deadline_ms(
         &self,
         op: &str,
-        settings: &serde_json::Map<String, serde_json::Value>,
         handler_default: std::time::Duration,
     ) -> u64 {
-        let map = settings.get("client.op_deadline_ms").and_then(serde_json::Value::as_object);
-        let star = map
-            .and_then(|m| m.get("*"))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(2_000);
-        let configured = map
-            .and_then(|m| m.get(op))
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(star);
+        const DEFAULT_READ_DEADLINE_MS: u64 = 2_000;
         let floor_ms = self
             .routes
             .get(op)
@@ -86,7 +77,7 @@ impl Table {
                     .unwrap_or_else(|| handler_default.as_millis() as u64)
             })
             .unwrap_or(0);
-        configured.max(floor_ms)
+        DEFAULT_READ_DEADLINE_MS.max(floor_ms)
     }
 }
 
@@ -213,18 +204,13 @@ mod hardening_tests {
     }
 
     #[test]
-    fn client_op_deadline_ms_reads_override_and_floors_at_handler_deadline() {
+    fn client_op_deadline_ms_floors_writes_at_handler_deadline() {
         let table = Table::ledger();
-        let mut settings = serde_json::Map::new();
-        settings.insert(
-            "client.op_deadline_ms".into(),
-            serde_json::json!({ "*": 2500, "chat.post": 45000, "task.add": 5000 }),
-        );
         let default_h = std::time::Duration::from_secs(30);
-        assert_eq!(table.client_op_deadline_ms("chat.post", &settings, default_h), 45_000);
-        // Mutating op with configured 5000ms is floored at 30_000ms handler deadline.
-        assert_eq!(table.client_op_deadline_ms("task.add", &settings, default_h), 30_000);
-        // Read op falls back to "*" override (2500ms).
-        assert_eq!(table.client_op_deadline_ms("hello", &settings, default_h), 2_500);
+        assert_eq!(table.client_op_deadline_ms("chat.post", default_h), 30_000);
+        assert_eq!(table.client_op_deadline_ms("task.add", default_h), 30_000);
+        assert_eq!(table.client_op_deadline_ms("work.claim", default_h), 100_000);
+        // Read op takes the 2000ms read default.
+        assert_eq!(table.client_op_deadline_ms("hello", default_h), 2_000);
     }
 }

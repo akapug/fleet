@@ -228,7 +228,7 @@ impl Clear {
             owner_label: fleetd_infra::owner_wait::OWNER_ASK_LABEL.to_owned(),
             owner_names,
             seat_aliases,
-            suffixes: s.words("runnext.stale_target_suffixes"),
+            suffixes: fleetd_tasks::commitproof::STALE_TARGET_SUFFIXES.iter().map(|w| (*w).to_owned()).collect(),
             tried: lanefill::Ledger::under(root),
             values,
             settle_s: s.number("runnext.move_settle_s").unwrap_or(SETTLE_DEFAULT_S).max(0.0),
@@ -303,9 +303,13 @@ impl Clear {
         self
     }
 
-    /// Why `seat` is held out from new helper work at `now` (queued fresh start inside its hours bound).
+    /// Keep the kind: a pending restart only pauses delivery, unlike a permanent exclusion.
+    pub(crate) fn seat_hold(&self, seat: &str, now: f64) -> Option<(offer::SeatHold, String)> {
+        self.rules.seat_hold(seat, now)
+    }
+
     pub fn seat_held_why(&self, seat: &str, now: f64) -> Option<String> {
-        self.rules.seat_held_why(seat, now)
+        self.seat_hold(seat, now).map(|(_, why)| why)
     }
 
     /// When the lane-fill of any of `seats` last had a helper on the row ([`lanefill::Ledger::ran_on`]).
@@ -689,8 +693,7 @@ pub(crate) fn look_at(
     let free_of = |name: &str| sample_of(name)["free"].as_i64();
     let mut shared_clear: Option<Clear> = None;
     let records_dir = s.path(d.root, "planner.front_seats_dir");
-    let drain_h = s.number(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_H)
-        .unwrap_or(fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H);
+    let drain_h = fleetd_seats::relaunchqueue::FRESH_START_DRAIN_DEFAULT_H;
     let lend_rules = crate::lend::parse_rules(d.root, s);
     let mut waited = Vec::new();
     let mut waited_ids = BTreeSet::new();

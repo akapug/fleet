@@ -9,7 +9,7 @@ pub fn field(value: &str) -> String {
 /// `char::is_whitespace` and the separators U+001C to U+001F, joined by single spaces. Not cut.
 pub fn collapse(value: &str) -> String {
     value
-        .split(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+        .split(fleetd_infra::shell::is_py_space)
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -123,10 +123,7 @@ pub fn specific(reason: &str) -> bool {
 pub fn hex_ids(note: &str) -> Vec<String> {
     runs(note)
         .into_iter()
-        .filter(|(_, run)| {
-            (8..=64).contains(&run.len())
-                && run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        })
+        .filter(|(_, run)| fleetd_infra::crypto::is_lower_hex_range(run, 8, 64))
         .map(|(_, run)| run.to_owned())
         .collect()
 }

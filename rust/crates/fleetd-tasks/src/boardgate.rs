@@ -863,7 +863,7 @@ impl Drop for Walk {
 fn young(board: &Board, age: Duration, st: &Settings, json: bool) -> Answer {
     let mut answer = board.answer(json).clone();
     answer.stderr.push_str(&format!(
-        "fab work: rooms read {} ({}s ago), claims read now; read again {}s after that (work.board_kept_s)\n",
+        "fab work: rooms read {} ({}s ago), claims read now; read again {}s after that\n",
         crate::clock::iso(board.as_of),
         age.as_secs(),
         st.board.fresh_for.as_secs()

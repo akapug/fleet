@@ -333,8 +333,7 @@ pub mod waiters {
     /// Stop hold, the DEAF remedy).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Arm {
-        /// The wait command: [`arm_recipe_of`], given `--follow` when `seats_advice.beacon_mode` is `burst` and the seat's
-        /// harness is of the class whose shipped recipe follows ([`burst_follows`]).
+        /// The wait command from [`arm_recipe_of`].
         pub command: String,
         /// The tool call that holds it: a follower as a Monitor for the harness's lease, else a background task.
         pub call: String,
@@ -405,20 +404,10 @@ pub mod waiters {
         beacon_arm(&names, seat, &|key| settings.get(key).cloned()).said()
     }
 
-    /// Whether `seats_advice.beacon_mode` `burst` may make this seat's arm follow: only where the shipped `beacons.arm_recipes` recipe for its names follows, the class of harness whose Monitor streams a follower (the Claude Code harnesses).
-    pub fn burst_follows(names: &[&str], seat: &str) -> bool {
-        arm_follows(&arm_recipe_of(names, seat, &shipped_arm_recipes()))
-    }
-
-    /// The seat's [`Arm`] from [`ARM_RECIPES`], [`LEASE_S`], [`QUIET_ROWS`], and `seats_advice.beacon_mode` (`burst`
-    /// makes the arm follow for a seat of the following class, [`burst_follows`]).
-    pub fn beacon_arm(names: &[&str], seat: &str, setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> Arm {
+    /// The seat's [`Arm`] from [`ARM_RECIPES`], [`LEASE_S`], and [`QUIET_ROWS`] (shipped oneshot beacon mode).
+    pub fn beacon_arm(names: &[&str], seat: &str, _setting: &dyn Fn(&str) -> Option<serde_json::Value>) -> Arm {
         let recipes = shipped_arm_recipes();
-        let mut command = arm_recipe_of(names, seat, &recipes);
-        let burst = setting("seats_advice.beacon_mode").is_some_and(|v| v.as_str() == Some("burst"));
-        if burst && !arm_follows(&command) && burst_follows(names, seat) {
-            command.push_str(" --follow");
-        }
+        let command = arm_recipe_of(names, seat, &recipes);
         let warm = arm_follows(&command);
         let quoted = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
         let call = if warm {
@@ -1051,7 +1040,7 @@ pub mod rest {
         let no_pane_why = if matches!(harness, Some("claude-native" | "claude-proxy")) {
             match interrupt_pane() {
                 Ok(true) => return AtRest { sentence: Some("It was mid-turn: Escape interrupted the turn and it read at rest.".to_owned()), notes: Vec::new(), outcome: "interrupted", not_ended: None },
-                Ok(false) => return not_ended(format!("Escape was typed into it, but its turn had not ended after {quiet_s}s (seats.rest_quiet_s), so it may still be making requests"), vec![format!("{label}: {seat} is still mid-turn after {quiet_s}s")], "unproven"),
+                Ok(false) => return not_ended(format!("Escape was typed into it, but its turn had not ended after {quiet_s}s, so it may still be making requests"), vec![format!("{label}: {seat} is still mid-turn after {quiet_s}s")], "unproven"),
                 Err(why) => why,
             }
         } else {
@@ -1439,7 +1428,7 @@ pub mod boot {
         }
     }
 
-    pub const TRIES_KEY: &str = "fleet_wake.resume_tries_per_boot";
+    pub const RESUME_TRIES_PER_BOOT: usize = 2;
     pub const UNDRAINED_PREFIX: &str = "undrained:";
     pub const OUTSIDE_PREFIX: &str = "it runs outside its fleet start";
 
@@ -1596,7 +1585,7 @@ pub mod boot {
         let mut seats = attempt_seats(&record, boot).cloned().unwrap_or_default();
         let mut list = seats.get(seat).and_then(serde_json::Value::as_array).cloned().unwrap_or_default();
         if by != "hand" && list.len() >= cap {
-            return Reserve::Capped(format!("started {} time(s) this session ({TRIES_KEY} {cap}): not started again until the service manager or computer restarts, or a hand", list.len()));
+            return Reserve::Capped(format!("started {} time(s) this session (cap {cap} per boot): not started again until the service manager or computer restarts, or a hand", list.len()));
         }
         list.push(serde_json::json!({"at": rest::epoch_ts(now), "by": by}));
         seats.insert(seat.to_owned(), serde_json::Value::Array(list));
@@ -1730,16 +1719,17 @@ pub mod rebind {
     fn apply_put(register: &Register, seat: &str, fields: &Map<String, Value>, expect: Option<&str>, apply: bool, before_write: impl FnOnce()) -> Result<(), RebindOutcome> {
         if !apply { return Ok(()); }
         before_write();
-        let Some(mut cur) = register.get_map(seat).map_err(|e| RebindOutcome::Refused(format!("{seat}: refused - {e}")))? else {
-            return Err(RebindOutcome::Refused(format!("{seat}: refused - its record stopped reading")));
-        };
-        if let Some(want) = expect {
-            if cur.get("session").and_then(Value::as_str) != Some(want) {
-                return Err(RebindOutcome::Refused(format!("{seat}: refused - its record moved off session {want} since the look")));
-            }
+        let mut off = None;
+        let written = register.update_map(seat, |cur| {
+            off = expect.filter(|want| cur.get("session").and_then(Value::as_str) != Some(*want));
+            if off.is_none() { cur.extend(fields.clone()); }
+            off.is_none()
+        }).map_err(|e| RebindOutcome::Refused(format!("{seat}: refused - {e}")))?;
+        match off {
+            Some(want) => Err(RebindOutcome::Refused(format!("{seat}: refused - its record moved off session {want} since the look"))),
+            None if !written => Err(RebindOutcome::Refused(format!("{seat}: refused - its record stopped reading"))),
+            None => Ok(()),
         }
-        for (k, v) in fields { cur.insert(k.clone(), v.clone()); }
-        crate::record::put_map(register, seat, &mut cur).map_err(|e| RebindOutcome::Refused(format!("{seat}: refused - {e}")))
     }
 
     fn pane_of<'a>(row: &Row, panes: &'a [PaneInfo]) -> Option<&'a PaneInfo> {
@@ -1964,12 +1954,13 @@ pub mod rebind {
     pub(crate) struct Launch<'a> { pub handle: &'a str, pub pane_key: Option<&'a str>, pub by: &'a str, pub asked_by: Option<&'a str>, pub session: Option<&'a str>, pub role: Option<&'a str>, pub started: Option<&'a crate::rehome::Started> }
 
     #[cfg(test)]
-    pub(crate) fn record_start(register: &Register, seat: &str, prior: &Map<String, Value>, launch: &Launch<'_>, process: Option<Proven>) -> Result<(), String> {
+    pub(crate) fn record_start(register: &Register, seat: &str, prior: &Map<String, Value>, launch: &Launch<'_>, process: Option<Proven>) -> Result<Option<Proven>, String> {
         record_start_with_release(register, seat, prior, launch, process, None)
     }
 
     /// Same fenced launch publication as [`record_start`], additionally stamping `release_commit` when a valid live
-    /// release SHA was resolved at launch time or clearing any stale `release_commit` when genuinely unread.
+    /// release SHA was resolved at launch time or clearing any stale `release_commit` when genuinely unread. It answers the
+    /// process the record names now.
     pub(crate) fn record_start_with_release(
         register: &Register,
         seat: &str,
@@ -1977,19 +1968,30 @@ pub mod rebind {
         launch: &Launch<'_>,
         process: Option<Proven>,
         release_commit: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Proven>, String> {
         let handle = launch.handle;
         if handle.is_empty() { return Err(format!("{seat}: the host returned no handle")); }
-        let session = process.as_ref().and_then(|p| p.session.clone()).or_else(|| launch.session.map(str::to_owned));
         let release_commit = release_commit.map(str::trim).filter(|s| crate::record::is_release_commit(s));
+        let (mut stands, mut competitor) = (process, None);
         let written = register.update_map(seat, |current| {
-            // Don't roll back a competing start or another process; the harness this start proved binding itself (a
-            // rebind tick that adopted it while the start waited) is this start, not a competitor.
-            let ours = process.as_ref().is_some_and(|p| current.get("session_pid").and_then(Value::as_i64) == Some(i64::from(p.pid)));
+            // Two starts of one seat never run at once (`hold_start`), and each moves `started_at`; a launch by hand names its own
+            // talk. A process moved alone is a look at the live set, whatever pane that look could prove, and it is this start's own.
             let moved = |k: &str| current.get(k) != prior.get(k);
             // A live-set rebind that already moved the record onto THIS start's pane is this start, not a competitor.
             let rebound_here = current.get("handle").and_then(Value::as_str) == Some(handle);
-            if (moved("handle") && !rebound_here) || moved("started_at") || (!ours && (moved("session_pid") || moved("session_pid_identity"))) { return false; }
+            let talk = current.get("session").and_then(Value::as_str).filter(|_| moved("session"));
+            let looked = (stands.is_none() && (moved("session_pid") || moved("session_pid_identity"))).then(|| Some(Proven {
+                pid: current.get("session_pid").and_then(Value::as_i64).and_then(|p| i32::try_from(p).ok())?,
+                identity: current.get("session_pid_identity").and_then(Value::as_str)?.to_owned(),
+                session: talk.map(str::to_owned),
+            })).flatten();
+            let another_talk = looked.is_some() && talk.is_some_and(|t| launch.session.is_some_and(|ours| ours != t));
+            if (moved("handle") && !rebound_here) || moved("started_at") || another_talk {
+                competitor = Some(["handle", "started_at", "session_pid", "session"].into_iter().filter(|k| moved(k)).map(|k| format!("{k} is {}", current.get(k).unwrap_or(&Value::Null))).collect::<Vec<_>>().join(", "));
+                return false;
+            }
+            stands = stands.take().or(looked);
+            let session = stands.as_ref().and_then(|p| p.session.clone()).or_else(|| launch.session.map(str::to_owned));
             current.extend(handle_fields(current, handle));
             if let Some(key) = launch.pane_key.filter(|k| !k.is_empty()) { current.insert(crate::record::PANE_KEY.into(), Value::from(key)); }
             let started = crate::record::now_epoch();
@@ -2004,17 +2006,17 @@ pub mod rebind {
             if let Some(role) = launch.role.filter(|r| !r.is_empty()) {
                 if current.get("role").and_then(Value::as_str).is_none_or(|r| r.trim().is_empty()) { current.insert("role".into(), Value::from(role)); }
             }
-            current.insert("session_pid".into(), Value::from(process.as_ref().map(|p| p.pid)));
-            current.insert("session_pid_identity".into(), Value::from(process.as_ref().map(|p| p.identity.clone())));
+            current.insert("session_pid".into(), Value::from(stands.as_ref().map(|p| p.pid)));
+            current.insert("session_pid_identity".into(), Value::from(stands.as_ref().map(|p| p.identity.clone())));
             match release_commit {
                 Some(sha) => { current.insert(crate::record::RELEASE_COMMIT_FIELD.into(), Value::from(sha)); }
                 None => { current.remove(crate::record::RELEASE_COMMIT_FIELD); }
             }
             current.remove("launched_home");
-            if let (Some(p), Some(on)) = (&process, launch.started) { on.note(current, p.pid, &p.identity, started); }
+            if let (Some(p), Some(on)) = (&stands, launch.started) { on.note(current, p.pid, &p.identity, started); }
             true
         }).map_err(|e| format!("{seat}: {e}"))?;
-        if written { Ok(()) } else { Err(format!("{seat}: launch record changed or disappeared during start")) }
+        if written { Ok(stands) } else { Err(format!("{seat}: launch record changed or disappeared during start{}", competitor.map(|what| format!(" ({what})")).unwrap_or_default())) }
     }
 }
 
@@ -2106,12 +2108,26 @@ pub mod panewake {
     /// presses twice; [`crate::wallturn::typed_near`] reads only `wall-turn/` rows.
     pub const UNJAM_LEAD: &str = "unjam/";
 
+    /// [`crate::identity::Settings`] over this continue's [`crate::recipe::Settings`], the way [`crate::gather`]'s
+    /// `IdentityLookup` reads its walk's settings: a key this recipe reader cannot answer reads absent.
+    struct RecipeIdentity<'a>(&'a dyn crate::recipe::Settings);
+
+    impl crate::identity::Settings for RecipeIdentity<'_> {
+        fn read(&self, key: &str) -> crate::identity::SettingRead {
+            match self.0.setting(key) {
+                crate::recipe::Lookup::Value(value) => crate::identity::SettingRead::Value(value),
+                _ => crate::identity::SettingRead::Absent,
+            }
+        }
+    }
+
     /// `seats.wall_unjam_notice_s` 0 is the rollback: a jammed turn is `busy` as before.
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn unjam(
         seat: &str, record: &serde_json::Map<String, serde_json::Value>, handle: &str, jam_why: &str,
         turn_state: &dyn Fn(&serde_json::Map<String, serde_json::Value>) -> Result<(String, String), String>,
-        host: &dyn crate::host::PaneHost, settings: &dyn crate::recipe::Settings, ledger: &mut Ledger, key: &str,
+        host: &dyn crate::host::PaneHost, settings: &dyn crate::recipe::Settings, global: Option<&std::path::Path>,
+        ledger: &mut Ledger, key: &str,
         now: &mut dyn FnMut() -> f64, sleep: &mut dyn FnMut(f64),
     ) -> Option<ContinueOutcome> {
         let out = |status: &'static str, why: String| Some(ContinueOutcome { status, why });
@@ -2122,7 +2138,7 @@ pub mod panewake {
             Err(err) => return out("held", format!("its turn is jammed ({jam}) and its dismiss key did not read ({err})")),
         };
         if word.as_deref().and_then(key_bytes) != Some(b"\x1b".as_slice()) {
-            return out("held", format!("its turn is jammed ({jam}), and seats.vendor_cli_dismiss_key names no Escape fleet has measured for its CLI, so no key is pressed"));
+            return out("held", format!("its turn is jammed ({jam}), and no Escape dismiss key is measured for its CLI, so no key is pressed"));
         }
         let step_key = format!("{UNJAM_LEAD}{key}");
         let step = ledger.rows.get(&step_key).and_then(serde_json::Value::as_object).cloned();
@@ -2156,7 +2172,7 @@ pub mod panewake {
         }
         ledger.rows.insert(step_key.clone(), serde_json::json!({"noticed_at": noticed, "escaped_at": t}));
         let pressed = host.send(handle, crate::atrest::ESCAPE, false);
-        let _ = host.title(handle, &crate::identity::pane_name(None, &serde_json::Value::Object(record.clone()), None));
+        let _ = host.title(handle, &crate::identity::pane_name(global, &serde_json::Value::Object(record.clone()), Some(&RecipeIdentity(settings))));
         if let Err(err) = &pressed {
             if err.code() == Some(crate::cliprompt::ASKING) {
                 // Nothing was pressed into the CLI's own question, so the one Escape is still to come.
@@ -2186,8 +2202,9 @@ pub mod panewake {
         holds: Option<&dyn crate::host::Holds>, host: &dyn crate::host::PaneHost,
         settings: &dyn crate::recipe::Settings, ledger: &mut Ledger, line: &str, key: &str,
         now: &mut dyn FnMut() -> f64, sleep: &mut dyn FnMut(f64),
+        global: Option<&std::path::Path>,
     ) -> ContinueOutcome {
-        continue_pane_over(seat, record, fresh_record, pane_host, handle, live_pane, turn_state, holds, host, settings, ledger, line, key, now, sleep, None)
+        continue_pane_over(seat, record, fresh_record, pane_host, handle, live_pane, turn_state, holds, host, settings, ledger, line, key, now, sleep, None, global)
     }
 
     /// [`continue_pane`] for a CLI that puts a refused prompt back in its input box. `refused` is that prompt, read
@@ -2203,6 +2220,7 @@ pub mod panewake {
         holds: Option<&dyn crate::host::Holds>, host: &dyn crate::host::PaneHost,
         settings: &dyn crate::recipe::Settings, ledger: &mut Ledger, line: &str, key: &str,
         now: &mut dyn FnMut() -> f64, sleep: &mut dyn FnMut(f64), refused: Option<&str>,
+        global: Option<&std::path::Path>,
     ) -> ContinueOutcome {
         let out = |status: &'static str, why: String| ContinueOutcome { status, why };
         let bare = |text: &str| text.split_whitespace().collect::<String>();
@@ -2216,7 +2234,7 @@ pub mod panewake {
         match turn_state(record) {
             Ok((t, why)) if t == crate::state::TURN_MID => return out("running", if why.is_empty() { "its turn is running".into() } else { why }),
             Ok((t, why)) if t == crate::state::TURN_JAMMED => {
-                if let Some(refused) = unjam(seat, record, handle, &why, turn_state, host, settings, ledger, key, now, sleep) { return refused; }
+                if let Some(refused) = unjam(seat, record, handle, &why, turn_state, host, settings, global, ledger, key, now, sleep) { return refused; }
             }
             Ok((t, why)) if !crate::state::ENDED_TURNS.contains(&t.as_str()) => return out("busy", if why.is_empty() { "its turn is unknown".into() } else { why }),
             Err(err) => return out("busy", format!("its turn did not read ({err})")),
@@ -2268,7 +2286,7 @@ pub mod panewake {
                 };
                 let Some(bytes) = word.as_deref().and_then(key_bytes) else {
                     let detail = word.map_or_else(|| "no key for it".into(), |w| format!("{w:?}, which is no key fleet types"));
-                    return out("held", format!("its {name} quota dialog is still visible and seats.vendor_cli_dismiss_key names {detail}; input readiness is unknown"));
+                    return out("held", format!("its {name} quota dialog is still visible and dismiss key names {detail}; input readiness is unknown"));
                 };
                 let word = word.unwrap();
                 if !ended(&fresh) { return out("held", format!("its {name} turn is no longer ended")); }

@@ -61,6 +61,8 @@ pub enum KeySeat {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct JoinAsk {
+    /// Only the front sets this for a recorded pane start, never a hook request.
+    pub pane_only: bool,
     pub runtime: Value,
     pub room: Option<String>,
     pub room_source: Option<String>,
@@ -87,6 +89,10 @@ pub trait SessionStartSeam: Send + Sync {
     fn room_of(&self, cwd: &str) -> Option<String>;
     fn roster(&self) -> Map<String, Value>;
     fn pane_woken(&self, seat: &str) -> bool;
+    /// Whether it runs on the headless host: each turn is one run of its program, and a message starts the next.
+    fn windowless(&self, _seat: &str) -> bool {
+        false
+    }
     /// The names the seat's beacon recipe is looked up by (`fleetd_seats::recipe::arm_names` over its register record):
     /// none for a seat with no record, which arms the `*` recipe.
     fn arm_names(&self, _seat: &str) -> Vec<String> {
@@ -144,6 +150,21 @@ pub struct Reading<'a> {
 }
 
 impl Caller {
+    /// The pane start and the later hook must agree on room ownership and runtime labels.
+    pub fn join_ask(&self, seam: &SessionStartSeams, cwd: Option<&str>) -> JoinAsk {
+        let (room, source) = match &self.chat_room {
+            Some(room) => (Some(room.clone()), if self.chat_room_derived { "derived" } else { "explicit" }),
+            None => (cwd.and_then(|c| seam.0.room_of(c)), "derived"),
+        };
+        JoinAsk {
+            pane_only: false,
+            runtime: self.runtime.clone(),
+            room_source: room.as_ref().map(|_| source.to_string()),
+            room: room.map(|r| fleetd_infra::text::pk_slug(&r, 60)),
+            cwd: cwd.map(str::to_string),
+        }
+    }
+
     /// Read the caller from the peer's environment (the front's kernel read), resolving its seat natively: the name the
     /// front's proof gave, else the key file, honoured only for a caller whose own FLEET_HOME names this resident's home
     /// (narrower than the front's home fence: the same-UID signal never stands in for that fence).
@@ -290,10 +311,6 @@ fn dir_setting(global_dir: &Path, settings: &BTreeMap<String, Value>, key: &str)
     }
 }
 
-fn words(settings: &BTreeMap<String, Value>, key: &str) -> Vec<String> {
-    settings.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
-}
-
 /// One SessionStart call, as the fact reads it.
 pub struct Answering<'a> {
     pub payload: &'a Map<String, Value>,
@@ -330,12 +347,9 @@ pub fn answer(a: &Answering<'_>) -> Value {
         .map(|s| s.name.clone())
         .or_else(|| seat_for_session(session, &roster))
         .or_else(|| a.caller.chat_name.clone());
-    let preserving = words(a.settings, "inject.context_preserving_sources");
-    if !preserving.iter().any(|p| p == source) {
-        let seen_dir = crate::settle::inject_seen_dir(a.global_dir, a.settings, a.daemon_home);
-        if !droppable(&seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)))) {
-            return json!({"not_moved": "session-start.suppression"});
-        }
+    let seen_dir = crate::settle::inject_seen_dir(a.global_dir, a.settings, a.daemon_home);
+    if !droppable(&seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)))) {
+        return json!({"not_moved": "session-start.suppression"});
     }
     let snapshot = resume::Snapshot::read(a.global_dir, key_seat_name.as_deref(), session);
     let epoch = json!({"source": if source.is_empty() { "?" } else { source },
@@ -345,23 +359,8 @@ pub fn answer(a: &Answering<'_>) -> Value {
                       a.caller.resume_window.as_deref(), &a.caller.resume_actor)
     });
     let mut boundary = json!({"session": session, "source": (!source.is_empty()).then_some(source), "pane": a.caller.pane, "epoch": epoch, "resume": resume});
-    let homing = |cwd: Option<&str>| -> (Option<String>, Option<&'static str>) {
-        if let Some(room) = &a.caller.chat_room {
-            return (Some(fleetd_infra::text::pk_slug(room, 60)), Some(if a.caller.chat_room_derived { "derived" } else { "explicit" }));
-        }
-        match cwd.and_then(|c| seam.0.room_of(c)) {
-            Some(room) => (Some(fleetd_infra::text::pk_slug(&room, 60)), Some("derived")),
-            None => (None, None),
-        }
-    };
     let (seat, effective, shown, join) = if let Some(enrolled) = enrolled {
-        let (room, room_source) = homing(cwd);
-        let ask = JoinAsk {
-            runtime: a.caller.runtime.clone(),
-            room: room.clone(),
-            room_source: room.as_ref().and(room_source).map(str::to_string),
-            cwd: cwd.map(str::to_string),
-        };
+        let ask = a.caller.join_ask(seam, cwd);
         match seam.0.plan(enrolled, &ask) {
             Ok(joined) => {
                 let join = json!({"seat": enrolled.name, "session": session,
@@ -373,7 +372,7 @@ pub fn answer(a: &Answering<'_>) -> Value {
     } else {
         let seat = legacy.unwrap_or_default();
         let effective = roster.get(&seat).and_then(|r| r.get("home_room")).and_then(Value::as_str).map(str::to_string);
-        let shown = effective.clone().or_else(|| homing(cwd).0).unwrap_or_else(|| "main".into());
+        let shown = effective.clone().or_else(|| a.caller.join_ask(seam, cwd).room).unwrap_or_else(|| "main".into());
         (seat, effective, shown, None)
     };
     let covered = if source == "compact" { seam.0.covering(&seat, session) } else { None };
@@ -384,9 +383,12 @@ pub fn answer(a: &Answering<'_>) -> Value {
         line.push('\n');
         line.push_str(&what);
     }
-    if let Some(wish) = fleetd_seats::duty::wish_of_seat(a.global_dir, &seat).filter(|_| matches!(source, "compact" | "clear")) {
-        line.push('\n');
-        line.push_str(&wish);
+    if matches!(source, "compact" | "clear") {
+        let memory = fleetd_seats::expert_demotb::after_summary(a.global_dir, &seat, session);
+        for said in memory.into_iter().chain(fleetd_seats::duty::wish_of_seat(a.global_dir, &seat)) {
+            line.push('\n');
+            line.push_str(&said);
+        }
     }
     let fresh = keeps("rules") && !matches!(source, "resume" | "compact") && !page_said(a.global_dir, session, source);
     if let Some(page) = fresh.then(|| page_one(a.caller.program, a.global_dir, a.settings)).flatten() {
@@ -409,12 +411,8 @@ const ORCHESTRATOR_LINE: &str = "[fleet seat] You orchestrate up to {width} help
 
 /// What a seat with helper places is, in two lines: said with every start and every compaction that
 /// starts a session, and beside agy's carry. A CLI whose start text does not cross one hears it at its next tool call
-/// (rules/lead_hand.ts). None for a width of 1 or 0, one nobody measured, or with `lead.hand_steer_enabled` off.
-pub(crate) fn orchestrator_line(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: &str) -> Option<String> {
-    let setting = |key: &str| settings.get(key).or_else(|| crate::facts::catalog_default(key));
-    if setting("lead.hand_steer_enabled").and_then(Value::as_bool) == Some(false) {
-        return None;
-    }
+/// (rules/lead_hand.ts). None for a width of 1 or 0, or one nobody measured.
+pub(crate) fn orchestrator_line(global_dir: &Path, _settings: &BTreeMap<String, Value>, seat: &str) -> Option<String> {
     let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
     let width = fleetd_tasks::custodyserve::slots_memo(global_dir, seat, now, WIDTH_MEMO_S).0?.get("effective")?.as_i64()?;
     let said = ORCHESTRATOR_LINE.replace("{width}", &width.to_string());
@@ -445,7 +443,7 @@ fn seat_for_session(session: &str, roster: &Map<String, Value>) -> Option<String
     current.first().or(historical.first()).map(|s| (*s).clone())
 }
 
-fn unenrolled_banner(caller: &Caller, global_dir: &Path, settings: &BTreeMap<String, Value>) -> String {
+fn unenrolled_banner(caller: &Caller, global_dir: &Path, _settings: &BTreeMap<String, Value>) -> String {
     let who = caller.chat_name.as_ref().map_or_else(|| "this seat".to_string(), |s| format!("seat '{s}'"));
     let state = match caller.seat {
         KeySeat::NoKey => "it has no seat key (FLEETD_KEY_FILE is unset)",
@@ -454,7 +452,7 @@ fn unenrolled_banner(caller: &Caller, global_dir: &Path, settings: &BTreeMap<Str
     };
     format!(
         "[fleet chat] {who} is not enrolled with this fleetd: {state}, so it joined no room and its hooks answer without a seat. Enroll it: {}.",
-        fleetd_seats::keycheck::check_command(&|key| settings.get(key).cloned(), global_dir.parent().unwrap_or(global_dir))
+        fleetd_seats::keycheck::check_command(global_dir.parent().unwrap_or(global_dir))
     )
 }
 
@@ -553,6 +551,12 @@ fn join_banner(
     let guide = guide_path(global_dir, settings);
     let arc = constitution_path(global_dir, settings).map(|p| format!(" Constitution: {p}")).unwrap_or_default();
     let guide_or_dot = || guide.as_ref().map_or_else(|| ".".to_string(), |g| format!(" — see {g}"));
+    if seam.0.windowless(seat) {
+        return format!(
+            "[fleet chat] seat '{seat}' in room {room}. You have no window: this turn is one run of your program, and a message for you starts your next one, in this same session. So arm no `fleet chat wait` and leave nothing running. Read `fleet chat read --dm` and answer what waits before you stop.{}{}\n{CV_LINE}",
+            guide_or_dot(), arc
+        );
+    }
     if seam.0.pane_woken(seat) {
         return format!(
             "[fleet chat] seat '{seat}' in room {room}. Fleet reaches you through your pane: a row for you is typed there as its `fleet chat read` line, so arm no `fleet chat wait` (your CLI starts no turn when a background command ends). Read `fleet chat read --dm` and your room at the start of each turn and before you stop{}{}\n{CV_LINE}",
@@ -615,7 +619,7 @@ pub fn settle_join(seam: &SessionStartSeams, args: &Map<String, Value>) -> Resul
     let seat = seam.0.by_name(name).ok_or_else(|| format!("sessionstart_join: {name} is no longer an enrolled seat"))?;
     let request = args.get("request").and_then(Value::as_object).ok_or("sessionstart_join.request")?;
     let text = |k: &str| request.get(k).and_then(Value::as_str).map(str::to_string);
-    let ask = JoinAsk { runtime: request.get("runtime").cloned().unwrap_or(Value::Null), room: text("room"), room_source: text("room_source"), cwd: text("cwd") };
+    let ask = JoinAsk { pane_only: false, runtime: request.get("runtime").cloned().unwrap_or(Value::Null), room: text("room"), room_source: text("room_source"), cwd: text("cwd") };
     seam.0.join(&seat, &ask).map(|_| ())
 }
 
@@ -653,8 +657,8 @@ pub fn settle_boundary(
     if !precompact {
         session_started(global_dir, session, args.get("pane").and_then(Value::as_str), source);
     }
-    let suppression_survived = !words(settings, "inject.context_preserving_sources").iter().any(|p| p == source)
-        && !clear_session_context(global_dir, settings, daemon_home, chat_dir, session, args.get("epoch"));
+    let suppression_survived =
+        !clear_session_context(global_dir, settings, daemon_home, chat_dir, session, args.get("epoch"));
     if source == "compact" && !precompact {
         resume::settle(global_dir, resume_receipt_global, session, args.get("resume"));
     }
@@ -771,8 +775,16 @@ pub(crate) fn promote_postcompact_epoch(
     }
     let seen_dir = crate::settle::inject_seen_dir(global_dir, settings, daemon_home);
     if !crate::settle::prompt::is_vouched_compact_epoch(&seen_dir, session) {
-        let epoch = json!({"source": "compact", "vouch": "postcompact"});
-        mark_epoch(&seen_dir, session, Some(&epoch));
+        crate::settle::prompt::release_post_compact_tool_claim(&seen_dir, session);
+        let path = seen_dir.join(format!("{}.json.epoch", fleetd_infra::text::pk_slug(session, 60)));
+        let _ = fs::remove_file(&path);
+        if fs::create_dir_all(&seen_dir).is_ok() {
+            let mut doc = PyJson::Object(Vec::new());
+            doc.set("source", PyJson::str("compact"));
+            doc.set("vouch", PyJson::str("postcompact"));
+            write_py_json_atomic(&path, &doc);
+            sweep_epochs(&seen_dir);
+        }
     }
 }
 

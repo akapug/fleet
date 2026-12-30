@@ -23,7 +23,7 @@ pub const MOVED: [(&str, &str); 36] = [
     ("panes", "`fleet seat list` names each seat's pane state, and `fleet seat where <seat>` its handle"),
     ("runtime", "`fleet seat recipe <seat>` prints the harness, cwd and line a seat runs with"),
     ("usage", "`fleet capacity board` reads each seat's lanes and pool, and `fleet burn` the spend"),
-    ("wake", "a row addressed to the seat wakes it through its beacon (`fab dispatch send` or `fleet chat post @<seat>`); a dead pane comes back with `fleet seat relaunch <seat>`"),
+    ("wake", "a row addressed to the seat wakes it through its beacon (`fab dispatch send` or `fleet dm <seat> -- \"...\"`); a dead pane comes back with `fleet seat relaunch <seat>`"),
     ("cred-follow", "a seat starts on the credential home its record names: `fleet seat recipe <seat>` prints it"),
     ("lifecycle", "`fleet seat state <seat>` reads the verdict and its facts, and the event log keeps each start and stop"),
     ("rotate-check", "the harness compacts itself at the window its family's `seat.env` word CLAUDE_CODE_AUTO_COMPACT_WINDOW sets at launch"),
@@ -35,7 +35,7 @@ pub const MOVED: [(&str, &str); 36] = [
     ("inspect", "`fleet transcript <session>` reads a seat's pending calls, and `fleet harness detect` its pane"),
     ("retire-deny", "a 0.1 seat's start line names no deny list of its own: `fleet seat recipe <seat>` prints what it starts with"),
     ("place", "`fleet seat add <seat> --cwd DIR` records where a seat starts"),
-    ("migrate", "`fleet seat add <seat> --cwd DIR` records where a seat starts; `fleet projects move` moves a project folder"),
+    ("migrate", "`fleet seat add <seat> --cwd DIR` records where a seat starts; `fleet projects repoint` records a moved folder"),
     ("reseed", "instruction files change only through a reviewed lane; `fleet configs edit` writes one config file"),
     ("retitle", "a seat's pane title comes from its record at start (`fleet seat recipe <seat>` shows it)"),
     ("cubicles", "`fleet seat list` reads every seat's pane and state"),
@@ -61,6 +61,9 @@ pub fn not_a_verb(word: &str, usage: &str) -> Option<CliAnswer> {
 }
 
 pub const BOOT_BRIEF_USAGE: &str = "usage: fleet seat boot-brief [--rearm]";
+
+/// The first posture line of a lead seat's boot brief.
+pub const BRIEF_PM_LINE: &str = "Commit a test only for what would hurt (money, logins, lost data, refusals, reverts, releases), else show it by use; take out about as much as you put in; name what did this job before, and mend that.";
 
 pub const CALLER_ENV: [&str; 1] = ["FLEET_CHAT_ROOM"];
 
@@ -236,6 +239,7 @@ pub(super) fn seat_scrub_env(call: &Call<'_>, rest: &[String]) -> CliAnswer {
 
 
 const PANE_WOKEN_ARM: &str = "arm no `fleet chat wait` (pane-woken: fleet reaches you through your pane)";
+const WINDOWLESS_ARM: &str = "arm no `fleet chat wait` and leave nothing running (you have no window: a message starts your next turn, in this same session)";
 const PANE_WOKEN_EXPIRY: &str = "pane-woken: read `fleet chat read --dm` and your room at the start of each turn and before you stop";
 
 pub fn pyfmt(template: &str, fields: &[(&str, &str)]) -> String {
@@ -429,6 +433,36 @@ pub fn read_seat_jobs(seat: &str, global: &Path, setting: &dyn Fn(&str) -> Optio
     Some(jobs)
 }
 
+/// The seat's longest jobs sent since `since`, waiting included, longest first, at most three: `(id, seconds, node)`. What a
+/// check-in that says a build was slow means (crate::mood). Read from the store [`read_seat_jobs`] reads; a store that does
+/// not read names none. A landing room waits for commits by design, so it is no job anyone calls slow.
+pub(crate) fn longest_seat_jobs(seat: &str, global: &Path, setting: &dyn Fn(&str) -> Option<Value>, since: f64, now: f64) -> Vec<(String, f64, String)> {
+    let read = || -> Option<Vec<(String, f64, String)>> {
+        let root = expand_fleet_path(setting("fabd_node.root")?.as_str()?, global);
+        let db = Path::new(&root).join("state").join("fabd.sqlite3");
+        if !std::fs::symlink_metadata(&db).ok()?.file_type().is_file() {
+            return None;
+        }
+        let conn = rusqlite::Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        let _ = conn.busy_timeout(std::time::Duration::from_secs(2));
+        let mut stmt = conn
+            .prepare(
+                "SELECT j.job_id, COALESCE(r.finished_at, json_extract(CAST(s.spec AS TEXT), '$.current.finished_ms') / 1000.0, ?4) - s.created_at AS secs,
+                        COALESCE(j.selected_node_id, 'no node')
+                 FROM jobs j JOIN job_specs s ON s.project_id=j.project_id AND s.job_id=j.job_id
+                 LEFT JOIN job_results r ON r.project_id=j.project_id AND r.job_id=j.job_id
+                 WHERE j.rowid > (SELECT max(rowid) FROM jobs) - ?2 AND s.created_at >= ?3
+                   AND json_extract(CAST(s.spec AS TEXT), '$.current.serves.seat') = ?1
+                   AND instr(CAST(s.spec AS TEXT), 'scripts/land-room') = 0
+                 ORDER BY secs DESC LIMIT 3",
+            )
+            .ok()?;
+        let rows = stmt.query_map(rusqlite::params![seat, JOBS_SCANNED, since, now], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
+        rows.collect::<Result<_, _>>().ok()
+    };
+    read().unwrap_or_default()
+}
+
 /// Resolve `{global}` and `{fleet}` in a fleet path, as `fabd_node::expand_fleet_path` does (the seats crate cannot
 /// import fleetd-fab: the dependency runs the other way).
 fn expand_fleet_path(raw: &str, global: &Path) -> String {
@@ -448,9 +482,15 @@ pub struct WaiterProof {
     pub verdict: String,
 }
 
+/// Default boot brief opening lines (inlined constant).
+pub const BRIEF_STEPS: &[&str] = &[
+    "You are fleet seat '{seat}' (role {role}, room {room}).",
+    "Work in your isolated worktree. Preserve other sessions\u{2019} files and host configuration.",
+];
+
 /// The beacon a seat arms itself, as its harness makes the call; None for a pane-woken seat, which arms none.
 fn seat_arm(seat: &str, record: &Map<String, Value>, setting: &dyn Fn(&str) -> Option<Value>) -> Option<crate::wake::waiters::Arm> {
-    if crate::recipe::hookless(record.get("harness").and_then(Value::as_str).unwrap_or(""), Some(record)) { return None; }
+    if crate::recipe::fleet_wakes(record.get("harness").and_then(Value::as_str).unwrap_or(""), Some(record)) { return None; }
     let names = crate::recipe::arm_names(record);
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     Some(crate::wake::waiters::beacon_arm(&names, seat, setting))
@@ -467,6 +507,7 @@ pub(crate) fn beacon_step(seat: &str, record: &Map<String, Value>, setting: &dyn
     match seat_arm(&shell_quote(seat), record, setting) {
         Some(arm) if arm.warm => format!("First make this call, it arms your inbox beacon: {}.", arm.first()),
         Some(arm) => format!("First arm your inbox beacon: run `{}` with your native background tool, and again each time it ends.", arm.command),
+        None if crate::recipe::headless(record) => "You have no window: arm no inbox beacon and leave nothing running. A message that comes later starts your next turn, in this same session.".to_owned(),
         None => "Arm no inbox beacon: fleet wakes you through your pane.".to_owned(),
     }
 }
@@ -485,7 +526,7 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     let bridged = bridge_holds_waiter(record);
     let beacon = seat_arm(seat, record, &setting);
     let pane_woken = beacon.is_none();
-    let (arm, expiry) = beacon.map_or_else(|| (PANE_WOKEN_ARM.to_owned(), PANE_WOKEN_EXPIRY), |b| (b.first(), b.expiry));
+    let (arm, expiry) = beacon.map_or_else(|| (if crate::recipe::headless(record) { WINDOWLESS_ARM } else { PANE_WOKEN_ARM }.to_owned(), PANE_WOKEN_EXPIRY), |b| (b.first(), b.expiry));
     let room_shown = room.clone().unwrap_or_else(|| "derived at join (`fleet chat seats` shows it)".into());
     let room_flag = match room.as_deref() { None | Some("main") => String::new(), Some(r) => format!(" --room {r}") };
     let fields: [(&str, &str); 6] = [("seat", seat), ("role", &role), ("room", &room_shown), ("room_flag", &room_flag), ("arm", &arm), ("expiry", expiry)];
@@ -493,7 +534,7 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
     // as written, never a stale file's line.
     let posture = if pm {
         vec![
-            text_of(setting("seats.brief_pm_line")).unwrap_or_default(),
+            BRIEF_PM_LINE.to_owned(),
             "Delegate only when the task benefits; capacity never creates work.".to_owned(),
             "Report what changed, the checks that ran, and any remaining uncertainty.".to_owned(),
         ]
@@ -504,9 +545,9 @@ pub fn boot_brief(inp: &BriefInputs<'_>, rearm: bool) -> CliAnswer {
         "Resume the assigned task for seat {seat} (role {role}). Inspect current work before editing.",
     ];
     let steps = if rearm {
-        BRIEF_REARM_STEPS.iter().map(|s| (*s).to_owned()).collect()
+        BRIEF_REARM_STEPS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
     } else {
-        list_of(setting("seats.brief_steps"))
+        BRIEF_STEPS.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>()
     };
     let mut lines: Vec<String> = steps.iter().map(|l| pyfmt(l, &fields)).collect();
     if rearm {
@@ -697,8 +738,6 @@ mod tests {
         let setting = |key: &str| -> Option<Value> {
             match key {
                 "seats.role_traits" => Some(serde_json::json!(["*=goal_loop:on,goal_period:6h", "front-door=goal_loop:off,brief:worker", "seat:seat-b=goal_loop:on,goal_period:1h", "seat:seat-c=as:front-door"])),
-                "seats.brief_steps" => Some(serde_json::json!(["Seat {seat}, role {role}."])),
-                "seats.brief_pm_line" => Some(serde_json::json!("Own it.")),
                 _ => None,
             }
         };
@@ -706,16 +745,16 @@ mod tests {
         let loops = |lines: &[String]| lines.iter().find(|l| l.contains("/loop ")).cloned();
         let front = brief("seat-a", "front-door".into());
         assert_eq!(loops(&front), None, "{front:?}");
-        assert!(front.contains(&"Complete the assigned task and report its result. An empty queue is healthy.".to_owned()) && !front.contains(&"Own it.".to_owned()), "{front:?}");
-        assert_eq!(front[0], "Seat seat-a, role front-door.");
+        assert!(front.contains(&"Complete the assigned task and report its result. An empty queue is healthy.".to_owned()) && !front.contains(&BRIEF_PM_LINE.to_owned()), "{front:?}");
+        assert_eq!(front[0], "You are fleet seat 'seat-a' (role front-door, room derived at join (`fleet chat seats` shows it)).");
         assert!(loops(&brief("seat-b", "front-door".into())).as_deref().is_some_and(|l| l.contains("/loop 1h")));
         // A seat that only behaves by a role is still told the role its record names.
         let borrowed = brief("seat-c", "lead".into());
-        assert_eq!((loops(&borrowed), borrowed[0].as_str()), (None, "Seat seat-c, role lead."), "{borrowed:?}");
+        assert_eq!((loops(&borrowed), borrowed[0].as_str()), (None, "You are fleet seat 'seat-c' (role lead, room derived at join (`fleet chat seats` shows it))."), "{borrowed:?}");
         for role in ["lead", "worker", "piper"] {
             let lines = brief("seat-a", role.into());
             assert!(loops(&lines).as_deref().is_some_and(|l| l.contains("/loop 6h")), "{role}: {lines:?}");
-            assert!(lines.contains(&"Own it.".to_owned()), "{role}: {lines:?}");
+            assert!(lines.contains(&BRIEF_PM_LINE.to_owned()), "{role}: {lines:?}");
         }
     }
 
@@ -744,10 +783,10 @@ mod tests {
 
     #[test]
     fn a_brief_names_the_recorded_role_and_says_when_none_is() {
-        let setting = |key: &str| (key == "seats.brief_steps").then(|| serde_json::json!(["Seat {seat}, role {role}."]));
+        let setting = |_key: &str| -> Option<Value> { None };
         for (role, named) in [("expert".into(), "expert"), ("worker".into(), "worker"), ("lead".into(), "lead"), (Value::Null, "none recorded"), ("".into(), "none recorded")] {
             let fresh = boot_lines_at_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "role": role.clone()}), "named", "seat-a", false, &setting);
-            assert_eq!(fresh[0], format!("Seat seat-a, role {named}."));
+            assert_eq!(fresh[0], format!("You are fleet seat 'seat-a' (role {named}, room derived at join (`fleet chat seats` shows it))."));
             let rearm = boot_lines_at_with_settings(serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE, "role": role}), "named", "seat-a", true, &setting);
             assert_eq!(rearm[0], format!("Resume the assigned task for seat seat-a (role {named}). Inspect current work before editing."));
         }
@@ -795,80 +834,6 @@ mod tests {
         println!("{normalized}\nsha256:{digest}");
         assert_eq!(normalized, "{\"agy_waiter_arm\":true,\"devin_waiter_arm\":false}");
         assert_eq!(digest, "b2669bf3e9113a59a44a5d2bacf1dbb0011351f6b49c5e5252be7e08a860d491");
-    }
-
-    #[test]
-    fn boot_brief_custom_brief_steps_never_leaks_waiter_arm_or_expiry_to_pane_woken_seat() {
-        let record = serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "devin"});
-        for (mode_label, beacon_mode) in [("default", None), ("burst", Some("burst"))] {
-            let setting = |key: &str| -> Option<Value> {
-                match key {
-                    "seats.brief_steps" => Some(serde_json::json!(["Start {seat}: {arm}", "Expiry: {expiry}"])),
-                    "seats_advice.beacon_mode" => beacon_mode.map(|m| Value::String(m.to_owned())),
-                    _ => None,
-                }
-            };
-            let tag = format!("pane-custom-{mode_label}-fresh");
-            let lines = boot_lines_with_settings(record.clone(), &tag, false, &setting);
-            let step = &lines[0];
-            let expiry_line = lines.iter().find(|l| l.starts_with("Expiry: ")).expect("custom expiry step missing");
-            assert!(
-                step.contains("arm no `fleet chat wait`") && step.contains("pane-woken"),
-                "{tag}: custom {{arm}} must reflect pane-woken semantics: {step:?}"
-            );
-            assert!(
-                expiry_line.contains("pane-woken") && expiry_line.contains("fleet chat read --dm"),
-                "{tag}: custom {{expiry}} must reflect pane-woken semantics: {expiry_line:?}"
-            );
-            for forbidden in ["Bash(", "Monitor(", "fleet chat wait --seat", "run_in_background", "--follow", "one-shot:", "WARM:", "re-arm"] {
-                assert!(
-                    !lines.iter().any(|l| l.contains(forbidden)),
-                    "{tag}: pane-woken brief must not leak {forbidden:?}: {lines:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn boot_brief_custom_brief_steps_keeps_waiter_arm_and_expiry_for_hooked_and_self_waking_seats() {
-        let records = [
-            ("hooked", serde_json::json!({"harness": crate::recipe::CLAUDE_NATIVE})),
-            ("self-waking", serde_json::json!({"harness": crate::recipe::VENDOR_CLI, "cli": "agy"})),
-        ];
-        for (seat_label, record) in records {
-            for (mode_label, beacon_mode) in [("default", None), ("burst", Some("burst"))] {
-                let setting = |key: &str| -> Option<Value> {
-                    match key {
-                        "seats.brief_steps" => Some(serde_json::json!(["Start {seat}: {arm}", "Expiry: {expiry}"])),
-                        "seats_advice.beacon_mode" => beacon_mode.map(|m| Value::String(m.to_owned())),
-                        _ => None,
-                    }
-                };
-                let tag = format!("{seat_label}-custom-{mode_label}-fresh");
-                let lines = boot_lines_with_settings(record.clone(), &tag, false, &setting);
-                let step = &lines[0];
-                let expiry_line = lines.iter().find(|l| l.starts_with("Expiry: ")).expect("custom expiry step missing");
-                if seat_label == "hooked" {
-                    assert!(
-                        step.contains("Monitor(command: \"fleet chat wait --seat seat-a --replace --follow\""),
-                        "{tag}: hooked {{arm}} missing Monitor call: {step:?}"
-                    );
-                    assert!(
-                        expiry_line.contains(crate::wake::waiters::WARM_EXPIRY),
-                        "{tag}: hooked {{expiry}} missing warm rule: {expiry_line:?}"
-                    );
-                } else {
-                    assert!(
-                        step.contains("Bash(command: \"fleet chat wait --seat seat-a\", run_in_background: true)"),
-                        "{tag}: self-waking {{arm}} missing Bash call: {step:?}"
-                    );
-                    assert!(
-                        expiry_line.contains(crate::wake::waiters::ONE_SHOT_EXPIRY),
-                        "{tag}: self-waking {{expiry}} missing one-shot rule: {expiry_line:?}"
-                    );
-                }
-            }
-        }
     }
 }
 

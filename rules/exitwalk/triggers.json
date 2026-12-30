@@ -72,11 +72,11 @@
       },
       "cwd": "/tmp/exitwalk",
       "facts": {
-        "setting:judge.actions_override": [
-          "OWNER_OK=1"
-        ],
         "setting:judge.forge_clis": [
           "gh"
+        ],
+        "setting:judge.actions_override": [
+          "OWNER_OK=1"
         ],
         "setting:argv_guard.actions_workflow_runs": [],
         "registry.project": null
@@ -274,12 +274,12 @@
       },
       "cwd": "/tmp/exitwalk",
       "facts": {
+        "setting:judge.forge_clis": [
+          "gh"
+        ],
         "setting:judge.trunk_branches": [
           "main",
           "master"
-        ],
-        "setting:judge.forge_clis": [
-          "gh"
         ],
         "git.calls": [
           {
@@ -329,8 +329,6 @@
       },
       "cwd": "/tmp/exitwalk",
       "facts": {
-        "setting:judge.attribution_mode": "refuse",
-        "setting:judge.attribution_git_seconds": 5,
         "setting:judge.attribution_max_commits": 50,
         "setting:judge.attribution_marks": [
           "Co-Authored-By",
@@ -341,6 +339,8 @@
           "devin",
           "gpt"
         ],
+        "setting:judge.attribution_mode": "refuse",
+        "setting:judge.attribution_git_seconds": 5,
         "seat.chat_name": "exitwalk-seat",
         "git.push_words": [
           {
@@ -464,7 +464,6 @@
             "qualified": 0
           }
         },
-        "setting:subagent_cap.waiting_ceiling_x": 2,
         "clock.owner_tomorrow": "2026-12-20"
       }
     },
@@ -708,10 +707,6 @@
           "cores busy",
           "typing slow"
         ],
-        "setting:hub_load_guard.roles": [
-          "lead",
-          "hubkeeper"
-        ],
         "setting:hub_load_guard.seats": [],
         "env:FLEET_SEAT_ROLE": "lead",
         "payload:stop_hook_active": false,
@@ -765,6 +760,62 @@
           "match": "=printenv HOME",
           "how": "command",
           "command": "printenv HOME"
+        },
+        {
+          "match": "=compgen -e",
+          "how": "command",
+          "command": "compgen -e"
+        },
+        {
+          "match": "=test -n \"$NAME\"",
+          "how": "command",
+          "command": "test -n \"$NAME\"",
+          "facts": {
+            "shell.parse": {
+              "commands": [
+                {
+                  "program": "test",
+                  "origin": "top",
+                  "host": null,
+                  "words": [
+                    {
+                      "text": "test",
+                      "dynamic": false
+                    },
+                    {
+                      "text": "-n",
+                      "dynamic": false
+                    },
+                    {
+                      "text": "$NAME",
+                      "dynamic": false
+                    }
+                  ],
+                  "args": [
+                    {
+                      "text": "-n",
+                      "dynamic": false
+                    },
+                    {
+                      "text": "$NAME",
+                      "dynamic": false
+                    }
+                  ],
+                  "wrapped": [],
+                  "assigns": {},
+                  "redirects": [],
+                  "piped_from": null
+                }
+              ],
+              "scripts": [],
+              "unread": null,
+              "bound": {},
+              "assigned": [],
+              "loops": 0,
+              "loop_bodies": [],
+              "cwd_unsettled": false
+            }
+          }
         },
         {
           "match": "=env | grep '^PREFIX_'",
@@ -936,22 +987,7 @@
       "cwd": "/tmp/exitwalk",
       "facts": {
         "env:HOME": "/home/fixture",
-        "setting:legacy_fence.enabled": true,
-        "setting:legacy_fence.door_verbs": [
-          "deploy",
-          "hotfix",
-          "promote",
-          "rollback"
-        ],
-        "setting:legacy_fence.tree_markers": [
-          "scripts/deploy.py",
-          "fabd/releasefollow.py"
-        ],
-        "setting:legacy_fence.units": [
-          "fab-release-follow.service",
-          "fab-release-follow.timer"
-        ],
-        "setting:legacy_fence.instead": "`fab release door deploy|hotfix|promote|rollback <sha>` from the release fab on PATH (`fab release door status` reads it), or leave it to the release follower's timer (`fleetd tick release follow run --channel <channel> --timer`)"
+        "setting:legacy_fence.enabled": true
       },
       "exit_tries": [
         {
@@ -972,7 +1008,7 @@
         {
           "match": "fleetd tick release follow run",
           "how": "command",
-          "command": "fleetd tick release follow run --channel stable --timer"
+          "command": "fleetd tick release follow run --channel current --timer"
         }
       ]
     },
@@ -1236,6 +1272,7 @@
       },
       "cwd": "/tmp/shared-checkout",
       "facts": {
+        "setting:judge.rail_profile": "rail,leak",
         "git.calls": [
           {
             "at": "/tmp/shared-checkout",
@@ -1249,7 +1286,6 @@
             "help": false
           }
         ],
-        "setting:judge.rail_profile": "rail,leak",
         "shared.top": "/tmp/shared-checkout"
       },
       "exit_tries": [

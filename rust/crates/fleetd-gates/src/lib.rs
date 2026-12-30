@@ -16,6 +16,7 @@ pub mod commitguard;
 #[path = "../tests/commitguard_edit_checks.rs"]
 mod commitguard_edit_checks;
 pub mod escalation;
+pub mod projects;
 pub mod evalstatus;
 pub mod land;
 pub(crate) mod land_lease;

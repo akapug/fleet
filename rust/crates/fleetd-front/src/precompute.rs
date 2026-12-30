@@ -8,7 +8,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The verb this duty answers.
-pub const VERBS: [&str; 1] = ["precompute"];
+pub const VERBS: &[&str] = &["precompute"];
 
 /// What a call keeps of its deadline for the answer itself; a pass still running then answers that it runs on.
 const ANSWER_MARGIN: Duration = Duration::from_secs(3);
@@ -59,7 +59,7 @@ fn writes_by_words(request: &Map<String, Value>) -> bool {
 impl Duty for PrecomputeDuty {
     fn number(&self) -> u8 { 1 }
     fn ops(&self) -> &[&'static str] { &[] }
-    fn verbs(&self) -> &[&'static str] { &VERBS }
+    fn verbs(&self) -> &[&'static str] { VERBS }
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
         let words = call.words();
         match (call.op, words.first().map(String::as_str)) {
@@ -130,7 +130,11 @@ pub fn refresher_with_homes(
         let named = fleetd_seats::profiles::Named::of(&arm_global, seat, record, native.as_ref().and_then(Value::as_str));
         fleetd_seats::profiles::arms(|k| held.get(k), named.who())
     });
-    Arc::new(PrecomputeRefresher::new(global.to_path_buf(), user_home, setting, seat_names, seat_record, post).with_shared_homes(shared_homes).with_arm(arm).with_helpers(helpers))
+    let (res_global, res_front) = (global.to_path_buf(), state_root.to_path_buf());
+    let resolve_seat: fleetd_bones::precompute::ResolveSeatFn = Arc::new(move |raw: String| {
+        fleetd_seats::record::current_name(&res_global, &res_front, raw)
+    });
+    Arc::new(PrecomputeRefresher::new(global.to_path_buf(), user_home, setting, seat_names, seat_record, post).with_shared_homes(shared_homes).with_arm(arm).with_helpers(helpers).with_resolve_seat(resolve_seat))
 }
 
 /// Whom a refused latch relaunch pages: the seat `bones.latch.page_seat` names, else the keeper's escalation lead.
@@ -249,12 +253,13 @@ pub fn latch_with_homes(
 
     /// Seconds between latch-source polls.
     const LATCH_EVERY_S: u64 = 60;
+    /// Consecutive compaction outcomes window for native harnesses before flagging latched.
+    const LATCH_OUTCOME_WINDOW: f64 = 6.0;
     let every = std::time::Duration::from_secs(LATCH_EVERY_S);
-    let window = setting.clone();
     let limit = fleetd_bones::latch::Limit {
         file: global.join(".state").join("latch-relaunch.json"),
         again_s: Arc::new(|| 86_400.0),
-        outcome_window: Arc::new(move || window.num("bones.latch.outcome_window").unwrap_or(6.0)),
+        outcome_window: Arc::new(|| LATCH_OUTCOME_WINDOW),
     };
     fleetd_bones::latch::mount(bones, every, detect, seat_record, read_turn, confirm, relaunch, limit, page)
 }

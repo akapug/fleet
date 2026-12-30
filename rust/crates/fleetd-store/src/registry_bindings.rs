@@ -123,13 +123,13 @@ pub fn load(state_root: &Path) -> Result<Vec<Binding>, String> {
         Err(_) => return Err(PRIVATE_FILE.to_string()),
     };
     let uid = fleetd_infra::peer::effective_uid();
-    let root_forbidden = fleetd_infra::os_user::state_root_forbidden_mode_bits(state_root);
+    let private_owned = |m: &std::fs::Metadata| m.uid() == uid && m.permissions().mode() & 0o077 == 0;
     let root = std::fs::symlink_metadata(state_root).map_err(|_| PRIVATE_ROOT.to_string())?;
-    if !root.is_dir() || root.uid() != uid || root.permissions().mode() & root_forbidden != 0 {
+    if !root.is_dir() || !private_owned(&root) {
         return Err(PRIVATE_ROOT.to_string());
     }
     let info = file.metadata().map_err(|_| PRIVATE_FILE.to_string())?;
-    if !info.is_file() || info.uid() != uid || info.permissions().mode() & 0o077 != 0 || info.nlink() != 1 {
+    if !info.is_file() || !private_owned(&info) || info.nlink() != 1 {
         return Err(PRIVATE_FILE.to_string());
     }
     let mut raw = Vec::new();
@@ -258,65 +258,5 @@ mod tests {
         assert_eq!(load(&state).unwrap_err(), "duplicate registry identity binding");
 
         let _ = fs::remove_dir_all(&root);
-    }
-
-    // danger: refusal: `registry_bindings::load` must accept 0710 on an actively isolated `<global>/fleetd-front`
-    // state_root while still refusing 0710 when `seats.isolated_seats` is empty, refusing wider modes (0750/0730/0711),
-    // refusing 0710 on arbitrary subdirs, and keeping `registry-bindings.json` strictly 0600.
-    #[test]
-    fn load_allows_0710_only_for_isolated_state_root_and_keeps_file_0600() {
-        let base = std::env::temp_dir().join(format!("g5-regbind-iso-0710-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&base);
-        let global = base.join("_global");
-        let state = global.join("fleetd-front");
-        let sub = state.join("identity");
-        let repo = base.join("repo");
-        for d in [&global, &state, &sub, &repo] {
-            fs::create_dir_all(d).unwrap();
-        }
-        let doc = serde_json::json!({
-            "v": 1,
-            "bindings": [
-                {"project_id": "p1", "repo_id": "r1", "key": "a", "path": repo.display().to_string()}
-            ]
-        });
-        for dir in [&state, &sub] {
-            let f = dir.join(FILE);
-            fs::write(&f, doc.to_string()).unwrap();
-            fs::set_permissions(&f, Permissions::from_mode(0o600)).unwrap();
-        }
-
-        // Without seats.isolated_seats: 0710 on fleetd-front is refused.
-        fs::set_permissions(&state, Permissions::from_mode(0o710)).unwrap();
-        assert_eq!(load(&state).unwrap_err(), PRIVATE_ROOT);
-
-        // With delta-form seats.isolated_seats: 0710 on `<global>/fleetd-front` loads cleanly.
-        fs::write(
-            global.join("settings.json"),
-            serde_json::json!({
-                fleetd_infra::os_user::ISOLATED_SEATS_KEY: {"add": ["app-qwen"], "drop": []},
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert_eq!(load(&state).expect("0710 isolated fleetd-front loads").len(), 1);
-
-        // Wider modes on state_root still refused.
-        for bad in [0o750, 0o730, 0o711] {
-            fs::set_permissions(&state, Permissions::from_mode(bad)).unwrap();
-            assert_eq!(load(&state).unwrap_err(), PRIVATE_ROOT, "mode {bad:04o} must be refused");
-        }
-        fs::set_permissions(&state, Permissions::from_mode(0o710)).unwrap();
-
-        // registry-bindings.json must stay strictly 0600 even when isolated.
-        fs::set_permissions(state.join(FILE), Permissions::from_mode(0o610)).unwrap();
-        assert_eq!(load(&state).unwrap_err(), PRIVATE_FILE);
-        fs::set_permissions(state.join(FILE), Permissions::from_mode(0o600)).unwrap();
-
-        // Arbitrary subdirectory `identity/` still refuses 0710.
-        fs::set_permissions(&sub, Permissions::from_mode(0o710)).unwrap();
-        assert_eq!(load(&sub).unwrap_err(), PRIVATE_ROOT);
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

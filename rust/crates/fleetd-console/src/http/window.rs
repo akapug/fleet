@@ -368,7 +368,7 @@ impl Console {
                 HttpResponse::json(status, body)
             }
             ("/api/owner/react", _, Some(chat)) => {
-                let (status, body) = chat.react(fields);
+                let (status, body) = chat.react(fields, None);
                 HttpResponse::json(status, body)
             }
             (_, _, Some(chat)) if CHAT.contains(&path) => {

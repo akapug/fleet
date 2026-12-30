@@ -24,6 +24,7 @@ pub(super) fn control_post(path: &str) -> bool {
             | "/api/owner/break-glass"
             | "/api/owner/guard" | "/api/owner/outward"
             | "/api/owner/seat"
+            | "/api/owner/agents"
             | "/api/owner/seat/rename"
             | "/api/owner/kudos"
             | "/api/owner/burn/declare"
@@ -31,6 +32,9 @@ pub(super) fn control_post(path: &str) -> bool {
             | "/api/owner/land/keep"
             | "/api/owner/land/take-out"
             | "/api/owner/projects/team"
+            | "/api/owner/projects/add"
+            | "/api/owner/projects/lead"
+            | "/api/owner/projects/account"
     )
 }
 

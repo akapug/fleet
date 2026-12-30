@@ -8,7 +8,7 @@
 //! fleet models tree [--json] | tree set WORD... | tree add WORD [N] | tree rm WORD   (each write with --because TEXT)
 //! ```
 //!
-//! The lifecycle lives in `models.roles` (the ordered vocabulary), `models.assign` ({subject: role}), `models.rank` (his
+//! The lifecycle uses the fixed ordered vocabulary [`DEFAULT_ROLES`], `models.assign` ({subject: role}), `models.rank` (his
 //! ordering) and `models.proposals` (agent rows); the fallback is `models.review_tree`. EVERY WRITE IS ONE SETTINGS
 //! CHANGE through the product's own writer (`Product::set_key`: the override's lock, the catalog's law and one
 //! settings-changes.jsonl row), so there is no second store; a proposal only ever appends to `models.proposals`, and
@@ -25,7 +25,7 @@ use super::products_write::{SetOpts, WriteResult};
 use super::shipmode::{caller_admit, flag, flags};
 use super::val::Value;
 
-pub const ROLES_KEY: &str = "models.roles";
+pub const DEFAULT_ROLES: &[&str] = &["serving", "trial", "comparison", "longtail", "off", "dropped"];
 pub const ASSIGN_KEY: &str = "models.assign";
 pub const RANK_KEY: &str = "models.rank";
 pub const PROPOSALS_KEY: &str = "models.proposals";
@@ -53,7 +53,7 @@ fn name(word: &str) -> Result<&str, String> {
 }
 
 fn role<'a>(word: &'a str, roles: &[String]) -> Result<&'a str, String> {
-    if roles.iter().any(|r| r == word) { Ok(word) } else { Err(format!("{} is not a role; {ROLES_KEY} ships {}", repr(word), roles.join(", "))) }
+    if roles.iter().any(|r| r == word) { Ok(word) } else { Err(format!("{} is not a role; valid roles are {}", repr(word), roles.join(", "))) }
 }
 
 /// Python `str(value)` for a word a settings list holds.
@@ -109,14 +109,9 @@ impl Reader<'_> {
         Err(format!("{key} is not the {} this verb writes; fix it by hand", if object { "dict" } else { "list" }))
     }
 
-    /// The ordered lifecycle vocabulary. A table that will not read is an error, never an empty vocabulary.
+    /// The ordered lifecycle vocabulary.
     pub fn roles(&self) -> Result<Vec<String>, String> {
-        let value = self.get(ROLES_KEY)?;
-        let words: Vec<String> = super::val::as_list(&value).unwrap_or(&[]).iter().map(word_of).filter(|w| !w.trim().is_empty()).collect();
-        if words.is_empty() {
-            return Err(format!("{ROLES_KEY} names no role; the model table cannot be read"));
-        }
-        Ok(words)
+        Ok(DEFAULT_ROLES.iter().map(|s| (*s).to_owned()).collect())
     }
 
     pub fn assignments(&self) -> Result<Vec<(String, Value)>, String> {
@@ -222,7 +217,7 @@ impl Writer<'_> {
             let held = assign.iter().find(|(k, _)| k == who).map(|(_, v)| word_of(v))
                 .ok_or_else(|| format!("{who} has no role to {step}; set NAME ROLE first"))?;
             let at = roles.iter().position(|r| *r == held)
-                .ok_or_else(|| format!("{who} holds {}, which {ROLES_KEY} does not name; fix one of them first", repr(&held)))?;
+                .ok_or_else(|| format!("{who} holds {}, which is not a valid model role; fix it first", repr(&held)))?;
             match (step, at) {
                 ("promote", 0) => return Err(format!("{who} is already at the top rung ({})", roles[0])),
                 ("promote", at) => roles[at - 1].clone(),

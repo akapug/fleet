@@ -31,6 +31,13 @@ const MAX_WAKE_SEAT_MAP: usize = 4096;
 /// same-day `waiter_epoch` (`fresh_evidence`, fleet/675) and carry/retire checks always see active seats while
 /// dead/ephemeral seats are reaped during mutations and non-blocking census.
 const WAKE_SEAT_IDLE_TTL_S: f64 = 24.0 * 3600.0;
+/// The places the front's wait pool needs for each agent heard from (the front never holds fewer than its own floor).
+const PLACES_PER_AGENT: usize = 4;
+/// An agent is heard from while a wait of it asked within this long: a wait returns each hold, under a minute.
+const AGENT_HEARD_S: f64 = 600.0;
+
+/// One `fleet chat wait` command: the seat, the session it named, `--follow`, the room it named, `--ambient`.
+pub(crate) type WaitCommand = (String, Option<String>, bool, Option<String>, bool);
 
 pub const MAX_COUNT_BYTES: usize = 65536;
 const CAUGHT_UP_COUNT_BYTES: usize = 16_777_216;
@@ -53,6 +60,9 @@ pub struct DeliveredReport {
     pub notes: Vec<String>,
 }
 
+/// A mark written on another file (a state folder copied to another machine keeps the bytes and changes device and inode)
+/// is counted from the end of the row it stands after, as `delivery::window` finds it. The last answer is true when that
+/// row is no longer here: the count then starts at the room's oldest row.
 pub fn passed(
     store: &ChatStore,
     room: &str,
@@ -60,40 +70,56 @@ pub fn passed(
     end: &Map<String, Value>,
     seat: &str,
     sc: &crate::deliverable::Scope,
-) -> (BTreeMap<String, usize>, usize, bool) {
+) -> (BTreeMap<String, usize>, usize, bool, bool) {
     let mut by: BTreeMap<String, usize> = BTreeMap::new();
     let mut addressed = 0usize;
-    let same =
-        cur.is_some_and(|c| c.get("dev") == end.get("dev") && c.get("ino") == end.get("ino"));
-    if !same {
-        return (by, addressed, false);
-    }
-    let cur = cur.expect("same generation implies a cursor");
-    let start = int_off(cur);
+    let mut lost = false;
+    let Some(cur) = cur else { return (by, addressed, false, lost) };
+    let path = store.room_path(room);
+    let start = if cur.get("dev") == end.get("dev") && cur.get("ino") == end.get("ino") {
+        int_off(cur)
+    } else {
+        let Ok(body) = fleetd_infra::fs::read_regular(&path) else { return (by, addressed, false, lost) };
+        let cur = Value::Object(cur.clone());
+        let (known, key) = crate::cursor::cursor_row(&cur);
+        let text = |k: &str| cur.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string);
+        match text("skip").or(if known { key.clone() } else { text("rid") }) {
+            Some(row) => match crate::rotate::said_rows(&body).iter().find(|r| r.key == row) {
+                Some(said) => said.end,
+                None => {
+                    lost = true;
+                    0
+                }
+            },
+            None => {
+                lost = !(known && key.is_none()) && cur.get("off").and_then(Value::as_u64) != Some(0);
+                0
+            }
+        }
+    };
     let stop = int_off(end);
     if stop <= start {
-        return (by, addressed, true);
+        return (by, addressed, true, lost);
     }
     let settings = store.settings().snapshot();
     let cap = CAUGHT_UP_COUNT_BYTES.min(MAX_COUNT_BYTES);
-    let path = store.room_path(room);
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     let mut fh = match fleetd_infra::fs::open_no_follow(&path, &mut opts, true) {
         Ok(f) => f,
-        Err(_) => return (by, addressed, false),
+        Err(_) => return (by, addressed, false, lost),
     };
     if !fh.metadata().is_ok_and(|m| m.is_file()) {
-        return (by, addressed, false);
+        return (by, addressed, false, lost);
     }
     use std::io::{Read, Seek};
     if fh.seek(std::io::SeekFrom::Start(start)).is_err() {
-        return (by, addressed, false);
+        return (by, addressed, false, lost);
     }
     let want = (stop - start).min(cap as u64) as usize;
     let mut data = Vec::with_capacity(want);
     if fh.take(want as u64).read_to_end(&mut data).is_err() {
-        return (by, addressed, false);
+        return (by, addressed, false, lost);
     }
     let complete = (stop - start) <= cap as u64;
     let pieces: Vec<&[u8]> = data.split(|b| *b == b'\n').collect();
@@ -120,7 +146,7 @@ pub fn passed(
             addressed += 1;
         }
     }
-    (by, addressed, complete)
+    (by, addressed, complete, lost)
 }
 
 fn int_off(row: &Map<String, Value>) -> u64 {
@@ -153,6 +179,7 @@ pub fn caught_up(
     let mut total: BTreeMap<String, usize> = BTreeMap::new();
     let mut addressed = 0usize;
     let mut short: Vec<String> = Vec::new();
+    let mut gone: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for r in &rooms {
         let outcome: std::result::Result<(), String> = (|| {
@@ -176,7 +203,7 @@ pub fn caught_up(
             let end = crate::wake::baseline(store, r, false, None).map_err(|e| e.to_string())?;
             if end.get("dev").is_none_or(Value::is_null) { return Ok(()); }
             let cur = crate::cursor::checked(store, r, seat, session, false).0.and_then(|v| v.as_object().cloned());
-            let (by, mine, whole) = passed(store, r, cur.as_ref(), &end, seat, &sc);
+            let (by, mine, whole, lost) = passed(store, r, cur.as_ref(), &end, seat, &sc);
             let commit_one = |sess: Option<&str>| {
                 crate::cursor::commit(store, r, seat, sess, Some(end.clone()), Some(end.clone())).map_err(|e| e.to_string())
             };
@@ -186,6 +213,7 @@ pub fn caught_up(
             for (who, n) in by { *total.entry(who).or_default() += n; }
             addressed += mine;
             if !whole { short.push(r.clone()); }
+            if lost { gone.push(r.clone()); }
             Ok(())
         })();
         if let Err(e) = outcome { failed.push(format!("{r} ({e})")); }
@@ -207,6 +235,12 @@ pub fn caught_up(
         lines.push(format!(
             "[fleet chat] counted only the first {CAUGHT_UP_COUNT_BYTES} bytes past your old position in: {}",
             short.join(", ")
+        ));
+    }
+    if !gone.is_empty() {
+        lines.push(format!(
+            "[fleet chat] the row your mark stood after is gone, so the count starts at the oldest row and may hold rows you read, in: {}",
+            gone.join(", ")
         ));
     }
     if !failed.is_empty() {
@@ -321,7 +355,7 @@ fn is_addressed_to_row(
     }) || row.get("rfrom").and_then(Value::as_str).is_some_and(|rf| my_names.iter().any(|m| m.eq_ignore_ascii_case(rf))) {
         return true;
     }
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
     let name_vec: Vec<String> = my_names.iter().cloned().collect();
     // A pair's standing room is a conversation (chat.pair_room_addressed): the partner's row is addressed to this seat, @ or
     // not, as deliverable::deliverable reads it for the boundary; without it a --room wait stayed quiet on a meld turn.
@@ -329,7 +363,7 @@ fn is_addressed_to_row(
         return true;
     }
     let owner = crate::needs_act::owner_message(row, settings);
-    crate::address::broadcast(text, true, owner)
+    crate::address::broadcast(text, settings.flag("wake.broadcast_lead_only"), owner)
 }
 
 #[derive(Debug, Clone)]
@@ -435,11 +469,15 @@ struct WakeState {
     arm_seq: u64,
     carry_seq: u64,
     armed: BTreeMap<(String, Option<String>), u64>,
+    /// The newest waiting process armed for each command, by `(start time, pid)`: an older one returns between two holds,
+    /// when it is in no other table, and is told here.
+    newest: BTreeMap<WaitCommand, (u64, u64)>,
+    /// When (Unix seconds) a wait of each seat last asked for a place.
+    heard: BTreeMap<String, f64>,
     armed_at: BTreeMap<(String, Option<String>), f64>,
     /// `(retired_generation, stamped_epoch_s)` per seat.
     retired_gen: BTreeMap<String, (u64, f64)>,
     carried: BTreeMap<String, CarriedEntry>,
-    next_waiter_id: u64,
     waiters: BTreeMap<u64, ParkedWaiter>,
     reaped: BTreeMap<ReapKey, Option<u64>>,
     reaped_order: std::collections::VecDeque<ReapKey>,
@@ -453,6 +491,7 @@ struct WakeState {
     forgot: u64,
     /// [`forgot`](Self::forgot) for one seat alone: its own act (an ack, a join, a catch-up) moved what it is owed in any room.
     seat_forgot: BTreeMap<String, u64>,
+    seat_boundary_forgot: BTreeMap<String, u64>,
     /// How many room writes `written` keeps (chat.wake_answer_rooms); a wait whose token is older reads "any room may have
     /// moved". The plane starts at the shipped value and takes the setting's at each wait.
     answer_rooms: usize,
@@ -505,13 +544,19 @@ impl WakeState {
         let Some(&marked) = self.reaped.get(&key) else { return false };
         start.is_none() || marked.is_none() || marked == start
     }
-    /// Whether waiter `me` has to stand behind: another of its session and command is at the front, or the ring that one
-    /// printed awaits its `chat.rung`, for one that `stood` (bounded, so a client killed between the two loses nothing: the row is offered again).
+    /// One front reader per session and audience. A follower can still replace a follower, but it and a one-shot
+    /// would both print the same post. Only a reader that stood behind waits for `chat.rung`: a fresh retry after
+    /// a lost answer must still get the row, and a dead client cannot hold the queue past `RING_UNCONFIRMED`.
     fn taken(&self, me: u64, seat_lower: &str, req: &WaitRequest, stood: bool) -> bool {
-        self.waiters.iter().any(|(&id, w)| {
+        if self.waiters.iter().any(|(&id, w)| {
             id != me && w.front && !w.retired && w.seat_lower == seat_lower && w.session == req.session
-                && w.kind == req.kind && w.room == req.primary && w.ambient == req.ambient
-        }) || stood && self.rings.values().any(|r| {
+                && w.room == req.primary && w.ambient == req.ambient && (!req.follow || w.kind != req.kind)
+        }) { return true; }
+        if !stood { return false; }
+        // Between events the previous ring is confirmed but the room cursor still awaits the last event.
+        let continuing = !req.follow && self.next_events.get(&(seat_lower.to_string(), req.session.clone()))
+            .is_some_and(|next| next.after.elapsed() < RING_UNCONFIRMED);
+        continuing || self.rings.values().any(|r| {
             r.seat_lower == seat_lower && r.session == req.session && r.at.is_some_and(|t| t.elapsed() < RING_UNCONFIRMED)
         })
     }
@@ -535,7 +580,8 @@ impl WakeState {
     }
     fn record_arm(&mut self, seat_lower: String, kind: Option<String>, mark: u64, now_s: f64) {
         let key = (seat_lower, kind);
-        self.armed.insert(key.clone(), mark);
+        // A queued reader is visible to the census but cannot supersede the reader already at the front.
+        self.armed.entry(key.clone()).or_insert(mark);
         self.armed_at.insert(key, now_s);
         self.prune_seats(now_s);
     }
@@ -609,6 +655,9 @@ impl WakeState {
     }
     fn forgot_for(&self, seat_lower: &str) -> u64 {
         self.forgot.max(self.seat_forgot.get(seat_lower).copied().unwrap_or(0))
+    }
+    fn boundary_forgot_for(&self, seat_lower: &str) -> u64 {
+        self.forgot.max(self.seat_boundary_forgot.get(seat_lower).copied().unwrap_or(0))
     }
     fn rooms_since_token(&self, instance: &str, token: Option<&str>, seat_lower: &str) -> Option<BTreeSet<String>> {
         let (gen, partial) = parse_token_gen(instance, token)?;
@@ -711,8 +760,7 @@ impl WakePlane {
             .filter(|at| *at > 0.0)
     }
 
-    /// A seat's own act changed what it is owed: its waits look through every room again, everybody else's through
-    /// none. Under [`notify`](Self::notify) every ack sent each parked seat through all rooms.
+    /// A seat's own act changed what it is owed: its waits look through every room again, everybody else's through none.
     pub(crate) fn notify_seat(&self, names: BTreeSet<String>) {
         if let Ok(mut guard) = self.state.lock() {
             guard.generation = guard.generation.saturating_add(1);
@@ -722,6 +770,28 @@ impl WakePlane {
                 guard.forgot = generation;
             }
             guard.seat_forgot.extend(names.into_iter().map(|n| (n, generation)));
+            self.cond.notify_all();
+        }
+    }
+
+    /// A seat joined or updated its roster aliases: invalidate both its wait scans and its boundary scan so any newly
+    /// matching standing rooms are discovered on its next boundary.
+    pub(crate) fn notify_seat_join(&self, names: BTreeSet<String>) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.generation = guard.generation.saturating_add(1);
+            let generation = guard.generation;
+            if guard.seat_forgot.len() + names.len() > MAX_WAKE_SEAT_MAP {
+                guard.seat_forgot.clear();
+                guard.forgot = generation;
+            }
+            if guard.seat_boundary_forgot.len() + names.len() > MAX_WAKE_SEAT_MAP {
+                guard.seat_boundary_forgot.clear();
+                guard.forgot = generation;
+            }
+            for n in names {
+                guard.seat_forgot.insert(n.clone(), generation);
+                guard.seat_boundary_forgot.insert(n, generation);
+            }
             self.cond.notify_all();
         }
     }
@@ -922,21 +992,26 @@ impl WakePlane {
         };
         let end = park_until.min(start + fleetd_infra::time::safe_duration_secs(req.hold_ms as f64 / 1000.0));
 
-        let (waiter_id, mark) = {
+        let waiter_id = {
             let mut guard = self.state.lock().map_err(|_| map_err(ChatError::UnknownStorage("wake plane lock poisoned".into())))?;
             guard.clear_stale_reap_mark(&seat_lower, &req.kind, req.pid, req.start);
             if guard.is_reaped(&seat_lower, &req.kind, req.pid, req.start) {
                 let tok = format!("{}:{}", self.instance, guard.generation);
                 return Ok(WaitOutcome::empty(tok, self.instance.clone(), true, None, false));
             }
-            guard.next_waiter_id = guard.next_waiter_id.saturating_add(1);
-            let id = guard.next_waiter_id;
+            guard.arm_seq = guard.arm_seq.saturating_add(1);
+            let id = guard.arm_seq;
+            // A newer follower is over the older one at the front; it is so too over one that still stands behind, which
+            // would else take the place after it and end the watch that was just renewed.
+            for w in guard.waiters.values_mut().filter(|w| req.follow && !w.front && w.seat_lower == seat_lower
+                && w.session == req.session && w.kind == req.kind && w.room == req.primary && w.ambient == req.ambient) { w.retired = true; }
             guard.waiters.insert(id, ParkedWaiter {
                 seat_lower: seat_lower.clone(), session: req.session.clone(), kind: req.kind.clone(), room: req.primary.clone(),
                 ambient: req.ambient, pid: req.pid, start: req.start, retired: false, carry_release: None, front: false,
             });
+            guard.record_arm(seat_lower.clone(), req.kind.clone(), id, crate::readop::now_epoch_f64());
             let mut stood = false;
-            while !req.follow && !guard.is_retired(id) && guard.moved_to(&seat_lower, req.release.as_deref(), id).is_none()
+            while !guard.is_retired(id) && guard.moved_to(&seat_lower, req.release.as_deref(), id).is_none()
                 && guard.taken(id, &seat_lower, req, stood)
             {
                 stood = true;
@@ -957,17 +1032,14 @@ impl WakePlane {
                 return Ok(WaitOutcome::empty(tok, self.instance.clone(), retired, moved.filter(|_| !retired), false));
             }
             if let Some(w) = guard.waiters.get_mut(&id) { w.front = true; }
-            guard.arm_seq = guard.arm_seq.saturating_add(1);
-            let mark = guard.arm_seq;
-            let armed_at = crate::readop::now_epoch_f64();
-            guard.record_arm(seat_lower.clone(), req.kind.clone(), mark, armed_at);
+            guard.armed.insert((seat_lower.clone(), req.kind.clone()), id);
             self.cond.notify_all();
-            (id, mark)
+            id
         };
 
-        let result = match self.next_event(store, req, &seat_lower, waiter_id, mark) {
+        let result = match self.next_event(store, req, &seat_lower, waiter_id) {
             Some(out) => Ok(out),
-            None => self.wait_loop(store, req, &seat_lower, waiter_id, mark, end, watch, fence, cutoff, bundle,
+            None => self.wait_loop(store, req, &seat_lower, waiter_id, end, watch, fence, cutoff, bundle,
                 || aliases_for(store, &req.seat)),
         };
         if let Ok(mut guard) = self.state.lock() {
@@ -986,7 +1058,7 @@ impl WakePlane {
 
     /// The next event of the ring this follower's last wait began, [`RING_APART`] behind it. Only the same watch, asking with
     /// that answer's token, gets it: any other look drops it, and its rows, still new, ring again.
-    fn next_event(&self, store: &ChatStore, req: &WaitRequest, seat_lower: &str, waiter_id: u64, mark: u64) -> Option<WaitOutcome> {
+    fn next_event(&self, store: &ChatStore, req: &WaitRequest, seat_lower: &str, waiter_id: u64) -> Option<WaitOutcome> {
         if !req.follow { return None; }
         let key = (seat_lower.to_string(), req.session.clone());
         let mut guard = self.state.lock().ok()?;
@@ -995,7 +1067,7 @@ impl WakePlane {
             return None;
         }
         loop {
-            if guard.is_retired(waiter_id) || !guard.is_current(seat_lower, &req.kind, mark) { return None; }
+            if guard.is_retired(waiter_id) || !guard.is_current(seat_lower, &req.kind, waiter_id) { return None; }
             let wait = next.after.saturating_duration_since(instant_now());
             if wait.is_zero() { break; }
             guard = self.cond.wait_timeout(guard, park_for(wait)).ok()?.0;
@@ -1024,7 +1096,6 @@ impl WakePlane {
         req: &WaitRequest,
         seat_lower: &str,
         waiter_id: u64,
-        mark: u64,
         end: Instant,
         watch: Option<&crate::wake::RoomWatch>,
         fence: Option<&WaitFence<'_>>,
@@ -1033,7 +1104,8 @@ impl WakePlane {
         mut read_names: impl FnMut() -> BTreeSet<String>,
     ) -> std::result::Result<WaitOutcome, Refusal> {
         // A bundle scans every row: an ask past the cap would wait out the window unseen.
-        let max_rows = (!req.follow && bundle.is_none()).then(|| store.settings().usize("chat.wait_max_rows"));
+        const WAIT_MAX_ROWS: usize = 5;
+        let max_rows = (!req.follow && bundle.is_none()).then_some(WAIT_MAX_ROWS);
         let scan_cutoff = fence.map(|_| cutoff);
         let mut base_token = req.token.clone();
         let mut armed_pass = req.token.is_none();
@@ -1069,7 +1141,7 @@ impl WakePlane {
                 let tok = format!("{}:{}", self.instance, guard.generation);
                 if guard.is_retired(waiter_id)
                     || guard.is_reaped(seat_lower, &req.kind, req.pid, req.start)
-                    || !guard.is_current(seat_lower, &req.kind, mark)
+                    || !guard.is_current(seat_lower, &req.kind, waiter_id)
                     || guard.retired_before(&self.instance, seat_lower, base_token.as_deref())
                 {
                     return Ok(WaitOutcome::empty(tok, self.instance.clone(), true, None, false));
@@ -1166,7 +1238,7 @@ impl WakePlane {
                     }
                     if look.why.is_some() && !scan.rows.is_empty() {
                         let rest_held: BTreeSet<String> = found.iter().filter(|f| look.aside.contains(&f.key())).map(|f| f.room.clone()).collect();
-                        return self.offer_ring(store, req, seat_lower, waiter_id, mark, &my_names, scan, &tok, scan_cutoff, look.offer, rest_held);
+                        return self.offer_ring(store, req, seat_lower, waiter_id, &my_names, scan, &tok, scan_cutoff, look.offer, rest_held);
                     }
                     held_now = true;
                     if scan.omitted == 0 { held_rooms.clear(); }
@@ -1223,7 +1295,7 @@ impl WakePlane {
             let park_until = recheck_at.map_or(end, |r| r.min(end));
             let _ = self.cond.wait_timeout_while(guard, park_for(park_until.saturating_duration_since(now)), |g| {
                 g.generation == mine_gen
-                    && g.is_current(seat_lower, &req.kind, mark)
+                    && g.is_current(seat_lower, &req.kind, waiter_id)
                     && !g.is_retired(waiter_id)
                     && !g.is_reaped(seat_lower, &req.kind, req.pid, req.start)
                     && g.moved_to(seat_lower, req.release.as_deref(), waiter_id).is_none()
@@ -1240,7 +1312,6 @@ impl WakePlane {
         req: &WaitRequest,
         seat_lower: &str,
         waiter_id: u64,
-        mark: u64,
         my_names: &BTreeSet<String>,
         scan: UnreadScan,
         tok: &str,
@@ -1258,7 +1329,7 @@ impl WakePlane {
         let current = crate::cursor::check_cutoff(scan_cutoff).is_ok()
             && !(guard.is_retired(waiter_id)
                 || guard.is_reaped(seat_lower, &req.kind, req.pid, req.start)
-                || !guard.is_current(seat_lower, &req.kind, mark));
+                || !guard.is_current(seat_lower, &req.kind, waiter_id));
         if !current {
             let late = crate::cursor::check_cutoff(scan_cutoff).is_err();
             let gen = guard.generation;
@@ -1312,7 +1383,7 @@ impl WakePlane {
     /// The caller still checks standing rooms on an incomplete history and pins its own DM.
     pub(crate) fn boundary_since(&self, token: Option<u64>, seat: &str) -> (Option<u64>, bool, BTreeSet<String>) {
         let Ok(state) = self.state.lock() else { return (None, true, BTreeSet::new()) };
-        let gap = token.is_none_or(|t| t < state.forgot_for(&seat.trim().to_lowercase()) || t > state.generation);
+        let gap = token.is_none_or(|t| t < state.boundary_forgot_for(&seat.trim().to_lowercase()) || t > state.generation);
         let after = token.filter(|t| *t <= state.generation).unwrap_or(0);
         let rooms = state.written.iter().rev().take_while(|(g, _)| *g > after)
             .filter(|(_, r)| !r.starts_with(DM_PREFIX)).map(|(_, r)| r.clone()).collect();
@@ -1432,6 +1503,34 @@ impl WakePlane {
             }
         }
         None
+    }
+
+    pub(crate) fn outrun(&self, command: &WaitCommand, pid: u64, start: u64, proc_root: &Path) -> bool {
+        let Some((newest_start, newest)) = self.state.lock().ok().and_then(|g| g.newest.get(command).copied()) else { return false };
+        (newest_start, newest) > (start, pid)
+            && crate::beacons::starttime(newest, proc_root) == Some(newest_start)
+            && proc_unread(newest, command.2, proc_root).is_none()
+    }
+
+    /// A wait of this command armed: it is the newest unless a newer one lives ([`outrun`](Self::outrun), asked first).
+    pub(crate) fn note_arm(&self, command: WaitCommand, pid: u64, start: u64) {
+        let Ok(mut guard) = self.state.lock() else { return };
+        if guard.newest.len() >= MAX_WAKE_SEAT_MAP { guard.newest.clear(); }
+        guard.newest.insert(command, (start, pid));
+    }
+
+    /// The wait places the agents heard from lately need, `seat` among them.
+    pub(crate) fn places(&self, seat: &str, now: f64) -> usize {
+        let Ok(mut guard) = self.state.lock() else { return 0 };
+        guard.heard.retain(|_, at| now - *at <= AGENT_HEARD_S);
+        guard.heard.insert(seat.trim().to_lowercase(), now);
+        guard.heard.len() * PLACES_PER_AGENT
+    }
+
+    /// The answer of a wait that a newer one took over.
+    pub(crate) fn superseded_answer(&self) -> WaitOutcome {
+        let generation = self.state.lock().map_or(0, |g| g.generation);
+        WaitOutcome::empty(format!("{}:{generation}", self.instance), self.instance.clone(), true, None, false)
     }
 
     pub fn check_arm(&self, req: &WaitRequest, replace: bool, proc_root: &Path, readings: &crate::beacons::Readings, arm: &dyn Fn() -> String) -> std::result::Result<(), (&'static str, String)> {
@@ -1624,7 +1723,7 @@ pub(crate) fn is_service_sender(settings: &crate::settings::Settings, row: &Map<
 }
 
 fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> &'static str {
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
     let lead = crate::address::lead_tokens(text);
     let origin = row.get("origin").and_then(Value::as_str).unwrap_or("");
     let service = is_service_sender(settings, row);
@@ -1644,6 +1743,9 @@ fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Ma
         return "ask";
     }
     let fyi = crate::address::declared_fyi(text);
+    if crate::post::from_a_room_elsewhere(row) {
+        return "ask";
+    }
     if service {
         let urgent = if fyi { crate::needs_act::urgent_over_fyi(settings, row) } else { crate::needs_act::urgent(settings, row) };
         return if urgent { "act" } else { "service" };
@@ -1663,11 +1765,11 @@ fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Ma
     "mention"
 }
 
-/// Row kinds that may wake a parked `chat.wait`.
-const WAKE_KINDS: &[&str] = &["owner", "act", "ask", "dm", "mention"];
-
 /// Unread row count at which a fresh `chat.wait` arm folds ambient wake-kind rows into a backlog digest.
 const BACKLOG_DIGEST_MIN_ROWS: usize = 6;
+
+/// Row kinds that wake a parked `chat.wait` (formerly `chat.wait.wake_kinds`).
+const WAKE_KINDS: [&str; 5] = ["owner", "act", "ask", "dm", "mention"];
 
 fn wake_kind_allowed(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> bool {
     let kind = classify_wake_kind(settings, room, row, names);
@@ -2068,7 +2170,7 @@ fn scan_unread_for_wait(
                 }
             }
             let sender = if from.trim().is_empty() { "?".to_string() } else { from.trim().to_string() };
-            let row_text = row.get("text").and_then(Value::as_str).unwrap_or("");
+            let row_text = fleetd_infra::chat_lead::heard(&row).unwrap_or("");
             let no_turn = !wake_kind_allowed(&settings, &r, &row, &names_vec)
                 || (crate::deliverable::is_helper_dm(&row) && !crate::address::declared_act(row_text));
             if no_turn {
@@ -2098,7 +2200,7 @@ fn scan_unread_for_wait(
     // the digest. A row addressed to the seat (an owner row, an ACT, an ask, a DM, an @, a reply, its standing-meld
     // partner's turn) never folds: the inbox's fold law (inbox.rs: an ACT, an owner row or a DM-lane row never folds), and
     // a folded address is a wait that stays quiet on a row its seat owes, the silent failure. It rings on arm, the digest
-    // beside it, and past chat.wait_max_rows it stays counted and unpassed (+N waiting).
+    // beside it, and past WAIT_MAX_ROWS it stays counted and unpassed (+N waiting).
     let mut folded_rooms: BTreeSet<String> = BTreeSet::new();
     if is_arm && min_rows > 0 && total_unread >= min_rows {
         let (kept, folded): (Vec<WakeCand>, Vec<WakeCand>) = wake_cands.into_iter().partition(|c| c.keep);
@@ -2246,7 +2348,7 @@ mod tests {
         fs::write(store.room_path("main"), format!("{row}\n")).unwrap();
         let end = Instant::now();
         let mut reads = 0;
-        let out = plane.wait_loop(&store, &req, "alice", 1, 1, end, None, None, end, None, || {
+        let out = plane.wait_loop(&store, &req, "alice", 1, end, None, None, end, None, || {
             reads += 1;
             assert!(reads <= 2, "a changing alias set restarted an expired follow scan");
             if reads == 2 { crate::roster::rename(&store, "alice", "bob").unwrap(); }
@@ -2270,7 +2372,9 @@ mod tests {
         let mut req = test_wait_req("alice", "ops", true, Some("follow"));
         let put = |room: &str, id: &str, from: &str, text: &str| {
             use std::io::Write;
-            let row = json!({"id": id, "ts": "2026-12-28T05:20:00Z", "from": from, "text": text, "addressees": [{"canonical": "alice", "raw": "alice"}]});
+            let mut row = json!({"id": id, "ts": "2026-12-28T05:20:00Z", "from": from, "text": text, "addressees": [{"canonical": "alice", "raw": "alice"}]});
+            // As fleetd-line writes a person's question from a room elsewhere.
+            if from == crate::post::RELAY { row["foreign"] = json!({"service": "room", "author": "Mia", "channel": "shelf", "remote_id": "e1"}); }
             let mut file = fs::OpenOptions::new().create(true).append(true).open(store.room_path(room)).unwrap();
             writeln!(file, "{row}").unwrap();
             plane.notify_room(room);
@@ -2285,7 +2389,7 @@ mod tests {
         let hour = crate::look::Bundle { every: 3600.0, flush: None };
         let dm = crate::store::dm_room("alice");
         for (n, (room, from, text)) in [("ops", owner.as_str(), "@alice hm"), (dm.as_str(), "bob", "a word"), ("ops", "bob", "@alice [ASK] is it up?"),
-            (dm.as_str(), "bob", "[FYI] [ACT] look")].into_iter().enumerate() {
+            (dm.as_str(), "bob", "[FYI] [ACT] look"), ("ops", crate::post::RELAY, "@alice From Mia, in shelf: is the lamp out?")].into_iter().enumerate() {
             let (plain, urgent) = (format!("aaaa0000000{n}"), format!("bbbb0000000{n}"));
             put("ops", &plain, "carol", "@alice the owner wrote, P0, urgent: a report");
             assert_eq!(look(hour, 0), None, "a plain row waits");
@@ -2481,6 +2585,14 @@ mod tests {
         };
         let (_, first, line) = ask(None);
         assert_eq!(first, [true, false], "{line}");
+        // The first event was confirmed, but the room's mark still stands before both rows. The waiting one-shot
+        // must not print them between the two events. A fresh retry, by contrast, can recover an abandoned watch.
+        let once = test_wait_req("carol", "main", false, Some("once"));
+        {
+            let guard = plane.state.lock().unwrap();
+            assert!(guard.taken(0, "carol", &once, true), "a follower still has an event to print");
+            assert!(!guard.taken(0, "carol", &once, false));
+        }
         // That watch ended here. The next one has no token.
         let (token, again, line) = ask(None);
         assert_eq!(again, [true, false], "{line}");
@@ -2839,7 +2951,7 @@ mod tests {
             .as_object()
             .unwrap()
             .clone();
-        let (by, addressed, complete) = passed(
+        let (by, addressed, complete, _) = passed(
             &store,
             "ops",
             Some(&cur),

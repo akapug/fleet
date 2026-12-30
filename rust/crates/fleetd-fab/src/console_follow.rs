@@ -22,7 +22,6 @@ pub const RECEIPT_DEFAULT: &str = "staging/console-pass.json";
 pub const CONSOLE_PORT_KEY: &str = "console.port";
 pub const CANDIDATE_KEY: &str = "bones.goal.candidate";
 pub const RECEIPTS_DIR_KEY: &str = "bones.goal.receipts_dir";
-pub const SURFACE_KEY: &str = "bones.goal.console_walk_surface";
 
 pub const DUE: &str = "due";
 pub const CURRENT: &str = "current";
@@ -411,7 +410,7 @@ pub fn receipts_dir(global_dir: Option<&Path>, site: &SiteSettings) -> Option<Pa
 
 pub fn pinned_candidate(site: &SiteSettings) -> Option<String> {
     let raw = site.candidate.as_deref()?.trim();
-    if raw.len() == 40 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+    if fleetd_infra::crypto::is_lower_hex(raw, 40) {
         Some(raw.to_string())
     } else {
         None
@@ -668,7 +667,7 @@ fn due_inner(
             return (
                 DueDecision::NotDue,
                 format!(
-                    "the live release {}'s restart-complete row carries malformed ts {raw:?}; refusing to bypass consolefollow.settle_s ({})",
+                    "the live release {}'s restart-complete row carries malformed ts {raw:?}; refusing to bypass the warm-start settle window ({} s)",
                     short12(live), cfg.settle_s
                 ),
             );
@@ -677,7 +676,7 @@ fn due_inner(
             return (
                 DueDecision::NotDue,
                 format!(
-                    "the live release {} finished restarting {} s ago, inside consolefollow.settle_s ({}): its start's warm threads still hold the interpreter, so it is walked after that",
+                    "the live release {} finished restarting {} s ago, inside the warm-start settle window ({} s): its start's warm threads still hold the interpreter, so it is walked after that",
                     short12(live), (now - t) as i64, cfg.settle_s
                 ),
             );
@@ -699,7 +698,7 @@ fn due_inner(
             return (
                 DueDecision::Due(live.into()),
                 format!(
-                    "walk {} of {} of the live release {} is owed for the release canary (consolefollow.walks); the receipt {} stays the pinned candidate {}'s walk ({CANDIDATE_KEY})",
+                    "walk {} of {} of the live release {} is owed for the release canary; the receipt {} stays the pinned candidate {}'s walk ({CANDIDATE_KEY})",
                     made + 1, cfg.walks, short12(live), path.display(), short12(&cand)
                 ),
             );
@@ -721,7 +720,7 @@ fn due_inner(
                 return (
                     DueDecision::Due(live.into()),
                     format!(
-                        "walk {} of {} of the live release {} is owed: one walk is one reading of a page, and the release canary judges a page on two (consolefollow.walks)",
+                        "walk {} of {} of the live release {} is owed: one walk is one reading of a page, and the release canary judges a page on two",
                         made + 1, cfg.walks, short12(live)
                     ),
                 );

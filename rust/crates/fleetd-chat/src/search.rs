@@ -117,7 +117,8 @@ pub fn search_line(room: &str, m: &Row, full: bool, settings: &Settings) -> Stri
 /// address line for each older hit that fits its own budget, and first of all how many older ones were left out.
 fn newest_lines(hits: &NewestHits, targets: &[(String, PathBuf)], whole: bool, full: bool, settings: &Settings) -> Vec<String> {
     const SEARCH_ADDR_CHARS: usize = 80;
-    let (cap, addr) = (settings.usize("chat.search_max_rows"), SEARCH_ADDR_CHARS);
+    const SEARCH_MAX_ROWS: usize = 200;
+    let (cap, addr) = (SEARCH_MAX_ROWS, SEARCH_ADDR_CHARS);
     let (mut page, mut addresses) = (Budget::new(settings), Budget::new(settings));
     let mut newest_first = hits.kept.iter().rev().filter_map(|((_, room, _), line)| Some((targets[*room].0.as_str(), serde_json::from_str::<Row>(line).ok()?))).peekable();
     let mut lines = Vec::new();
@@ -136,7 +137,7 @@ fn newest_lines(hits: &NewestHits, targets: &[(String, PathBuf)], whole: bool, f
         lines.push(line);
     }
     let named = lines.len() - shown;
-    let reason = if shown < cap { format!("chat.read_budget_bytes {} KiB", page.cap / 1024) } else { format!("chat.search_max_rows {cap}") };
+    let reason = if shown < cap { format!("chat.read_budget_bytes {} KiB", page.cap / 1024) } else { format!("max {cap} rows") };
     lines.push(format!(
         "fleet: {}{left} older matching row{} not printed ({reason}): the first {named} below only name the newest of them, {} left no line at all, and the last {shown} are the newest matches. `fleet chat read --id <id>` prints one whole; --room, --seat or a longer pattern reaches older ones. They stay owed, nothing was consumed.",
         if whole { "" } else { "at least " }, if left == 1 { "" } else { "s" }, left.saturating_sub(named),
@@ -183,9 +184,9 @@ impl<'a> Said<'a> {
     }
 }
 
-/// What a search asks of every row: the lowered pattern, the seat, and the times it starts and stops at.
+/// What a search asks of every row: the lowered texts it must hold, the seat, and the times it starts and stops at.
 struct Ask<'a> {
-    lowered: String,
+    lowered: Vec<String>,
     seat: Option<&'a str>,
     cutoff: Option<i64>,
     stop: Option<i64>,
@@ -214,7 +215,7 @@ fn stream_room(file: &File, name: &str, room: usize, ask: &Ask<'_>, line_cap: u6
         let ts = parse_ts_epoch(&said.ts);
         if ask.cutoff.is_some_and(|cut| ts.is_none_or(|ep| ep < cut))
             || ask.stop.is_some_and(|up| ts.is_none_or(|ep| ep >= up))
-            || !said.text.to_lowercase().contains(&ask.lowered)
+            || { let text = said.text.to_lowercase(); !ask.lowered.iter().all(|one| text.contains(one.as_str())) }
         {
             continue;
         }
@@ -268,7 +269,7 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
     let deadline_ms = SEARCH_DEADLINE_MS;
     let setting_deadline = Instant::now() + fleetd_infra::time::safe_duration_secs(deadline_ms as f64 / 1000.0);
     let deadline = caller_deadline.map_or(setting_deadline, |d| d.min(setting_deadline));
-    let line_cap = settings.usize("chat.scan_cap_bytes").max(settings.usize("chat.read_budget_bytes")).max(65_536) as u64;
+    let line_cap = store.scan_cap_bytes.max(settings.usize("chat.read_budget_bytes")).max(65_536) as u64;
     let fallback_rooms: Vec<(String, PathBuf)>;
     let targets: &[(String, PathBuf)] = match pinned_rooms {
         Some(rooms) => rooms,
@@ -283,7 +284,7 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
             return (Vec::new(), vec![format!("fleet chat search: no live room {} has a log, so nothing was searched (`fleet chat rooms` lists them)", py_repr(&Value::String(named.to_string())))], 2);
         }
     }
-    let ask = Ask { lowered: pattern.to_lowercase(), seat, cutoff: since.map(|s| now - s), stop };
+    let ask = Ask { lowered: vec![pattern.to_lowercase()], seat, cutoff: since.map(|s| now - s), stop };
     let total_rooms = targets.len();
     let mut hits = NewestHits { cap: SEARCH_MAX_HITS, total: 0, kept: BTreeMap::new() };
     let mut counts = SeatDay::default();
@@ -293,6 +294,38 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
 
     for (at, (name, path)) in targets.iter().enumerate() {
         if Instant::now() >= deadline { stopped = Some(name.clone()); break; }
+        if let Some(project) = crate::shared_rooms::project_for(settings, name) {
+            let checked = crate::shared_rooms::SharedRooms::for_store(store).read_checked_room_live(&project, name);
+            if let Some(f) = &checked.fault {
+                faults.push(format!("{name} ({f})"));
+            }
+            let mut room_stopped = false;
+            for (idx, row) in checked.rows.iter().enumerate() {
+                if idx & 15 == 0 && Instant::now() >= deadline { room_stopped = true; break; }
+                let from = field(row, "from", "");
+                if ask.seat.is_some_and(|s| from != s) { continue; }
+                let ts_str = field(row, "ts", "");
+                let ts = parse_ts_epoch(&ts_str);
+                let text_lc = field(row, "text", "").to_lowercase();
+                if ask.cutoff.is_some_and(|cut| ts.is_none_or(|ep| ep < cut))
+                    || ask.stop.is_some_and(|up| ts.is_none_or(|ep| ep >= up))
+                    || !ask.lowered.iter().all(|one| text_lc.contains(one.as_str()))
+                {
+                    continue;
+                }
+                match &mut sink {
+                    Sink::Hits(hits) => {
+                        if let Ok(line) = serde_json::to_string(row) {
+                            hits.offer((ts.unwrap_or(i64::MIN), at, idx + 1), &line);
+                        }
+                    }
+                    Sink::Count(counts, clock) => if let Some(ts) = ts { counts.offer(&from, ts, clock) },
+                }
+            }
+            if room_stopped { stopped = Some(name.clone()); break; }
+            searched.push(name.clone());
+            continue;
+        }
         let file = match fleetd_infra::fs::open_regular(path) {
             Ok(Some((file, _))) => file,
             Ok(None) => { searched.push(name.clone()); continue; }
@@ -305,13 +338,15 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
 
     let lines = if counted { counts.lines(stopped.is_some()) } else { newest_lines(&hits, targets, stopped.is_none() && faults.is_empty(), full, settings) };
     let had_printed = !lines.is_empty();
+    let found_nothing = if counted { counts.0.is_empty() } else { !had_printed };
     let mut notes = Vec::new();
     if let Some(ref sroom) = stopped {
         notes.push(format!("fleet chat search: stopped after {deadline_ms} ms in room {}; {} of {total_rooms} live room{} searched whole, the rest not read", launder(sroom), searched.len(), if total_rooms == 1 { "" } else { "s" }));
     }
     if had_printed && !faults.is_empty() {
         notes.push(format!("fleet chat search: live room{} unread whole ({}); the rows above may not be all of them", if faults.len() == 1 { "" } else { "s" }, launder(&faults.join("; "))));
-    } else if !had_printed {
+    }
+    if found_nothing {
         let gaps = if faults.is_empty() { String::new() } else { format!(", {}", faults.iter().map(|f| format!("live {}", launder(f))).collect::<Vec<_>>().join(", ")) };
         let word_for_word = match taken_word_for_word(pattern) {
             Some(signs) => format!(", taken word for word and not as a pattern ({signs} stands in it); ask each word alone"),
@@ -320,6 +355,20 @@ pub fn search_answer(store: &ChatStore, settings: &Settings, pattern: &str, room
         notes.push(format!("fleet chat search: no row matches {} (searched {} live room{}{gaps}){word_for_word}", py_repr(&Value::String(pattern.to_string())), searched.len(), if searched.len() == 1 { "" } else { "s" }));
     }
     (lines, notes, 0)
+}
+
+/// The newest rows of the live rooms, at most `most`, oldest first, that hold every one of `words` wherever they stand in it.
+/// Private messages are not read. A room that is not reached before `deadline` is left out.
+pub fn newest_rows_holding(store: &ChatStore, settings: &Settings, words: &[&str], since_secs: i64, most: usize, deadline: Instant) -> Vec<String> {
+    let ask = Ask { lowered: words.iter().map(|w| w.to_lowercase()).collect(), seat: None, cutoff: Some(now_epoch() - since_secs), stop: None };
+    let line_cap = store.scan_cap_bytes.max(settings.usize("chat.read_budget_bytes")).max(65_536) as u64;
+    let rooms = search_rooms(store, None);
+    let mut hits = NewestHits { cap: most, total: 0, kept: BTreeMap::new() };
+    for (at, name) in rooms.iter().enumerate() {
+        let Ok(Some((file, _))) = fleetd_infra::fs::open_regular(&store.room_path(name)) else { continue };
+        if stream_room(&file, name, at, &ask, line_cap, deadline, &mut Sink::Hits(&mut hits), &mut Vec::new()) { break; }
+    }
+    hits.kept.iter().filter_map(|((_, room, _), line)| Some(search_line(&rooms[*room], &serde_json::from_str::<Row>(line).ok()?, true, settings))).collect()
 }
 
 #[cfg(test)]

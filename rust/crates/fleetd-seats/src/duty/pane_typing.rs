@@ -1,15 +1,15 @@
 use super::*;
 
 /// [`type_line`] on the seat's own pane host and the wall clock, inside the door's budget: an exact line (a typed first
-/// turn), never marked `[from ...]`.
-pub(super) fn seat_type_line(duty: &SeatsDuty, seat: &str, line: &str) -> TypeAs {
+/// turn), never marked `[from ...]`. `automatic`: it waits for a box somebody sees ([`crate::host::Gated::automatic`]).
+pub(super) fn seat_type_line(duty: &SeatsDuty, seat: &str, line: &str, automatic: bool) -> TypeAs {
     let host_name = duty.register().get_map(seat).ok().flatten().and_then(|r| r.get("pane_host").and_then(Value::as_str).map(str::to_owned));
     let host = match resolve_host(duty, host_name.as_deref(), "type") { Ok(h) => h, Err(e) => return TypeAs::Refused(e) };
     let origin = std::time::Instant::now();
     let mut sleep = |s: f64| { if s > 0.0 { std::thread::sleep(fleetd_infra::time::safe_duration_secs(s)); } };
     let mut now = || origin.elapsed().as_secs_f64();
     let mut clock = crate::host::BoxClock { sleep: &mut sleep, now: &mut now };
-    type_line(duty, host.as_ref(), seat, line, false, None, TYPE_BUDGET_S, &mut clock)
+    type_line(duty, host.as_ref(), seat, line, automatic, None, TYPE_BUDGET_S, &mut clock)
 }
 
 impl SeatsDuty {
@@ -28,6 +28,60 @@ impl SeatsDuty {
         }
         let line = crate::handstop::line_from_cut(&self.global_dir, record, at, path)?;
         Some(seat_type_as(self, seat, "seat-health", &line))
+    }
+
+    pub fn free_hung_turn(&self, seat: &str, bound_s: f64) -> Result<bool, String> {
+        let record = self.register().get_map(seat).ok().flatten().ok_or("its seat record does not read")?;
+        if !matches!(record.get("harness").and_then(Value::as_str), Some("claude-native" | "claude-proxy")) {
+            return Err(format!("{seat} runs {}, whose pane has no interrupt key fleet knows", record.get("harness").and_then(Value::as_str).filter(|h| !h.is_empty()).unwrap_or("no named harness")));
+        }
+        let named = record.get("pane_host").and_then(Value::as_str).map(str::to_owned);
+        let host = resolve_host(self, named.as_deref(), "free")?;
+        let settle_s = read_setting(&self.global_dir, "seats.presence_settle_s").and_then(|v| v.as_f64()).unwrap_or_else(|| super::settings::shipped_num("seats.presence_settle_s"));
+        // The rest door's own wall clock (`lifecycle.rs at_rest_pressed`): the Door borrows these, so each press owns them.
+        let begun = std::time::Instant::now();
+        let mut sleep = |s: f64| std::thread::sleep(fleetd_infra::time::safe_duration_secs(s.max(0.0)));
+        let mut now = || begun.elapsed().as_secs_f64();
+        let mut door = crate::atrest::Door {
+            label: "seat-events",
+            host: Some(host.as_ref()),
+            bound: ("rest_quiet_s", bound_s),
+            settle_s,
+            clock: crate::host::BoxClock { sleep: &mut sleep, now: &mut now },
+        };
+        crate::atrest::free_hung_turn(self, &record, &mut door)
+    }
+
+    pub fn tell_go_on(&self, seat: &str) -> Result<bool, String> {
+        use crate::host::{attended, hold_gate, DraftState, Hold, HostError, Settings};
+        let register = self.register();
+        let record = register.get_map(seat).ok().flatten().ok_or("its seat record does not read")?;
+        let named = record.get("pane_host").and_then(Value::as_str).map(str::to_owned);
+        let host = resolve_host(self, named.as_deref(), "go-on")?;
+        let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty()).ok_or("no live pane is its")?;
+        let Some(_turn) = crate::host::pane_turn(handle) else { return Ok(false) };
+        let holds = DutyHolds { duty: self, register: &register, now: None, asking: None };
+        let held = || !matches!(hold_gate(Some(&holds), seat), Hold::Clear);
+        if held() { return Ok(false); }
+        let hs = DutyHostSettings { global: &self.global_dir, state_root: &self.state_root };
+        let settle_s = hs.number("seats.presence_settle_s").unwrap_or_else(|_| super::settings::shipped_num("seats.presence_settle_s"));
+        // Unlike an ordinary wake, never probe with a key. `attended` folds blanks and ignores failed
+        // reads, so require literal emptiness throughout its window and again after the last hold check.
+        let empty = |draft: &crate::host::Draft| matches!(draft, Ok((raw, DraftState::String)) if raw.is_empty());
+        let read = || host.draft(handle).unwrap_or_else(|| Err(HostError::unreadable("no draft slot")));
+        let mut clear = true;
+        let mut sample = || {
+            let draft = read();
+            clear &= empty(&draft);
+            draft
+        };
+        let mut sleep = |s| std::thread::sleep(fleetd_infra::time::safe_duration_secs(s));
+        if settle_s <= 0.0 { let _ = sample(); }
+        if attended(&mut sample, settle_s, &mut sleep).is_some() || !clear || held() || !empty(&read()) {
+            return Ok(false);
+        }
+        host.send(handle, crate::foldresume::CONTINUE_LINE, true).map(|_| true)
+            .map_err(|e| format!("the pane host refused the continue line ({e})"))
     }
 }
 
@@ -100,15 +154,11 @@ pub fn holds_text_fallback(host: &dyn crate::host::PaneHost, handle: &str) -> St
     host.queued_send_hint(handle).map_or_else(|| base.to_owned(), |q| format!("{base}, or queue it behind the draft with `{q}`"))
 }
 
-pub(super) fn pane_freeze_hold(global: &Path, settings: &Map<String, Value>, seat: &str, record: &Map<String, Value>, now: f64) -> Option<String> {
+pub(super) fn pane_freeze_hold(global: &Path, _settings: &Map<String, Value>, seat: &str, record: &Map<String, Value>, now: f64) -> Option<String> {
     if record.get("frozen").is_some_and(|v| !v.is_null() && v != &json!(false)) {
         return Some("a freeze record stands on this seat".into());
     }
-    let mut loadout = crate::facts::Loadout::new(global);
-    if let Some(dir) = settings.get(crate::gather::keys::FREEZE_DIR) {
-        let Some(dir) = dir.as_str().filter(|s| !s.is_empty()) else { return Some("its freeze directory is unknown".into()) };
-        loadout.freeze_dir = dir;
-    }
+    let loadout = crate::facts::Loadout::new(global);
     let (frozen, why) = crate::facts::frozen(&loadout, seat, now);
     (frozen != crate::Fact::Bool(false)).then(|| why.unwrap_or_else(|| "its freeze state is unknown".into()))
 }
@@ -274,7 +324,12 @@ fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, au
     let holds = DutyHolds { duty, register: &register, now: None, asking };
     let gated = seat_gate(&hs, host, &holds, &record).automatic(automatic);
     match send(&gated, handle) {
-        crate::host::Typed::Sent => TypeAs::Sent(handle.to_owned()),
+        crate::host::Typed::Sent => {
+            if record.get(super::seatset::MOVED_AT).is_some_and(|m| m.get("typed_at").is_none()) {
+                super::seatset::note_move_typed(duty, seat, record::now_epoch());
+            }
+            TypeAs::Sent(handle.to_owned())
+        }
         crate::host::Typed::Held { why, .. } => TypeAs::Held(why),
         crate::host::Typed::Present(why) => TypeAs::Refused(format!("nothing was sent to {seat}: a person is present in its pane ({why}); ask again once the box is empty")),
         crate::host::Typed::Refused(err) => {
@@ -284,8 +339,21 @@ fn type_gated(duty: &SeatsDuty, host: &dyn crate::host::PaneHost, seat: &str, au
     }
 }
 
-/// `type_as` on the seat's own pane host and the wall clock, with the door's own budget: the call a resident pass makes.
+/// How long fleet's own lines wait for an agent's first turn to go in before them.
+const FIRST_TURN_BEFORE_WAKES_S: u64 = 300;
+
+/// `type_as` on the seat's own pane host and the wall clock, with the door's own budget: the call a resident pass
+/// makes. THE FIRST TURN GOES BEFORE EVERY WAKE: it says who the agent is and how it answers. An agent woken before
+/// it put its question to a window nobody watches and stood there.
 pub fn seat_type_as(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> TypeAs {
+    if duty.watches().first_turn_owed(seat, std::time::Duration::from_secs(FIRST_TURN_BEFORE_WAKES_S)) {
+        return TypeAs::Held(format!("{seat}'s first turn is not typed yet, and it goes first"));
+    }
+    seat_type_first(duty, seat, sender, text)
+}
+
+/// [`seat_type_as`] for the boot watch, whose line is that first turn.
+pub fn seat_type_first(duty: &SeatsDuty, seat: &str, sender: &str, text: &str) -> TypeAs {
     seat_type_by(duty, seat, sender, text, &type_automatic)
 }
 

@@ -1,8 +1,5 @@
 
-// Shipped code forbids unsafe; the unit tests deny it, so the memory teeth's counting allocator (fleetd-infra
-// tests/support/teeth.rs, `#[allow(unsafe_code)]` on its one impl) can be their allocator.
-#![cfg_attr(not(test), forbid(unsafe_code))]
-#![cfg_attr(test, deny(unsafe_code))]
+#![forbid(unsafe_code)]
 
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
 pub const DUTY: &str = "release door + deploy";
@@ -22,8 +19,10 @@ pub mod release_follow_cost;
 mod release_follow_history;
 pub mod release_follow_outputs;
 pub mod release_follow_proof;
+mod release_follow_ready;
 pub mod release_follow_rows;
 pub mod release_follow_watch;
+mod gc;
 mod gc_holds;
 pub mod pieces;
 pub mod daily;
@@ -342,23 +341,6 @@ pub enum DoorCommand {
         expires_at: Option<u64>,
         clear: bool,
     },
-    ForkWatch {
-        channel: door::Channel,
-        forks_per_sec: Option<f64>,
-    },
-    SettingCanaryOpen {
-        key: String,
-        old_value: serde_json::Value,
-        new_value: serde_json::Value,
-        actor: String,
-        reason: String,
-        incarnation: String,
-        release_sha: Option<String>,
-    },
-    SettingCanaryTick {
-        settings_file: Option<PathBuf>,
-    },
-    SettingCanaryStatus,
     InstallUnits { channel: door::Channel, sha: String, scope: Option<String>, unit_dir: Option<PathBuf> },
     GateUnits { channel: door::Channel, sha: String, scope: Option<String>, unit_dir: Option<PathBuf>, bed: bool },
     BoxWeight { apply: bool, settings_file: Option<PathBuf>, unit_dir: Option<PathBuf> },
@@ -409,11 +391,7 @@ pub fn now_epoch_secs() -> Option<u64> {
 
 /// Validate that a release SHA is exact lowercase hex of configured length (default 40).
 pub fn validate_sha(sha: &str, expected_len: usize) -> Result<(), ReleaseError> {
-    if sha.len() != expected_len
-        || !sha
-            .bytes()
-            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    if !fleetd_infra::crypto::is_lower_hex(sha, expected_len) {
         return Err(ReleaseError::InvalidSha(sha.to_owned()));
     }
     Ok(())
@@ -485,71 +463,10 @@ pub fn append_jsonl_line<T: Serialize>(path: &Path, record: &T) -> Result<(), Re
     Ok(())
 }
 
-/// Read all non-empty JSONL records from a file (returns empty Vec if file does not exist).
-pub fn read_jsonl_lines<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, ReleaseError> {
-    let file = match fleetd_infra::fs::open_no_follow(path, OpenOptions::new().read(true), true) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err.into()),
-    };
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a regular file").into());
-    }
-    // A line at a time (fleetd_infra::lines), never the file whole.
-    let mut out = Vec::new();
-    for line in fleetd_infra::lines::Lines::new(file, 0).text() {
-        let line = line?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        out.push(serde_json::from_str::<T>(trimmed)?);
-    }
-    Ok(out)
-}
-
 // The one wait for an event (rust/testsupport/wait.rs).
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
 mod testwait;
-
-/// The unit tests' allocator: System's, counting each thread's heap high water for the ledger-stream memory teeth.
-#[cfg(test)]
-#[path = "../../fleetd-infra/tests/support/teeth.rs"]
-mod teeth;
-#[cfg(test)]
-#[global_allocator]
-static PEAK: teeth::PeakCounting = teeth::PeakCounting;
-
-#[cfg(test)]
-mod ledger_stream_tooth {
-    use super::*;
-    use crate::teeth::{peak, tooth_ledger, TOOTH_PEAK_MAX};
-
-    fn dir() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("fleet-ledger-tooth-release-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
-
-    /// One kilobyte that is no JSON row.
-    fn line() -> Vec<u8> {
-        format!("{}\n", "t".repeat(1023)).into_bytes()
-    }
-
-    #[test]
-    fn a_64_mib_jsonl_record_reads_a_line_at_a_time() {
-        let d = dir();
-        let path = d.join("record.jsonl");
-        tooth_ledger(&path, format!("{}\n", " ".repeat(1023)).as_bytes()).unwrap();
-        let _ = line;
-        let (got, held) = peak(|| read_jsonl_lines::<serde_json::Value>(&path).unwrap());
-        assert!(got.is_empty(), "a blank line is no record");
-        assert!(held < TOOTH_PEAK_MAX, "read_jsonl_lines held {held} bytes over a 64 MiB record");
-        std::fs::remove_dir_all(&d).unwrap();
-    }
-}
 
 #[cfg(test)]
 mod persistence_audit11_teeth {
@@ -647,11 +564,9 @@ mod fail_open_wave7_tests {
         let link = dir.join("ledger.jsonl");
         std::os::unix::fs::symlink(&out, &link).unwrap();
 
-        let r_read = read_jsonl_lines::<serde_json::Value>(&link);
         let r_append = append_jsonl_line(&link, &serde_json::json!({"b": 2}));
 
         let _ = fs::remove_dir_all(&dir);
-        assert!(r_read.is_err(), "read_jsonl_lines must refuse symlink: {r_read:?}");
         assert!(r_append.is_err(), "append_jsonl_line must refuse symlink: {r_append:?}");
     }
 }

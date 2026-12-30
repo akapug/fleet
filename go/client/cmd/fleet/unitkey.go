@@ -61,7 +61,7 @@ func unitKey(cgroup, record string, getenv func(string) string) (key, name, why 
 	if !ok || row.Name == "" || !filepath.IsAbs(row.Key) {
 		return "", "", ""
 	}
-	if name := getenv("FLEET_CHAT_NAME"); name != "" && !strings.EqualFold(name, row.Name) {
+	if name := getenv("FLEET_CHAT_NAME"); name != "" && !ownkey.SameSeat(filepath.Dir(record), name, row.Name) {
 		return "", "", fmt.Sprintf("%s is enrolled as %s, but this process declares FLEET_CHAT_NAME=%s, so it proves no key here and "+
 			"the front refuses a post as that seat. If the unit posts as %s, enrol it under that name: "+
 			"fleet unit enrol %s --name %s --apply", unit, row.Name, name, name, unit, name)

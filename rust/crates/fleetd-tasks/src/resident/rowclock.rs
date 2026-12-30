@@ -27,8 +27,7 @@ pub const REMEDY_OWNER: &str = "row-first-commit-owner";
 pub const REMEDY_LEAD: &str = "row-first-commit-lead";
 pub const REMEDY_OFFER: &str = "row-first-commit-offer";
 
-/// The per-priority windows, words `P<n>=<minutes>`; empty is off.
-pub const WINDOWS: &str = "tasks.first_commit_min";
+/// Fixed per-priority first-commit windows, words `P<n>=<minutes>`.
 pub const WINDOWS_DEFAULT: [&str; 3] = ["P0=30", "P1=120", "P2=480"];
 /// Lead-escalation multiple of the owner's first-commit window (formerly `tasks.first_commit.lead_x`).
 pub const LEAD_X_DEFAULT: f64 = 2.0;
@@ -59,6 +58,8 @@ pub struct Binds {
     pub seats: Seats,
     pub headroom: Headroom,
     pub tell: Tell,
+    /// Optional explicit knobs override (tests); `None` reads shipped defaults.
+    pub knobs: Option<Knobs>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -75,13 +76,8 @@ pub struct Knobs {
 }
 
 impl Knobs {
-    pub fn of(v: &Map<String, Value>) -> Self {
-        let words: Vec<String> = match v.get(WINDOWS) {
-            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-            Some(Value::String(s)) => s.split([',', ' ']).map(str::to_owned).collect(),
-            Some(_) => Vec::new(),
-            None => WINDOWS_DEFAULT.iter().map(|s| (*s).to_owned()).collect(),
-        };
+    pub fn of(_v: &Map<String, Value>) -> Self {
+        let words: Vec<String> = WINDOWS_DEFAULT.iter().map(|s| (*s).to_owned()).collect();
         Self {
             windows: parse_windows(&words),
             lead_x: LEAD_X_DEFAULT,
@@ -145,6 +141,7 @@ pub struct Clocked {
     /// The evidence that started it, or None.
     pub started: Option<String>,
     pub landed: Option<String>,
+    pub unknown: bool,
 }
 
 #[derive(Default)]
@@ -152,6 +149,102 @@ struct ClockState {
     rows: BTreeMap<String, Clocked>,
     /// Why the last look could not read the checkout or the rows (UNKNOWN: nothing pages).
     unread: Option<String>,
+    failed: Option<BTreeMap<String, String>>,
+}
+
+/// A checkout to ask, the oldest clock start among the rows it may hold, and those row ids.
+type Checkouts = BTreeMap<PathBuf, (f64, BTreeSet<String>)>;
+
+/// The registry is read ONCE (`registry`: Err where it does not read, and then every row's project is UNKNOWN — a
+/// registry that does not read answers no project's folder). What is asked of a project is commitproof
+/// `project_checkouts` itself, which is not widened here: it decides what counts as proof of a close. What rowclock
+/// adds is only what it does with the answer — a registered folder that is no git repository keeps the registered
+/// projects whose folder lies below it, so a commit in one of them still starts the row.
+///
+/// A row whose project had no repository read at all is UNKNOWN (`Err`'s answer for the whole pass, and for a
+/// registered folder that is gone or that holds nothing): the page would claim a look that never happened. A project
+/// the registry does not know keeps its page exactly as before (task/9103's shape).
+fn project_reads(
+    root: &Path,
+    bound: Option<&Path>,
+    next: &BTreeMap<String, Clocked>,
+    registry: Result<&Map<String, Value>, &String>,
+) -> (Checkouts, BTreeSet<String>) {
+    let Ok(population) = registry else {
+        // A registry that does not read: no project's folder is known, so nothing of any row was read.
+        let unknown_rows: BTreeSet<String> = next
+            .iter()
+            .filter(|(_, c)| c.started.is_none())
+            .filter(|(_, c)| c.project.as_deref().is_some_and(|p| !p.is_empty()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        return (BTreeMap::new(), unknown_rows);
+    };
+    let sub_repos = |canon: &Path| -> Vec<PathBuf> {
+        population
+            .values()
+            .filter_map(|r| r.get("path").and_then(Value::as_str))
+            .filter_map(|p| {
+                let cand = std::fs::canonicalize(p).unwrap_or_else(|_| PathBuf::from(p));
+                (cand.starts_with(canon) && cand != canon && crate::vcs::common_of(&cand).is_some()).then_some(cand)
+            })
+            .collect()
+    };
+    // The registry's record for the project, by its key or by the name it authors (lanes::lead_of's own rule): a row
+    // names its project, which is not always the registry's key.
+    let path_of = |project: &str| -> Option<&str> {
+        population
+            .get(project)
+            .or_else(|| population.values().find(|r| r.get("name").and_then(Value::as_str) == Some(project)))
+            .and_then(|r| r.get("path"))
+            .and_then(Value::as_str)
+    };
+    let settings = values(root);
+    let fab_home = settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or("");
+    let bound_canon = bound.map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
+    let mut projects: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
+    // The registered projects below a plain folder, asked once per distinct folder.
+    let mut below: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
+    let mut per_checkout: Checkouts = BTreeMap::new();
+    let mut unknown_rows: BTreeSet<String> = BTreeSet::new();
+    for (id, c) in next.iter().filter(|(_, c)| c.started.is_none()) {
+        let Some(project) = c.project.as_deref().filter(|p| !p.is_empty()) else { continue };
+        let checkouts = projects
+            .entry(project)
+            .or_insert_with(|| crate::commitproof::project_checkouts(root, project, fab_home));
+        let mut any_read = false;
+        for checkout in checkouts.iter() {
+            let canon = std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
+            if bound_canon.as_ref().is_some_and(|b| *b == canon) {
+                // The bound checkout is read by [`apply_bound_repo_evidence`], so a repository of the row was read
+                // even though this loop skips it.
+                any_read = true;
+                continue;
+            }
+            if crate::vcs::common_of(&canon).is_some() {
+                any_read = true;
+                let slot = per_checkout.entry(canon).or_insert((f64::INFINITY, BTreeSet::new()));
+                slot.0 = slot.0.min(c.start);
+                slot.1.insert(id.clone());
+                continue;
+            }
+            // A registered folder that is no git repository: a plain folder that holds repositories and is none.
+            if canon.is_dir() {
+                for sub in below.entry(canon.clone()).or_insert_with(|| sub_repos(&canon)) {
+                    let slot = per_checkout.entry(sub.clone()).or_insert((f64::INFINITY, BTreeSet::new()));
+                    slot.0 = slot.0.min(c.start);
+                    slot.1.insert(id.clone());
+                    any_read = true;
+                }
+            }
+        }
+        // No repository of the project was read: UNKNOWN, nothing pages for this row. Where the registry names no
+        // folder for the project at all, the page stands as before (task/9103's shape).
+        if !any_read && path_of(project).is_some() {
+            unknown_rows.insert(id.clone());
+        }
+    }
+    (per_checkout, unknown_rows)
 }
 
 fn s<'a>(row: &'a Map<String, Value>, k: &str) -> &'a str {
@@ -377,7 +470,7 @@ pub fn clocked(rows: &BTreeMap<String, Arc<Map<String, Value>>>, commits: &[(Str
         let project = [s(row, "project"), s(row, "about")].into_iter().find(|p| !p.is_empty()).map(str::to_owned);
         let title: String = s(row, "title").chars().take(120).collect();
         let landed = row_landed(row);
-        out.insert(id.clone(), Clocked { id: id.clone(), owner: owner.to_owned(), project, priority, title, start, window_s, started, landed });
+        out.insert(id.clone(), Clocked { id: id.clone(), owner: owner.to_owned(), project, priority, title, start, window_s, started, landed, unknown: false });
     }
     apply_git_evidence(&mut out, commits, bound);
     out
@@ -1010,6 +1103,7 @@ struct Look {
     repo: Option<PathBuf>,
     root: PathBuf,
     opener: Opener,
+    knobs: Option<Knobs>,
 }
 
 impl Look {
@@ -1068,7 +1162,7 @@ impl Body for Look {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
         let settings = values(&self.root);
-        let k = Knobs::of(&settings);
+        let k = self.knobs.clone().unwrap_or_else(|| Knobs::of(&settings));
         ctx.wake_in(super::safe_duration(k.look_s));
         if k.windows.is_empty() {
             let mut g = hold(&self.state);
@@ -1095,35 +1189,20 @@ impl Body for Look {
                 return Outcome::Failed(format!("UNKNOWN, nothing opens: {why}"));
             }
         }
-        // A commit naming a row can sit in the row's OWN project's checkout, never the bound one: a batch lane of the
-        // row's project held the citing commits while the bound checkout was another project's, and the probe paged
-        // "no commit names it". Each still-unstarted row's project checkouts (registered plus declared extra,
-        // commitproof `project_checkouts`) are asked once per checkout — one `git log --all --grep` covering every
-        // row id that checkout may hold, and its `fabTask` lane bindings — never one call per row. A checkout that is
-        // no git repository holds no commits and is skipped; a real read that fails is UNKNOWN like the bound one's:
-        // nothing opens.
-        let per_checkout = {
-            let fab_home = settings.get("tasks.fab_home").and_then(Value::as_str).unwrap_or("");
-            let bound_canon = self.repo.as_deref().map(|r| std::fs::canonicalize(r).unwrap_or_else(|_| r.to_path_buf()));
-            let mut projects: BTreeMap<&str, Vec<PathBuf>> = BTreeMap::new();
-            let mut per_checkout: BTreeMap<PathBuf, (f64, BTreeSet<String>)> = BTreeMap::new();
-            for (id, c) in next.iter().filter(|(_, c)| c.started.is_none()) {
-                let Some(project) = c.project.as_deref().filter(|p| !p.is_empty()) else { continue };
-                let checkouts = projects
-                    .entry(project)
-                    .or_insert_with(|| crate::commitproof::project_checkouts(&self.root, project, fab_home));
-                for checkout in checkouts.iter() {
-                    let canon = std::fs::canonicalize(checkout).unwrap_or_else(|_| checkout.to_path_buf());
-                    if bound_canon.as_ref() == Some(&canon) || crate::vcs::common_of(&canon).is_none() {
-                        continue;
-                    }
-                    let slot = per_checkout.entry(canon).or_insert((f64::INFINITY, BTreeSet::new()));
-                    slot.0 = slot.0.min(c.start);
-                    slot.1.insert(id.clone());
-                }
+        let registry = crate::lanes::projects(&self.root);
+        let (per_checkout, unknown_rows) = project_reads(&self.root, self.repo.as_deref(), &next, registry.as_ref());
+        let mut unread_rows: BTreeMap<String, String> = BTreeMap::new();
+        for id in &unknown_rows {
+            if let Some(c) = next.get_mut(id) {
+                c.unknown = true;
             }
-            per_checkout
-        };
+            let why = registry
+                .as_ref()
+                .err()
+                .map_or_else(|| "no repository of its project read".to_owned(), |why| format!("the registry did not read ({why})"));
+            unread_rows.insert(id.clone(), why);
+        }
+        let mut failed: BTreeMap<String, String> = BTreeMap::new();
         if !per_checkout.is_empty() {
             let mut bound = BTreeSet::new();
             for repo in per_checkout.keys() {
@@ -1134,8 +1213,12 @@ impl Body for Look {
                 match cited_commits(repo, *since - 60.0, k.git_max, ids) {
                     Ok(commits) => apply_git_evidence(&mut next, &commits, &BTreeSet::new()),
                     Err(why) => {
-                        hold(&self.state).unread = Some(why.clone());
-                        return Outcome::Failed(format!("UNKNOWN, nothing opens: {why}"));
+                        for id in ids {
+                            if let Some(c) = next.get_mut(id) {
+                                c.unknown = true;
+                            }
+                            failed.insert(id.clone(), format!("{}: {why}", repo.display()));
+                        }
                     }
                 }
             }
@@ -1143,11 +1226,13 @@ impl Body for Look {
         let moved = {
             let mut g = hold(&self.state);
             g.unread = None;
+            g.failed = (!failed.is_empty()).then_some(failed);
+            g.failed.get_or_insert_with(BTreeMap::new).extend(unread_rows);
             let moved = g.rows != next;
             g.rows = next.clone();
             moved
         };
-        let mut todo: Vec<&Clocked> = next.values().filter(|c| c.started.is_none() && c.landed.is_none()).collect();
+        let mut todo: Vec<&Clocked> = next.values().filter(|c| c.started.is_none() && c.landed.is_none() && !c.unknown).collect();
         todo.sort_by(|a, b| a.start.total_cmp(&b.start).then_with(|| a.id.cmp(&b.id)));
         let (mut budget, mut failed) = (k.per_look, Vec::new());
         for c in todo {
@@ -1196,6 +1281,13 @@ fn settled(state: &Mutex<ClockState>, b: &Breach, look_s: f64) -> Option<Answer>
         None => Some(Answer::Done("not paged: the row left the clock".into())),
         Some(c) if c.started.is_some() => Some(Answer::Done(format!("not paged: started ({})", c.started.clone().unwrap_or_default()))),
         Some(c) if c.landed.is_some() => Some(Answer::Done(format!("not paged: it owes the look ({})", c.landed.clone().unwrap_or_default()))),
+        Some(c) if c.unknown => Some(Answer::Retry {
+            why: format!(
+                "UNKNOWN: {}",
+                g.failed.as_ref().and_then(|f| f.get(row)).map(String::as_str).unwrap_or("no repository of its project read")
+            ),
+            after: super::safe_duration(look_s),
+        }),
         Some(_) => None,
     }
 }
@@ -1278,9 +1370,11 @@ fn offer(tell: &Tell, seats: &Seats, headroom: &Headroom, lead_of: &LeadOf, b: &
 
 /// Mount the tick and its three remedies.
 pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
+    let fixed = binds.knobs;
     let state: Arc<Mutex<ClockState>> = Arc::default();
     let root = bones.state_root().to_path_buf();
-    let look_s = |root: &Path| Knobs::of(&values(root)).look_s;
+    let fixed_look_s = fixed.as_ref().map(|k| k.look_s);
+    let look_s = move |root: &Path| fixed_look_s.unwrap_or_else(|| Knobs::of(&values(root)).look_s);
     {
         let (tell, st, r) = (Arc::clone(&binds.tell), Arc::clone(&state), root.clone());
         bones.remedy(REMEDY_OWNER, true, Box::new(move |b: &Breach| settled(&st, b, look_s(&r)).unwrap_or_else(|| page_owner(&tell, b))))?;
@@ -1297,15 +1391,15 @@ pub fn mount(bones: &Bones, binds: Binds) -> Result<(), String> {
             settled(&st, b, ls).unwrap_or_else(|| offer(&tell, &seats, &headroom, &lead, b, ls))
         }))?;
     }
-    let k = Knobs::of(&values(&root));
+    let k = fixed.clone().unwrap_or_else(|| Knobs::of(&values(&root)));
     bones.mount(
         TICK,
         Mount {
             inputs: Vec::new(),
             due_in: Some(super::safe_duration(k.look_s)),
             at_start: true,
-            doc: "each open owned task row with no first commit past its priority's tasks.first_commit_min pages its owner, then its project's lead, then offers it to a free seat, once each".into(),
-            body: Box::new(Look { state, rows: binds.rows, repo: binds.repo, root, opener: bones.opener() }),
+            doc: "each open owned task row with no first commit past its priority's first-commit window pages its owner, then its project's lead, then offers it to a free seat, once each".into(),
+            body: Box::new(Look { state, rows: binds.rows, repo: binds.repo, root, opener: bones.opener(), knobs: fixed }),
         },
     )
 }
@@ -1318,7 +1412,7 @@ mod tests {
     fn windows_read_words_and_refuse_junk() {
         let w = parse_windows(&["P0=30".into(), "p1=120".into(), "P2=x".into(), "P3=0".into(), "junk".into()]);
         assert_eq!(w, BTreeMap::from([("P0".to_owned(), 1800.0), ("P1".to_owned(), 7200.0)]));
-        assert!(Knobs::of(&Map::from_iter([(WINDOWS.to_owned(), json!([]))])).windows.is_empty(), "empty is off");
+        assert_eq!(Knobs::of(&Map::new()).windows.len(), 3, "default windows are P0/P1/P2");
         assert_eq!(Knobs::of(&Map::new()).windows.len(), 3, "the shipped default names P0, P1, P2");
     }
 
@@ -1465,6 +1559,145 @@ mod tests {
         let read_all_bound = fleetd_infra::proc::thread_read_bytes().unwrap().saturating_sub(r1);
         assert_eq!(next_bound["task/9001"].started.as_deref(), Some("a lane is bound to it (fab work claim)"));
         assert!(read_all_bound < 32 * 1024, "all-bound Look::run must skip git log (< 32 KiB), read {read_all_bound} B");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // danger: refusal: one repository below a plain folder that does not read stops the clock for every project, and
+    // a row whose project had no repository read is paged "no commit" as if the clock had looked.
+    #[test]
+    fn an_unread_repository_stops_only_its_own_rows_and_never_pages_a_row_no_repository_was_read_for() {
+        let root = std::env::temp_dir().join(format!("g5-rowclock-16934-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            // As the suite's own git helper: the identity is set per command, and no user-global config is read.
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap_or_else(|e| panic!("git {args:?} in {} could not run: {e}", dir.display()))
+                .success();
+            assert!(ok, "git {args:?} in {} failed", dir.display());
+        };
+        // The bound checkout: a repository of its own, holding no commit of these rows.
+        let bound = root.join("bound");
+        std::fs::create_dir_all(&bound).unwrap();
+        git(&bound, &["init", "-q", "-b", "main"]);
+        git(&bound, &["commit", "-q", "--allow-empty", "-m", "chore: the bound checkout's own tip"]);
+        // A plain folder that is no git repository, registered as a project, holding a repository that names task/9601.
+        let plain = root.join("plain");
+        let reads = plain.join("reads");
+        std::fs::create_dir_all(&reads).unwrap();
+        git(&reads, &["init", "-q", "-b", "main"]);
+        git(&reads, &["commit", "-q", "--allow-empty", "-m", "feat(x): the work (task/9601)"]);
+        // A registered folder whose .git is no repository at all: `git log` in it fails.
+        let torn = root.join("torn");
+        std::fs::create_dir_all(torn.join(".git")).unwrap();
+        // A registered repository that reads and names no commit of these rows.
+        let quiet = root.join("quiet");
+        std::fs::create_dir_all(&quiet).unwrap();
+        git(&quiet, &["init", "-q", "-b", "main"]);
+        git(&quiet, &["commit", "-q", "--allow-empty", "-m", "chore: an unrelated tip"]);
+        // A registered folder that is gone: nothing was read there.
+        std::fs::write(
+            root.join("registry.json"),
+            json!({"projects": {
+                "bound": {"path": bound},
+                "plain": {"path": plain},
+                "reads": {"path": reads},
+                "torn": {"path": torn},
+                "quiet": {"path": quiet},
+                "gone": {"path": root.join("gone")},
+            }})
+            .to_string(),
+        )
+        .unwrap();
+
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let row = |id: &str, project: Value| {
+            let rec = json!({
+                "id": id, "kind": "task", "title": format!("row {id}"), "owner": "seat-o", "next": "do it",
+                "due": t + 31.0 * 3600.0, "priority": "P1", "project": project, "about": project, "created": t - 4.0,
+                "touched": t - 4.0, "state": "open", "rev": 1, "refs": [], "comments": []
+            });
+            let Value::Object(rec) = rec else { unreachable!() };
+            (id.to_owned(), Arc::new(crate::union::task_row(&rec)))
+        };
+        let rows: BTreeMap<String, Arc<Map<String, Value>>> = [
+            row("task/9601", json!("plain")),
+            row("task/9602", json!("torn")),
+            row("task/9603", json!("quiet")),
+            row("task/9604", json!("gone")),
+            row("task/9605", json!(Value::Null)),
+        ]
+        .into_iter()
+        .collect();
+        let arc_rows = Arc::new(rows);
+        let said: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
+        let mut k = Knobs::of(&Map::new());
+        k.windows = parse_windows(&["P1=0.004".to_owned()]);
+        k.look_s = 1.0;
+        k.per_look = 50;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let bones = {
+            let (rows, said, knobs) = (Arc::clone(&arc_rows), Arc::clone(&said), k.clone());
+            let bones = Bones::start(&root).unwrap();
+            let mounts = mount(
+                &bones,
+                Binds {
+                    rows: Arc::new(move || Ok(Arc::clone(&rows))),
+                    repo: Some(bound),
+                    lead: Arc::new(|_: &str| Err("no team".into())),
+                    seats: Arc::new(|| {
+                        Ok(BTreeMap::from([(
+                            "seat-o".to_owned(),
+                            crate::resident::idleseat::SeatFacts {
+                                state: Ok("Listening".into()),
+                                project: Some("plain".into()),
+                                role: Some("worker".into()),
+                            },
+                        )]))
+                    }),
+                    headroom: Arc::new(|| {
+                        Ok([("seat-o".to_owned(), crate::resident::idleseat::SeatHeadroom::lanes(Some(2)))].into_iter().collect())
+                    }),
+                    tell: Arc::new(move |seat, text, key| {
+                        said.lock().unwrap().push((seat.to_owned(), text.to_owned(), key.to_owned()));
+                        let _ = tx.send(());
+                        Ok(())
+                    }),
+                    knobs: Some(knobs),
+                },
+            );
+            assert!(mounts.is_ok(), "mount failed: {mounts:?}");
+            bones
+        };
+        // The event that ends the wait is task/9603's own page, woken by the tell itself (the channel, never a sleep):
+        // its project reads a repository and names no commit, so its owner must be paged. The UNKNOWN rows never page,
+        // so nothing else may arrive for them.
+        let deadline = std::time::Instant::now() + Duration::from_secs(60);
+        let paged_9603 = loop {
+            if said.lock().unwrap().iter().any(|(_, _, k)| k.contains("/task/9603@")) {
+                break true;
+            }
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                break false;
+            }
+            let _ = rx.recv_timeout(left);
+        };
+        assert!(paged_9603, "task/9603's project reads a repository and names no commit, so its owner is paged: {:?}", said.lock().unwrap());
+        let looks = bones.job(TICK).map_or(0, |j| j.runs);
+        assert!(looks >= 1, "{TICK} never ran a look");
+        bones.stop();
+        let s = said.lock().unwrap().clone();
+        let paged = |id: &str| s.iter().filter(|(_, _, k)| k.contains(&format!("/{id}@"))).count();
+        assert_eq!(paged("task/9601"), 0, "the commit in the registered repository below the plain folder starts it: {s:#?}");
+        assert_eq!(paged("task/9603"), 1, "one torn repository below a plain folder stops only its own rows: {s:#?}");
+        assert_eq!(paged("task/9604"), 0, "task/9604's registered folder is gone: no repository of it was read, so it is UNKNOWN and pages nobody: {s:#?}");
+        assert_eq!(paged("task/9605"), 1, "a project the registry does not know keeps its page (task/9103): {s:#?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

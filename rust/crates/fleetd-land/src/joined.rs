@@ -12,7 +12,7 @@ use crate::enter::parts::built;
 use crate::kinds::{Answer, Check, Fault, Landed, Oid, Proof};
 use crate::log::{Entry, Event, LandedRef, Log};
 use crate::seams::Time;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::Deref;
 
 /// How long changes go on into a main that does not build. No settings file sets it; a test does.
@@ -102,6 +102,9 @@ fn no_command(answer: &Answer) -> bool {
     matches!(answer, Answer::NotAnswered(why) if why == crate::far::NO_COMMAND)
 }
 
+/// So many passes at the door are kept: more than are under way at one time.
+const DOORS: usize = 64;
+
 /// So many suspects are named in the line that says main is red.
 const NAMED: usize = 8;
 
@@ -130,6 +133,12 @@ pub struct Builds {
     red_word: Option<u64>,
     /// Somebody checks types here at all.
     on: bool,
+    /// The newest passes at the door, [DOORS] of them: when each was asked, on which main, and of what.
+    #[serde(default)]
+    doors: VecDeque<(u64, Oid, Check)>,
+    /// Landings that passed at the door before another one that touches a part of theirs went in.
+    #[serde(default)]
+    crossed: BTreeSet<usize>,
 }
 
 impl Builds {
@@ -148,6 +157,12 @@ impl Builds {
                 Event::Landed(l) if !self.at.contains_key(&l.place.commit) => {
                     let n = self.line.len();
                     self.at.insert(l.place.commit.clone(), n);
+                    let own = &l.touched.parts;
+                    let holds = |of: &Check| matches!(of, Check::Types(of) if own.is_subset(of));
+                    let on = self.doors.iter().filter(|(at_ms, _, of)| *at_ms >= l.asked_at_ms && holds(of)).filter_map(|(_, main, _)| self.at.get(main)).min();
+                    if on.and_then(|on| self.line.get(on + 1..)).is_some_and(|since| since.iter().any(|s| !s.touched.parts.is_disjoint(own))) {
+                        self.crossed.insert(n);
+                    }
                     if built(&l.touched.parts) {
                         self.owed.extend(l.touched.parts.iter().map(|p| (n, p.clone())));
                     } else {
@@ -171,7 +186,13 @@ impl Builds {
                             self.answered(*n, p);
                             self.since(e.at_ms);
                         }
-                        None => self.early.entry(p.place.commit.clone()).or_default().push(p.clone()),
+                        None => {
+                            if p.answer == Answer::Passed {
+                                self.doors.push_back((p.started_ms, p.place.parent.clone(), p.check.clone()));
+                                self.doors.drain(..self.doors.len().saturating_sub(DOORS));
+                            }
+                            self.early.entry(p.place.commit.clone()).or_default().push(p.clone());
+                        }
                     }
                 }
                 _ => {}
@@ -282,11 +303,12 @@ impl Builds {
         self.line.last().filter(|_| !parts.is_empty()).map(|l| (&**l, parts))
     }
 
-    /// Since when the newest head stands unproven, while all that is known against it is that its landings passed at the door each
-    /// by itself. None: it owes nothing, somebody has said red since, or one of them was a take-out or was pushed past the door.
+    /// Since when the newest head stands unproven, while all that is known against it is that its landings passed at
+    /// the door each by itself. None: it owes nothing, somebody has said red since, or one of them was a take-out, was
+    /// pushed past the door, or crossed another one: each built alone, and nobody has seen them together.
     pub fn unproven_since(&self) -> Option<u64> {
         let since = *self.landed_ms.get(self.owed.first()?.0)?;
-        let by_the_door = self.owed.iter().all(|(n, _)| self.line.get(*n).is_some_and(|l| l.undoes.is_none() && l.change.0 != l.place.commit.as_str()));
+        let by_the_door = self.owed.iter().all(|(n, _)| !self.crossed.contains(n) && self.line.get(*n).is_some_and(|l| l.undoes.is_none() && l.change.0 != l.place.commit.as_str()));
         (by_the_door && self.red.is_empty() && self.red_word.is_none_or(|at| at < since)).then_some(since)
     }
 
@@ -548,5 +570,25 @@ mod tests {
         cb.follow(&clock_log).unwrap();
         assert_eq!(cb.red_word, Some(12_000), "backward clock step must not lower red_word");
         assert_eq!(cb.unproven_since(), None, "prior failure after since must still hold");
+    }
+
+    /// danger: reached-people: two lanes each built alone, main did not build with both, and nobody asked it for 177 s
+    #[test]
+    fn main_is_asked_at_once_when_a_landing_was_checked_before_another_in_its_part() {
+        let since = |theirs: &str| {
+            let log = Rows::default();
+            log.append(1_000, Event::Landed(land_parts(0, &["A", "B"]))).unwrap();
+            log.append(1_000, Event::Answered(types_proof(0, &["A", "B"], Answer::Passed))).unwrap();
+            // The pass of the second one, on main as it was before the first one went in.
+            let mut pass = types_proof(99, &["A"], Answer::Passed);
+            pass.place.parent = oid(0);
+            log.append(1_500, Event::Answered(pass)).unwrap();
+            log.append(2_000, Event::Landed(land_parts(1, &[theirs]))).unwrap();
+            log.append(3_000, Event::Landed(land_parts(2, &["A"]))).unwrap();
+            let mut b = Builds::default();
+            b.follow(&log).unwrap();
+            b.unproven_since()
+        };
+        assert_eq!((since("A"), since("B")), (None, Some(2_000)));
     }
 }

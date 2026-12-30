@@ -11,14 +11,38 @@ pub const OVERRIDES: &str = "settings.json";
 pub const LEDGER: &str = "settings-changes.jsonl";
 /// The bound one read of the override file is held to.
 pub const OVERRIDES_MAX_BYTES: u64 = 16 << 20;
+/// Default cadence in seconds for the resident proxywatch posting pass (overridden by `timerhealth.cadence`).
+pub(crate) const PROXYWATCH_INTERVAL_S: f64 = 900.0;
+/// Seconds between dark rechecks on fleetd's clock.
+pub(crate) const PROXYWATCH_DARK_EVERY_S: f64 = 60.0;
+
+pub(crate) fn proxywatch_dark_every_s(root: &Path) -> f64 {
+    let mut scoped = std::collections::BTreeMap::new();
+    fleetd_infra::scoped_env::apply(root, &mut scoped);
+    scoped
+        .get("FLEETD_TEST_PROXYWATCH_DARK_EVERY_S")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(PROXYWATCH_DARK_EVERY_S)
+}
+/// Legacy equal-account-week planning unit for absent member policy.
+pub(crate) const CLAUDE_BASELINE_CAPACITY_WEIGHT: f64 = 1.0;
+
+pub(crate) fn claude_baseline_capacity_weight(root: &Path) -> f64 {
+    let mut scoped = std::collections::BTreeMap::new();
+    fleetd_infra::scoped_env::apply(root, &mut scoped);
+    scoped
+        .get("FLEETD_TEST_CLAUDE_BASELINE_WEIGHT")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(CLAUDE_BASELINE_CAPACITY_WEIGHT)
+}
 
 /// Every key this duty reads, its default, and why.
 pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.by_family", r#"["none"]"#),
     ("subagent_cap.family_lanes", r#"["none"]"#),
     ("subagent_cap.family_plan_lanes", "[]"),
-    // Divide a family budget among the seats spending it (capacity::ACTIVE_KEY, shipped on).
-    ("subagent_cap.family_lanes_active_share", "true"),
     ("runnext.tick_s", "3600"),
     // The rows the tick hands to a seat with room (crate::rowmove).
     ("runnext.move_seats", "[]"),
@@ -29,18 +53,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("chat.owner_names", "[]"),
     ("runnext.move_never_words", r#"["login","credential","key","secret","money","release","public","delete","private"]"#),
     ("tasks.tier_briefs", r#"["none=claude,codex,gpt,opus,anthropic-api-opus,openai-api-astra","say=gemini-agy,antigravity,gemini","default=brief"]"#),
-    ("bones.idleseat.advisory_modes", r#"["codex=SIP"]"#),
-    ("runnext.stale_target_suffixes", r#"[".rs",".py",".go",".ts",".tsx",".js",".mjs",".sh",".toml",".json",".jsonl",".yaml",".yml",".md",".sql"]"#),
-    ("runnext.stale_target_projects", "[]"),
     ("runnext.tick_seat", r#""""#),
     ("runnext.plan_project", r#""""#),
     ("alive.feedback", "true"),
     ("subagent_cap.default", "1"),
-    ("subagent_cap.live_max_age_s", "14400"),
+    ("subagent_cap.declared_uncapped_width", "12"),
     ("subagent_cap.waiting_holds_lane", "false"),
-    ("subagent_cap.waiting_ceiling_x", r#"["*=2"]"#),
-    // From how much of its window a finished helper counts as nearly full when a message wakes it (resident.rs `nearly_full`).
-    ("subagent_cap.full_share", r#"["qwen4=0.60"]"#),
     ("subagent_cap.count_budget_s", "0.7"),
     // The proxywatch pass's drift rung (crate::proxydrift): only the alarm room stays a setting; thresholds are consts.
     ("proxydrift.room", r#""seats""#),
@@ -48,15 +66,14 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("subagent_cap.ceiling", "[]"),
     (
         "capacity.provider_families",
-        r#"["anthropic=claude","codex=codex","openai=codex","devin=devin","gemini-agy=antigravity"]"#,
+        r#"["anthropic=claude","codex=codex","openai=codex","devin=devin","gemini-agy=antigravity","xai=grok"]"#,
     ),
     (
         "capacity.rules",
-        r#"["name=codex-credit-floor:target=codex:source=codex-pool:metric=bonus_credits:op=lte:value=20900:cap=1:restore=default","name=native-5h-ceiling:target=native-seats:source=native:metric=window_5h_pct:op=gte:value=80:cap=0:restore=default:account=own","name=proxy-refusal-step:target=proxy-seats:source=proxy:metric=refusals:op=gte:value=5:cap=step"]"#,
+        r#"["name=codex-credit-floor:target=codex:source=codex-pool:metric=bonus_credits:op=lte:value=20900:cap=1:restore=default","name=native-5h-ceiling:target=native-seats:source=native:metric=window_5h_pct:op=gte:value=80:cap=0:restore=default:account=own","name=proxy-refusal-step:target=proxy-seats:source=proxy:metric=refusals:op=gte:value=5:cap=step","name=hourly-wall-step:target=walled-seats:source=walls:metric=hourly_wall:op=gte:value=1:cap=step"]"#,
     ),
     ("seats.native_family", r#""claude""#),
     ("seats.native_harness", r#""claude-native""#),
-    ("seats.fresh_start_drain_h", "4"),
     ("seats.proxy_dead_wall", "true"),
     ("clock.zone", r#""America/Los_Angeles""#),
     ("clock.zoneinfo_dir", r#""/usr/share/zoneinfo""#),
@@ -71,40 +88,26 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("planner.pace_record_max_bytes", "16777216"),
     ("planner.accounts_file", r#""accounts.json""#),
     ("paceloop.enabled", "true"),
-    ("paceloop.first_s", "30"),
-    ("paceloop.min_gap_s", "300"),
     ("evenpace.devin_free_families", r#"[]"#),
     ("capacity.homed_pools", r#"[]"#),
     ("capacity.private_projects", "[]"),
     ("capacity.banked_resets", r#"[]"#),
-    ("switchrule.idle_fresh_s", "28800"),
-    ("claudepace.default_identity_source", r#""probe""#),
     ("seats.orca_user_data", r#""~/.config/orca""#),
     ("seats.orca_exe", r#""orca""#),
     ("planner.slots_memo_max_bytes", "65536"),
-    ("planner.memo_round_floor_s", "10"),
     // The modes ledger is read whole (reading.rs ledger); a row that does not read makes the holds UNKNOWN while it sits
     // in the ledger's last this many bytes, after which the rows past it have outlived it.
     ("planner.modes_tail_bytes", "65536"),
     ("stopguard.slots_memo_s", "300"),
-    ("subagent_cap.shell_snapshot_s", "2"),
     ("planner.roster_max_bytes", "16777216"),
-    (
-        "capacity.mode_table",
-        r#"["burn:when=override:pace=until:says=spend the pool to empty by the override's end, reserve included","runahead:when=override:reserve=0:share=1.5:lead_model=fable:says=spend reset-backed surplus that would expire, above even pace, leads on the premium tier, until the override ends or its catch-up is recorded met (family=auto)","expiring:when=resets_expire_unspent>=10:reserve=0:share=1.5:says=spend held weekly resets that would lapse unspent at this pace: each member's week before its reset expires, the owner pressing each reset once its member's week reads full","coast:when=lands_near_zero<=5:reserve=0:lead_model=opus:says=even pace to the reset, leads back on the base tier","sip:when=dry_before_reset|at_reserve|floor<=10|overspend:share=0.8:says=rebuild room: run under break-even","middle:when=always:quiet:says=spend to the reserve by the reset"]"#,
-    ),
     ("capacity.mode_words", r#"["none"]"#),
     ("capacity.usage_multipliers", r#"[]"#),
     ("capacity.hard_reserve", r#"["zai=15"]"#),
     ("capacity.api_credit_budgets", r#"[]"#),
     ("capacity.api_credit_drain_days", "3"),
     ("capacity.local_meter_path", r#""~/.fleet/_global/.state/local-engine-meter.json""#),
-    ("capacity.local_min_lane_tps", "20"),
     ("capacity.local_meter_seats", "[]"),
     ("capacity.pool_accounts", "[]"),
-    ("capacity.lane_step_max", "2"),
-    ("capacity.loop_test.mode", r#""shadow""#),
-    ("capacity.loop_test.by_meter", "[]"),
     ("capacity.door_b.mode", r#""""#),
     ("capacity.door_b.lead_model_roof", "[]"),
     ("capacity.door_b.timed_bounds", "[]"),
@@ -113,14 +116,12 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.measured_ceiling_binds", "true"),
     ("capacity.owing_retell_s", "0"),
     ("capacity.width_resources", r#"["*=credit"]"#),
-    ("capacity.width_hardware_snapshot", r#""~/.local/state/box-booking/plan.json""#),
     // A row is held, so neither a ready row of the idle-credit nag nor owed by the lane deficit (width.rs `Holds`), when its
     // placement record (`placed.state`, the placement door's `fab task place --hold`) reads one of these states.
     ("capacity.width_hold_states", r#"["held"]"#),
     ("capacity.width_umbrella_links", r#"["parent", "continues"]"#),
     ("capacity.width_hold_standdown", "true"),
     ("bones.idleseat.enabled", "true"),
-    ("bones.idleseat.look_s", "60"),
     // The owner's held weekly resets (capacity.banked_resets, or the provider's own count) count in the burn modes at
     // the holding member's share, as a promised reset does; off, they stay the reserve's note alone, as the board kept
     // them since f88bc43717. Read by modes.rs declared().
@@ -128,19 +129,18 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("planner.meters_catalog", r#""""#),
     ("planner.meters_catalog_max_bytes", "1048576"),
     ("planner.keyspend_record", r#"".state/keyspend.json""#),
-    ("bones.key429.sample_s", "60"),
     ("bones.key429.journal", "true"),
     ("bones.key429.nodes", "true"),
     ("bones.key429.page_seat", r#""""#),
-    ("bones.key429.phone_after_s", "1800"),
     ("incidents.lead_seat", r#""""#),
     ("proxyaddr.units", r#"["fleet-proxy-%s.service"]"#),
     ("seats.node_census_ssh", r#""ssh""#),
-    ("seats.vendor_reset_zone", r#"["zai=Asia/Shanghai", "opencode=local"]"#),
+    ("seats.vendor_reset_zone", r#"["zai=Asia/Shanghai", "opencode=local", "agy=local"]"#),
     ("planner.money_record", r#"".state/money-readers.json""#),
     ("moneyread.enabled", "true"),
     // Whose usage readings fleet takes (`meter_off`): ours, orca, none.
     ("usage.meters", r#""ours""#),
+    ("moneyread.interval_s", "1800"),
     ("vendorread.state_walls", "true"),
     ("vendorread.enabled", "true"),
     ("capacity.probe_interval_s", "300"),
@@ -149,11 +149,10 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("capacity.expiry_notice_state_max_bytes", "1048576"),
     ("orcaread.enabled", "true"),
     ("usageread.enabled", "true"),
-    ("usageread.pace_windows", r#"["1h", "24h"]"#),
+    ("usageread.pace_windows", r#"["1h", "2h", "24h"]"#),
     ("usageread.keepalive_client", r#""claude""#),
     // Off: an account no seat runs on reads unused and never breaks the alarm; on: every held account pages.
     ("usageread.alarm_unused_accounts", "false"),
-    ("stack.wake_min", "10.0"),
     ("stack.lead_seat", r#""""#),
     ("tasks.trunk_keeper.escalation_seat", r#""""#),
     ("capacity.native_history", r#""~/.cache/fleet/native-usage-history.jsonl""#),
@@ -174,31 +173,20 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("usagestated.lock_poll_s", "0.005"),
     ("accounts.store", "true"),
     ("accounts.fleet_home_path", r#""{fleet}/fleet-claude-home""#),
-    ("autoswitch.answer_s", "20"),
     ("autoswitch.login_end_leave_s", "21600"),
-    ("autoswitch.push_alarm_classes", r#"["verify","headroom","account_question"]"#),
-    ("autoswitch.push_title", r#""fleet autoswitch""#),
-    ("autoswitch.off_home_gauge_max", r#"4"#),
     ("autoswitch.off_home_move", r#"true"#),
     ("autoswitch.rehomed_seats_hold", r#"true"#),
-    ("autoswitch.refusal_window_s", r#"600"#),
-    ("autoswitch.kick_settle_s", r#"15"#),
     ("autoswitch.agy_enabled", r#"true"#),
     ("autoswitch.agy_seats", r#"["fleet-main-neon"]"#),
     ("autoswitch.agy_accounts", r#"["acct1=","acct2=HOME=~/.fleet/agy-homes/acct2 XDG_CONFIG_HOME=~/.fleet/agy-homes/acct2/.config AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1"]"#),
     ("autoswitch.agy_orca_accounts", r#"[]"#),
     ("autoswitch.agy_source", r#""auto""#),
-    ("autoswitch.agy_same_account_reset_s", r#"60"#),
     // The choice between two logins with room (autoswitch/agy/pick.rs): burn_first or keep, and how long a move then stands.
     ("autoswitch.agy_pick", r#""burn_first""#),
     ("autoswitch.agy_weekly_floor", r#"0"#),
     ("autoswitch.agy_weekly_bucket", r#""gemini-weekly""#),
     ("autoswitch.agy_usage_timeout_s", r#"60"#),
-    ("capacity.unbound_seat_draws", "false"),
     ("pace.main_rest_enabled", "true"),
-    ("pace.main_multi_seat", "true"),
-    ("autoswitch.codex_pace_enabled", "true"),
-    ("autoswitch.prewall_drain_min", "30"),
     ("autoswitch.prewall_drain_refuse", "true"),
     ("pace.main_burst", r#"[]"#),
     ("autoswitch.agy_usage_record", r#""agy-usage.json""#),
@@ -218,11 +206,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("switchrule.require_live_reading", r#"true"#),
     ("switchrule.week_room_pct", r#"90"#),
     ("switchrule.reading_stale_pct", r#"80"#),
-    ("switchrule.pool_plan", r#""Max""#),
     ("switchrule.excluded_homes", r#"[]"#),
     ("switchrule.fallback_order", r#"[]"#),
     ("switchrule.last_resort_homes", r#"[]"#),
-    ("switchrule.session_wall_pct", r#"95"#),
     ("switchrule.week_wall_pct", r#"99.5"#),
     ("capacity.observed_readings", r#"[]"#),
     ("seats.integrator_seat", r#""""#),
@@ -245,6 +231,9 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("autoswitch.account_copy_shared", "[]"),
     ("console.voice_front_lead", r#""""#),
     ("autoswitch.owner_home", r#""~/.claude""#),
+    ("tokencost.cache_read_ratio", "0.1"),
+    ("tokencost.cache_write_5m_ratio", "1.25"),
+    ("tokencost.cache_write_1h_ratio", "2.0"),
     (
         "tokencost.model_prices",
         r#"["claude-opus-5-6:4/20", "claude-opus-5-5:4/20", "claude-fable-5-2:8/40", "claude-sonnet-5-6:2/10", "claude-sonnet-5-5:2/10", "claude-haiku-5-5:0.1/0.5", "claude-haiku-4-5-20251001:1/5", "deepseek-v4.1-flash:0.3/1.2", "glm-5.3:1.4/4.4", "gpt-6.1-sol:2/10", "gpt-6.2-sol:2/10", "gpt-6-luna:0.1/0.5", "gpt-6.2-astra:8/40", "gpt-6.3-astra:8/40/0.4/10/20", "gpt-image-2:8/30"]"#,
@@ -254,39 +243,31 @@ pub const DEFAULTS: &[(&str, &str)] = &[
     ("codemode.seek_probe_lines", "64"),
     ("seat.helper_kind_models", r#"["build=claude-sonnet-5-6", "cure=claude-sonnet-5-6", "sweep=claude-sonnet-5-6", "read=claude-sonnet-5-6", "guard=claude-opus-5-6", "path=claude-opus-5-6", "login=claude-opus-5-6", "deletion=claude-opus-5-6", "design=claude-opus-5-6", "long-build=claude-opus-5-6", "last-read=claude-opus-5-6"]"#),
     ("seat.helper_kind_model_wins", "true"),
-    ("agentcost.retain_h", "48"),
     ("agentcost.checkpoint_every_s", "600"),
     ("contextcost.cached_weight", r#"["*:0.1"]"#),
     ("keyspend.cutoff_rows", r#""skip""#),
     ("seats.facts_cold_fold_mb_s", "8"),
-    ("proxyusage.axes_retain_s", "7200"),
-    ("proxyusage.axes_slack_s", "1800"),
     ("timerhealth.cadence", r#"["none"]"#),
-    ("proxywatch.interval_s", "900"),
     ("proxywatch.pass_enabled", "true"),
-    ("proxywatch.first_delay_s", "30"),
-    ("proxywatch.dark_every_s", "60"),
     ("proxywatch.canary_models", "[]"),
     // A codex proxy's quota cooldown on an account the vendor's reading says is allowed again (proxyquota.rs).
     ("proxywatch.quota_clear_enabled", "true"),
     ("proxyusage.secret_file", r#""mgmt.token""#),
     ("codexpace.bonus_tokens_per_credit", "0"),
+    ("codexbudget.usage_url", r#""https://chatgpt.com/backend-api/wham/usage""#),
     ("codexpace.plan_change_at", r#""""#),
     ("codexpace.credit_expiry_from", r#""""#),
-    ("proxy.freeze_record_dir", r#""freeze""#),
     ("seat_availability.cgroup_root", r#""/sys/fs/cgroup""#),
     ("poolfold.dry_window", r#""24h""#),
-    // fold::pace_basis: a burst or lull that departs from the dry window's pace by this ratio reads the recent pace;
+    // fold::pace_basis: a lull, or a burst that empties the quota inside one dry window, reads the recent pace;
     // autoswitch/near_wall.rs carries a reading near the wall forward at the longest pace measured inside the window.
     ("capacity.pace.recent_window_s", "7200"),
-    ("claudepace.baseline_capacity_weight", "1"),
     ("capacity_pool.account_classes", r#"["pro","team"]"#),
     ("proxy.freeze_on_wall", "true"),
     // The bound one read of a burn record is held to, and how long `fleet burn certify` waits for its store's lock.
     ("burn.record_max_bytes", "16777216"),
     ("burn.certify_lock_wait_s", "5"),
     ("quota.codex_homes", r#""~/.codex-homes""#),
-    ("fleetd.stat_racy_s", "2"),
 ];
 
 /// One read of the overrides over the defaults.
@@ -344,8 +325,13 @@ fn keyed(key: &str) -> bool {
 
 impl Settings {
     /// The overrides at `root`. An absent file is no override; a file that does not read is an error the caller says as
-    /// UNKNOWN, never a silent fall back to the defaults.
+    /// UNKNOWN, never a silent fall back to the defaults. The words of every project bound to a Claude account of its own
+    /// (`fleet projects account`) are counted in, as fleetd-seats reads the same lists.
     pub fn load(root: &Path) -> Result<Settings, String> {
+        Ok(Settings { doc: fleetd_seats::ownaccount::counted(root, Self::overrides(root)?.doc) })
+    }
+
+    fn overrides(root: &Path) -> Result<Settings, String> {
         use std::os::unix::fs::MetadataExt;
         let path = root.join(OVERRIDES);
         let stat = match std::fs::symlink_metadata(&path) {
@@ -628,7 +614,7 @@ fn scan_ledger_span(
         .map_err(|e| format!("the settings ledger did not read ({e})"))?
     {
         if line.over_long {
-            return Err("the settings ledger did not read (a line past fleetd.ledger_line_max_bytes)".to_owned());
+            return Err("the settings ledger did not read (a line past the ledger line bound)".to_owned());
         }
         let raw = line.bytes().strip_suffix(b"\r").unwrap_or_else(|| line.bytes());
         let text = std::str::from_utf8(raw)
@@ -1107,6 +1093,7 @@ mod keyed_override_teeth {
                 "openai=codex",
                 "devin=devin",
                 "gemini-agy=gemini-pro",
+                "xai=grok",
             ],
             "a one-word override of capacity.provider_families must leave the planner's other words in force"
         );

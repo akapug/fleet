@@ -12,15 +12,44 @@ use std::path::Path;
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 const DAY_MS: u64 = 86_400_000;
+const HOUR_MS: u64 = 3_600_000;
+const DAILY_DAYS: usize = 14;
+const WAITS_ALL_CAP: usize = 50;
+const BACK_RECENT_CAP: usize = 15;
 /// How many of a line's changes a press lists.
 const NEWEST: usize = 5;
 
-/// The switches the page speaks of: the number's name in [`off::NUMBERS`], the line it belongs to, and what it does in
-/// plain words. `rooms.follow` (how many check rooms are asked at once) is left out: no reader could care.
-const SWITCHES: [(&str, &str, &str); 6] = [
+fn percentile(sorted: &[u64], pct: usize) -> Option<u64> {
+    if sorted.is_empty() { return None; }
+    let idx = ((sorted.len() - 1) * pct) / 100;
+    Some(sorted[idx])
+}
+
+fn utc_day(ms: u64) -> String {
+    let days = (ms / DAY_MS) as i64;
+    let (y, m, d) = fleetd_infra::time::civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn wait_s(l: &Land) -> Option<u64> {
+    let (_, asked_ms) = l.asked.as_ref()?;
+    (l.at_ms >= *asked_ms).then(|| (l.at_ms - *asked_ms) / 1000)
+}
+
+fn fmt_wait(s: u64) -> String {
+    if s < 60 { return format!("{s}s"); }
+    if s < 3600 {
+        let (m, rem) = (s / 60, s % 60);
+        return if rem == 0 { format!("{m}m") } else { format!("{m}m{rem}s") };
+    }
+    let (h, m) = (s / 3600, (s % 3600) / 60);
+    if m == 0 { format!("{h}h") } else { format!("{h}h{m}m") }
+}
+
+/// The switches the page speaks of: the number's name in [`off::NUMBERS`], the line it belongs to, and what it does in plain words.
+const SWITCHES: [(&str, &str, &str); 5] = [
     ("door.together", "checked", "Changes that wait are checked together, one type check for all of them"),
     ("door.checks_at_once", "checked", "Only so many type checks run at once, and the rest take their turn"),
-    ("rooms.prewarm", "checked", "Idle check rooms are made ready ahead of time"),
     ("rooms.idle_ms", "checked", "A check room with nothing to do is closed, to free its machine"),
     ("behind.apart_ms", "tests", "Full test rounds on main are kept some time apart"),
     ("behind.whole_ms", "tests", "A passed test is left alone for a while when its own code did not change"),
@@ -77,12 +106,72 @@ fn cut(global: &Path, project: &Project, now_ms: u64) -> Value {
     let landed = &project.said.landed;
     let line = |rows| line(global, name, now_ms, rows);
     let day = now_ms.saturating_sub(DAY_MS);
+    let hour = now_ms.saturating_sub(HOUR_MS);
+    let age = |at: u64| now_ms.saturating_sub(at) / 1000;
+
+    // Full waiting queue (oldest first, capped for weight budget) for /landed's folded Queue table.
+    let mut waits_sorted: Vec<(&str, &str, u64)> = project.said.waits.iter().map(|(b, t, at)| (b.as_str(), t.as_str(), *at)).collect();
+    waits_sorted.sort_by_key(|r| r.2);
+    waits_sorted.truncate(WAITS_ALL_CAP);
+    let wait_shas: Vec<&str> = waits_sorted.iter().map(|r| r.1).collect();
+    let wait_titles = match crate::veto::project_repo(global, name) {
+        Some(repo) => crate::estate_readers::titles(&repo, &wait_shas),
+        None => vec![None; wait_shas.len()],
+    };
+    let waits_all: Vec<Value> = waits_sorted.iter().zip(wait_titles).map(|((b, _, at), title)| json!({"age_s": age(*at), "lane": b, "title": title})).collect();
+
+    // 1h/24h outcomes & wait-to-land latency (asked -> landed).
+    let landed_1h = landed.iter().filter(|l| l.at_ms >= hour).count();
+    let landed_24h = landed.iter().filter(|l| l.at_ms >= day).count();
+    let out_24h = landed.iter().filter(|l| l.out.is_some() && l.out_at_ms >= day).count();
+    let back_24h = project.said.back.iter().filter(|b| b.at_ms >= day).count();
+    let mut waits_24h: Vec<u64> = landed.iter().filter(|l| l.at_ms >= day).filter_map(|l| wait_s(l)).collect();
+    waits_24h.sort_unstable();
+
+    // 14-day UTC daily landing rate, taken-out, sent-back, and wait p50/p90 (replaces land-next.html & engines.html).
+    let today_day = (now_ms / DAY_MS) as i64;
+    let first_day = today_day - (DAILY_DAYS as i64 - 1);
+    let mut by_day: BTreeMap<String, (u64, u64, u64, Vec<u64>)> = (first_day..=today_day)
+        .map(|d| {
+            let (y, m, dd) = fleetd_infra::time::civil_from_days(d);
+            (format!("{y:04}-{m:02}-{dd:02}"), (0, 0, 0, Vec::new()))
+        })
+        .collect();
+    let min_ms = u64::try_from(first_day).unwrap_or(0).saturating_mul(DAY_MS);
+    for l in landed.iter().filter(|l| l.at_ms >= min_ms) {
+        if let Some(slot) = by_day.get_mut(&utc_day(l.at_ms)) {
+            slot.0 += 1;
+            if let Some(w) = wait_s(l) { slot.3.push(w); }
+        }
+        if l.out.is_some() && l.out_at_ms >= min_ms {
+            if let Some(slot) = by_day.get_mut(&utc_day(l.out_at_ms)) { slot.1 += 1; }
+        }
+    }
+    for b in project.said.back.iter().filter(|b| b.at_ms >= min_ms) {
+        if let Some(slot) = by_day.get_mut(&utc_day(b.at_ms)) { slot.2 += 1; }
+    }
+    let daily: Vec<Value> = by_day.into_iter().map(|(d, (landed_n, out_n, back_n, mut ws))| {
+        ws.sort_unstable();
+        json!({"day": d, "landed": landed_n, "taken_out": out_n, "sent_back": back_n, "wait_p50_s": percentile(&ws, 50), "wait_p90_s": percentile(&ws, 90)})
+    }).collect();
+
+    // Recent sent-back verdicts (newest first).
+    let back_recent: Vec<Value> = project.said.back.iter().rev().take(BACK_RECENT_CAP)
+        .map(|b| json!({"age_s": age(b.at_ms), "lane": b.branch, "author": b.author})).collect();
+
     let mut cut = json!({
         "project": name,
         "switches": switches(global, name),
         "checked": line(project.said.waits.iter().map(|(branch, tip, at)| (*at, branch.as_str(), tip.as_str())).collect()),
         "out": line(landed.iter().filter(|l| l.out.is_some() && l.out_at_ms >= day).map(|l| row(l, l.out_at_ms)).collect()),
         "unread": line(landed.iter().filter(|l| l.out.is_none() && l.at_ms >= day && l.clean_read_at_ms.is_none()).map(|l| row(l, l.at_ms)).collect()),
+        "waits_all": waits_all,
+        "stats": {
+            "landed_1h": landed_1h, "landed_24h": landed_24h, "out_24h": out_24h, "back_24h": back_24h,
+            "wait_p50_24h_s": percentile(&waits_24h, 50), "wait_p90_24h_s": percentile(&waits_24h, 90),
+        },
+        "daily": daily,
+        "back_recent": back_recent,
     });
     let Some(live) = crate::veto::read_live_release(global, name) else { return cut };
     let place = |sha: &str| landed.iter().rposition(|l| l.commit.as_str().starts_with(sha) || sha.starts_with(l.commit.as_str()));
@@ -217,7 +306,7 @@ pub(crate) fn draw_facts(facts: &Map<String, Value>, rows: &[Value], sel: &str, 
     let unread = flow["why"].as_str();
     let now = fleetd_infra::time::now_epoch();
     let mut out = Vec::new();
-    for (key, name) in [("checked", "Being checked"), ("main", "On main, not live yet"), ("live", "Live"), ("out", "Taken out again"), ("unread", "Not yet read by another family")] {
+    for (key, name) in [("checked", "Being checked"), ("main", "On main, not live yet"), ("live", "Live"), ("out", "Taken out again"), ("unread", "Not yet checked by a different AI model")] {
         let sum = sum(&cuts, key);
         let why = unread.map(str::to_owned).or_else(|| cuts.is_empty().then(|| "there is no landing log of this project".to_owned())).or_else(|| {
             let said = cuts.iter().find_map(|c| c[format!("{key}_why")].as_str());
@@ -245,7 +334,114 @@ pub(crate) fn draw_facts(facts: &Map<String, Value>, rows: &[Value], sel: &str, 
     let (said, red) = tests_behind(facts, &names);
     out.push(item("tests", "Tests behind main", said, "", &format!("{red}{}", switched(&cuts, "tests"))));
     let arrow = r#"<span class="way-arrow" aria-hidden="true">&rarr;</span>"#;
-    format!(r#"<div class="way">{}<div class="way-facts">{}</div></div>"#, out[..3].join(arrow), out[3..].concat())
+    let extra = draw_live_history(&cuts, withheld);
+    format!(r#"<div class="way">{}<div class="way-facts">{}</div></div>{extra}"#, out[..3].join(arrow), out[3..].concat())
+}
+
+/// Live landing rate, wait p50/p90, full waiting queue, 14-day bar chart + table, and recent sent-back verdicts
+/// (replaces retired land-next.html & engines.html from the live engine log).
+fn draw_live_history(cuts: &[&Value], withheld: bool) -> String {
+    if cuts.is_empty() { return String::new(); }
+    let (mut l1h, mut l24h, mut out24, mut back24) = (0u64, 0u64, 0u64, 0u64);
+    let (mut p50s, mut p90s) = (Vec::new(), Vec::new());
+    let mut waits: Vec<(u64, &str, &str, Option<&str>)> = Vec::new();
+    let mut backs: Vec<(u64, &str, &str, &str)> = Vec::new();
+    let mut daily: BTreeMap<String, (u64, u64, u64, Option<u64>, Option<u64>)> = BTreeMap::new();
+
+    for c in cuts {
+        let proj = c["project"].as_str().unwrap_or("");
+        let st = &c["stats"];
+        l1h += st["landed_1h"].as_u64().unwrap_or(0);
+        l24h += st["landed_24h"].as_u64().unwrap_or(0);
+        out24 += st["out_24h"].as_u64().unwrap_or(0);
+        back24 += st["back_24h"].as_u64().unwrap_or(0);
+        if let Some(v) = st["wait_p50_24h_s"].as_u64() { p50s.push(v); }
+        if let Some(v) = st["wait_p90_24h_s"].as_u64() { p90s.push(v); }
+        for w in c["waits_all"].as_array().into_iter().flatten() {
+            waits.push((w["age_s"].as_u64().unwrap_or(0), proj, w["lane"].as_str().unwrap_or(""), w["title"].as_str()));
+        }
+        for b in c["back_recent"].as_array().into_iter().flatten() {
+            backs.push((b["age_s"].as_u64().unwrap_or(0), proj, b["lane"].as_str().unwrap_or(""), b["author"].as_str().unwrap_or("")));
+        }
+        for d in c["daily"].as_array().into_iter().flatten() {
+            let Some(day) = d["day"].as_str() else { continue };
+            let slot = daily.entry(day.to_owned()).or_default();
+            slot.0 += d["landed"].as_u64().unwrap_or(0);
+            slot.1 += d["taken_out"].as_u64().unwrap_or(0);
+            slot.2 += d["sent_back"].as_u64().unwrap_or(0);
+            if let Some(v) = d["wait_p50_s"].as_u64() { slot.3 = Some(slot.3.map_or(v, |prev| prev.max(v))); }
+            if let Some(v) = d["wait_p90_s"].as_u64() { slot.4 = Some(slot.4.map_or(v, |prev| prev.max(v))); }
+        }
+    }
+    p50s.sort_unstable();
+    p90s.sort_unstable();
+    let wait_txt = match (percentile(&p50s, 50), percentile(&p90s, 50)) {
+        (Some(p50), Some(p90)) => format!("24 h wait p50 {} / p90 {}", fmt_wait(p50), fmt_wait(p90)),
+        (Some(p50), None) => format!("24 h wait p50 {}", fmt_wait(p50)),
+        _ => "24 h wait not read".to_owned(),
+    };
+    let mut html = format!(
+        r#"<p class="sub">Last hour: <b>{l1h}</b> landed &middot; Last 24 h: <b>{l24h}</b> landed, <b>{out24}</b> taken out, <b>{back24}</b> sent back &middot; {wait_txt}.</p>"#
+    );
+
+    if !waits.is_empty() {
+        waits.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut rows = String::new();
+        for (age_s, proj, lane, title) in waits.iter().take(WAITS_ALL_CAP) {
+            let shown = if withheld { "a change" } else { title.filter(|t| !t.is_empty()).unwrap_or(lane) };
+            let branch = if withheld { "sign in to see" } else { lane };
+            let _ = write!(
+                rows,
+                "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{}</td></tr>",
+                ago(*age_s), crate::render::esc(proj), crate::render::esc(branch), crate::render::esc(shown)
+            );
+        }
+        let _ = write!(
+            html,
+            r#"<details class="quiet"><summary>Waiting queue ({})</summary><div class="scroll"><table class="cols"><thead><tr><th>Waiting</th><th>Project</th><th>Branch</th><th>Change</th></tr></thead><tbody>{rows}</tbody></table></div></details>"#,
+            waits.len()
+        );
+    }
+
+    if daily.values().any(|v| v.0 > 0 || v.1 > 0 || v.2 > 0) {
+        let max_l = daily.values().map(|v| v.0).max().unwrap_or(1).max(1);
+        let mut bars = String::new();
+        let mut rows = String::new();
+        for (i, (day, (l, o, b, p50, p90))) in daily.iter().enumerate() {
+            let x = 6 + i * 28;
+            let h = ((*l as f64 / max_l as f64) * 56.0).round() as usize;
+            let y = 62usize.saturating_sub(h);
+            let _ = write!(bars, r#"<rect x="{x}" y="{y}" width="20" height="{h}" style="fill:var(--accent)"><title>{day}: {l} landed</title></rect>"#);
+            if *o > 0 {
+                let oh = ((*o as f64 / max_l as f64) * 56.0).ceil().min(h as f64) as usize;
+                let _ = write!(bars, r#"<rect x="{x}" y="{}" width="20" height="{oh}" style="fill:var(--bad)"/>"#, 62usize.saturating_sub(oh));
+            }
+            let p50_s = p50.map_or_else(|| "&mdash;".to_owned(), fmt_wait);
+            let p90_s = p90.map_or_else(|| "&mdash;".to_owned(), fmt_wait);
+            let _ = write!(rows, "<tr><td><code>{day}</code></td><td><b>{l}</b></td><td>{o}</td><td>{b}</td><td>{p50_s}</td><td>{p90_s}</td></tr>");
+        }
+        let w = (12 + daily.len() * 28).max(280);
+        let _ = write!(
+            html,
+            r#"<details class="quiet"><summary>14-day landing rate &amp; wait</summary><svg viewBox="0 0 {w} 68" width="100%" height="68" preserveAspectRatio="none" role="img" aria-label="14-day landings per day">{bars}</svg><div class="scroll"><table class="cols"><thead><tr><th>Day (UTC)</th><th>Landed</th><th>Taken out</th><th>Sent back</th><th>Wait p50</th><th>Wait p90</th></tr></thead><tbody>{rows}</tbody></table></div></details>"#
+        );
+    }
+
+    if !backs.is_empty() {
+        backs.sort_by_key(|b| b.0);
+        let mut rows = String::new();
+        for (age_s, proj, lane, author) in backs.iter().take(BACK_RECENT_CAP) {
+            let branch = if withheld { "sign in to see" } else { lane };
+            let by = if withheld { "&mdash;".to_owned() } else { crate::render::esc(author) };
+            let _ = write!(rows, "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td>{by}</td></tr>", ago(*age_s), crate::render::esc(proj), crate::render::esc(branch));
+        }
+        let _ = write!(
+            html,
+            r#"<details class="quiet"><summary>Recent sent-back changes ({})</summary><div class="scroll"><table class="cols"><thead><tr><th>When</th><th>Project</th><th>Branch</th><th>By</th></tr></thead><tbody>{rows}</tbody></table></div></details>"#,
+            backs.len().min(BACK_RECENT_CAP)
+        );
+    }
+    html
 }
 
 #[cfg(test)]

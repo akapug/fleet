@@ -147,11 +147,6 @@ type blobRef struct {
 	size   int64
 }
 
-func InputManifest(path string) ([]byte, map[string]blobRef, error) {
-	return InputManifestFollowing(path, false)
-}
-
-// InputManifestFollowing is InputManifest with optional --input-follow-outside resolution.
 func InputManifestFollowing(path string, followOutside bool) ([]byte, map[string]blobRef, error) {
 	rows, err := collectInputTree(path, followOutside)
 	if err != nil {

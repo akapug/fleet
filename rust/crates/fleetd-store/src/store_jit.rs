@@ -10,28 +10,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-pub const RACY_S: f64 = 2.0;
+/// Git's racy-clean window in seconds: a signature whose newest change is this recent
+/// is not held (filesystem clock granularity guard).
+pub use fleetd_infra::filecache::RACY_S;
 
-/// The racy window in seconds: `fleetd.stat_racy_s`, else shipped default (read from the store's one cached catalog
-/// parse so hot-path lens walks never trigger a second `serde_json` parse of `shipped_fleet.json`).
-pub fn racy_s(state_root: &Path) -> f64 {
-    crate::settings::products::host_setting(state_root, "fleetd.stat_racy_s")
-        .and_then(|v| v.as_f64())
-        .filter(|s| s.is_finite() && *s >= 0.0)
-        .unwrap_or_else(|| {
-            crate::settings::catalog::Catalog::shipped_fleet_arc()
-                .default_of("fleetd.stat_racy_s")
-                .and_then(crate::settings::val::as_f64)
-                .unwrap_or(0.0)
-        })
-}
 /// Named default for `store.held_lenses`: the most lanes held at once (LRU eviction past it).
 pub const DEFAULT_HELD_LENSES: usize = 8;
 
-/// The most lanes held at once (LRU eviction past it).
-pub fn held_lenses(_state_root: &Path) -> usize {
-    DEFAULT_HELD_LENSES
-}
 pub const DEFAULT_RESOLVE_CAP: usize = 4;
 
 /// Prompt resolution result cap: `store.resolve_prompt_cap`, else the catalog default.
@@ -503,7 +488,7 @@ pub fn owner_stats(state_root: &Path) -> serde_json::Value {
         "rebuilds": stats.builds,
         "entries": entries,
         "lenses": snap.lenses,
-        "bound_lenses": held_lenses(state_root),
+        "bound_lenses": DEFAULT_HELD_LENSES,
         "bytes": snap.bytes,
         "watches": 0,
         "events": false,
@@ -576,7 +561,7 @@ pub fn warm(state_root: &Path, projects: &[String], now: f64) -> WarmReport {
     };
     warm_one(None);
 
-    let project_cap = held_lenses(state_root).saturating_sub(1);
+    let project_cap = DEFAULT_HELD_LENSES.saturating_sub(1);
     let mut seen = HashSet::with_capacity(projects.len().min(project_cap));
     for project in projects {
         if seen.len() >= project_cap {
@@ -658,7 +643,7 @@ pub fn lane_read(state_root: &Path, project: Option<&str>, now: f64) -> LaneRead
     }
 
     // Lock-free walk/parse/build, reusing settled Arc<StoreEntry> across lenses and 1-file edits.
-    let racy = racy_s(state_root);
+    let racy = RACY_S;
     let read = crate::store_model::rows_of_read_shared(state_root, &roots, &files, racy, now);
     let unread = unread.into_iter().chain(read.unread).collect::<Vec<_>>();
     let rows = &read.rows;
@@ -686,7 +671,7 @@ pub fn lane_read(state_root: &Path, project: Option<&str>, now: f64) -> LaneRead
             .chain(content.words.iter())
             .any(|s| wall - s.changed_s() < racy)
     {
-        let cap = held_lenses(state_root);
+        let cap = DEFAULT_HELD_LENSES;
         let mut cached_unread = unread.clone();
         cached_unread.shrink_to_fit();
         let meta_bytes = Held::compute_meta_bytes(&cached_unread);
@@ -798,7 +783,7 @@ pub fn resolve_prompt_scored_at(
 ) -> Vec<(StoreEntry, f64)> {
     let active_lane = lane(state_root, project, now);
     let census = Census::load_cached(state_root);
-    let multi = store_resolve::rank_multi(state_root);
+    let multi = store_resolve::RANK_MULTI;
     active_lane
         .resolve(text, &census, multi, cap)
         .into_iter()
@@ -1082,7 +1067,7 @@ mod tests {
         // Fill root A past its own cap with sibling project lanes of its own: A's LRU bound is A's cap over A's
         // lanes, and evicting past it reaches only A's lanes.
         let fleet_home_a = root_a.parent().unwrap();
-        let cap = held_lenses(&root_a);
+        let cap = DEFAULT_HELD_LENSES;
         for i in 0..=(DEFAULT_HELD_LENSES + 2) {
             let proj = format!("proj-{i}");
             let pdir = fleet_home_a.join(&proj).join("premises");
@@ -1246,13 +1231,6 @@ mod tests {
         assert_eq!(lane_ids(&state_root, "alpha", "the warp trim slips", now), ["alpha-warp-trim"]);
         assert!(lane_ids(&state_root, "beta", "the warp trim slips", now).is_empty());
         assert!(lane_ids(&state_root, "gamma", "the warp trim slips", now).is_empty());
-        let _ = fs::remove_dir_all(state_root.parent().unwrap().parent().unwrap());
-    }
-
-    #[test]
-    fn the_held_lane_count_is_default_held_lenses() {
-        let (state_root, _) = root("heldcap");
-        assert_eq!(held_lenses(&state_root), DEFAULT_HELD_LENSES);
         let _ = fs::remove_dir_all(state_root.parent().unwrap().parent().unwrap());
     }
 }

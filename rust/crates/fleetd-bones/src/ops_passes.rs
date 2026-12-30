@@ -180,10 +180,20 @@ pub mod fabbind {
     }
 
     #[derive(Clone)]
+    struct RegistryGitProject {
+        key: String,
+        name: String,
+        aliases: Vec<String>,
+        path: PathBuf,
+    }
+
+    #[derive(Clone)]
     enum CachedFabbindValue {
         ClientRoot(String),
-        /// Each live git project's registry key, name and checkout.
-        RegistryProjects(Option<Vec<(String, String, PathBuf)>>),
+        /// Each live git project's registry key, name, inline aliases, and checkout.
+        RegistryProjects(Option<Vec<RegistryGitProject>>),
+        /// Authored layer `projects.<key>.aliases` (former names written by project renames).
+        AuthoredAliases(std::collections::BTreeMap<String, Vec<String>>),
     }
 
     struct CachedFabbindEntry {
@@ -260,7 +270,7 @@ pub mod fabbind {
         root
     }
 
-    fn read_registry_git_projects_cached(path: &Path) -> Option<Option<Vec<(String, String, PathBuf)>>> {
+    fn read_registry_git_projects_cached(path: &Path) -> Option<Option<Vec<RegistryGitProject>>> {
         let pre = cached_regular_lookup(path);
         if let Some((_, Some(CachedFabbindValue::RegistryProjects(projs)))) = &pre {
             return Some(projs.clone());
@@ -283,7 +293,21 @@ pub mod fabbind {
                 let p = obj.get("path").and_then(Value::as_str).unwrap_or("");
                 if !p.is_empty() {
                     let name = obj.get("name").and_then(Value::as_str).unwrap_or(key);
-                    active.push((key.clone(), name.to_owned(), PathBuf::from(p)));
+                    let aliases: Vec<String> = obj
+                        .get("aliases")
+                        .and_then(Value::as_array)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect();
+                    active.push(RegistryGitProject {
+                        key: key.clone(),
+                        name: name.to_owned(),
+                        aliases,
+                        path: PathBuf::from(p),
+                    });
                 }
             }
             active
@@ -294,40 +318,99 @@ pub mod fabbind {
         Some(projs)
     }
 
-    /// The registered checkout the shell probe runs from: `stack.fab.probe_cwd` when set, else the checkout of the
+    /// The authored registry layer beside `global` when present, else `<home>/.fab/_global/registry-authored.json`
+    /// when `global` is `<home>/<product>/_global` (same lookup as `fleetd-seats::team::authored_path`).
+    fn authored_registry_path(global: &Path) -> PathBuf {
+        let beside = global.join("registry-authored.json");
+        if std::fs::symlink_metadata(&beside).is_ok() {
+            return beside;
+        }
+        let hub = (global.file_name().and_then(|n| n.to_str()) == Some("_global"))
+            .then(|| global.parent().and_then(Path::parent))
+            .flatten();
+        hub.map_or(beside, |home| home.join(".fab/_global/registry-authored.json"))
+    }
+
+    fn read_authored_aliases_cached(path: &Path) -> std::collections::BTreeMap<String, Vec<String>> {
+        let pre = cached_regular_lookup(path);
+        if let Some((_, Some(CachedFabbindValue::AuthoredAliases(aliases)))) = &pre {
+            return aliases.clone();
+        }
+        let Some(doc) = read_json_file(path) else {
+            if let Ok(mut held) = fabbind_files_cache().lock() {
+                held.retain(|e| e.path != path);
+            }
+            return std::collections::BTreeMap::new();
+        };
+        let mut out = std::collections::BTreeMap::new();
+        for (key, row) in doc.get("projects").and_then(Value::as_object).into_iter().flatten() {
+            let names: Vec<String> = row
+                .get("aliases")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if !names.is_empty() {
+                out.insert(key.clone(), names);
+            }
+        }
+        if let Some((stamp, _)) = pre {
+            cached_regular_store(path, stamp, CachedFabbindValue::AuthoredAliases(out.clone()));
+        }
+        out
+    }
+
+    /// The registered checkout the shell probe runs from: `probe_cwd` when set, else the checkout of the
     /// git project `console.fabd_client_root` is bound to: its `fabd-client.json` names the project, and
-    /// `<global>/registry.json` that project's checkout (a client root is never a checkout itself). UNKNOWN's why when neither
-    /// names one: never guess a project from a directory's basename, and never run from the home directory.
+    /// `<global>/registry.json` (plus its authored `aliases` former-names lineage) that project's checkout
+    /// (a client root is never a checkout itself). UNKNOWN's why when neither names one: never guess a project
+    /// from a directory's basename, and never run from the home directory.
     pub fn probe_checkout(global: &Path, probe_cwd: &str) -> Result<PathBuf, String> {
         let named = probe_cwd.trim();
         if !named.is_empty() {
             let path = PathBuf::from(named);
-            return if path.is_dir() { Ok(path) } else { Err(format!("stack.fab.probe_cwd {named} is not a directory")) };
+            return if path.is_dir() { Ok(path) } else { Err(format!("fab probe_cwd {named} is not a directory")) };
         }
         let client_root = read_client_root_cached(&global.join("settings.json"));
         if client_root.is_empty() {
-            return Err("fleetd is bound to no fabd client (console.fabd_client_root is empty), so it names no project checkout; set stack.fab.probe_cwd".to_owned());
+            return Err("fleetd is bound to no fabd client (console.fabd_client_root is empty), so it names no project checkout".to_owned());
         }
         let reg_path = global.join("registry.json");
         let projects = read_registry_git_projects_cached(&reg_path).ok_or_else(|| {
-            format!("the fleet registry did not read ({}), so no project checkout is known; set stack.fab.probe_cwd", reg_path.display())
+            format!("the fleet registry did not read ({}), so no project checkout is known", reg_path.display())
         })?;
         let Some(projects) = projects else {
-            return Err("the fleet registry names no project map; set stack.fab.probe_cwd".to_owned());
+            return Err("the fleet registry names no project map".to_owned());
         };
         let bound = read_json_file(&Path::new(&client_root).join("fabd-client.json"))
             .and_then(|doc| doc.get("project").and_then(Value::as_str).map(|p| p.trim().to_owned()))
             .filter(|p| !p.is_empty())
-            .ok_or_else(|| format!("{client_root}/fabd-client.json names no project; set stack.fab.probe_cwd"))?;
-        let matches: Vec<PathBuf> = projects
-            .into_iter()
-            .filter(|(key, name, _)| *key == bound || *name == bound)
-            .map(|(_, _, path)| path)
+            .ok_or_else(|| format!("{client_root}/fabd-client.json names no project"))?;
+        let current: Vec<PathBuf> = projects
+            .iter()
+            .filter(|p| p.key == bound || p.name == bound)
+            .map(|p| p.path.clone())
             .collect();
+        let matches = if !current.is_empty() {
+            current
+        } else {
+            let authored = read_authored_aliases_cached(&authored_registry_path(global));
+            projects
+                .into_iter()
+                .filter(|p| {
+                    p.aliases.iter().any(|a| a == &bound)
+                        || authored.get(&p.key).is_some_and(|a| a.iter().any(|n| n == &bound))
+                })
+                .map(|p| p.path)
+                .collect()
+        };
         match matches.len() {
             1 if matches[0].is_dir() => Ok(matches[0].clone()),
-            1 => Err(format!("project {bound}, which fleetd's fabd client root is bound to, has no checkout at {}; set stack.fab.probe_cwd", matches[0].display())),
-            n => Err(format!("fleetd's fabd client root is bound to project {bound}, which matches {n} registered projects; set stack.fab.probe_cwd")),
+            1 => Err(format!("project {bound}, which fleetd's fabd client root is bound to, has no checkout at {}", matches[0].display())),
+            n => Err(format!("fleetd's fabd client root is bound to project {bound}, which matches {n} registered projects")),
         }
     }
 
@@ -595,5 +678,69 @@ mod hardening_w2_tests {
         assert!(err.contains("matches 0 registered projects"), "unexpected err: {err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fabbind_probe_checkout_resolves_former_name_and_refuses_unknown_or_ambiguous() {
+        let home = std::env::temp_dir().join(format!(
+            "ops-fabbind-former-{}-{}",
+            std::process::id(),
+            fleetd_infra::time::unix_now_ns().unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&home);
+        let fleet_global = home.join(".fleet/_global");
+        let fab_global = home.join(".fab/_global");
+        let checkout = home.join("dev/renamed-proj");
+        let other = home.join("dev/other-proj");
+        let client = home.join("client");
+        for d in [&fleet_global, &fab_global, &checkout, &other, &client] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            fleet_global.join("settings.json"),
+            json!({"console.fabd_client_root": client.display().to_string()}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            fleet_global.join("registry.json"),
+            json!({
+                "projects": {
+                    "renamed-proj": {"kind": "git", "name": "renamed-proj", "path": checkout.display().to_string(), "retired": false},
+                    "other-proj": {"kind": "git", "name": "other-proj", "path": other.display().to_string(), "retired": false}
+                }
+            }).to_string(),
+        ).unwrap();
+        std::fs::write(
+            fab_global.join("registry-authored.json"),
+            json!({
+                "projects": {
+                    "renamed-proj": {"aliases": ["old-name-a", "old-name-b"]}
+                }
+            }).to_string(),
+        ).unwrap();
+
+        // (a) Bound to a former name resolves to the renamed project's checkout via authored aliases.
+        std::fs::write(client.join("fabd-client.json"), json!({"project": "old-name-b"}).to_string()).unwrap();
+        assert_eq!(fabbind::probe_checkout(&fleet_global, "").expect("resolves former name"), checkout);
+
+        // (b) Bound to a name nobody ever had still refuses as UNKNOWN (0 matches).
+        std::fs::write(client.join("fabd-client.json"), json!({"project": "never-existed"}).to_string()).unwrap();
+        let err = fabbind::probe_checkout(&fleet_global, "").unwrap_err();
+        assert!(err.contains("matches 0 registered projects"), "unexpected err: {err}");
+
+        // (c) Ambiguity: two projects claiming the same former name fails closed (2 matches).
+        std::fs::write(
+            fab_global.join("registry-authored.json"),
+            json!({
+                "projects": {
+                    "renamed-proj": {"aliases": ["shared-old"]},
+                    "other-proj": {"aliases": ["shared-old"]}
+                }
+            }).to_string(),
+        ).unwrap();
+        std::fs::write(client.join("fabd-client.json"), json!({"project": "shared-old"}).to_string()).unwrap();
+        let err = fabbind::probe_checkout(&fleet_global, "").unwrap_err();
+        assert!(err.contains("matches 2 registered projects"), "unexpected err: {err}");
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

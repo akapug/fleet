@@ -290,9 +290,6 @@ impl Write {
                 }
                 return Err(format!("{id} is claimed by {holder} ({held}); a second taker is refused"));
             }
-            if prev.get("owner").filter(|o| truthy(o)).map_or(String::new(), plain).trim().to_lowercase() == by.to_lowercase() {
-                return Err(format!("{id} is already yours (owner {by}), so it is not unclaimed work to take"));
-            }
             if refs.len() >= REFS_MAX {
                 return Err(format!("{id} carries {} refs, the most a row holds", refs.len()));
             }

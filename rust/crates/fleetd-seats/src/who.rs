@@ -10,7 +10,9 @@ use std::collections::BTreeMap;
 
 /// The usage line and the flags `fleet who` takes; `--census-metadata` is valid only beside `--json`. `--now` walks the
 /// process table for this call, never the held pass, for a caller that acts on the answer.
-const USAGE: &str = "usage: fleet who [--json [--census-metadata]] [--now]";
+const USAGE: &str = "usage: fleet who [--json [--census-metadata]] [--now]
+Lists the agent programs that run on this computer: process, account, home, session, folder.
+example: fleet who";
 
 fn flags(rest: &[String]) -> Result<(bool, bool, bool), CliAnswer> {
     let usage = || CliAnswer::refuse(2, USAGE.to_owned());
@@ -610,7 +612,9 @@ fn node_field(row: &Row, field: &str) -> Value {
     }
 }
 
-const SEAT_USAGE: &str = "usage: fleet seat who <seat> [--json]";
+const SEAT_USAGE: &str = "usage: fleet seat who <seat> [--json]
+Says whether a message can go straight into the agent's program, or only by a chat row.
+example: fleet seat who my-agent";
 
 pub(crate) const SEAT_WHO_ENV: [&str; 2] = ["CLAUDE_CONFIG_DIR", "HOME"];
 
@@ -795,5 +799,23 @@ mod hardening_w3_tests {
         std::os::unix::fs::symlink(&real_json, link_home.join(".claude.json")).unwrap();
         assert_eq!(account_of("anthropic", Some(&link_home.to_string_lossy())), Some("alice@example.com".to_owned()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod help_tests {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_who_says_what_it_lists() {
+        for (page, first, example) in [
+            (USAGE, "usage: fleet who [--json [--census-metadata]] [--now]", "example: fleet who"),
+            (SEAT_USAGE, "usage: fleet seat who <seat> [--json]", "example: fleet seat who "),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

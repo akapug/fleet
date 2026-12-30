@@ -6,10 +6,10 @@ use super::*;
 const MINUTE: u64 = 60_000;
 type Store = Arc<Mutex<Box<dyn FabStore>>>;
 
-/// One 32-thread node read idle just now, and a kind placed within the p90 of its runs' use, no margin.
+/// One 32-thread node read idle just now, and a kind placed within the p90 of its runs' use plus the learned margin.
 fn engine_with(tag: &str, settings: &[(&str, Value)]) -> (JobEngine, Store) {
     let mut snap = StoreSnapshot::new("dom", 1, "inst".to_owned());
-    for (k, v) in [(LEARNED_CLAIMS, json!(true)), (LEARNED_CLAIM_MARGIN_CORES, json!(0)), (LEARNED_CLAIM_PRIOR_RUNS, json!(3))]
+    for (k, v) in [(LEARNED_CLAIMS, json!(true)), (LEARNED_CLAIM_PRIOR_RUNS, json!(3))]
         .iter().chain(settings) { snap.settings.insert((*k).to_owned(), v.clone()); }
     snap.nodes.insert("node-a".into(), NodeRecord { measured_idle_pct: Some(100.0), measured_at_ms: Some(now_ms()), ..make_node("node-a", 32) });
     let store: Store = Arc::new(Mutex::new(Box::new(MemStore::new(snap, Arc::new(AtomicBool::new(false))))));
@@ -68,7 +68,9 @@ fn a_kind_seen_three_times_two_hours_ago_is_still_known_behind_three_hours_of_fo
         JobEngine::record_wall_sample(guard.snapshot_mut(), ran(&key, &format!("other-{}", s % 40), ago, 3.0), &engine.config);
     }
     let known = engine.learned_width(guard.snapshot(), &key, 8, now_ms());
-    assert_eq!(known.as_ref().map(|k| k.0), Some(2), "{known:?} from {} runs kept", guard.snapshot().wall_samples.iter().count());
+    // ceil(p90 1.6) + LEARNED_CLAIM_MARGIN_CORES (1, the constant that replaced placement.learned_claim_margin_cores):
+    // the width a seat places within, 3, not the bare p90 of 2.
+    assert_eq!(known.as_ref().map(|k| k.0), Some(3), "{known:?} from {} runs kept", guard.snapshot().wall_samples.iter().count());
 }
 
 /// The runs a placement reads do not grow with the runs kept: ten times the history, the same count.

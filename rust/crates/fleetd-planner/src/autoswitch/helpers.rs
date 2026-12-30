@@ -207,7 +207,7 @@ pub(super) fn record(root: &Path, _s: &Settings, seat: &str, ids: &[String], at:
 }
 
 /// The helpers of `session`, run from `home`, that ended on a wall now over and were not named yet. A wall is over once the
-/// fleet home moved off the account that refused (an ending up to `autoswitch.refusal_window_s` after the move is the old
+/// fleet home moved off the account that refused (an ending up to `REFUSAL_WINDOW_S` after the move is the old
 /// account's, as the resume line reads it), or once the reset its own page states has passed. `old`: the home it moved off.
 fn owed(p: &Pass, told: &Map<String, Value>, seat: &str, session: &str, home: &Path, old: Option<&Path>) -> Vec<Dead> {
     let alias = p.alias();
@@ -217,7 +217,7 @@ fn owed(p: &Pass, told: &Map<String, Value>, seat: &str, session: &str, home: &P
         .into_iter().flatten().flat_map(|h| Pass::session_files(&h, session, false)).collect();
     paths.dedup();
     let said = |id: &str, at: f64| told.get(seat).and_then(|r| r.get(id)).and_then(Value::as_f64).is_some_and(|told| told >= at);
-    let grace = p.num("autoswitch.refusal_window_s");
+    let grace = super::REFUSAL_WINDOW_S;
     let mut dead = ended(&p.s, p.now, &paths, &said);
     dead.retain(|d| moved.is_some_and(|m| m <= p.now && d.at < m + grace) || d.until.is_some_and(|until| until <= p.now));
     dead

@@ -22,8 +22,8 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "subagents.resumes", "subagents.full", "seat.of", "seat.record", "capacity.read", "capacity.sendable", "subagent_cap.qualification", "subagent_cap.limit", "setting:capacity.one_ceiling",
-    "setting:capacity.provider_families", "setting:seats.node_endpoint_families", "familylanes.share", "subagents.live", "setting:subagent_cap.waiting_holds_lane",
-    "setting:subagent_cap.waiting_ceiling_x", "friction.bypass_prefix", "payload:session_id", "clock.owner_tomorrow",
+    "setting:seats.node_endpoint_families", "familylanes.share", "subagents.live", "setting:subagent_cap.waiting_holds_lane",
+    "friction.bypass_prefix", "payload:session_id", "clock.owner_tomorrow",
     "payload:toolCall", "setting:subagent_cap.agy_list_refused",
   ],
   effects: ["friction_record", "mood_blocker_write"],
@@ -91,109 +91,11 @@ function d(value: Json | undefined, what: string): string {
 
 const DEFAULT_CEILING_X = 2;
 
-function parseCeilingFactor(text: string): number | null {
-  const trimmed = text.trim();
-  if (!trimmed) return null;
-  const v = Number(trimmed);
-  return Number.isFinite(v) && v >= 1 && v <= 16 ? v : null;
-}
-
-function canonicalFamily(word: string, pairs: readonly [string, string][]): string {
-  for (let i = pairs.length - 1; i >= 0; i -= 1) {
-    if (pairs[i][0] === word) return pairs[i][1];
-  }
-  return word;
-}
-
-function providerFamilyPairs(host: Host): readonly [string, string][] {
-  const raw = host.fact("setting", "capacity.provider_families");
-  if (!Array.isArray(raw)) return [];
-  const out: [string, string][] = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const eq = item.indexOf("=");
-    if (eq <= 0) continue;
-    const p = item.slice(0, eq).trim();
-    const f = item.slice(eq + 1).trim();
-    if (p && f) out.push([p, f]);
-  }
-  return out;
-}
-
-function waitingCeilingX(host: Host, seat: string): number {
-  const raw = host.fact("setting", "subagent_cap.waiting_ceiling_x");
-  if (typeof raw === "number" || typeof raw === "boolean") {
-    return Math.max(1, num(raw, "subagent_cap.waiting_ceiling_x"));
-  }
-  if (!Array.isArray(raw)) {
-    throw new TypeError("subagent_cap.waiting_ceiling_x is not a number or word list: " + JSON.stringify(raw ?? null));
-  }
-  let needsFamily = false;
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const eq = item.indexOf("=");
-    if (eq < 0) continue;
-    const who = item.slice(0, eq).trim();
-    if (who !== "*" && who !== seat && !who.startsWith("@")) {
-      needsFamily = true;
-      break;
-    }
-  }
-  let rawFam: string | null = null;
-  let famWord: string | null = null;
-  let pairs: readonly [string, string][] = [];
-  if (needsFamily) {
-    const rec = dict(host.fact("seat.record", seat));
-    if (rec !== null) {
-      if (typeof rec["family"] === "string" && rec["family"].trim()) rawFam = rec["family"].trim();
-      if (typeof rec["family_word"] === "string" && rec["family_word"].trim()) famWord = rec["family_word"].trim();
-    }
-    pairs = providerFamilyPairs(host);
-  }
-  const canonFam = rawFam !== null ? canonicalFamily(rawFam, pairs) : (famWord !== null ? canonicalFamily(famWord, pairs) : null);
-  let bestRank = -1;
-  let bestVal = DEFAULT_CEILING_X;
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const word = item.trim();
-    const eq = word.indexOf("=");
-    let rank: number;
-    let valText: string;
-    if (eq < 0) {
-      rank = 0;
-      valText = word;
-    } else {
-      const who = word.slice(0, eq).trim();
-      valText = word.slice(eq + 1).trim();
-      if (who.startsWith("@")) {
-        if (who.slice(1) !== seat) continue;
-        rank = 5;
-      } else if (who === seat) {
-        rank = 4;
-      } else if (who === "*") {
-        rank = 1;
-      } else if ((rawFam !== null && who === rawFam) || (canonFam !== null && canonicalFamily(who, pairs) === canonFam)) {
-        rank = 3;
-      } else {
-        continue;
-      }
-    }
-    if (bestRank > rank) continue;
-    const parsed = parseCeilingFactor(valText);
-    if (parsed !== null) {
-      bestRank = rank;
-      bestVal = parsed;
-    }
-  }
-  return bestVal;
-}
-
-function over(host: Host, seat: string, cap: number, live: number, parts: Map): boolean {
+function over(host: Host, _seat: string, cap: number, live: number, parts: Map): boolean {
   const working = num(Object.prototype.hasOwnProperty.call(parts, "working") ? parts["working"] : live, "working");
   const waiting = num(Object.prototype.hasOwnProperty.call(parts, "waiting") ? parts["waiting"] : 0, "waiting");
   if (truthy(host.fact("setting", "subagent_cap.waiting_holds_lane"))) return live >= cap;
-  const ceiling = waitingCeilingX(host, seat);
-  return working >= cap || working + waiting >= Math.max(cap, Math.trunc(cap * ceiling));
+  return working >= cap || working + waiting >= Math.max(cap, Math.trunc(cap * DEFAULT_CEILING_X));
 }
 
 function countText(live: number, parts: Map): string {
@@ -427,7 +329,7 @@ function fullNote(host: Host, seat: string): string | null {
   const full = host.fact("subagents.full", seat);
   if (full === null) return null;
   const end = full.end === null || full.end === undefined ? "" :
-    " It is told to end at " + full.end + " tokens: that is the share of its window (subagent_cap.full_share) less the 20,000 tokens Claude Code keeps for a reply.";
+    " It is told to end at " + full.end + " tokens: that is the share of its window less the 20,000 tokens Claude Code keeps for a reply.";
   return "[fleet argv-guard] NOTE: this helper holds " + full.held + " tokens of " + full.window +
     ": give the next work to a new one, with its report." + end;
 }

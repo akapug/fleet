@@ -60,7 +60,7 @@ impl World {
         fs::write(hooks.join("counters.json"), json!({"session-started-at": 1_797_469_612.2, "session-start-source": "compact"}).to_string()).unwrap();
         fs::write(global.join("settings.json"), json!({
             "bones.seathealth.wall_door": true, "seats.integrator_seat": "operator", "seats.pane_host": "headless",
-            "seats.vendor_reset_zone": ["opencode=UTC"], "seats.pane_list_max_age_s": 0,
+            "seats.vendor_reset_zone": ["opencode=UTC"],
         }).to_string()).unwrap();
         let log = state.join("panes/pane_1.log");
         fs::write(&log, walled_pane(reset)).unwrap();
@@ -75,8 +75,9 @@ impl World {
             parent_pid: None, headless: false, child: false,
         });
         let pane_row = PaneInfo { handle: "pane_1".into(), alive: true, leader: Some(100), title: None };
-        let duty = SeatsDuty::new(&global, &state, Some(chat))
+        let mut duty = SeatsDuty::new(&global, &state, Some(chat))
             .with_runtime(root.join("proc"), Arc::new(move |_| census.clone()), Arc::new(move || Ok(vec![pane_row.clone()])));
+        duty.timings.pane_list_max_age_s = Some(0.0);
         let mut record = json!({"seat": SEAT, "harness": "vendor-cli", "cli": "opencode", "family": "deepseek", "model": "example-free",
             "session": SESSION, "worktree": root.join("tree"), "pane_host": "headless", "handle": "pane_1"});
         record::put_map(&duty.register(), SEAT, record.as_object_mut().unwrap()).unwrap();

@@ -24,6 +24,8 @@ pub(super) fn seat_mood(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         let rests = crate::lifecycle::rest_dir(&duty.global_dir);
         Ok(views.into_iter().filter(|v| crate::home::left(&rests, &v.seat, &v.record, v.state, now)).map(|v| v.seat).collect())
     };
+    let setting = |key: &str| settings.get(key).cloned().or_else(|| crate::duty::settings::shipped_defaults().get(key).cloned());
+    let longest_jobs = |seat: &str, since: f64| crate::seatwords::longest_seat_jobs(seat, &duty.global_dir, &setting, since, now);
     let ctx = crate::mood::Ctx {
         state_dir: duty.global_dir.join(".state"),
         knobs: crate::mood::Knobs::read(&settings),
@@ -31,6 +33,7 @@ pub(super) fn seat_mood(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         seats: &seats,
         left: &left,
         roster: call.roster,
+        longest_jobs: &longest_jobs,
         now,
     };
     crate::mood::verb(&ctx, rest)
@@ -126,12 +129,13 @@ fn current_face(state_dir: &Path, key: &str) -> Option<identity::FaceRow> {
 }
 
 fn mirror_face(register: &Register, seat: &str, row: &identity::FaceRow) {
-    let Ok(Some(mut map)) = register.get_map(seat) else { return; };
-    if map.get("face").and_then(Value::as_str) == row.face.as_deref() { return; }
-    map.insert("face".into(), row.face.clone().map(Value::from).unwrap_or(Value::Null));
-    map.insert("face_at".into(), row.set_at.clone().map(Value::from).unwrap_or(Value::Null));
-    map.insert("face_session".into(), row.session.clone().map(Value::from).unwrap_or(Value::Null));
-    let _ = record::put_map(register, seat, &mut map);
+    let _ = register.update_map(seat, |map| {
+        if map.get("face").and_then(Value::as_str) == row.face.as_deref() { return false; }
+        for (key, value) in [("face", &row.face), ("face_at", &row.set_at), ("face_session", &row.session)] {
+            map.insert(key.into(), value.clone().map(Value::from).unwrap_or(Value::Null));
+        }
+        true
+    });
 }
 
 /// The face claim's settings (`identity::FaceRules`), each read as [`fleet_setting`] reads it.
@@ -159,15 +163,16 @@ fn minted_line(seat: &str, minted: &crate::agentmint::Minted) -> String {
 fn keep_agent_id(register: &Register, seat: &str, minted: &crate::agentmint::Minted) -> Result<(), String> {
     use crate::agentmint::{Minted, AGENT_ID_FIELD};
     let (agent, wrote) = match minted { Minted::Wrote { agent, .. } => (agent, true), Minted::Held { agent, .. } => (agent, false) };
-    let mut map = match register.get_map(seat) {
+    let was = match register.get_map(seat) {
         Ok(Some(map)) => map,
         Ok(None) => return Err(format!("{seat} has no record to keep {agent} in")),
         Err(e) => return Err(format!("{seat}'s record does not read ({e}), so {agent} is not kept in it")),
     };
-    let stored = map.get(AGENT_ID_FIELD).and_then(Value::as_str);
+    let stored = was.get(AGENT_ID_FIELD).and_then(Value::as_str);
     if stored == Some(agent.as_str()) || (!wrote && stored.is_some()) { return Ok(()); }
+    let mut map = was.clone();
     map.insert(AGENT_ID_FIELD.into(), Value::from(agent.as_str()));
-    record::put_map(register, seat, &mut map).map_err(|e| format!("{seat}'s record did not take {agent} ({e})"))
+    record::put_changed(register, seat, &was, &map).map_err(|e| format!("{seat}'s record did not take {agent} ({e})"))
 }
 
 /// `agentmint.mint_on_add`: the seat just recorded becomes its own agent on the agent service (crate::agentmint). A mint that does not
@@ -257,13 +262,14 @@ fn agentmint_face(duty: &SeatsDuty, seat: &str, face: Option<&str>, answer: &mut
 /// is not written.
 fn keep_unsent(register: &Register, seat: &str, unsent: Option<Value>) -> Result<(), String> {
     use crate::agentmint::UNSENT_FIELD;
-    let Some(mut map) = register.get_map(seat).map_err(|e| format!("{seat}'s record does not read ({e})"))? else { return Ok(()) };
-    if map.get(UNSENT_FIELD) == unsent.as_ref() { return Ok(()); }
+    let Some(was) = register.get_map(seat).map_err(|e| format!("{seat}'s record does not read ({e})"))? else { return Ok(()) };
+    if was.get(UNSENT_FIELD) == unsent.as_ref() { return Ok(()); }
+    let mut map = was.clone();
     match unsent {
         Some(row) => map.insert(UNSENT_FIELD.into(), row),
         None => map.remove(UNSENT_FIELD),
     };
-    record::put_map(register, seat, &mut map).map_err(|e| format!("{seat}'s record did not take what is still to send ({e})"))
+    record::put_changed(register, seat, &was, &map).map_err(|e| format!("{seat}'s record did not take what is still to send ({e})"))
 }
 
 /// The face each seat wears, by the name it has now (lowercased): its claim ([`SeatsDuty::faces_now`]), else its record's

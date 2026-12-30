@@ -126,9 +126,9 @@ pub fn awaiting_close_confirmation(
     seat: &str,
     seat_aliases: &BTreeMap<String, String>,
     project_matches: impl FnMut(&str) -> bool,
-    is_project_lead: impl Fn(&str) -> bool,
+    _is_project_lead: impl Fn(&str) -> bool,
 ) -> bool {
-    awaiting_close_fields_with(row, seat, seat_aliases, project_matches, &is_project_lead)
+    awaiting_close_fields_with(row, seat, seat_aliases, project_matches)
 }
 
 fn awaiting_close_fields_with(
@@ -136,7 +136,6 @@ fn awaiting_close_fields_with(
     seat: &str,
     seat_aliases: &BTreeMap<String, String>,
     mut project_matches: impl FnMut(&str) -> bool,
-    is_project_lead: &impl Fn(&str) -> bool,
 ) -> bool {
     let Some(proposal) = row.field("close_proposal") else {
         return false;
@@ -178,13 +177,13 @@ fn awaiting_close_fields_with(
             let before = at(proposal.get("at")).zip(at(observed.get("ts"))).is_some_and(|(prop, obs)| obs < prop);
             observed.get("rank").and_then(Value::as_str) == Some("measured")
                 && !before
-                && unanswered(row, proposal, seat, seat_aliases, is_project_lead)
+                && unanswered(row, proposal, seat, seat_aliases)
         }
-        Some("comment") => bounded.is_some() && unanswered(row, proposal, seat, seat_aliases, is_project_lead),
+        Some("comment") => bounded.is_some() && unanswered(row, proposal, seat, seat_aliases),
         Some("handoff") => {
             bounded.is_some()
                 && row.field("by").and_then(Value::as_str) == Some(MACHINE_SENDER)
-                && unanswered(row, proposal, seat, seat_aliases, is_project_lead)
+                && unanswered(row, proposal, seat, seat_aliases)
         }
         _ => false,
     }
@@ -192,6 +191,34 @@ fn awaiting_close_fields_with(
 
 /// The name the resident's own passes write under (fleetd-tasks `SENDER`).
 const MACHINE_SENDER: &str = "fleetd";
+
+const SERVICE_COMMENT_AUTHORS: &[&str] = &[
+    "admin",
+    "ask-close",
+    "auto-land",
+    "auto-meld",
+    "beacons",
+    "bones",
+    "fleetd",
+    "goal-steps",
+    "land-meter",
+    "lander-bot",
+    "main-watch",
+    "owed-bot",
+    "p0-autoroute",
+    "reaper",
+    "run-next",
+    "stale-bot",
+    "the daily sweep",
+    "trunk-meter",
+    "unknown",
+    "worktree-gc",
+];
+
+fn is_service_comment_author(by: &str) -> bool {
+    let by = by.trim();
+    !by.is_empty() && SERVICE_COMMENT_AUTHORS.iter().any(|s| s.eq_ignore_ascii_case(by))
+}
 
 const COMMENT_MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
 
@@ -239,6 +266,17 @@ fn is_non_answer_comment(text: &str) -> bool {
             return true;
         }
     }
+    if let Some(rest) = starts_with_word_ci(first_line, "case") {
+        if let Some((sha, tail)) = rest.trim_start().split_once(':') {
+            if is_hex_sha_token(sha.trim())
+                && starts_with_word_ci(tail.trim_start(), "none")
+                    .and_then(|r| starts_with_word_ci(r.trim_start(), "stands"))
+                    .is_some()
+            {
+                return true;
+            }
+        }
+    }
     if let Some(rest) = starts_with_word_ci(first_line, "seen") {
         let after = rest.trim_start_matches(COMMENT_MARKUP);
         let after_ws = after.trim_start();
@@ -258,10 +296,19 @@ fn is_non_answer_comment(text: &str) -> bool {
         return true;
     }
     if starts_with_word_ci(first_line, "part").is_some() {
-        let tokens: Vec<&str> = first_line.split_whitespace().take(12).collect();
-        if tokens.iter().any(|t| {
+        fn word(t: &str) -> &str {
             t.trim_matches(|c: char| !c.is_ascii_alphanumeric())
-                .eq_ignore_ascii_case("landed")
+        }
+        let tokens: Vec<&str> = first_line.split_whitespace().take(12).collect();
+        if tokens.iter().any(|t| word(t).eq_ignore_ascii_case("landed")) {
+            return true;
+        }
+        if tokens.iter().enumerate().any(|(i, t)| {
+            word(t).eq_ignore_ascii_case("seen")
+                && !(i > 0 && word(tokens[i - 1]).eq_ignore_ascii_case("not"))
+                && !(i + 2 < tokens.len()
+                    && word(tokens[i + 1]).eq_ignore_ascii_case("in")
+                    && word(tokens[i + 2]).eq_ignore_ascii_case("part"))
         }) {
             return true;
         }
@@ -279,126 +326,31 @@ fn is_non_answer_comment(text: &str) -> bool {
     false
 }
 
-fn says_yes_or_no_to_close(text: &str) -> bool {
-    const YES_NO_STANDALONE: &[&str] = &[
-        "yes", "no", "not yet", "confirmed", "approved", "agreed", "lgtm", "rejected", "declined", "denied", "nack",
-    ];
-    const CLOSE_PHRASES: &[&str] = &[
-        "not closed",
-        "not closing",
-        "not ended",
-        "not done",
-        "not met",
-        "not seen",
-        "seen in part",
-        "close not taken",
-        "close rejected",
-        "close declined",
-        "close refused",
-        "close denied",
-        "do not close",
-        "don't close",
-        "cannot close",
-        "can't close",
-        "won't close",
-        "hold close",
-        "keep open",
-        "keep it open",
-        "kept open",
-        "stay open",
-        "stays open",
-        "reopen",
-        "reopened",
-        "wrong end",
-        "still broken",
-        "no to close",
-        "no to the close",
-        "yes to close",
-        "yes to the close",
-        "confirm close",
-        "confirm the close",
-        "close confirmed",
-        "approve close",
-        "approve the close",
-        "close approved",
-        "agree to close",
-        "ok to close",
-        "good to close",
-        "ready to close",
-        "close it",
-        "end it",
-        "end the row",
-        "ship it",
-    ];
-    let matches_clause = |clause: &str| -> bool {
-        let s = strip_leading_markup(clause);
-        if s.is_empty() {
-            return false;
-        }
-        for w in YES_NO_STANDALONE {
-            if let Some(rest) = starts_with_word_ci(s, w) {
-                let tail = rest.trim_start_matches(|c: char| c.is_whitespace() || COMMENT_MARKUP.contains(&c));
-                if tail.is_empty() || tail.starts_with([':', ',', ';', '.', '!', '-', '—']) {
-                    return true;
-                }
-            }
-        }
-        CLOSE_PHRASES.iter().any(|phrase| starts_with_word_ci(s, phrase).is_some())
-    };
-    for line in text.lines() {
-        let trimmed = strip_leading_markup(line);
-        if trimmed.is_empty() {
-            continue;
-        }
-        if matches_clause(trimmed) {
-            return true;
-        }
-        for sep in [": ", ". "] {
-            if let Some((head, tail)) = trimmed.split_once(sep) {
-                if head.len() <= 80 && matches_clause(tail) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn row_is_project_lead(
-    row: &impl RowFields,
-    by: &str,
+fn comment_answers_close_proposal(
+    comment: &Value,
+    bounded: bool,
+    proposer: Option<&str>,
+    owner: Option<&str>,
     seat_aliases: Option<&BTreeMap<String, String>>,
-    is_project_lead: &impl Fn(&str) -> bool,
 ) -> bool {
-    let by = by.trim();
-    if by.is_empty() {
-        return false;
-    }
-    if row
-        .field("lead")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .is_some_and(|lead| match seat_aliases {
-            Some(aliases) => same_seat(by, lead, aliases),
-            None => by.eq_ignore_ascii_case(lead),
-        })
-    {
-        return true;
-    }
-    is_project_lead(by)
-}
-
-fn comment_answers_close_proposal(comment: &Value, is_project_lead: impl Fn(&str) -> bool) -> bool {
     let text = comment.get("text").and_then(Value::as_str).unwrap_or("");
     if is_non_answer_comment(text) {
         return false;
     }
     let by = comment.get("by").and_then(Value::as_str).map(str::trim).unwrap_or("");
-    if !by.is_empty() && is_project_lead(by) {
-        return true;
+    if is_service_comment_author(by) {
+        return false;
     }
-    says_yes_or_no_to_close(text)
+    if bounded && !by.is_empty() {
+        let same = |other: &str| match seat_aliases {
+            Some(aliases) => same_seat(by, other, aliases),
+            None => by.eq_ignore_ascii_case(other),
+        };
+        if proposer.is_some_and(same) || owner.is_some_and(same) {
+            return false;
+        }
+    }
+    true
 }
 
 fn unanswered(
@@ -406,9 +358,19 @@ fn unanswered(
     proposal: &Value,
     seat: &str,
     seat_aliases: &BTreeMap<String, String>,
-    is_project_lead: &impl Fn(&str) -> bool,
 ) -> bool {
     let bounded = proposal.get("hold_until").is_some_and(Value::is_number);
+    let proposer = proposal
+        .get("by")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(Some(seat));
+    let owner = row
+        .field("owner")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
     let proposed = proposal.get("at").and_then(parse_ts_epoch);
     let since = |at: Option<&Value>| match (proposed, at.and_then(parse_ts_epoch)) {
         (Some(prop), Some(at)) => at > prop,
@@ -419,21 +381,20 @@ fn unanswered(
     });
     let answered = row.field("comments").and_then(Value::as_array).into_iter().flatten().any(|c| {
         since(c.get("at").or_else(|| c.get("ts")))
-            && !(bounded && c.get("by").and_then(Value::as_str).is_some_and(|by| same_seat(by, seat, seat_aliases)))
-            && comment_answers_close_proposal(c, |by| row_is_project_lead(row, by, Some(seat_aliases), is_project_lead))
+            && comment_answers_close_proposal(c, bounded, proposer, owner, Some(seat_aliases))
     });
     !told && !answered
 }
 
 /// Whether `row` carries a close proposal that still STANDS: its `close_proposal` field is set, its `hold_until` (when it
-/// has one) has not lapsed, and nobody has answered it since — no answering comment (from the project lead, or saying
-/// yes/no to the close in words; never a `READ <sha>` line, a landing line, or `SEEN`), no handoff, and no observation
-/// short of a machine's after the proposal's own `at`.
+/// has one) has not lapsed, and nobody has answered it since — no answering comment (from another non-service seat, in
+/// any words; never a `READ <sha>` line, clean `CASE`, landing line, `SEEN`, machine/service note, or on a bounded
+/// proposal the proposer's or owner's own comment), no handoff, and no observation short of a machine's after the
+/// proposal's own `at`.
 fn close_proposal_active(
     row: &Map<String, Value>,
     hold_until_now: Option<f64>,
     seat_aliases: Option<&BTreeMap<String, String>>,
-    is_project_lead: impl Fn(&str) -> bool,
 ) -> bool {
     let Some(proposal) = row.get("close_proposal").filter(|p| p.is_object()) else {
         return false;
@@ -445,6 +406,7 @@ fn close_proposal_active(
         }
     }
     let proposer = proposal.get("by").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
+    let owner = row.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
     let proposed = proposal.get("at").and_then(parse_ts_epoch);
     let since = |at: Option<&Value>| match (proposed, at.and_then(parse_ts_epoch)) {
         (Some(prop), Some(at)) => at > prop,
@@ -460,11 +422,7 @@ fn close_proposal_active(
     });
     let answered = row.get("comments").and_then(Value::as_array).into_iter().flatten().any(|c| {
         since(c.get("at").or_else(|| c.get("ts")))
-            && !(bounded.is_some()
-                && proposer.is_some_and(|p| {
-                    c.get("by").and_then(Value::as_str).is_some_and(|by| same(by.trim(), p))
-                }))
-            && comment_answers_close_proposal(c, |by| row_is_project_lead(row, by, seat_aliases, &is_project_lead))
+            && comment_answers_close_proposal(c, bounded.is_some(), proposer, owner, seat_aliases)
     });
     let ev = row.get("ev").and_then(Value::as_str);
     let handed = ev == Some("handoff")
@@ -472,7 +430,6 @@ fn close_proposal_active(
         && (hold_until_now.is_some()
             || !row.get("by").and_then(Value::as_str).is_some_and(|by| {
                 let by = by.trim();
-                let owner = row.get("owner").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty());
                 by == MACHINE_SENDER
                     || proposer.is_some_and(|p| same(by, p))
                     || owner.is_some_and(|o| same(by, o))
@@ -484,17 +441,17 @@ fn close_proposal_active(
 pub fn close_proposal_stands(
     row: &Map<String, Value>,
     now: f64,
-    is_project_lead: impl Fn(&str) -> bool,
+    _is_project_lead: impl Fn(&str) -> bool,
 ) -> bool {
-    close_proposal_active(row, Some(now), None, is_project_lead)
+    close_proposal_active(row, Some(now), None)
 }
 
 pub fn close_proposal_unanswered(
     row: &Map<String, Value>,
     seat_aliases: &BTreeMap<String, String>,
-    is_project_lead: impl Fn(&str) -> bool,
+    _is_project_lead: impl Fn(&str) -> bool,
 ) -> bool {
-    close_proposal_active(row, None, Some(seat_aliases), is_project_lead)
+    close_proposal_active(row, None, Some(seat_aliases))
 }
 
 fn filed_at_fields(row: &impl RowFields) -> f64 {
@@ -504,10 +461,6 @@ fn filed_at_fields(row: &impl RowFields) -> f64 {
         }
     }
     0.0
-}
-
-pub fn filed_at(row: &Value) -> f64 {
-    filed_at_fields(row)
 }
 
 fn progress_at_fields(row: &impl RowFields, owner_lower: &str) -> Option<f64> {
@@ -663,7 +616,7 @@ impl IdleIndex {
         mut same_project: impl FnMut(&str, &str) -> bool,
         stood_down: impl Fn(&str) -> bool,
         can_unblock: impl Fn(Option<&str>, &str) -> bool,
-        is_project_lead: impl Fn(Option<&str>, &str) -> bool,
+        _is_project_lead: impl Fn(Option<&str>, &str) -> bool,
     ) -> Self {
         let mut idx = Self::default();
         for (rid, row) in rows {
@@ -741,7 +694,6 @@ impl IdleIndex {
                             seat,
                             seat_aliases,
                             |prop_proj| same_project(prop_proj, p),
-                            &|by| is_project_lead(Some(p), by),
                         )
                     })
                 };

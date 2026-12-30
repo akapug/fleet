@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::shell::is_py_space;
 use serde_json::{json, Map, Value};
 
 use super::replies::{self, Reply};
@@ -137,10 +138,6 @@ pub fn is_correction(text: &str) -> bool {
     false
 }
 
-
-fn is_py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
 
 type DigestSet = Option<Arc<BTreeSet<String>>>;
 
@@ -279,7 +276,7 @@ fn extract_text(content: Option<&Value>) -> Option<String> {
 /// The words of a transcript record the owner typed into the seat's own pane, else None: the strict reader the carry's
 /// owner words use, shared with the aftlog's reading (crate::aftlog).
 pub(crate) fn owner_words_of(record: &Map<String, Value>) -> Option<String> {
-    passes_owner_provenance(record).or_else(|| passes_agy_owner_provenance(record))
+    passes_owner_provenance(record, None).or_else(|| passes_agy_owner_provenance(record))
 }
 
 fn passes_agy_owner_provenance(record: &Map<String, Value>) -> Option<String> {
@@ -293,31 +290,19 @@ fn passes_agy_owner_provenance(record: &Map<String, Value>) -> Option<String> {
     (!words.trim().is_empty() && !machine_words(&words)).then_some(words)
 }
 
-fn passes_owner_provenance(record: &Map<String, Value>) -> Option<String> {
-    let text = |k: &str| record.get(k).and_then(Value::as_str);
-    if text("turnOrigin") != Some("human") || text("type") != Some("user") {
+/// `after`: the record's own reader of "did fleet send the line that opens these words" ([`Ledgers`]), when one stands.
+fn passes_owner_provenance(record: &Map<String, Value>, after: Option<&Ledgers>) -> Option<String> {
+    if record.get("turnOrigin").and_then(Value::as_str) != Some("human")
+        || !crate::settle::owner_provenance::human_prompt_fields(record)
+        || !OWNER_PROMPT_SOURCES.contains(&record.get("promptSource").and_then(Value::as_str).unwrap_or_default())
+    {
         return None;
     }
-    for k in ["isSidechain", "isMeta", "isCompactSummary", "isSynthetic"] {
-        if record.get(k).is_some_and(|v| !v.is_boolean() || truthy(v)) {
-            return None;
-        }
+    let words = extract_text(record.get("message").and_then(Value::as_object)?.get("content"))?;
+    if !machine_words(&words) {
+        return Some(words);
     }
-    if record.get("agentId").is_some_and(truthy) || record.get("agent_id").is_some_and(truthy) || record.contains_key("toolUseResult") {
-        return None;
-    }
-    if record.get("origin").and_then(Value::as_object)?.get("kind").and_then(Value::as_str) != Some("human") {
-        return None;
-    }
-    if !OWNER_PROMPT_SOURCES.contains(&text("promptSource")?) || text("sessionId")?.is_empty() || text("promptId")?.is_empty() {
-        return None;
-    }
-    let msg = record.get("message").and_then(Value::as_object)?;
-    if msg.get("role").and_then(Value::as_str) != Some("user") {
-        return None;
-    }
-    let words = extract_text(msg.get("content"))?;
-    (!machine_words(&words)).then_some(words)
+    after.and_then(|l| l.after_typed(&words, record.get("timestamp"), record.get("sessionId").and_then(Value::as_str)))
 }
 
 /// `ownerwords.owner_row` over many records of one read: the resume-turn store is read once, not per record, and the
@@ -370,9 +355,14 @@ impl OwnerReader {
     /// Does fleet's own typed record (panetyped.jsonl) explain these words: a send into the session's pane, or the
     /// first turn a start put on its argv? The owner-words record asks the same.
     fn sent(&self, text: &str, at: &str, session: Option<&str>) -> bool {
-        let settings = self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir));
-        let ledgers = Ledgers::new(&self.global_dir, settings);
+        let ledgers = self.ledgers();
         ledgers.sent_words(self.sent.get_or_init(|| ledgers.sent_digests()), text, at, session)
+    }
+
+    /// The estate's send ledgers, the one reader the owner-words record is written by (settle's `Ledgers`).
+    fn ledgers(&self) -> Ledgers<'_> {
+        let settings = self.settings.get_or_init(|| crate::facts::load_effective_settings(&self.global_dir));
+        Ledgers::new(&self.global_dir, settings)
     }
 
     fn owner_row(&self, record: &Map<String, Value>) -> Option<OwnerRow> {
@@ -397,7 +387,8 @@ impl OwnerReader {
             }
             _ => {}
         }
-        let text = passes_owner_provenance(record)?;
+        let ledgers = self.ledgers();
+        let text = passes_owner_provenance(record, Some(&ledgers))?;
         if self.fleet_typed(&text) != Some(false) {
             return None;
         }
@@ -412,24 +403,9 @@ impl OwnerReader {
 
     /// `punt._delivered_owner`: a message typed while a turn ran, as its queued_command attachment.
     fn delivered_owner(&self, d: &Map<String, Value>) -> Option<OwnerRow> {
-        if d.get("isSidechain") != Some(&Value::Bool(false)) {
-            return None;
-        }
+        let (att, ident) = crate::settle::owner_provenance::queued_command_prompt(d)?;
+        let ident = ident?;
         let session = d.get("sessionId").and_then(Value::as_str).filter(|s| !s.is_empty())?;
-        if ["agentId", "agent_id", "isMeta", "isSynthetic", "isCompactSummary"].iter().any(|k| d.get(*k).is_some_and(truthy)) {
-            return None;
-        }
-        let att = d.get("attachment").and_then(Value::as_object)?;
-        if att.get("type").and_then(Value::as_str) != Some("queued_command")
-            || att.get("commandMode").and_then(Value::as_str) != Some("prompt")
-            || att.get("humanTurn") != Some(&Value::Bool(true))
-            || att.get("origin") != Some(&json!({"kind": "human"}))
-            || att.get("isMeta").is_some_and(truthy)
-        {
-            return None;
-        }
-        let str_of = |m: &Map<String, Value>, k: &str| m.get(k).filter(|v| truthy(v)).and_then(Value::as_str).map(str::to_string);
-        let ident = str_of(att, "delivery_id").or_else(|| str_of(d, "uuid")).filter(|s| !s.is_empty())?;
         let stamp = match att.get("timestamp").filter(|v| truthy(v)).or_else(|| d.get("timestamp")) {
             Some(Value::String(s)) => s.clone(),
             _ => return None,
@@ -440,22 +416,12 @@ impl OwnerReader {
             "origin": {"kind": "human"}, "promptSource": "queued", "turnOrigin": "human",
             "message": {"role": "user", "content": prompt},
         });
-        let checked = passes_owner_provenance(shaped.as_object()?)?;
+        let ledgers = self.ledgers();
+        let checked = passes_owner_provenance(shaped.as_object()?, Some(&ledgers))?;
         if self.fleet_typed(&checked) != Some(false) || self.sent(&checked, &stamp, Some(session)) {
             return None;
         }
-        let text = match &prompt {
-            Value::String(s) => s.clone(),
-            Value::Array(items) => items
-                .iter()
-                .filter_map(Value::as_object)
-                .filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
-                .map(|b| b.get("text").and_then(Value::as_str).unwrap_or(""))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => String::new(),
-        };
-        (!text.trim().is_empty()).then_some(OwnerRow(ident, stamp, text, "claude"))
+        (!checked.trim().is_empty()).then_some(OwnerRow(ident, stamp, checked, "claude"))
     }
 
     /// `owner_row` then `_owner_item` for one transcript line: None when it holds no owner word.
@@ -1174,7 +1140,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join(".state")).unwrap();
         let reader = OwnerReader::new(&dir);
-        let (_, template) = fleetd_seats::duty::FIRST_TURN_LINES[0];
+        let template = fleetd_seats::duty::FIRST_TURN_LINES[0];
         let recipe: String = template.replace("{purpose}", "").replace("{tree}", "").split_whitespace().collect::<Vec<_>>().join(" ");
         let line = |text: &str| json!({"type": "user", "isSidechain": false, "sessionId": "s", "promptId": "p", "uuid": "u",
             "timestamp": "2026-12-12T02:27:24.649Z", "origin": {"kind": "human"}, "promptSource": "typed", "turnOrigin": "human",

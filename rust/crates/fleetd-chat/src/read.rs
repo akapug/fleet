@@ -134,6 +134,11 @@ pub(crate) fn read_checked_path(path: &std::path::Path) -> Result<CheckedRead> {
     Ok(if found { out } else { CheckedRead::default() })
 }
 
+/// The rows of a room written after second `after`, newest first; the older ones are not read.
+pub fn rows_since(store: &ChatStore, room: &str, after: i64) -> Result<Vec<crate::render::Row>> {
+    crate::span_index::recent_objs_after(store, &store.resolve_dm_target(room)?, after, usize::MAX)
+}
+
 /// Read every valid row in a room (strict `read_checked`).
 pub fn read_room_all(store: &ChatStore, room: &str) -> Result<Vec<ChatRow>> {
     Ok(read_checked(store, room)?.rows)

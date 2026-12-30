@@ -5,8 +5,8 @@ use serde_json::json;
 
 /// The state key the drains are recorded under: `{seat: {at, until, why, pool}}`.
 pub const KEY: &str = "prewall_drain";
-/// How many minutes before a forecast or lined-up cut the seat drains; 0 is off.
-pub const WINDOW_KEY: &str = "autoswitch.prewall_drain_min";
+/// How many minutes before a forecast or lined-up cut the seat drains.
+pub const PREWALL_DRAIN_MIN: f64 = 30.0;
 /// Whether the spawn door refuses a draining seat's new helpers (on by default); off, the seat is only told.
 pub const REFUSE_KEY: &str = "autoswitch.prewall_drain_refuse";
 
@@ -48,19 +48,18 @@ pub fn forecast(mp: &MainPace, own: Option<&Own>, window_s: f64, now: f64) -> Op
 
 /// One judgment of `seat`'s drain, its lines `{word} {seat} drain`: a cause with no held episode opens one and tells the
 /// seat and its lead once; a held episode stays one continuous episode, refreshing `until` while the cause holds without
-/// re-notifying; no cause ends a held episode. Window 0 ends any and opens none.
+/// re-notifying; no cause ends a held episode.
 pub fn judge(p: &mut Pass, word: &str, seat: &str, cause: Option<Cause>) -> Vec<String> {
-    let window_s = p.num(WINDOW_KEY).max(0.0) * 60.0;
+    let window_s = PREWALL_DRAIN_MIN * 60.0;
     let held = p.get(KEY)[seat].clone();
-    let Some(cause) = cause.filter(|_| window_s > 0.0) else {
+    let Some(cause) = cause else {
         if held.is_null() {
             return Vec::new();
         }
         if !p.dry {
             p.set_entry(KEY, seat, serde_json::Value::Null);
         }
-        let why = if window_s > 0.0 { "the cut is no longer due inside the window" } else { "the drain is off (autoswitch.prewall_drain_min 0)" };
-        return vec![format!("{word} {seat} drain: ended: {why}{}", if p.dry { " (WOULD)" } else { "" })];
+        return vec![format!("{word} {seat} drain: ended: the cut is no longer due inside the window{}", if p.dry { " (WOULD)" } else { "" })];
     };
     let fresh_until = cause.at.max(p.now) + window_s;
     if !held.is_null() {
@@ -95,8 +94,8 @@ pub fn judge(p: &mut Pass, word: &str, seat: &str, cause: Option<Cause>) -> Vec<
     } else {
         "Go on starting helpers until the refusal: what is left would expire unused (autoswitch.prewall_drain_refuse off)".to_owned()
     };
-    let text = format!("fleet-autoswitch: [fleet state] pre-wall drain for {seat}: {}, inside autoswitch.prewall_drain_min {}. Have every \
-running helper commit and push what it holds now, before the cut stops this process and them. {door}.", cause.why, rule::g(window_s / 60.0));
+    let text = format!("fleet-autoswitch: [fleet state] pre-wall drain for {seat}: {}, inside {} min pre-wall drain window. Have every \
+running helper commit and push what it holds now, before the cut stops this process and them. {door}.", cause.why, rule::g(PREWALL_DRAIN_MIN));
     let told = p.notify(word, seat, &text, "drain");
     vec![format!("{word} {seat} drain: {}: draining until {} ({told})", cause.why, rule::short(Some(until)))]
 }

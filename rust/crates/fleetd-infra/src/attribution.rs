@@ -1,6 +1,5 @@
-//! THE WORDS ARE THE OWNER'S SETTINGS: `judge.attribution_marks` (text naming a model wherever it stands in a credit) and
-//! `judge.attribution_models` (family words, a model when one stands alone or carries a version), casefolded by the
-//! caller (`py_casefold`). COLUMN ZERO ONLY, as the commit-msg grammar: a harness's default line is stopped, prose about
+//! THE WORDS ARE SETTINGS (`judge.attribution_marks` and `judge.attribution_models`), casefolded by the caller
+//! (`py_casefold`). COLUMN ZERO ONLY, as the commit-msg grammar: a harness's default line is stopped, prose about
 //! the rule stays free.
 
 use crate::shell::is_py_space;
@@ -33,11 +32,6 @@ pub const FOOTER_VERBS: &[&str] = &[
     "coauthored with", "coauthored by", "coauthored-with", "coauthored-by",
     "authored with", "authored by", "authored-with", "authored-by",
 ];
-
-/// Python's `str.isspace` for one character (Rust's white space plus the four separators U+001C..U+001F).
-pub fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
 
 /// Python's `str.splitlines()`: every line boundary Python reads, `\r\n` as one.
 pub fn py_splitlines(s: &str) -> Vec<&str> {
@@ -165,7 +159,7 @@ fn vendor_bot(low: &str, marks: &[String], models: &[String]) -> bool {
 }
 
 /// Whether a token of `low` is a seat-shaped id: parts joined by `-` or `+`, the last carrying a digit and an earlier one
-/// a family word (`fleet-demotb-claude-2`; `Jean-Claude` carries no version and stays a person).
+/// a family word (`fleet-demowb-claude-2`; `Jean-Claude` carries no version and stays a person).
 fn joined_id(low: &str, models: &[String]) -> bool {
     low.split(|c: char| is_py_space(c) || matches!(c, '<' | '>' | ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'')).any(|token| {
         let parts: Vec<&str> = token.split(['-', '+']).filter(|p| !p.is_empty()).collect();
@@ -474,7 +468,7 @@ mod tests {
         for line in [
             "Generated with [Devin]",
             "Co-Authored-By: Devin <devin@example.com>",
-            "Co-Authored-By: fleet-demozb-devin-2",
+            "Co-Authored-By: fleet-democc-devin-2",
         ] {
             let msg = format!("fix: x\n\n{line}\n");
             assert_eq!(authoring_lines(&msg, &marks, &models), vec![(3, line.to_string())], "must catch: {line}");

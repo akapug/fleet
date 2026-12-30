@@ -422,7 +422,11 @@ impl SettingsDuty {
     ) -> Result<LeadHandoffReport, String> {
         let seat = valid_target_seat(seat)?;
         let now = Product::now_secs();
-        let (_, until_iso) = timed::parse_until(until_raw, now)?;
+        let zone = self
+            .fold()
+            .get("fleet")
+            .map_or_else(|| fleetd_infra::settings_until::owner_zone(&|_| None), |fleet| fleet.owner_zone(None));
+        let (_, until_iso) = timed::parse_until(until_raw, now, &zone)?;
         let initial_targets = self.resolved_handoff_keys(now)?;
         self.admit_handoff_keys(&initial_targets, opts.caps)?;
         check_target(seat)?;

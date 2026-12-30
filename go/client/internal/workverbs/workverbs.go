@@ -190,7 +190,8 @@ func BarePage() string {
 }
 
 // HelpPage is the usage page `fab work --help` and `fab work VERB --help` answer, without the newline its printer
-// adds. Only the verbs fleetd serves are on the line; peek is local and the prose says so.
+// adds. The verbs fleetd serves are on the line; clone is the kept client's own verb and its two words close the
+// line, because the index row of the same table already lists it; peek is local and the prose says so.
 func HelpPage() string {
 	var clauses []string
 	for _, v := range verbs {
@@ -198,5 +199,5 @@ func HelpPage() string {
 			clauses = append(clauses, lineClause(v))
 		}
 	}
-	return "usage: fab work " + strings.Join(clauses, " | ") + "\n" + helpProse
+	return "usage: fab work " + strings.Join(append(clauses, "clone SRC [DST]"), " | ") + "\n" + helpProse
 }

@@ -7,17 +7,9 @@
 
 use super::*;
 
-/// Python's `bool(value)`: a missing key, `null`, a false, zero, an empty text, list or object is false.
-pub(super) fn truthy(v: Option<&JsonValue>) -> bool {
-    match v {
-        None | Some(JsonValue::Null) => false,
-        Some(JsonValue::Bool(b)) => *b,
-        Some(JsonValue::Number(n)) => n.as_i64().is_some_and(|x| x != 0) || n.as_f64().is_some_and(|x| x != 0.0),
-        Some(JsonValue::String(s)) => !s.is_empty(),
-        Some(JsonValue::Array(a)) => !a.is_empty(),
-        Some(JsonValue::Object(o)) => !o.is_empty(),
-    }
-}
+/// Python's `bool(value)`: a missing key, `null`, a false, zero, an empty text, list or object is false —
+/// the one copy is `fleetd_infra::json::truthy_opt`.
+pub(super) use fleetd_infra::json::truthy_opt as truthy;
 
 pub(super) fn is_str(v: Option<&JsonValue>, want: &str) -> bool {
     v.and_then(JsonValue::as_str) == Some(want)

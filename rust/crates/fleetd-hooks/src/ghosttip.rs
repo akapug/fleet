@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
@@ -147,15 +147,8 @@ fn last_tip(path: &Path, seat: &str) -> (Option<Object>, bool) {
 }
 
 fn append_jsonl(path: &Path, rec: &Value) {
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true);
-    if let Ok(mut f) = open_no_follow(path, &mut opts, false) {
-        let line = format!("{rec}\n");
-        let _ = f.write_all(line.as_bytes());
-    }
+    let line = format!("{rec}\n");
+    let _ = crate::settle::append_log(path, line.as_bytes(), None, None);
 }
 
 fn append_trace(log: &Path, rec: &Value) {

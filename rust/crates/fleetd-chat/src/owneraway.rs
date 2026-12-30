@@ -11,9 +11,8 @@ use std::path::{Path, PathBuf};
 pub const MARKER_NAME: &str = "owner-away";
 pub const OWNER_RAILS: [&str; 3] = ["web", "tui", "telegram"];
 pub const PROMPT_DOOR_PREFIX: &str = "owner-prompt:";
-/// `away.PROMPT_VERBS`: the key that spells the words the owner may declare or lift with, and the shipped words (`away.prompt_verbs`).
-pub const PROMPT_VERBS_KEY: &str = "away.prompt_verbs";
 pub const LIFT_VERB: &str = "/back";
+/// Shipped away prompt verbs.
 pub const PROMPT_VERBS: [&str; 3] = ["/away", "/afk", "/back"];
 const LINE_MAX_BYTES: u64 = 4096;
 

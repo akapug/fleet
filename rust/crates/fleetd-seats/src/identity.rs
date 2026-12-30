@@ -378,7 +378,7 @@ pub fn deny_policy(read: DenyRead) -> Deny {
 
 /// Maximum distinct `(global_dir, release_root)` flat deny/enforcement policy readings cached.
 const FLAT_DENY_CACHE_MAX: usize = 32;
-/// Racy-clean window for stat-keyed `settings.json` caching (matches `fleetd.stat_racy_s`, 2 s).
+/// Racy-clean window for stat-keyed `settings.json` caching (2 s).
 const FLAT_DENY_RACY_NS: i128 = 2_000_000_000;
 const FLAT_DENY_NS_PER_SEC: i64 = 1_000_000_000;
 const ABSENT_STAMP: FlatFileStamp = (0, 0, 0, 0, 0);
@@ -460,12 +460,8 @@ fn culture_candidates(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && *s != "." && *s != "..")
         .unwrap_or("plain");
-    let installed = flat
-        .get("culture.installed_dir")
-        .and_then(serde_json::Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !Path::new(s).is_absolute() && !s.contains(".."))
-        .unwrap_or("cultures");
+    const CULTURE_INSTALLED_DIR: &str = "cultures";
+    let installed = CULTURE_INSTALLED_DIR;
     let mut checked = Vec::new();
     let mut probe = |p: PathBuf| -> Option<PathBuf> {
         let is_d = p.is_dir();
@@ -1065,6 +1061,14 @@ pub fn pane_name(global: Option<&Path>, record: &serde_json::Value, settings: Op
     if let Some(name) = whole {
         return name;
     }
+    // A Claude agent named after its area is titled by that name, which says what it does.
+    if let (Some(global), Some(map)) = (global, record.as_object()) {
+        let facts = crate::record::NameFacts::of_map(map);
+        let pair = crate::record::canon_pair(&facts, &crate::record::name_families_table(global));
+        if pair.is_ok_and(|(pair, _)| crate::record::area_named(seat, &pair)) {
+            return seat.to_owned();
+        }
+    }
     let (Some(project), Some(provider)) = (pane_project(record, settings), pane_provider(record, settings)) else {
         return label(record, settings);
     };
@@ -1301,12 +1305,11 @@ pub fn worn_for_display(read: FacesRead, name: &str) -> Option<String> {
     }
 }
 
-pub const FACE_SHOW_PANE: &str = "face.show_pane";
 /// The most characters a titled pane may carry, face included (shipped default 40).
 pub const PANE_TITLE_CHARS_DEFAULT: usize = 40;
 
-pub fn with_face(name: &str, seat: &str, global_dir: &Path, settings: &dyn Settings) -> String {
-    if seat.is_empty() || !shown(settings, FACE_SHOW_PANE) {
+pub fn with_face(name: &str, seat: &str, global_dir: &Path, _settings: &dyn Settings) -> String {
+    if seat.is_empty() {
         return name.to_owned();
     }
     let worn = worn_for_display(faces_read(&path_for(&state_dir_of(global_dir))), seat);
@@ -1473,6 +1476,17 @@ pub fn rename(state_dir: &Path, key_hex: &str, names: &Names<'_>, rules: &FaceRu
     name_row(state_dir, key_hex, Some(names.mine.to_owned()))?;
     drop(guard);
     Ok(Some(was))
+}
+
+/// A renewed key wears the face the old one wore ([`store::renew`]). A claims file with no row for `old` is left as it is.
+pub fn renew_key(state_dir: &Path, old: &str, new: &str) -> Result<(), FaceError> {
+    let path = path_for(state_dir);
+    if !path.exists() { return Ok(()); }
+    let _guard = lock_faces(&path)?;
+    let mut doc = read_faces_for_write(&path)?;
+    let Some(row) = doc.remove(old) else { return Ok(()) };
+    doc.insert(new.to_owned(), row);
+    write_faces(&path, &doc)
 }
 
 /// Undo of [`rename`]: the claim of `key_hex` reads by `name` again. A claim that is gone since is left gone.

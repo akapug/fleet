@@ -3,6 +3,7 @@
 //! first read of a big one runs on a thread of its own and a draw never waits for it: until it ends the answer is an
 //! error, never a number. Rows of a kind this console does not know are passed over by the reader.
 
+use fleetd_infra::filecache::FileStamp;
 use fleetd_land::lands::{Back, Land, Lands};
 use fleetd_land::log::{Event, Tail};
 use std::collections::BTreeMap;
@@ -34,8 +35,8 @@ struct Seen {
     said: Arc<Said>,
     /// Moves whenever `said` does.
     turn: u64,
-    /// The file length it was read to; None before the first whole read.
-    len: Option<u64>,
+    /// A fold replaces the log. Equal lengths mean unchanged only on the same device and inode.
+    file: Option<FileStamp>,
     why: Option<String>,
     /// When the reading was last the whole file; None until this process has read it.
     at: Option<Instant>,
@@ -157,6 +158,10 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn file_stamp(path: &Path) -> std::io::Result<FileStamp> {
+    Ok(FileStamp::from_meta(&std::fs::metadata(path)?))
+}
+
 /// Brings what is held of one log up to its file. Another draw already doing it: nothing to do.
 fn follow(log: &Followed, path: &Path) {
     let mut work = match log.work.try_lock() {
@@ -164,7 +169,7 @@ fn follow(log: &Followed, path: &Path) {
         Err(TryLockError::Poisoned(e)) => e.into_inner(),
         Err(TryLockError::WouldBlock) => return,
     };
-    let len = std::fs::metadata(path).map(|m| m.len()).ok();
+    let file = file_stamp(path).ok();
     let w = &mut *work;
     let mut delta = Vec::new();
     let read = w.tail.fold(path, |e| {
@@ -202,7 +207,7 @@ fn follow(log: &Followed, path: &Path) {
         seen.said = Arc::new(Said { landed: w.lands.landed.clone(), back: w.lands.back.clone(), waits: waits_of(&w.lands) });
         seen.turn += 1;
     }
-    (seen.len, seen.at) = (len, Some(Instant::now()));
+    (seen.file, seen.at) = (file, Some(Instant::now()));
     seen.why = None;
     drop(seen);
     // The cursor moved: snapshot the fold so the next start resumes at it instead of reading the
@@ -261,13 +266,14 @@ pub(crate) fn read(global: &Path) -> Result<Vec<Project>, (PathBuf, String)> {
     let asked: Vec<_> = logs.into_iter()
         .map(|(name, path)| {
             let log = Arc::clone(held(followed()).entry(path.clone()).or_insert_with(|| Arc::new(Followed::load(&path))));
-            let len = std::fs::metadata(&path).map_err(|e| (path.clone(), e.to_string()))?.len();
-            let (read_to, at) = { let seen = held(&log.seen); (seen.len, seen.at) };
-            if read_to == Some(len) {
+            let file = file_stamp(&path).map_err(|e| (path.clone(), e.to_string()))?;
+            let (prior, at) = { let seen = held(&log.seen); (seen.file, seen.at) };
+            if prior == Some(file) {
                 held(&log.seen).at = at.map(|_| Instant::now());
             } else {
                 let waits = BESIDE.get().is_none() || at.is_none();
-                if waits && len.saturating_sub(read_to.unwrap_or(0)) <= INLINE_BYTES {
+                let read_to = prior.filter(|p| p.dev == file.dev && p.ino == file.ino && p.len <= file.len).map_or(0, |p| p.len);
+                if waits && file.len - read_to <= INLINE_BYTES {
                     follow(&log, &path);
                 } else {
                     let (log, path) = (Arc::clone(&log), path.clone());
@@ -278,13 +284,13 @@ pub(crate) fn read(global: &Path) -> Result<Vec<Project>, (PathBuf, String)> {
                 }
             }
             let seen = held(&log.seen).clone();
-            if let (Some(at), true) = (seen.at, seen.len != Some(len)) {
+            if let (Some(at), true) = (seen.at, seen.file != Some(file)) {
                 given_from(at.elapsed());
             }
             if let Some(why) = seen.why {
                 return Err((path, why));
             }
-            if seen.len.is_none() {
+            if seen.file.is_none() {
                 return Err((path, STILL_READING.to_owned()));
             }
             Ok(Project { name, said: seen.said, turn: seen.turn })
@@ -401,6 +407,18 @@ mod tests {
         let second = Followed::load(&log);
         follow(&second, &log);
         assert_eq!(landed_of(&second), ["lane/a", "lane/b"], "{:?}", held(&second.seen).why);
+
+        // A resident console can miss the shorter file and next see it at exactly the old length.
+        let land = dir.join("land");
+        fs::create_dir(&land).unwrap();
+        let live = land.join("toy.jsonl");
+        fs::write(&live, &rows).unwrap();
+        let branch = || read(&dir).unwrap()[0].said.landed[0].branch.clone();
+        assert_eq!(branch(), "lane/a");
+        fs::write(&newer, pair(1, 2, "lane/b", &"b".repeat(40), &"f".repeat(40))).unwrap();
+        assert_eq!(fs::metadata(&newer).unwrap().len(), rows.len() as u64);
+        fs::rename(&newer, &live).unwrap();
+        assert_eq!(branch(), "lane/b");
 
         let _ = fs::remove_file(&snap);
         let _ = fs::remove_dir_all(&dir);

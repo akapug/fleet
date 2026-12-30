@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 pub(crate) const PASS_ID: &str = "timer:pass:proxywatch-pass";
-pub(crate) const PASS_DOC: &str = "the proxywatch posting pass: probes and canaries watched claude-proxy seats into .state/proxywatch.json on proxywatch.interval_s and dark rechecks on proxywatch.dark_every_s";
+pub(crate) const PASS_DOC: &str = "the proxywatch posting pass: probes and canaries watched claude-proxy seats into .state/proxywatch.json on the 900 s interval (or timerhealth.cadence) and dark rechecks every 60 s";
 
 const STATE_REL: &str = ".state/proxywatch.json";
 const LAST_GOOD_REL: &str = ".state/proxywatch.json.last-good";
@@ -596,8 +596,8 @@ struct PassConfig {
 }
 
 impl PassConfig {
-    fn from_settings(s: &Settings) -> Self {
-        let mut period_s = s.number("proxywatch.interval_s").unwrap_or(900.0).max(10.0);
+    fn from_settings(s: &Settings, root: &Path) -> Self {
+        let mut period_s = crate::settings::PROXYWATCH_INTERVAL_S;
         let pass_unit = "fleet-proxywatch";
         for word in s.words("timerhealth.cadence") {
             if let Some((raw_stem, raw_span)) = word.split_once('=') {
@@ -614,11 +614,13 @@ impl PassConfig {
         const CANARY_WORKERS: usize = 16;
         const PROBE_TIMEOUT_S: f64 = 6.0;
         const CANARY_TIMEOUT_S: f64 = 30.0;
+        const FIRST_DELAY_S: f64 = 30.0;
         let margin_s = crate::publisher::CACHE_FRESH_MARGIN_S;
+        let dark_every_s = crate::settings::proxywatch_dark_every_s(root).max(1.0);
         Self {
             pass_enabled: s.flag("proxywatch.pass_enabled") && s.own_proxy(),
-            first_delay_s: s.number("proxywatch.first_delay_s").unwrap_or(30.0).max(1.0),
-            dark_every_s: s.number("proxywatch.dark_every_s").unwrap_or(60.0).max(1.0),
+            first_delay_s: dark_every_s.min(FIRST_DELAY_S),
+            dark_every_s,
             pass_period_s: period_s,
             max_age_s: period_s * 2.0 + margin_s,
             probe_timeout_s: PROBE_TIMEOUT_S,
@@ -724,7 +726,7 @@ impl Pass {
     /// while a missing or stale record runs after `proxywatch.first_delay_s`.
     pub(crate) fn first_delay(root: &Path) -> Duration {
         let s = Settings::load(root).unwrap_or_else(|_| Settings::empty());
-        let cfg = PassConfig::from_settings(&s);
+        let cfg = PassConfig::from_settings(&s, root);
         let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, |t| t.as_unix_f64());
         let prior = read_prior_doc(&root.join(STATE_REL), cfg.record_max_bytes).unwrap_or_default();
         let delay = prior_stamp(&prior).map_or(cfg.first_delay_s, |lf| {
@@ -956,7 +958,7 @@ impl Pass {
     #[cfg(test)]
     fn run_pass(&mut self, dark_only: bool, now: f64) -> Result<PassOutcome, String> {
         let s = Settings::load(&self.root)?;
-        let cfg = PassConfig::from_settings(&s);
+        let cfg = PassConfig::from_settings(&s, &self.root);
         self.run_pass_with(&s, &cfg, dark_only, now)
     }
 
@@ -1077,7 +1079,7 @@ impl Body for Pass {
                 return Outcome::Failed(why);
             }
         };
-        let cfg = PassConfig::from_settings(&s);
+        let cfg = PassConfig::from_settings(&s, &self.root);
         if !cfg.pass_enabled {
             ctx.wake_in(fleetd_infra::time::safe_duration_secs(cfg.pass_period_s.max(1.0)));
             return Outcome::Unchanged;

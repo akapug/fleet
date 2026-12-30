@@ -130,6 +130,45 @@ func (s *fakeServer) serve(ln net.Listener, handler func(conn net.Conn, req map[
 	}
 }
 
+func artifactBase(t *testing.T) string {
+	t.Helper()
+	const cushion = int64(2) << 30 // client.artifact_cushion_bytes, the program's own shipped cushion
+	var best string
+	var bestFree int64
+	var made []string
+	for _, parent := range []string{os.TempDir(), "/tmp", "/"} {
+		var st syscall.Statfs_t
+		if err := syscall.Statfs(parent, &st); err != nil {
+			continue
+		}
+		unit := int64(st.Bsize)
+		if unit <= 0 {
+			continue
+		}
+		free := int64(st.Bavail) * unit
+		dir, err := os.MkdirTemp(parent, "fab-artifacts-")
+		if err != nil {
+			continue // not writable here: this filesystem will not hold the delivery
+		}
+		made = append(made, dir)
+		if free > bestFree {
+			bestFree, best = free, dir
+		}
+	}
+	defer func() {
+		for _, dir := range made {
+			if dir != best {
+				_ = os.RemoveAll(dir)
+			}
+		}
+	}()
+	if bestFree <= cushion {
+		t.Fatal("no filesystem with room for an artifact delivery was found")
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(best) })
+	return best
+}
+
 func initGitBranchRepo(t *testing.T, branch string) (string, string) {
 	t.Helper()
 	repo := t.TempDir()
@@ -769,7 +808,7 @@ func TestAttachedTestPrintsTheExitFooterLastAfterArtifacts(t *testing.T) {
 	t.Setenv("FABD_EXIT_UNKNOWN", "")
 	os.Unsetenv("FABD_EXIT_UNKNOWN")
 	t.Setenv("FAB_MIN_CORE_SPEED", "0.5")
-	t.Setenv("FAB_ARTIFACT_DIR", filepath.Join(t.TempDir(), "artifacts"))
+	t.Setenv("FAB_ARTIFACT_DIR", artifactBase(t))
 	t.Setenv("FAB_ARTIFACT_TRIES", "1")
 	repoDir, tree := initGitBranchRepo(t, "main")
 	goodTar := buildArtifactsTar(t, map[string]string{"out/shard.json": "{}\n"}, nil)

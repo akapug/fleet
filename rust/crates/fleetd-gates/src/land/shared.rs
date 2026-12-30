@@ -3,6 +3,7 @@
 
 use super::git;
 use fleetd_infra::fs::{read_regular, rename_in_dir_noreplace, replace_atomic, ReplaceError, ReplaceOptions};
+use fleetd_infra::same_address::SameAddress;
 pub use fleetd_infra::shell::quote as shell_quote;
 use fleetd_infra::tail::StatKey;
 use fleetd_infra::text::repr as py_repr;
@@ -187,6 +188,14 @@ pub(crate) struct TrunkConfig {
     pub(crate) fab: [Vec<String>; 3],
     pub(crate) fleet_legacy: [Vec<String>; 3],
     pub(crate) remote_origin_url: Option<String>,
+    /// The file is there, or may be, and did not read: what it names is unknown, not absent.
+    unread: bool,
+}
+
+impl TrunkConfig {
+    fn unread() -> TrunkConfig {
+        TrunkConfig { unread: true, ..TrunkConfig::default() }
+    }
 }
 
 type TrunkConfigEntry = (StatKey, TrunkConfig);
@@ -255,9 +264,10 @@ pub(crate) fn cached_override_doc(home: &Path) -> Result<Arc<Map<String, Value>>
 /// Parse all six trunk declaration keys and `remote.origin.url` from `<common>/config` in ONE pass, cached by `(path, StatKey)`.
 pub(crate) fn trunk_config_in(common: &Path) -> TrunkConfig {
     let path = common.join("config");
-    let Ok(Some(key)) = fleetd_infra::tail::stat_key(&path) else {
+    let stat = fleetd_infra::tail::stat_key(&path);
+    let Ok(Some(key)) = stat else {
         TRUNK_CONFIG_CACHE.lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-        return TrunkConfig::default();
+        return if stat.is_err() { TrunkConfig::unread() } else { TrunkConfig::default() };
     };
     if let Some((cached_key, cfg)) = TRUNK_CONFIG_CACHE.lock().unwrap_or_else(|p| p.into_inner()).get(&path) {
         if *cached_key == key {
@@ -265,7 +275,7 @@ pub(crate) fn trunk_config_in(common: &Path) -> TrunkConfig {
         }
     }
     let Ok(bytes) = read_regular(&path) else {
-        return TrunkConfig::default();
+        return TrunkConfig::unread();
     };
     let text = String::from_utf8_lossy(&bytes);
     let mut out = TrunkConfig::default();
@@ -323,7 +333,7 @@ pub(crate) fn trunk_config_in(common: &Path) -> TrunkConfig {
 
 pub(crate) fn trunk_config_of(where_: &Path) -> TrunkConfig {
     let Some(common) = checkout_root(where_).and_then(|c| common_gitdir(&c)) else {
-        return TrunkConfig::default();
+        return TrunkConfig::unread();
     };
     trunk_config_in(&common)
 }
@@ -425,7 +435,7 @@ fn local_trunk(where_: &Path, destination: &str) -> String {
 /// The trunk's remote and branch as declared, the remote "." for a trunk the repository keeps local (a revert moves that
 /// branch in place), or why the declaration names none.
 pub(crate) fn trunk_declaration(where_: &Path) -> Result<(String, String), String> {
-    let (remote, destination) = declared_parts(where_);
+    let (remote, destination, _) = declared_parts(where_);
     let unsafe_name = |s: &str| s.starts_with('-') || s.chars().any(|c| c.is_whitespace() || (c as u32) < 32);
     if remote == "." {
         return Ok((remote, destination));
@@ -439,12 +449,37 @@ pub(crate) fn trunk_declaration(where_: &Path) -> Result<(String, String), Strin
     Ok((remote, destination))
 }
 
+/// The remote and branch this repository itself names as its trunk, the remote "." for a local one, or None where it names
+/// none. Never a guess: a config that does not read, a key that stands twice and a value that is no name are each why.
+pub(crate) fn named_trunk(where_: &Path) -> Result<Option<(String, String)>, String> {
+    let cfg = trunk_config_of(where_);
+    if cfg.unread {
+        return Err("this repository's git config does not read, so the trunk it names is unknown".into());
+    }
+    let (remote, branch, error) = declared_parts(where_);
+    if let Some(why) = error {
+        return Err(why);
+    }
+    let [reference, named, _] = if cfg.fab.iter().all(Vec::is_empty) { &cfg.fleet_legacy } else { &cfg.fab };
+    if named.is_empty() && reference.iter().all(|r| git::py_strip(r).is_empty()) {
+        return Ok(None);
+    }
+    if named.iter().any(|r| git::py_strip(r).is_empty()) {
+        return Err("fab.trunkRemote is empty".into());
+    }
+    // A remote such as ../heads would make the tracking ref a local branch.
+    if remote != "." && !(branch_ok(&remote) && branch_ok(&branch)) {
+        return Err(format!("the trunk's remote {} and branch {} make no tracking ref", py_repr(&remote), py_repr(&branch)));
+    }
+    Ok(Some((remote, branch)))
+}
+
 pub fn trunk_destination(where_: &Path) -> String {
     format!("refs/heads/{}", declared_parts(where_).1)
 }
 
-/// The declared trunk's (remote, branch): the remote "" when the declaration does not read, "." for a local trunk.
-fn declared_parts(where_: &Path) -> (String, String) {
+/// The declared trunk's (remote, branch, why it does not read): the remote "" when it does not, "." for a local trunk.
+fn declared_parts(where_: &Path) -> (String, String, Option<String>) {
     let cfg = trunk_config_of(where_);
     let current = if cfg.fab.iter().all(Vec::is_empty) { &cfg.fleet_legacy } else { &cfg.fab };
     let names = ["fab.trunkRef", "fab.trunkRemote", "fab.trunkUrl"];
@@ -505,7 +540,7 @@ fn declared_parts(where_: &Path) -> (String, String) {
             "origin".into()
         }
     };
-    (remote, destination)
+    (remote, destination, error)
 }
 
 // ------------------------------------------------------------------------------------------- where the record lives
@@ -547,7 +582,7 @@ pub fn project_identity(root: &Path) -> String {
     match common_gitdir(&real) {
         Some(common) => {
             let url = trunk_config_in(&common).remote_origin_url.unwrap_or_default();
-            let norm = if url.is_empty() { String::new() } else { normalize_remote(&url) };
+            let norm = if url.is_empty() { String::new() } else { SameAddress::here().first(normalize_remote(&url)) };
             if norm.is_empty() { common.to_string_lossy().into_owned() } else { norm }
         }
         None => real.to_string_lossy().into_owned(),

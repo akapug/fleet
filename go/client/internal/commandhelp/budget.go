@@ -1,23 +1,15 @@
 package commandhelp
 
-// Help is a local read. Never resolve its settings through an authenticated
-// service: the flat override is the same fleet-owned file both fronts read.
+// Help is a local read with fixed page size bounds.
 import (
-	_ "embed"
-	"encoding/json"
-	"os"
-	"path/filepath"
 	"strings"
 	"unicode/utf8"
-
-	"github.com/akapug/fleet/client/internal/envhome"
 )
 
-// The subset of fleetd/defaults.json used before a front has a connection.
-// TestHelpDefaultsMatchCatalog holds the two representations together.
-//
-//go:embed help-settings.json
-var helpSettings []byte
+const (
+	DefaultMaxBytes = 8192
+	DefaultMaxLines = 80
+)
 
 type Budget struct {
 	Bytes int `json:"bytes"`
@@ -38,42 +30,11 @@ func Measure(page string) Measurement {
 }
 
 func DefaultBudget() Budget {
-	var values map[string]int
-	if err := json.Unmarshal(helpSettings, &values); err != nil {
-		panic(err)
-	}
-	return Budget{values["help.max_bytes"], values["help.max_lines"]}
-}
-
-// BudgetFrom ignores an invalid value independently, just as the settings
-// catalog would refuse it. Missing/corrupt overrides cannot break offline help.
-func BudgetFrom(raw []byte) Budget {
-	budget := DefaultBudget()
-	var values map[string]json.RawMessage
-	if json.Unmarshal(raw, &values) != nil {
-		return budget
-	}
-	for key, dst := range map[string]*int{"help.max_bytes": &budget.Bytes, "help.max_lines": &budget.Lines} {
-		var value int64
-		err := json.Unmarshal(values[key], &value)
-		min, max := int64(256), int64(1048576)
-		if key == "help.max_lines" {
-			min, max = 4, 10000
-		}
-		if err == nil && value >= min && value <= max {
-			*dst = int(value)
-		}
-	}
-	return budget
+	return Budget{Bytes: DefaultMaxBytes, Lines: DefaultMaxLines}
 }
 
 func LocalBudget() Budget {
-	global, err := envhome.GlobalDir()
-	if err != nil {
-		return DefaultBudget()
-	}
-	raw, _ := os.ReadFile(filepath.Join(global, "settings.json"))
-	return BudgetFrom(raw)
+	return DefaultBudget()
 }
 
 func (b Budget) Fits(page string) bool {
@@ -88,9 +49,9 @@ func (b Budget) Render(page string) string {
 	if b.Fits(page) {
 		return page
 	}
-	const notice = "[Help abbreviated; tune help.max_bytes / help.max_lines for the full page.]\n"
+	const notice = "[Help abbreviated to fit the help page limit.]\n"
 	if b.Bytes < len(notice) || b.Lines < 2 {
-		return "" // invalid programmatic budget; settings never admit this
+		return "" // invalid programmatic budget
 	}
 	limit := min(len(page), b.Bytes-len(notice)-1)
 	for limit > 0 && !utf8.ValidString(page[:limit]) {

@@ -17,7 +17,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-pub(crate) const USAGE: &str = "usage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (admitted seats.manage operator; completes only a proved durable intent)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
+pub(crate) const USAGE: &str = "usage: fab goal add TITLE... --owner SEAT --words-ref REF (--act TEXT (--due WHEN|--recheck DUR) | --from ID) [--why TEXT] [--project NAME] [--priority RANK] [--force-new --because TEXT]\n       fab goal propose ID | revise ID | measure ID KEY --pass VALUE|--fail VALUE --how CMD [--ref REF]\n       fab goal report ID POST | supersede ID --owner-ref REF [--by ID]\n       fab goal show ID [--json] | list --criteria [--all|--done] [--json] | cycle [--since WHEN|--days N] [--json] | sync\n       fab goal reconcile --cursor SHA256 (refuses without changing custody; for a whole copy run `fleetd moved-in` before first start)\nadd reads WORDS: then CRITERIA: on stdin. Each criterion is '- outcome :: proof'; exactly one '-!' tests his why.\nrevise reads CRITERIA: only. Approval, evidence after that approval, closed children and an actual report are required for done.";
 
 /// What one goal may hold, in characters. A goal is read whole on one owner card, so its words stay short.
 /// Criteria: more than seven is no longer one goal.
@@ -757,8 +757,9 @@ fn execute(
         if cursor.len() != 64 || !cursor.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err("--cursor requires a 64-hex SHA256 digest".into());
         }
-        say.out("native custody reconciled");
-        return Ok(());
+        // The goal handler receives the seat name, not the caller row needed for
+        // live seats.manage authorization. A cursor identifies state, not authority.
+        return Err("native custody unchanged: this command cannot verify seats.manage authority or complete recovery; preserve the ledger, append chain and cursor for operator review. A state folder that was copied here whole opens with `fleetd moved-in`, before Fleet first starts in it".into());
     }
 
     t.with_record(|r| {

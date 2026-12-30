@@ -16,6 +16,9 @@ use std::path::{Path, PathBuf};
 
 pub const LAUNCHES_DIR: &str = ".state/mcp-launches";
 
+/// Seats whose header carries the key of another file than `agentmint.key_file`, `<seat>=<filename>` words.
+pub const SEAT_KEY_FILES: &str = "mcp.seat_key_files";
+
 pub const CONNECTOR_KEY: &str = "mcp.connector_seats";
 
 /// The action timeout handed to the isolated `project-pages` server, in milliseconds (Playwright MCP's
@@ -124,6 +127,29 @@ pub fn prepare(
     now: f64,
     write: bool,
 ) -> Result<Projected, String> {
+    project(record, start, cwd, settings, global, Some((usage, now)), write)
+}
+
+/// The names a headless helper takes from its seat's inventory.
+pub const HELPER_SERVERS_KEY: &str = "mcp.helper_servers";
+
+pub(crate) fn prepare_helper(record: &Map<String, Value>, start: Start, cwd: &Path, settings: &dyn Settings, global: &Path) -> Result<Projected, String> {
+    project(record, start, cwd, settings, global, None, true)
+}
+
+/// `used`: the seat's MCP-use evidence and its time, for a seat's own start; None for a helper's ([`prepare_helper`]).
+#[allow(clippy::too_many_arguments)]
+fn project(
+    record: &Map<String, Value>,
+    start: Start,
+    cwd: &Path,
+    settings: &dyn Settings,
+    global: &Path,
+    used: Option<(&mut Usage, f64)>,
+    write: bool,
+) -> Result<Projected, String> {
+    let helper = used.is_none();
+    let listed = if helper { setting_words(settings, HELPER_SERVERS_KEY) } else { Vec::new() };
     let harness = record.get("harness").and_then(Value::as_str).unwrap_or_default();
     if harness != CLAUDE_NATIVE && harness != CLAUDE_PROXY {
         return Ok(Projected { start, said: Vec::new(), config: None });
@@ -134,7 +160,8 @@ pub fn prepare(
         return Err("MCP seat identity is invalid".to_owned());
     }
     let Inventory { servers, had_raw } = mcp::inventory(record, cwd, limit, settings, global)?;
-    let (load, connector_line) = connectors(record, settings, limit)?;
+    // A helper loads no account's connectors: it starts strict.
+    let (load, connector_line) = if helper { (false, None) } else { connectors(record, settings, limit)? };
     let mut keep: Vec<String> = Vec::new();
     for item in setting_words(settings, "mcp.keep_servers") {
         let Some((owner, server)) = item.split_once('=') else {
@@ -152,15 +179,30 @@ pub fn prepare(
             return Err("MCP keep override names an unavailable server".to_owned());
         }
     }
+    let filename = |leaf: &str| !leaf.is_empty() && !leaf.contains('/') && leaf != "." && leaf != "..";
+    // Every word is held to its shape, as `mcp.keep_servers` words are.
+    let mut named_key: Option<String> = None;
+    for item in setting_words(settings, SEAT_KEY_FILES) {
+        let word = item.split_once('=').filter(|(owner, leaf)| crate::fold::valid_name(owner) && filename(leaf));
+        let Some((owner, leaf)) = word else {
+            return Err("MCP seat key file must be seat=filename".to_owned());
+        };
+        if owner == seat && named_key.replace(leaf.to_owned()).is_some_and(|other| other != leaf) {
+            return Err(format!("{SEAT_KEY_FILES} names two key files for {seat}"));
+        }
+    }
     let project = record.get("project").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty());
-    let project_pages = fleetd_infra::startmode::project_pages_for(
-        &setting_words(settings, fleetd_infra::startmode::PROJECT_PAGES_KEY),
-        project,
-    )?;
+    // The project's browser is a process, so a helper gets none.
+    let project_pages = if helper {
+        Vec::new()
+    } else {
+        fleetd_infra::startmode::project_pages_for(&setting_words(settings, fleetd_infra::startmode::PROJECT_PAGES_KEY), project)?
+    };
     if !project_pages.is_empty() && servers.contains_key(fleetd_infra::startmode::PROJECT_PAGES_SERVER) {
         return Err(format!("MCP inventory already defines reserved server {:?}", fleetd_infra::startmode::PROJECT_PAGES_SERVER));
     }
-    if servers.is_empty() && !had_raw && project_pages.is_empty() && (load || connector_line.is_none()) {
+    let none_for_a_helper = helper && !listed.iter().any(|name| servers.contains_key(name));
+    if none_for_a_helper || (servers.is_empty() && !had_raw && project_pages.is_empty() && (load || connector_line.is_none())) {
         return Ok(Projected { start, said: Vec::new(), config: None });
     }
     if !write {
@@ -172,16 +214,18 @@ pub fn prepare(
         }
     }
     let days = 14.0_f64;
-    let evidence: Evidence = usage.evidence(seat, now, days);
-    let inventory: Vec<String> = servers.keys().cloned().collect();
-    let mut included = projection_included(&inventory, &evidence, &keep)?;
+    let used: Option<(Evidence, f64)> = used.map(|(usage, now)| (usage.evidence(seat, now, days), now));
+    let mut included: Vec<String> = match &used {
+        Some((evidence, _)) => projection_included(&servers.keys().cloned().collect::<Vec<_>>(), evidence, &keep)?,
+        None => servers.keys().filter(|name| listed.contains(name)).cloned().collect(),
+    };
     let selected: Map<String, Value> =
         included.iter().filter_map(|name| servers.get(name).map(|def| (name.clone(), def.clone()))).collect();
     let mut said = vec![format!(
         "mcp: {} servers selected of {} ({})",
         selected.len(),
         servers.len(),
-        evidence.status
+        used.as_ref().map_or("listed for a helper", |(evidence, _)| evidence.status)
     )];
     let header = setting_text(settings, "mcp.seat_header_server");
     if !header.is_empty() && !mcp::valid_server(&header) {
@@ -211,14 +255,17 @@ pub fn prepare(
         said.push(format!("mcp project-pages: {}", project_pages.join(";")));
     }
     let mut auth = "not-selected";
-    if header.is_empty() || selected.contains_key(&header) {
-        let leaf = setting_text(settings, "agentmint.key_file");
-        if leaf.is_empty() || leaf.contains('/') || leaf == "." || leaf == ".." {
+    // With no target named, a seat's own start refuses a key it cannot send; a helper just has no header.
+    if (header.is_empty() && !helper) || selected.contains_key(&header) {
+        let leaf = named_key.clone().unwrap_or_else(|| setting_text(settings, "agentmint.key_file"));
+        if !filename(&leaf) {
             return Err("MCP seat key name is not a filename".to_owned());
         }
         /// Maximum size in bytes of a seat MCP key file.
         const MCP_KEY_BYTES: u64 = 8192;
         match read_key(&global.join("seats").join(seat).join(&leaf), MCP_KEY_BYTES)? {
+            // A file named for this seat that is not there never turns into another credential.
+            None if named_key.is_some() => return Err(format!("MCP seat key file {leaf}, which {SEAT_KEY_FILES} names for {seat}, is not there")),
             None => auth = "shared",
             Some(key) => {
                 // A key with no target would be silently dropped; a key on a target this launch does not send is
@@ -260,27 +307,38 @@ pub fn prepare(
     said.extend(connector_line.clone());
     let directory = global.join(LAUNCHES_DIR).join(seat);
     crate::home::create_private_dir(&directory).map_err(|err| format!("MCP state folder: {err}"))?;
-    let omitted: Vec<&String> = servers.keys().filter(|name| !included.contains(*name)).collect();
-    let uses: Map<String, Value> = evidence.uses.iter()
-        .map(|(name, used)| (name.clone(), serde_json::json!({"last_use": used.last_use, "observed_calls": used.observed_calls})))
-        .collect();
-    let derivation = serde_json::json!({
-        "v": 1, "seat": seat, "at": now, "window_days": days, "cutoff": now - days * 86_400.0,
-        "evidence": {"status": evidence.status, "reason": evidence.reason, "coverage_since": evidence.coverage_since, "uses": uses},
-        "overrides": keep, "included": included, "omitted": omitted, "seat_header": auth,
-        "strict": !load, "connectors": connector_line,
-    });
-    publish(&directory, "derivation.json", &derivation)?;
-    let path = publish(&directory, "servers.json", &serde_json::json!({"mcpServers": selected}))?;
+    if let Some((evidence, now)) = &used {
+        let omitted: Vec<&String> = servers.keys().filter(|name| !included.contains(*name)).collect();
+        let uses: Map<String, Value> = evidence.uses.iter()
+            .map(|(name, used)| (name.clone(), serde_json::json!({"last_use": used.last_use, "observed_calls": used.observed_calls})))
+            .collect();
+        let derivation = serde_json::json!({
+            "v": 1, "seat": seat, "at": now, "window_days": days, "cutoff": now - days * 86_400.0,
+            "evidence": {"status": evidence.status, "reason": evidence.reason, "coverage_since": evidence.coverage_since, "uses": uses},
+            "overrides": keep, "included": included, "omitted": omitted, "seat_header": auth,
+            "strict": !load, "connectors": connector_line,
+        });
+        publish(&directory, "derivation.json", &derivation)?;
+    }
+    let file = if helper { "helper-servers.json" } else { "servers.json" };
+    let path = publish(&directory, file, &serde_json::json!({"mcpServers": selected}))?;
     let mut projected = start;
     if !project_pages.is_empty() {
         allow_pages(&mut projected);
     }
-    if !load {
-        projected.argv.push("--strict-mcp-config".to_owned());
+    if helper {
+        // A helper's order is its argv's last word and stays last ([`Start::order_second`] takes it from there), so
+        // these go ahead of it, the file in one `=` word: the flag takes a list and would take the order too.
+        let at = projected.argv.len() - usize::from(projected.first_turn.is_some() && !projected.argv.is_empty());
+        let words = ["--strict-mcp-config".to_owned(), format!("--mcp-config={}", path.to_string_lossy())];
+        projected.argv.splice(at..at, words);
+    } else {
+        if !load {
+            projected.argv.push("--strict-mcp-config".to_owned());
+        }
+        projected.argv.push("--mcp-config".to_owned());
+        projected.argv.push(path.to_string_lossy().into_owned());
     }
-    projected.argv.push("--mcp-config".to_owned());
-    projected.argv.push(path.to_string_lossy().into_owned());
     Ok(Projected { start: projected, said, config: Some(selected) })
 }
 

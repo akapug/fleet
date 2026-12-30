@@ -445,6 +445,84 @@ fn spawn_retry_until(cmd: &mut Command, deadline: Deadline) -> io::Result<Child>
 
 pub const QUIET_GIT: &[&str] = &["--no-optional-locks", "-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.preloadIndex=false"];
 
+/// Global git flags that consume the following word as their operand (shared by hooks and desk refresh).
+pub const GIT_OPT_WITH_ARG: &[&str] =
+    &["-c", "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--config-env"];
+
+/// Git subcommands that only read the repository (shared by hooks' dirty-probe cache and desk refresh's reader check).
+pub const READONLY_GIT_SUBS: &[&str] = &[
+    "status", "log", "diff", "show", "rev-parse", "rev-list", "grep", "ls-files", "ls-tree", "cat-file",
+    "for-each-ref", "show-ref", "merge-base", "merge-tree", "symbolic-ref", "describe", "shortlog", "blame",
+    "reflog", "check-ignore", "check-attr", "diff-tree", "diff-index", "diff-files", "count-objects", "name-rev",
+    "version", "ls-remote",
+];
+
+/// Whether a concrete `git` argv (words after `"git"`) is strictly read-only.
+/// Fails closed on `-c` / `--config-env`, output/ext-diff/textconv flags, write forms of `symbolic-ref`/`reflog`,
+/// and any subcommand outside [`READONLY_GIT_SUBS`] plus the read-only query forms of `branch`, `remote`, `worktree`.
+pub fn readonly_git_argv(args: &[&str]) -> bool {
+    let mut i = 0;
+    let (sub, idx) = loop {
+        let Some(&t) = args.get(i) else { return false };
+        if t.starts_with("-c") || t == "--config-env" || t.starts_with("--config-env=") {
+            return false;
+        }
+        if GIT_OPT_WITH_ARG.contains(&t) {
+            if i + 1 >= args.len() { return false; }
+            i += 2;
+        } else if t.starts_with('-') {
+            i += 1;
+        } else {
+            break (t, i);
+        }
+    };
+    let rest = &args[idx + 1..];
+    for &w in rest.iter().take_while(|&&w| w != "--") {
+        if w == "--output" || w.starts_with("--output=") || w == "--ext-diff" || w == "--textconv"
+            || (sub == "grep" && (w == "-O" || w.starts_with("-O") || w == "--open-files-in-pager" || w.starts_with("--open-files-in-pager=")))
+        {
+            return false;
+        }
+    }
+    if sub == "symbolic-ref" {
+        let mut pos = 0usize;
+        let mut past_dd = false;
+        for &w in rest {
+            if !past_dd && w == "--" { past_dd = true; continue; }
+            if !past_dd && w.starts_with('-') {
+                if w == "-d" || w == "--delete" || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('d')) {
+                    return false;
+                }
+            } else {
+                pos += 1;
+                if pos > 1 { return false; }
+            }
+        }
+        return true;
+    }
+    if sub == "reflog" {
+        let action = rest.iter().find(|w| !w.starts_with('-')).copied();
+        return matches!(action, None | Some("show" | "exists"));
+    }
+    if READONLY_GIT_SUBS.contains(&sub) {
+        return true;
+    }
+    match sub {
+        "branch" => {
+            !rest.is_empty()
+                && rest.iter().all(|w| {
+                    matches!(
+                        *w,
+                        "--show-current" | "--list" | "-l" | "-a" | "--all" | "-r" | "--remotes" | "-v" | "-vv" | "--verbose" | "--merged" | "--no-merged"
+                    )
+                })
+        }
+        "remote" => rest.is_empty() || matches!(rest[0], "-v" | "--verbose" | "get-url" | "show"),
+        "worktree" => rest.first().is_some_and(|w| *w == "list"),
+        _ => false,
+    }
+}
+
 /// Variables of git's that change nothing about where a worktree's top is; any other `GIT_*` sends the question to git.
 const TOPLEVEL_BLIND_ENV: [&str; 12] = [
     "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "GIT_TERMINAL_PROMPT", "GIT_OPTIONAL_LOCKS",

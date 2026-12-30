@@ -4,7 +4,7 @@ use crate::post::{dm as chat_dm, PostOptions};
 use crate::rows::read_checked;
 use crate::store::ChatStore;
 use fleetd_infra::child::capped;
-use fleetd_infra::fs::{chain, effective_settings_root, lock_refusal, read_regular, shared_target, LockGuard};
+use fleetd_infra::fs::{chain, effective_settings_root, read_regular, shared_target, LockGuard};
 use fleetd_infra::ledger::{Bounds, Fault, Ledger};
 pub use fleetd_infra::ledger::Row;
 use fleetd_infra::text::repr;
@@ -700,7 +700,13 @@ fn verdict_text(r: &Row, author: Option<&str>) -> String {
 }
 
 fn decision_recent(r: &Row, now: f64) -> bool {
-    strict_ts_epoch(&closed_ts(r)).is_some_and(|then| now - then <= DECISION_LOSS_WINDOW_S)
+    strict_ts_epoch(&delivered_at(r)).is_some_and(|then| now - then <= DECISION_LOSS_WINDOW_S)
+}
+
+/// When a delivered ruling reached its asker: its own stamp, else (rows written before it) his verdict's. A later note moves
+/// `last_updated` and delivers nothing.
+fn delivered_at(r: &Row) -> String {
+    [sk(r, "delivered_ts"), sk(&sub(r, "verdict"), "ts")].into_iter().find(|t| !t.is_empty()).unwrap_or_else(|| closed_ts(r))
 }
 
 fn request_text(r: &Row) -> String {
@@ -885,11 +891,8 @@ impl Book {
             return Err(format!("{} is a symlink, and the ledger must be a file", self.path.display()));
         }
         // The web fold's existing-card arms then do their bounded read under this lock.
-        chain::lock(&self.path, Instant::now() + self.bounds.lock_wait, self.bounds.lock_poll).map_err(|e| {
-            let mut file = self.path.clone().into_os_string();
-            file.push(".lock");
-            lock_refusal(Path::new(&file), &e, "another writer holds its lock")
-        })
+        chain::lock_bounded(&self.path, Instant::now() + self.bounds.lock_wait, self.bounds.lock_poll, self.web_read_bytes)
+            .map_err(|e| chain::lock_error(&self.path, &e, "another writer holds its lock"))
     }
 
     /// Append one whole row. The seat fold catches up eagerly; the web fold catches up at its next bounded read.
@@ -1093,54 +1096,68 @@ impl Chat for StoreChat {
             return Some(false);
         }
         let store = self.store();
-        let Ok(target) = store.resolve_dm_target(&crate::store::dm_room(to)) else {
+        let Ok(lanes) = store.dm_lanes(&crate::store::dm_room(to)) else {
             return None;
         };
-        let path = store.room_path(&target);
-        // Fail closed on symlinks or non-regular files (matching `read_checked`'s `open_no_follow`).
-        match std::fs::symlink_metadata(&path) {
-            Ok(m) if m.file_type().is_file() => {}
-            Ok(_) => return None,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
-            Err(_) => return None,
-        }
-        let pre = crate::statkey::settled(&path);
-        let key = |stamp: crate::statkey::Stamp| (path.clone(), stamp, id.to_owned());
-        if let Some(stamp) = pre {
-            if let Some(&present) = dm_present_hold().lock().ok().as_ref().and_then(|m| m.get(&key(stamp))) {
-                return Some(present);
+        // A renamed seat's DM stands in the lane it was sent to. Not found anywhere while one lane does not read is unknown.
+        let mut answer = Some(false);
+        for lane in &lanes {
+            match lane_holds(&store, lane, id) {
+                Some(true) => return Some(true),
+                None => answer = None,
+                Some(false) => {}
             }
         }
-        // The room's row index file names its ids, so a long DM lane is not read whole; `read_checked` only when the
-        // index is suspect.
-        let tids = std::collections::BTreeSet::from([id.to_owned()]);
-        let present = match crate::rowindex::scan_room(&store, &target, &tids, &[]) {
-            crate::rowindex::RoomScan::Covered { found, fault } => {
-                if fault.is_some() {
-                    return None;
-                }
-                !found.is_empty()
-            }
-            crate::rowindex::RoomScan::Suspect => {
-                let checked = read_checked(&store, &target);
-                if checked.fault.is_some() {
-                    return None;
-                }
-                !checked.matching(id).is_empty()
-            }
-        };
-        if let Some(one) = pre {
-            if crate::statkey::settled(&path) == Some(one) {
-                if let Ok(mut held) = dm_present_hold().lock() {
-                    if held.len() >= DM_PRESENT_CACHE_MAX {
-                        held.clear();
-                    }
-                    held.insert(key(one), present);
-                }
-            }
-        }
-        Some(present)
+        answer
     }
+}
+
+/// Whether the row `id` stands in the lane `target`; None when the lane does not read.
+fn lane_holds(store: &ChatStore, target: &str, id: &str) -> Option<bool> {
+    let path = store.room_path(target);
+    // Fail closed on symlinks or non-regular files (matching `read_checked`'s `open_no_follow`).
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => {}
+        Ok(_) => return None,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    }
+    let pre = crate::statkey::settled(&path);
+    let key = |stamp: crate::statkey::Stamp| (path.clone(), stamp, id.to_owned());
+    if let Some(stamp) = pre {
+        if let Some(&present) = dm_present_hold().lock().ok().as_ref().and_then(|m| m.get(&key(stamp))) {
+            return Some(present);
+        }
+    }
+    // The room's row index file names its ids, so a long DM lane is not read whole; `read_checked` only when the
+    // index is suspect.
+    let tids = std::collections::BTreeSet::from([id.to_owned()]);
+    let present = match crate::rowindex::scan_room(store, target, &tids, &[]) {
+        crate::rowindex::RoomScan::Covered { found, fault } => {
+            if fault.is_some() {
+                return None;
+            }
+            !found.is_empty()
+        }
+        crate::rowindex::RoomScan::Suspect => {
+            let checked = read_checked(store, target);
+            if checked.fault.is_some() {
+                return None;
+            }
+            !checked.matching(id).is_empty()
+        }
+    };
+    if let Some(one) = pre {
+        if crate::statkey::settled(&path) == Some(one) {
+            if let Ok(mut held) = dm_present_hold().lock() {
+                if held.len() >= DM_PRESENT_CACHE_MAX {
+                    held.clear();
+                }
+                held.insert(key(one), present);
+            }
+        }
+    }
+    Some(present)
 }
 
 /// Bounded per-(lane path, settled stamp, id) memory of [`StoreChat::dm_present`] answers.
@@ -1369,7 +1386,7 @@ impl Cards {
         }));
         let mut row = row;
         for key in fleetd_infra::owner_wait::CARD_ANSWERS.iter().map(|(key, _)| *key)
-            .chain([fleetd_infra::owner_wait::TRIED_KEY]) {
+            .chain([fleetd_infra::owner_wait::TRIED_KEY, fleetd_infra::owner_wait::NOT_READ_BACK_KEY]) {
             if let Some(words) = answers.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()) {
                 row.insert(key.to_owned(), Value::from(words.to_owned()));
             }
@@ -1660,7 +1677,9 @@ impl Cards {
             if let Some(record) = chat.words_record() {
                 row.insert(WORDS_RECORD.into(), json!(record));
             }
-            row.insert("last_updated".into(), json!(now_ts()));
+            let ts = now_ts();
+            row.insert("delivered_ts".into(), json!(ts));
+            row.insert("last_updated".into(), json!(ts));
             if !cards.book.append(&row) {
                 return Err(Refused::No(format!("DM sent to {asker} but the ledger append failed ({}) — card still reads '{}'; a retry WILL re-DM (at-least-once, by design)", cards.book.path(), s(&r, "status"))));
             }
@@ -2095,7 +2114,7 @@ impl Cards {
         rows.sort_by_key(|(r, _)| (sk(r, "ts"), sk(r, "id")));
         requests.sort_by_key(|r| std::cmp::Reverse((sk(r, "ts"), sk(r, "id"))));
         closed.sort_by_key(|r| std::cmp::Reverse((closed_ts(r), sk(r, "id"))));
-        sent.sort_by_key(|r| std::cmp::Reverse((closed_ts(r), sk(r, "id"))));
+        sent.sort_by_key(|r| std::cmp::Reverse((delivered_at(r), sk(r, "id"))));
         let count = |r: &Row, key: &str| match r.get(key) {
             Some(Value::Array(a)) => a.len(),
             _ => 0,
@@ -2155,7 +2174,7 @@ impl Cards {
             .take(CLOSED_SHOWN)
             .map(|r| {
                 let v = sub(r, "verdict");
-                json!({"id": sk(r, "id"), "title": sk(r, "title"), "asker": sk(r, "asker"), "ts": closed_ts(r),
+                json!({"id": sk(r, "id"), "title": sk(r, "title"), "asker": sk(r, "asker"), "ts": delivered_at(r),
                     "choice": sk(&v, "choice"), "label": sk(&v, "label"), "comment": sk(&v, "comment"), "set": sk(&v, "set")})
             })
             .collect();

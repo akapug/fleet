@@ -200,6 +200,10 @@ pub(super) fn handle_msg(state: &mut WorkerState, msg: Msg) {
             }
         }
         Msg::Answered(a) => answered(state, *a),
+        Msg::HandOn { global_dir, reply } => {
+            let _ = reply.send(owing(state, &global_dir));
+        }
+        Msg::Owed(owed) => requeue(state, owed.0, owed.1),
         Msg::Freed { seat, gate, slots } => {
             for _ in 0..slots {
                 gate.release();
@@ -358,6 +362,7 @@ pub(super) fn fire(state: &mut WorkerState, key: &Key) {
                 len: file.len,
                 sha256: file.snap.content_sha256.clone(),
                 leader: (file.key.global_dir.clone(), file.key.session.clone()),
+                asked: (file.attempts, file.snap.clone()),
                 waiters: Vec::new(),
             },
         );
@@ -621,6 +626,35 @@ pub(super) struct Said {
 
 pub(super) type Ran = Result<Said, String>;
 
+/// Quotes that stand right around it are taken for its own; else an odd number of `"` before it says that it stands
+/// inside such a pair.
+pub(super) fn with_file(command: &str, path: &str) -> String {
+    const FILE: &str = "{file}";
+    let (mut out, mut from) = (String::new(), 0);
+    while let Some(at) = command[from..].find(FILE).map(|at| at + from) {
+        let (before, after) = (&command[from..at], &command[at + FILE.len()..]);
+        from = at + FILE.len();
+        if let Some(mark) = ['"', '\''].into_iter().find(|mark| before.ends_with(*mark) && after.starts_with(*mark)) {
+            out.push_str(&before[..before.len() - mark.len_utf8()]);
+            out.push_str(&quote(path));
+            from += mark.len_utf8();
+            continue;
+        }
+        out.push_str(before);
+        if command[..at].matches('"').count() % 2 == 0 {
+            out.push_str(&quote(path));
+        } else {
+            for c in path.chars() {
+                if matches!(c, '$' | '`' | '"' | '\\') {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        }
+    }
+    out + &command[from..]
+}
+
 /// `sh -c` the command of `files` with `{ask}`, `{file}` and `{files}` expanded, the seat's environment, `timeout_s`
 /// bound, its output kept or written to `out`. Runs through `fleetd_infra::child::capped_in_slice` under
 /// `fleetd.check_slice` so timeouts kill the whole control group/process group and check I/O bills to check children
@@ -628,7 +662,8 @@ pub(super) type Ran = Result<Said, String>;
 pub(super) fn run_command(files: &[Asked], out: Option<&Path>) -> Ran {
     let (first, snap) = (&files[0], &files[0].snap);
     let quoted: Vec<String> = files.iter().map(|file| quote(&file.key.path)).collect();
-    let mut cmd = first.command.replace("{ask}", &first.attempts.runs.to_string()).replace(FILES, &quoted.join(" ")).replace("{file}", &first.key.path);
+    let mut cmd = first.command.replace("{ask}", &first.attempts.runs.to_string()).replace(FILES, &quoted.join(" "));
+    cmd = with_file(&cmd, &first.key.path);
     if let Some(out) = out {
         cmd = format!("exec >{}\n{cmd}", quote(&out.to_string_lossy()));
     }
@@ -661,13 +696,17 @@ pub(super) fn each_script(files: &[Asked]) -> std::io::Result<(PathBuf, String)>
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tag = format!("editcheck-each-{}-{seq}", std::process::id());
     let script = snap.sd.join(format!("{tag}.sh"));
-    let mut sh = String::from("#!/bin/sh\n");
+    // The files of one unit, named for a checker that judges them in one run and tells each its own part
+    // (checks/editbatch.go).
+    let batch = snap.sd.join(format!("{tag}.batch"));
+    let mut sh = format!("#!/bin/sh\nexport FLEET_EDIT_BATCH={}\n", quote(&batch.to_string_lossy()));
+    let named: Vec<&str> = files.iter().map(|file| file.key.path.as_str()).collect();
     for (at, file) in files.iter().enumerate() {
         let cap = snap.sd.join(format!("{tag}.cap-{at}"));
         let st = snap.sd.join(format!("{tag}.st-{at}"));
         let cwd = file.path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("/"));
         let own = quote(&file.key.path);
-        let cmd = file.command.replace("{ask}", &file.attempts.runs.to_string()).replace(FILES, &own).replace("{file}", &file.key.path);
+        let cmd = with_file(&file.command.replace("{ask}", &file.attempts.runs.to_string()).replace(FILES, &own), &file.key.path);
         sh.push_str(&format!(
             "{{ ( cd {} && sh -c {} ) >{} 2>&1; printf '%s\\n' \"$?\" >{}; }} &\n",
             quote(&cwd.to_string_lossy()),
@@ -679,6 +718,7 @@ pub(super) fn each_script(files: &[Asked]) -> std::io::Result<(PathBuf, String)>
     // The pairs stay until the watcher has read them: the last finisher's would otherwise be swept before its poll.
     sh.push_str("wait\n");
     std::fs::create_dir_all(&snap.sd)?;
+    std::fs::write(&batch, named.join("\n"))?;
     std::fs::write(&script, sh).map(|()| (script, tag))
 }
 
@@ -816,6 +856,11 @@ pub(super) fn run_checks(files: Vec<Asked>, tx: &Sender<Msg>, book: &SlotBook) {
         for at in 0..files.len() {
             let _ = std::fs::remove_file(files[0].snap.sd.join(format!("{tag}.cap-{at}")));
             let _ = std::fs::remove_file(files[0].snap.sd.join(format!("{tag}.st-{at}")));
+            let _ = std::fs::remove_file(files[0].snap.sd.join(format!("{tag}.batch.{at}")));
+            let _ = std::fs::remove_file(files[0].snap.sd.join(format!("{tag}.batch.{at}.alone")));
+        }
+        for end in ["batch", "batch.lock"] {
+            let _ = std::fs::remove_file(files[0].snap.sd.join(format!("{tag}.{end}")));
         }
     }
     if let Some(out) = out {
@@ -977,14 +1022,10 @@ pub(super) fn run_check(file: Asked, said: Ran, (began, since): (Instant, System
         if !unchecked {
             let still_same = file_matches_meta(path, mtime, len);
             let told = if still_same { tell_hint(snap, &hints, path, &root, snap.content_sha256.as_deref()) } else { Vec::new() };
-            record_checked(
-                snap,
-                path,
-                snap.content_sha256.as_deref(),
-                clean_word,
-                told.first().map(|h| h.2.as_str()),
-                None,
-            );
+            other_lane_note(&snap.global_dir, snap, path, 1800);
+            // The run may have read the text that came after the one asked about: it says nothing of that one.
+            let (word, why) = if still_same { (clean_word, None) } else { ("held", Some(CHANGED_REASON)) };
+            record_checked(snap, path, snap.content_sha256.as_deref(), word, told.first().map(|h| h.2.as_str()), why);
             if let Some(sha256) = snap.content_sha256.as_ref().filter(|_| still_same) {
                 let mut cached_hints = told;
                 for h in &hints {

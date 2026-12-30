@@ -2,11 +2,9 @@
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_infra::json::py_repr;
 pub(crate) use fleetd_infra::text::repr as py_str;
-use serde::Deserialize;
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const SETTINGS_FILE: &str = "settings.json";
@@ -34,64 +32,24 @@ pub enum Kind {
     File { default: &'static str },
     /// Seconds per op: an object of op names to numbers within [min, max]; none named by default.
     SecondsByOp { min: f64, max: f64 },
-    Millis { default: u64, min: u64, max: u64 },
+    /// True or false.
+    Bool { default: bool },
 }
 
 pub const FRONT_PIECE: &str = "fleetd.";
 
-fn catalog() -> &'static HashSet<String> {
-    static KEYS: OnceLock<HashSet<String>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        rows("setting")
-            .filter_map(|row| row.source.split_once('#').map(|(_, key)| key.to_owned()))
-            .collect()
-    })
+/// Read one settings key from `<global>/settings.json` as a trimmed non-empty string, or None.
+pub fn read_setting_str(global: &std::path::Path, key: &str) -> Option<String> {
+    let bytes = fleetd_infra::fs::read_regular(&global.join(SETTINGS_FILE)).ok()?;
+    let doc: Value = serde_json::from_slice(&bytes).ok()?;
+    doc.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-fn retired() -> &'static HashMap<String, String> {
-    static KEYS: OnceLock<HashMap<String, String>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        let mut keys = HashMap::new();
-        for row in rows("setting_retired") {
-            let Some((file, key)) = row.source.split_once("#retired.") else {
-                continue;
-            };
-            let why = row.why.unwrap_or_default();
-            if file == FLEET_CATALOG {
-                keys.insert(key.to_owned(), why);
-            } else {
-                keys.entry(key.to_owned()).or_insert(why);
-            }
-        }
-        keys
-    })
-}
-
-/// The fleet product's catalog, whose retired table the front's reason reads first.
-const FLEET_CATALOG: &str = "fleetd/defaults.json";
-
-/// One compiled ledger row, as much of it as the settings read.
-#[derive(Deserialize)]
-struct Row {
-    class: String,
-    source: String,
-    #[serde(default)]
-    why: Option<String>,
-}
-
-/// The compiled ledger's rows of `class`.
-fn rows(class: &'static str) -> impl Iterator<Item = Row> {
-    crate::words::ROWS
-        .lines()
-        .filter_map(|line| fleetd_infra::json::decode::<Row>(line.as_bytes()).ok())
-        .filter(move |row| row.class == class)
-}
-
-/// How many keys of the host's own settings file this release does not know: an update leaves them where they are, and they
-/// change nothing.
-pub fn unread(global: &std::path::Path) -> usize {
+/// Every key in the host's (or a project's) settings file this release does not know, with stored value and current
+/// status/replacement: an update leaves them where they are, and they change nothing.
+pub fn unread_entries(global: &std::path::Path) -> Vec<fleetd_store::settings::products::UnreadEntry> {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    Product::fleet(global, None, Catalog::shipped_fleet_arc()).unread_keys().len()
+    Product::fleet(global, None, Catalog::shipped_fleet_arc()).unread_entries()
 }
 
 pub fn ignored(values: &Map<String, Value>) -> Vec<String> {
@@ -101,13 +59,13 @@ pub fn ignored(values: &Map<String, Value>) -> Vec<String> {
         .filter(|k| k.starts_with(FRONT_PIECE))
         .filter(|k| {
             SPECS.iter().all(|s| s.key != k.as_str())
+                && !shipped.read_elsewhere.contains_key(k.as_str())
                 && !shipped.has(k.as_str())
-                && !catalog().contains(k.as_str())
         })
         .collect();
     keys.sort();
     keys.into_iter()
-        .map(|key| match shipped.retired_why(key.as_str()).or_else(|| retired().get(key.as_str()).map(String::as_str)) {
+        .map(|key| match shipped.retired_why(key.as_str()) {
             Some(why) => format!("{key}: IGNORED (retired: {why})"),
             None => format!(
                 "{key}: REFUSED ({key} is not a settings key (fleet settings explain lists them)); the default stands"
@@ -131,34 +89,9 @@ pub const SPECS: &[Spec] = &[
         doc: "Calls the front holds at once. Past it a dial is closed unanswered (a hook caller reads that as unread).",
     },
     Spec {
-        key: "fleetd.max_response_bytes",
-        kind: Kind::Count { default: MAX_WIRE_FRAME_BYTES, min: 512, max: MAX_WIRE_FRAME_BYTES },
-        doc: "The largest answer; a bigger one is refused response_too_large, naming its size.",
-    },
-    Spec {
-        key: "fleetd.hello_timeout_s",
-        kind: Kind::Seconds { default: 2.0, min: 0.001, max: 600.0 },
-        doc: "How long a connection may take to send its hello. A silent dial holds a slot no longer than this.",
-    },
-    Spec {
-        key: "fleetd.request_timeout_s",
-        kind: Kind::Seconds { default: 5.0, min: 0.1, max: 600.0 },
-        doc: "How long a connection may take to send its one request after the ack.",
-    },
-    Spec {
         key: "fleetd.stop_budget_s",
         kind: Kind::Seconds { default: 5.0, min: 0.0, max: 85.0 },
-        doc: "The whole stop's budget, not counting the wait for calls under way (fleetd.stop_active_s).",
-    },
-    Spec {
-        key: "fleetd.stop_active_s",
-        kind: Kind::Seconds { default: 20.0, min: 0.0, max: 85.0 },
-        doc: "The longest a stop waits for admitted calls still working, spent only while one is; parked waits never hold it. The service unit's TimeoutStopSec must be longer.",
-    },
-    Spec {
-        key: "fleetd.stop_poll_s",
-        kind: Kind::Seconds { default: 0.02, min: 0.001, max: 60.0 },
-        doc: "The stride between checks of admitted calls during the stop drain, capped by what is left of the drain. Reproduces the tip's drain/50 for the default stop (5.0 s x 0.2 = 1.0 s -> 20 ms); a setting so the interval is a named default, never a bare literal.",
+        doc: "The whole stop's budget, not counting the 20 s wait for calls under way.",
     },
     Spec {
         key: "fleetd.watchdog_s",
@@ -166,59 +99,14 @@ pub const SPECS: &[Spec] = &[
         doc: "The front's systemd watchdog timeout: the front arms it from its accept loop's first turn (sd_notify WATCHDOG_USEC=) and sends WATCHDOG=1 from its turns while calls are answered (none while its call pool is saturated with no call finishing since the last keepalive; a parked wait's end does not count), so a front that stops serving is restarted by systemd (Restart=on-failure). Reloads disarm the watchdog until the next front's loop arms it. 0 sends WATCHDOG_USEC=0 to disable.",
     },
     Spec {
-        key: "fleetd.handover_arm_s",
-        kind: Kind::Seconds { default: 120.0, min: 1.0, max: 3600.0 },
-        doc: "On a reload (SIGHUP, the unit's ExecReload), how long the serving front waits for the next front started beside it to build and arm at its accept gate, open the identity store and answer a verb and a hook of its own. Past this, the next front is stopped, the serving front takes the store back and continues.",
-    },
-    Spec {
-        key: "fleetd.store_lock_wait_s",
-        kind: Kind::Seconds { default: 5.0, min: 0.0, max: 600.0 },
-        doc: "How long a start with no front to take over from waits for the identity store while another process holds it, before it refuses and names that process. A front that was killed can leave a child between fork and exec, which holds the store's writer lock until exec closes it. 0 refuses at once.",
-    },
-    Spec {
-        key: "fleetd.handler_timeout_s",
-        kind: Kind::Seconds { default: 30.0, min: 0.001, max: 3600.0 },
-        doc: "How long a handler's body may run before its caller is answered handler_deadline. The body runs on to its end; its answer is kept for a retry carrying the same attempt.",
-    },
-    Spec {
         key: "fleetd.handler_deadlines_s",
         kind: Kind::SecondsByOp { min: 0.001, max: 3600.0 },
-        doc: "A handler's own deadline, by op ({\"work.claim\": 100}), over the route table's deadline_s and fleetd.handler_timeout_s. An op the table does not hold refuses the start.",
-    },
-    Spec {
-        key: "front.attempt_age_max_s",
-        kind: Kind::Seconds { default: 1800.0, min: 1.0, max: 86_400.0 },
-        doc: "Seconds an in-flight front write attempt may stay running before the hub running-attempts row and front health check alarm broken.",
-    },
-    Spec {
-        key: "fleetd.page_bytes",
-        kind: Kind::Count { default: 1 << 20, min: 64 << 10, max: MAX_WIRE_FRAME_BYTES },
-        doc: "The encoded bytes of one page of a list answer too big for one frame: defaults to 1 MiB so full list answers stream in <=1 MiB pages, clamped inside the response bound.",
-    },
-    Spec {
-        key: "fleetd.page_hold_s",
-        kind: Kind::Seconds { default: 30.0, min: 1.0, max: 3600.0 },
-        doc: "How long a paged answer's next page waits for its cursor; one nobody followed in this long answers page_expired.",
-    },
-    Spec {
-        key: "fleetd.page_held_bytes",
-        kind: Kind::Count { default: 512 << 20, min: 16 << 20, max: 8 << 30 },
-        doc: "The answer text held for page cursors, every caller's together: a new paged answer drops the oldest held one to fit, and one answer past this is refused response_too_large.",
-    },
-    Spec {
-        key: "fleetd.ready_warm_wait_ms",
-        kind: Kind::Millis { default: 240_000, min: 0, max: 3_600_000 },
-        doc: "How long after it says ready the front keeps asking its duties whether their warm state is loaded, to mark its phase record warm. Past it the front stops asking and names the duties still warming.",
+        doc: "A handler's own deadline, by op ({\"work.claim\": 100}), over the route table's deadline_s and the 30 s default handler timeout. An op the table does not hold refuses the start.",
     },
     Spec {
         key: "fleetd.malloc_trim_s",
         kind: Kind::Seconds { default: 60.0, min: 0.0, max: 86400.0 },
         doc: "Seconds between two trims of the front's heap (glibc malloc_trim(0)): once the arenas hold enough free bytes, free pages return to the kernel and ops.stats memory.trim reports RssAnon before and after. Re-read live before each trim; 0 disables.",
-    },
-    Spec {
-        key: "fleetd.ledger_line_max_bytes",
-        kind: Kind::Count { default: fleetd_infra::lines::LINE_MAX_BYTES as u64, min: 4 << 10, max: 1 << 30 },
-        doc: "The longest line the front's ledger readers hold: each streaming reader reads a line at a time through a 64 KiB window rather than buffering whole files; a longer line is consumed without buffering and treated as torn or unreadable. Read at start.",
     },
     Spec {
         key: "fleetd.chat_dir",
@@ -240,9 +128,9 @@ pub const SPECS: &[Spec] = &[
         doc: "Soft RLIMIT_NOFILE target fleetd raises itself to at start (clamped to hard limit and macOS OPEN_MAX); spawned children restore the inherited soft limit. 0 disables raising.",
     },
     Spec {
-        key: "keeper_lag.git_timeout_s",
-        kind: Kind::Count { default: 60, min: 5, max: 600 },
-        doc: "Seconds each git or systemctl call in fleetd and the keeper lag script may take; one that runs past it reads UNKNOWN, never GREEN.",
+        key: "fleetd.keep_awake",
+        kind: Kind::Bool { default: false },
+        doc: "macOS only: while fleetd runs, hold `caffeinate -i` so the Mac never idle-sleeps under it (a LaunchAgent install's whole point is an always-on front). The assertion is tied to fleetd's own pid, so it ends with the front however the front ends. Off ships: a Mac that should sleep still does.",
     },
 ];
 
@@ -271,7 +159,7 @@ pub struct Settings {
     pub handler_deadlines: HashMap<String, Duration>,
     pub attempt_memo: usize,
     pub attempt_memo_timeout: Duration,
-    /// Max age an in-flight write attempt may run before front health and the hub alarm (`front.attempt_age_max_s`).
+    /// Max age an in-flight write attempt may run before front health and the hub alarm (1800 s).
     pub attempt_age_max: Duration,
     pub page_bytes: usize,
     pub page_hold: Duration,
@@ -296,12 +184,27 @@ pub struct Settings {
     pub heap_census_file: String,
     /// The census file's size past which it rotates to `.1` (`fleetd.heap_census_max_bytes`).
     pub heap_census_max_bytes: u64,
-    /// The longest line a ledger reader holds (`fleetd.ledger_line_max_bytes`, fleetd_infra::lines).
+    /// The longest line a ledger reader holds (fleetd_infra::lines::LINE_MAX_BYTES).
     pub ledger_line_max_bytes: usize,
     /// Soft RLIMIT_NOFILE target fleetd raises itself to at start; 0 disables (`fleetd.nofile`).
     pub nofile: u64,
+    /// Hold `caffeinate -i` against idle sleep for the front's life; macOS only (`fleetd.keep_awake`).
+    pub keep_awake: bool,
     /// The trunk keeper's git bound in seconds (`keeper_lag.git_timeout_s`, duty 5's threads git source reads it too).
     pub keeper_lag_git_timeout_s: u64,
+}
+
+/// Debug-build test seam for inlined front timing constants (matches `handover.rs`'s `#[cfg(debug_assertions)]` test fixtures).
+fn test_env_secs(var: &str, default: f64) -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(secs) = std::env::var(var).ok().and_then(|s| s.parse::<f64>().ok()) {
+        if secs.is_finite() && secs >= 0.0 {
+            return fleetd_infra::time::safe_duration_secs(secs);
+        }
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = var;
+    fleetd_infra::time::safe_duration_secs(default)
 }
 
 impl Settings {
@@ -369,38 +272,40 @@ impl Settings {
         let mut count = |key: &str| get(key).as_u64().expect("checked as a count");
         let max_connections = count("fleetd.max_connections") as usize;
         let max_frame_bytes = MAX_WIRE_FRAME_BYTES as usize;
-        let max_response_bytes = count("fleetd.max_response_bytes") as usize;
+        let max_response_bytes = MAX_WIRE_FRAME_BYTES as usize;
         let conn_stack_bytes: usize = 2 << 20;
         let max_waits: usize = 64;
         let attempt_memo: usize = ATTEMPT_MEMO_CAP;
-        let page_bytes = count("fleetd.page_bytes") as usize;
-        let page_held_bytes = count("fleetd.page_held_bytes") as usize;
-        let ready_warm_wait = Duration::from_millis(count("fleetd.ready_warm_wait_ms"));
+        let page_bytes: usize = 1 << 20;
+        let page_held_bytes: usize = 512 << 20;
+        let ready_warm_wait = Duration::from_millis(240_000);
         let heap_census_max_bytes: u64 = 64 << 20;
-        let ledger_line_max_bytes = count("fleetd.ledger_line_max_bytes") as usize;
+        let ledger_line_max_bytes: usize = fleetd_infra::lines::LINE_MAX_BYTES;
         let nofile = count("fleetd.nofile");
-        let keeper_lag_git_timeout_s = count("keeper_lag.git_timeout_s");
+        let keep_awake = get("fleetd.keep_awake").as_bool().expect("checked as a bool");
+        const KEEPER_LAG_GIT_TIMEOUT_S: u64 = 60;
+        let keeper_lag_git_timeout_s = KEEPER_LAG_GIT_TIMEOUT_S;
         let mut secs =
             |key: &str| fleetd_infra::time::safe_duration_secs(get(key).as_f64().expect("checked as seconds"));
-        let hello_timeout = secs("fleetd.hello_timeout_s");
-        let request_timeout = secs("fleetd.request_timeout_s");
+        let hello_timeout = Duration::from_secs(2);
+        let request_timeout = test_env_secs("FLEETD_TEST_REQUEST_TIMEOUT_S", 5.0);
         let write_timeout = Duration::from_secs(2);
         let stop_budget = secs("fleetd.stop_budget_s");
-        let stop_active = secs("fleetd.stop_active_s");
-        let stop_poll = secs("fleetd.stop_poll_s");
-        let handler_timeout = secs("fleetd.handler_timeout_s");
+        let stop_active = test_env_secs("FLEETD_TEST_STOP_ACTIVE_S", 20.0);
+        let stop_poll = test_env_secs("FLEETD_TEST_STOP_POLL_S", 0.02);
+        let handler_timeout = test_env_secs("FLEETD_TEST_HANDLER_TIMEOUT_S", 30.0);
         let release_export_check_timeout = Duration::from_secs(55);
         let attempt_memo_timeout = Duration::from_secs(120);
-        let attempt_age_max = secs("front.attempt_age_max_s");
-        let page_hold = secs("fleetd.page_hold_s");
+        let attempt_age_max = Duration::from_secs(1800);
+        let page_hold = Duration::from_secs(30);
         let warm_poll = Duration::from_millis(250);
         let malloc_trim = secs("fleetd.malloc_trim_s");
         let heap_census = secs("fleetd.heap_census_s");
-        let handover_arm = secs("fleetd.handover_arm_s");
+        let handover_arm = test_env_secs("FLEETD_TEST_HANDOVER_ARM_S", 120.0);
         let handover_adopt = Duration::from_secs(10);
         let handover_call_wait = Duration::from_secs(30);
-        let store_lock_wait = secs("fleetd.store_lock_wait_s");
-        let watchdog = secs("fleetd.watchdog_s");
+        let store_lock_wait = test_env_secs("FLEETD_TEST_STORE_LOCK_WAIT_S", 5.0);
+        let watchdog = test_env_secs("FLEETD_TEST_WATCHDOG_S", get("fleetd.watchdog_s").as_f64().expect("checked as seconds"));
         let mut text = |key: &str| get(key).as_str().expect("checked as a file").to_owned();
         let identities_file = "identities.json".to_owned();
         let domain_file = "domain.json".to_owned();
@@ -454,6 +359,7 @@ impl Settings {
             heap_census_max_bytes,
             ledger_line_max_bytes,
             nofile,
+            keep_awake,
             keeper_lag_git_timeout_s,
         };
         (settings, refused)
@@ -464,10 +370,11 @@ impl Spec {
     /// The value this key takes when the file names none, or names one its law refuses.
     fn default(&self) -> Value {
         match self.kind {
-            Kind::Count { default, .. } | Kind::Millis { default, .. } => Value::from(default),
+            Kind::Count { default, .. } => Value::from(default),
             Kind::Seconds { default, .. } | Kind::Fraction { default, .. } => Value::from(default),
             Kind::File { default } => Value::from(default),
             Kind::SecondsByOp { .. } => Value::Object(Map::new()),
+            Kind::Bool { default } => Value::from(default),
         }
     }
 }
@@ -478,7 +385,7 @@ fn checked(spec: &Spec, given: Option<&Value>) -> Result<Value, String> {
     };
     let key = spec.key;
     match spec.kind {
-        Kind::Count { min, max, .. } | Kind::Millis { min, max, .. } => {
+        Kind::Count { min, max, .. } => {
             let whole = match v {
                 Value::Number(n) if !n.is_f64() => {
                     n.as_i64().map(i128::from).or(n.as_u64().map(i128::from))
@@ -534,6 +441,10 @@ fn checked(spec: &Spec, given: Option<&Value>) -> Result<Value, String> {
             }
             _ => Err(format!("{key} must be non-empty text, not {}", py_repr(v))),
         },
+        Kind::Bool { .. } => match v {
+            Value::Bool(b) => Ok(Value::from(*b)),
+            _ => Err(format!("{key} must be true or false, not {}", py_repr(v))),
+        },
         Kind::SecondsByOp { min, max } => match v {
             Value::Object(by_op)
                 if by_op.values().all(|s| {
@@ -550,6 +461,31 @@ fn checked(spec: &Spec, given: Option<&Value>) -> Result<Value, String> {
                 py_repr(v)
             )),
         },
+    }
+}
+
+/// `fleetd.keep_awake`'s macOS half: `caffeinate -i -w <pid>` holds an idle-sleep assertion until `pid` exits —
+/// the front's own, so the assertion ends with the front however the front ends. A missing caffeinate is said,
+/// never fatal: the front still serves.
+#[cfg(target_os = "macos")]
+pub fn hold_awake(pid: u32) {
+    match std::process::Command::new("caffeinate")
+        .args(["-i", "-w", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            // Reaped on a thread of its own: caffeinate outlives nothing but the front, and a front that runs
+            // for months must not leave it a zombie.
+            let _ = std::thread::Builder::new()
+                .name("fleetd-caffeinate".into())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(e) => eprintln!("fleetd: caffeinate (fleetd.keep_awake): {e}"),
     }
 }
 
@@ -605,8 +541,8 @@ mod tests {
     fn a_refused_value_reads_its_default_and_reports_reason() {
         let (s, said) = with(json!({
             "fleetd.max_connections": "many", "fleetd.stop_budget_s": 100,
-            "fleetd.request_timeout_s": 0.05, "fleetd.page_hold_s": true, "fleetd.chat_dir": "",
-            "fleetd.ready_warm_wait_ms": 1.5, "fleetd.page_bytes": 16777217u64,
+            "fleetd.malloc_trim_s": true, "fleetd.chat_dir": "",
+            "fleetd.nofile": 1.5,
         }));
         let defaults = Settings::defaults();
         assert_eq!(s.max_connections, defaults.max_connections);
@@ -616,11 +552,9 @@ mod tests {
         said.sort();
         assert_eq!(said, vec![
             "fleetd.chat_dir: REFUSED (fleetd.chat_dir must be non-empty text, not ''); the default stands",
+            "fleetd.malloc_trim_s: REFUSED (fleetd.malloc_trim_s must be a finite number, not True); the default stands",
             "fleetd.max_connections: REFUSED (fleetd.max_connections must be a whole number, not 'many'); the default stands",
-            "fleetd.page_bytes: REFUSED (fleetd.page_bytes 16777217 is over its ceiling of 16777216); the default stands",
-            "fleetd.page_hold_s: REFUSED (fleetd.page_hold_s must be a finite number, not True); the default stands",
-            "fleetd.ready_warm_wait_ms: REFUSED (fleetd.ready_warm_wait_ms must be a whole number, not 1.5); the default stands",
-            "fleetd.request_timeout_s: REFUSED (fleetd.request_timeout_s 0.05 is under its floor of 0.1); the default stands",
+            "fleetd.nofile: REFUSED (fleetd.nofile must be a whole number, not 1.5); the default stands",
             "fleetd.stop_budget_s: REFUSED (fleetd.stop_budget_s 100 is over its ceiling of 85); the default stands",
         ]);
         assert_eq!(
@@ -638,21 +572,60 @@ mod tests {
     }
 
     #[test]
+    fn the_watchdog_seconds_come_from_the_setting_and_zero_is_off() {
+        assert!(SPECS.iter().any(|spec| spec.key == "fleetd.watchdog_s"), "the front names the key again");
+        assert_eq!(with(json!({})).0.watchdog, Duration::from_secs(120), "the shipped default");
+        assert_eq!(with(json!({"fleetd.watchdog_s": 7})).0.watchdog, Duration::from_secs(7), "a setting reaches the watchdog");
+        assert_eq!(with(json!({"fleetd.watchdog_s": 0})).0.watchdog, Duration::ZERO, "0 is off: the rollback");
+        let (s, said) = with(json!({"fleetd.watchdog_s": 3601}));
+        assert_eq!(s.watchdog, Duration::from_secs(120), "a value over the ceiling reads the default");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("fleetd.watchdog_s: REFUSED"), "{said:?}");
+    }
+
+    #[test]
+    fn nofile_and_malloc_trim_come_from_settings_and_zero_is_off() {
+        assert!(SPECS.iter().any(|spec| spec.key == "fleetd.nofile"), "the front names fleetd.nofile");
+        assert!(SPECS.iter().any(|spec| spec.key == "fleetd.malloc_trim_s"), "the front names fleetd.malloc_trim_s");
+        assert_eq!(with(json!({})).0.nofile, fleetd_infra::nofile::DEFAULT_TARGET);
+        assert_eq!(with(json!({"fleetd.nofile": 4096})).0.nofile, 4096);
+        assert_eq!(with(json!({"fleetd.nofile": 0})).0.nofile, 0, "0 disables raising");
+        let (s, said) = with(json!({"fleetd.nofile": fleetd_infra::nofile::MAX_TARGET + 1}));
+        assert_eq!(s.nofile, fleetd_infra::nofile::DEFAULT_TARGET);
+        assert!(said.len() == 1 && said[0].starts_with("fleetd.nofile: REFUSED"), "{said:?}");
+        assert_eq!(with(json!({})).0.malloc_trim, Duration::from_secs(60));
+        assert_eq!(with(json!({"fleetd.malloc_trim_s": 15})).0.malloc_trim, Duration::from_secs(15));
+        assert_eq!(with(json!({"fleetd.malloc_trim_s": 0})).0.malloc_trim, Duration::ZERO, "0 trims never");
+        let (s, said) = with(json!({"fleetd.malloc_trim_s": 86401}));
+        assert_eq!(s.malloc_trim, Duration::from_secs(60));
+        assert!(said.len() == 1 && said[0].starts_with("fleetd.malloc_trim_s: REFUSED"), "{said:?}");
+    }
+
+    #[test]
+    fn keep_awake_is_a_bool_that_ships_off() {
+        assert!(SPECS.iter().any(|spec| spec.key == "fleetd.keep_awake"), "the front names fleetd.keep_awake");
+        assert!(!with(json!({})).0.keep_awake, "off ships: a Mac that should sleep still does");
+        assert!(with(json!({"fleetd.keep_awake": true})).0.keep_awake);
+        assert!(!with(json!({"fleetd.keep_awake": false})).0.keep_awake);
+        let (s, said) = with(json!({"fleetd.keep_awake": 1}));
+        assert!(!s.keep_awake, "1 is not a bool: the default stands");
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("fleetd.keep_awake: REFUSED"), "{said:?}");
+        assert!(said[0].contains("must be true or false"), "{said:?}");
+    }
+
+    #[test]
     fn the_front_s_own_keys_keep_their_bounds() {
         let refused = |doc: Value| !with(doc).1.is_empty();
         assert!(
-            refused(json!({"fleetd.max_response_bytes": (16u64 << 20) + 1})),
-            "never past the wire ceiling"
+            refused(json!({"fleetd.max_connections": 65536})),
+            "never past the connection ceiling"
         );
-        assert!(refused(json!({"fleetd.hello_timeout_s": -1})));
+        assert!(refused(json!({"fleetd.stop_budget_s": -1})));
         assert!(refused(json!({"fleetd.chat_dir": "../keys.json"})));
         assert!(refused(json!({"fleetd.chat_dir": "/etc/keys.json"})));
-        assert_eq!(
-            with(json!({"fleetd.hello_timeout_s": 0.25}))
-                .0
-                .hello_timeout,
-            Duration::from_millis(250)
-        );
+        assert_eq!(Settings::defaults().handler_timeout, Duration::from_secs(30));
+        assert_eq!(Settings::defaults().request_timeout, Duration::from_secs(5));
         assert!(refused(
             json!({"fleetd.handler_deadlines_s": {"chat.wait": 0}})
         ));
@@ -662,10 +635,6 @@ mod tests {
                 .0
                 .handler_deadlines["work.claim"],
             Duration::from_secs(100)
-        );
-        assert!(
-            refused(json!({"fleetd.page_bytes": 1024})),
-            "a page holds at least 64 KiB"
         );
         let (s, said) = with(json!({"some.other.duty": true}));
         assert_eq!(
@@ -683,40 +652,34 @@ mod tests {
             with(doc.clone()).1.is_empty(),
             "a stored key the front does not read is no refused value"
         );
+        let shipped = fleetd_store::settings::catalog::Catalog::shipped_fleet_arc();
+        let rust_tasks_why = shipped.retired_why("fleetd.rust_tasks").expect("fleetd.rust_tasks must be in shipped retired");
         assert_eq!(
             ignored(doc.as_object().unwrap()),
             vec![
+                "fleetd.hook_policy_workers: REFUSED (fleetd.hook_policy_workers is not a settings key (fleet settings explain lists them)); the default stands".to_owned(),
                 "fleetd.max_conections: REFUSED (fleetd.max_conections is not a settings key (fleet settings explain lists them)); the default stands".to_owned(),
-                format!("fleetd.rust_tasks: IGNORED (retired: {})", retired()["fleetd.rust_tasks"]),
+                format!("fleetd.rust_tasks: IGNORED (retired: {rust_tasks_why})"),
             ],
             "the catalog's own keys and other pieces' keys are not said"
-        );
-        assert!(
-            catalog().contains("fleetd.max_connections") && catalog().len() > 200,
-            "the ledger's setting rows cover the whole catalog"
-        );
-        assert!(
-            retired().len() >= 112
-                && !retired()["fleetd.rust_chat"].is_empty(),
-            "the ledger's setting_retired rows cover the whole retired map, with its reasons"
         );
     }
 
     #[test]
     fn a_timed_write_reads_with_deadline_semantics() {
         let doc = json!({
-            "fleetd.request_timeout_s": 7, "fleetd.stop_budget_s": 9, "fleetd.hello_timeout_s": 8,
+            "fleetd.malloc_trim_s": 7, "fleetd.stop_budget_s": 9, "fleetd.heap_census_s": 8,
             "fleetd.max_connections": 3,
             "_settings_until": {
-                "fleetd.request_timeout_s": {"value": 7, "until": 4102444800u64, "prior": 6, "prior_present": true},
+                "fleetd.malloc_trim_s": {"value": 7, "until": 4102444800u64, "prior": 6, "prior_present": true},
                 "fleetd.stop_budget_s": {"value": 9.0, "until": 1000000000, "prior": 4, "prior_present": true},
-                "fleetd.hello_timeout_s": {"value": 8, "until": 1000000000, "prior": null, "prior_present": false},
+                "fleetd.heap_census_s": {"value": 8, "until": 1000000000, "prior": null, "prior_present": false},
                 "fleetd.max_connections": {"value": 99, "until": 1000000000, "prior": 1, "prior_present": true},
             },
         });
         let view = until_view(doc.as_object().unwrap(), 1_800_000_000.0);
         assert_eq!(
-            view["fleetd.request_timeout_s"],
+            view["fleetd.malloc_trim_s"],
             json!(7),
             "live until 2100"
         );
@@ -726,7 +689,7 @@ mod tests {
             "expired: the prior, 9.0 matching 9"
         );
         assert!(
-            !view.contains_key("fleetd.hello_timeout_s"),
+            !view.contains_key("fleetd.heap_census_s"),
             "expired with no prior: absent"
         );
         assert_eq!(
@@ -736,27 +699,27 @@ mod tests {
         );
         let (s, _) = Settings::from_values(&view);
         assert_eq!(s.stop_budget, Duration::from_secs(4));
-        assert_eq!(s.hello_timeout, Settings::defaults().hello_timeout);
+        assert_eq!(s.heap_census, Settings::defaults().heap_census);
     }
 
     #[test]
     fn until_view_accepts_iso_string_deadlines_and_was_priors() {
         let doc = json!({
-            "fleetd.request_timeout_s": 7,
+            "fleetd.malloc_trim_s": 7,
             "fleetd.stop_budget_s": 9,
-            "fleetd.hello_timeout_s": 8,
+            "fleetd.heap_census_s": 8,
             "fleetd.max_connections": 3,
             "_settings_until": {
-                "fleetd.request_timeout_s": {"value": 7, "until": "2099-01-01T00:00:00Z", "was": 6},
+                "fleetd.malloc_trim_s": {"value": 7, "until": "2099-01-01T00:00:00Z", "was": 6},
                 "fleetd.stop_budget_s": {"value": 9.0, "until": "2020-01-01T00:00:00Z", "was": 4},
-                "fleetd.hello_timeout_s": {"value": 8, "until": "2020-01-01T00:00:00Z", "was": null},
+                "fleetd.heap_census_s": {"value": 8, "until": "2020-01-01T00:00:00Z", "was": null},
                 "fleetd.max_connections": {"value": 3, "until": "2020-01-01T00:00:00Z", "prior": 12, "prior_present": true},
             },
         });
         let view = until_view(doc.as_object().unwrap(), 1_800_000_000.0);
-        assert_eq!(view["fleetd.request_timeout_s"], json!(7), "live ISO deadline holds value");
+        assert_eq!(view["fleetd.malloc_trim_s"], json!(7), "live ISO deadline holds value");
         assert_eq!(view["fleetd.stop_budget_s"], json!(4), "expired ISO deadline restores `was`");
-        assert!(!view.contains_key("fleetd.hello_timeout_s"), "expired ISO deadline with `was: null` clears override");
+        assert!(!view.contains_key("fleetd.heap_census_s"), "expired ISO deadline with `was: null` clears override");
         assert_eq!(view["fleetd.max_connections"], json!(12), "expired ISO deadline with `prior_present: true` restores `prior`");
     }
 
@@ -772,23 +735,10 @@ mod tests {
         assert!(ign.is_empty(), "heap census settings must be recognized by SPECS, not refused as unknown: {ign:?}");
     }
 
-    /// NNUTS tooth: duty 5's threads git source read `keeper_lag.git_timeout_s` straight from the flat file, so a
-    /// malformed value fell back to 60 silently. Through the catalog it is refused by name, and unset is still 60.
+    /// The trunk keeper's git timeout is inlined at its shipped 60 s default.
     #[test]
-    fn the_keeper_lag_git_timeout_is_refused_by_name_and_defaults_to_60() {
+    fn the_keeper_lag_git_timeout_defaults_to_60() {
         assert_eq!(Settings::defaults().keeper_lag_git_timeout_s, 60);
-        assert!(with(json!({"keeper_lag.git_timeout_s": 60})).1.is_empty());
-        assert_eq!(with(json!({"keeper_lag.git_timeout_s": 30})).0.keeper_lag_git_timeout_s, 30);
-        let (s, said) = with(json!({"keeper_lag.git_timeout_s": "abc"}));
-        assert_eq!(
-            said,
-            vec!["keeper_lag.git_timeout_s: REFUSED (keeper_lag.git_timeout_s must be a whole number, not 'abc'); the default stands"]
-        );
-        assert_eq!(s.keeper_lag_git_timeout_s, 60, "a refused value reads its default");
-        assert_eq!(
-            with(json!({"keeper_lag.git_timeout_s": 2})).1,
-            vec!["keeper_lag.git_timeout_s: REFUSED (keeper_lag.git_timeout_s 2 is under its floor of 5); the default stands"]
-        );
     }
 
     #[test]

@@ -60,7 +60,6 @@ pub struct FrontSpec {
 
 impl FrontSpec {
     pub fn global_dir(&self) -> PathBuf { self.fleet_home.join("_global") }
-    fn s_str(&self, k: &str, d: &str) -> String { self.settings.get(k).and_then(Value::as_str).unwrap_or(d).to_owned() }
     fn health_path(&self) -> String { "/_fleet/wallhold".to_owned() }
     fn upstream_timeout_s(&self) -> f64 { 900.0 }
     fn max_wait_s(&self) -> f64 { self.max_wait_s.filter(|v| v.is_finite()).unwrap_or(3900.0).max(0.0) }
@@ -90,7 +89,7 @@ impl FrontSpec {
         let word = crate::duty::fleet_setting(&file, release_estate::ESTATE_ROOT_KEY, &global).unwrap_or_default();
         release_estate::expand(word.as_str().unwrap_or_default(), &global)
     }
-    pub fn freeze_record_dir(&self) -> String { self.s_str("proxy.freeze_record_dir", FREEZE_RECORD_DIR) }
+    pub fn freeze_record_dir(&self) -> String { FREEZE_RECORD_DIR.to_owned() }
     pub fn knobs(&self) -> crate::freezer::Knobs {
         let file = crate::duty::read_settings_map(&self.global_dir()).unwrap_or_default();
         crate::freezer::Knobs::of(&self.global_dir(), &|k| self.settings.get(k).or_else(|| file.get(k)).cloned())
@@ -380,14 +379,7 @@ pub fn pool_headroom(global: &Path, state_root: &Path, seat: &str, get: &dyn Fn(
         _ => return HeadroomStatus::Unknown,
     };
     let (fams, agy) = seat_family_candidates(get, &rec);
-    let Some(pools) = doc.get("pools").and_then(Value::as_array).filter(|_| !fams.is_empty()) else { return HeadroomStatus::Unknown };
-    let matched: Vec<&Value> = pools.iter().filter(|p| {
-        let qg = p.get("quota_group").and_then(Value::as_str).filter(|s| !s.is_empty());
-        p.get("family").and_then(Value::as_str).is_some_and(|pf| fams.iter().any(|f| f == pf))
-            && agy.as_deref().map_or_else(|| qg.is_none() && p.get("scope").and_then(Value::as_str).unwrap_or("shared") == "shared", |w| qg.is_some_and(|g| g.eq_ignore_ascii_case(w)))
-    }).collect();
-    if matched.len() != 1 { return HeadroomStatus::Unknown; }
-    let p = matched[0];
+    let Some(p) = matched_pool(&doc, &fams, agy.as_deref()) else { return HeadroomStatus::Unknown };
     if p.get("valid_until").or_else(|| p.get("fresh_until")).and_then(Value::as_f64).is_some_and(|u| !u.is_finite() || now > u) { return HeadroomStatus::Unknown; }
     let p_ts = finite_f64(p.get("fold").and_then(|f| f.get("readings_at"))).or_else(|| finite_f64(p.get("ts"))).unwrap_or(ts);
     if hold_since.is_finite() && p_ts <= hold_since { return HeadroomStatus::Walled; }
@@ -398,6 +390,67 @@ pub fn pool_headroom(global: &Path, state_root: &Path, seat: &str, get: &dyn Fn(
     let Some(left) = finite_f64(p.get("left_pct").or_else(|| p.get("remaining_pct")).or_else(|| p.get("remaining"))) else { return HeadroomStatus::Unknown };
     const HEADROOM_FLOOR_PCT: f64 = 5.0;
     if left >= HEADROOM_FLOOR_PCT { HeadroomStatus::Available } else { HeadroomStatus::Walled }
+}
+
+/// The one pool of `doc` the seat's family candidates name: family match plus the quota-group/scope rule
+/// [`pool_headroom`] has always applied. None on zero or several matches — "unknown is never has room".
+fn matched_pool<'a>(doc: &'a Value, fams: &[String], agy: Option<&str>) -> Option<&'a Value> {
+    let pools = doc.get("pools").and_then(Value::as_array).filter(|_| !fams.is_empty())?;
+    let matched: Vec<&Value> = pools.iter().filter(|p| {
+        let qg = p.get("quota_group").and_then(Value::as_str).filter(|s| !s.is_empty());
+        p.get("family").and_then(Value::as_str).is_some_and(|pf| fams.iter().any(|f| f == pf))
+            && agy.map_or_else(|| qg.is_none() && p.get("scope").and_then(Value::as_str).unwrap_or("shared") == "shared", |w| qg.is_some_and(|g| g.eq_ignore_ascii_case(w)))
+    }).collect();
+    (matched.len() == 1).then(|| matched[0])
+}
+
+const POOL_ROOM_READING_S: f64 = 900.0;
+
+/// One `fold.accounts` row reads as having room: not walled (state, a meter at its cap or no `left_pct`),
+/// not excluded, takeable, fresh or aged, and its `read_at` inside [`POOL_ROOM_READING_S`]. The same
+/// judgement `fleetd_planner::pools::wall_look_of` makes for `PoolLook::Room`, restated here because
+/// fleetd-planner depends on this crate, never the reverse.
+fn account_has_room(row: &Value, now: f64) -> bool {
+    let num = |v: Option<&Value>| finite_f64(v);
+    let walled = row.get("state").and_then(Value::as_str) == Some("walled")
+        || row.get("meters").and_then(Value::as_array).into_iter().flatten()
+            .any(|m| num(m.get("used_pct")).is_some_and(|u| u >= 100.0))
+        || num(row.get("left_pct")).is_some_and(|l| l <= 0.0);
+    !walled
+        && row.get("excluded").is_none_or(Value::is_null)
+        && row["takeable"] == true
+        && matches!(row.get("state").and_then(Value::as_str), Some("fresh" | "aged"))
+        && num(row.get("read_at")).is_some_and(|at| at <= now && now - at < POOL_ROOM_READING_S)
+}
+
+fn measured_key(name: &str) -> String {
+    format!("m-{}", &fleetd_infra::crypto::sha256_hex(name.trim().to_lowercase().as_bytes())[..16])
+}
+
+pub(crate) fn seat_pool_room(global: &Path, record: &Map<String, Value>, get: &dyn Fn(&str) -> Option<Value>, failed: &std::collections::BTreeSet<String>, now: f64) -> bool {
+    let word = get("planner.pace_record")
+        .and_then(|v| v.as_str().map(str::to_owned))
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| ".state/even-pace.json".to_owned());
+    let Ok(bytes) = (if now.is_finite() { read_regular(&global.join(&word)) } else { return false }) else { return false };
+    let Ok(doc) = decode::<Value>(&bytes) else { return false };
+    let Some(fresh) = finite_f64(doc.get("fresh_until")) else { return false };
+    if now > fresh { return false; }
+    let (fams, agy) = seat_family_candidates(get, record);
+    let Some(p) = matched_pool(&doc, &fams, agy.as_deref()) else { return false };
+    if p.get("valid_until").or_else(|| p.get("fresh_until")).and_then(Value::as_f64).is_some_and(|u| !u.is_finite() || now > u) { return false; }
+    let Some(accounts) = p.get("fold").and_then(|f| f.get("accounts")).and_then(Value::as_array) else { return false };
+    accounts.iter().any(|row| {
+        // The seat's own failed draws are not "another account": a row whose label or key names one never
+        // counts, even when it still reads fresh (the wall it just hit has not folded yet).
+        let label = row.get("label").and_then(Value::as_str).unwrap_or("").trim();
+        let key = row.get("key").and_then(Value::as_str).unwrap_or("").trim();
+        let is_failed = failed.iter().any(|f| {
+            f.eq_ignore_ascii_case(label) || (!key.is_empty() && (f == key || measured_key(f) == key))
+        });
+        !is_failed && account_has_room(row, now)
+    })
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -519,9 +572,9 @@ fn drift(estate_root: &Path, here: &Path) -> Option<String> {
     let real_estate = fs::canonicalize(estate_root).ok()?;
     // This code must run from a release directly under `<estate>/releases` (the door's live link names one).
     let releases = real_estate.join(release_estate::RELEASES_DIR);
-    if releases.is_dir() && real_here.parent()? != releases.as_path() { return None; }
+    if !releases.is_dir() || real_here.parent()? != releases.as_path() { return None; }
     let resolved = fs::canonicalize(real_estate.join(release_estate::LIVE_LINK)).ok()?;
-    if resolved.is_dir() && resolved.parent()? != releases.as_path() { return None; }
+    if !resolved.is_dir() || resolved.parent()? != releases.as_path() { return None; }
     let live = resolved.file_name()?.to_string_lossy().to_string();
     let here_name = real_here.file_name()?.to_string_lossy().to_string();
     (live != here_name).then_some(live)
@@ -1995,5 +2048,34 @@ mod hardening_tests {
             .clone();
         let (_, agy) = seat_family_candidates(&|_| None, &claude);
         assert_eq!(agy, None);
+    }
+
+    /// The estate under `dir`: `releases/stale`, the release this front runs from, and the door's `live` link pointing at `target`, named relative to the estate.
+    fn drift_estate(dir: &Path, target: &str, staged: bool) -> (PathBuf, PathBuf) {
+        let here = if staged { dir.join(release_estate::RELEASES_DIR).join("stale") } else { dir.join("build") };
+        fs::create_dir_all(&here).unwrap();
+        let t = dir.join(target);
+        if target.ends_with('/') { fs::create_dir_all(&t).unwrap(); } else { fs::write(&t, b"not a release").unwrap(); }
+        std::os::unix::fs::symlink(target, dir.join(release_estate::LIVE_LINK)).unwrap();
+        (dir.to_path_buf(), here)
+    }
+
+    #[test]
+    fn drift_names_a_release_only_when_both_sides_stand_in_releases() {
+        // (label, whether the estate is staged, what `live` resolves to, the answer drift owes). The first case sits
+        // where the fault would be: a door-staged estate where drift owes a NAME, so `None` from the code cannot pass.
+        let cases = [
+            ("the door staged a newer release", true, "releases/fresh/", Some("fresh")),
+            ("this front is the live release", true, "releases/stale/", None),
+            ("live is a plain file", true, "plain", None),
+            ("estate holds no releases", false, "plain", None),
+        ];
+        for (label, staged, target, want) in cases {
+            let dir = std::env::temp_dir().join(format!("wallfront-drift-{}-{}", label.replace(' ', "-"), std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let (estate, here) = drift_estate(&dir, target, staged);
+            assert_eq!(drift(&estate, &here).as_deref(), want, "{label}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }

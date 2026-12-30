@@ -131,6 +131,16 @@
       "fleet",
       "run-next"
     ],
+    "fleet start": [
+      "fleet",
+      "fleet",
+      "start"
+    ],
+    "fleet stop": [
+      "fleet",
+      "fleet",
+      "stop"
+    ],
     "fleet queue-pull": [
       "fleet",
       "q",
@@ -173,13 +183,6 @@
       "compat",
       "fleet",
       "plan"
-    ],
-    "fleet planner": [
-      "fleet",
-      "q",
-      "compat",
-      "fleet",
-      "planner"
     ]
   },
   "wraps": {
@@ -194,6 +197,15 @@
   },
   "scripts": {},
   "domains": {
+    "programs": {
+      "prefix": "fleet programs",
+      "writer": "new",
+      "doc": "The Settings page's \"Programs Fleet can use\" list as a verb, for a host with no web page: the compiled client asks the front's one op both share, optional_programs.list, whose cached probe facts and the caller's own settings answer it, and prints a heading a job with a line a program and its state; --json prints the op's answer as it is. Read-only: no second list, no network call.",
+      "reads": [
+        "fleet programs"
+      ],
+      "written_by": []
+    },
     "web_read": {
       "prefix": "fleet web read",
       "writer": "new",
@@ -457,7 +469,7 @@
     "step": {
       "prefix": "fleet step",
       "writer": "new",
-      "doc": "The one follow-through record, `<fleet home>/_global/<follow.ledger_file>` (follow.jsonl): append-only JSONL that this release writes under the ledger's own flock and reads back into one fold, in this tree's own row shape (id, kind, state, next, owner, due, recheck, priority, ev, by, at). `fleet step TASK --act TEXT (--due WHEN | --recheck DUR)` files or revises a step, `--done`, `--abandon` and `--clear` close it, `--list` and a bare TASK read it, `--import PATH` takes the old release's goal-steps.json index in once, `--dry-run` prints the exact record a write would append and the file it would go to, writing nothing, and the resident's clock pages a due step.",
+      "doc": "The one follow-through record, `<fleet home>/_global/follow.jsonl`: append-only JSONL that this release writes under the ledger's own flock and reads back into one fold, in this tree's own row shape (id, kind, state, next, owner, due, recheck, priority, ev, by, at). `fleet step TASK --act TEXT (--due WHEN | --recheck DUR)` files or revises a step, `--done`, `--abandon` and `--clear` close it, `--list` and a bare TASK read it, `--import PATH` takes the old release's goal-steps.json index in once, `--dry-run` prints the exact record a write would append and the file it would go to, writing nothing, and the resident's clock pages a due step.",
       "reads": [
         "fleet step"
       ],
@@ -508,7 +520,7 @@
       "written_by": [
         "fleet watch"
       ],
-      "doc": "Watch my terminal: a command run as typed, or a pane the caller already has, watched so a seat is told in chat when it errors, stalls or finishes. fleetd answers with an exec of its own `fleetd watch` (fleetd-seats duty/watch.rs) and the one seat to tell; the client runs it as its child on the caller's terminal, so the command keeps the terminal and its exit code is the verb's, reads its event records off a pipe on descriptor 3, and posts each to that seat itself, signed by its own key and marked as a watched command's automated output (current_watch.go). Each row names the log under watch.log_dir."
+      "doc": "Watch my terminal: a command run as typed, or a pane the caller already has, watched so a seat is told in chat when it errors, stalls or finishes. fleetd answers with an exec of its own `fleetd watch` (fleetd-seats duty/watch.rs) and the one seat to tell; the client runs it as its child on the caller's terminal, so the command keeps the terminal and its exit code is the verb's, reads its event records off a pipe on descriptor 3, and posts each to that seat itself, signed by its own key and marked as a watched command's automated output (current_watch.go). Each row names the log under <global>/watch."
     },
     "jobs": {
       "prefix": "fleet jobs",
@@ -621,7 +633,7 @@
     "offpeak": {
       "prefix": "fleet offpeak",
       "writer": "new",
-      "doc": "The off-peak gate, answered by fleetd through cli.run: the vendor billing windows are this release's own settings (offpeak.vendors, offpeak.providers), and the only bytes it writes are the marked `disabled:` line in a seat proxy's config.yaml, which it adds while the window is closed and removes when it opens. A close needs no clock proof; an open needs the vendor's own HTTPS Date within clock_max_skew_s, so a clock that cannot be proved never spends at a peak price.",
+      "doc": "The off-peak gate, answered by fleetd through cli.run: the vendor billing windows are this release's own offpeak.vendors setting (for the deepseek-direct provider block), and the only bytes it writes are the marked `disabled:` line in a seat proxy's config.yaml, which it adds while the window is closed and removes when it opens. A close needs no clock proof; an open needs the vendor's own HTTPS Date within clock_max_skew_s, so a clock that cannot be proved never spends at a peak price.",
       "reads": [
         "fleet offpeak"
       ],
@@ -632,7 +644,7 @@
     "autoswitch": {
       "prefix": "fleet autoswitch",
       "writer": "new",
-      "doc": "The Claude account switch at the weekly wall, answered by fleetd through cli.run: the account the fleet burns is the one the stable alias (accounts.fleet_home_path, every fleet seat's CLAUDE_CONFIG_DIR) points at, gauged once against the vendor's usage endpoint; at switchrule.week_wall_pct, a locked window or switchrule.session_wall_pct the pass picks the Orca Claude account with the soonest weekly reset that has room (pacefacts.Rule is the rule), switches through Orca's own `account select`, retargets the alias onto that account's home and verifies both. Its state, log and lock live under <global>/.state/, and a switch or an alarm is one chat row as the `autoswitch` label. A live seat whose CLAUDE_CONFIG_DIR is off the fleet home is gauged on the same weekly reading in the same tick (autoswitch.off_home_gauge_max, autoswitch.off_home_move): at its account's wall a seat on a switchable pool account is moved onto the fleet home and relaunched there, and a seat on an excluded project home (switchrule.excluded_homes) is paged to its lead and never moved.",
+      "doc": "The Claude account switch at the weekly wall, answered by fleetd through cli.run: the account the fleet burns is the one the stable alias (accounts.fleet_home_path, every fleet seat's CLAUDE_CONFIG_DIR) points at, gauged once against the vendor's usage endpoint; at switchrule.week_wall_pct, a locked window or the 95% 5-hour session wall the pass picks the Orca Claude account with the soonest weekly reset that has room (pacefacts.Rule is the rule), switches through Orca's own `account select`, retargets the alias onto that account's home and verifies both. Its state, log and lock live under <global>/.state/, and a switch or an alarm is one chat row as the `autoswitch` label. A live seat whose CLAUDE_CONFIG_DIR is off the fleet home is gauged on the same weekly reading in the same tick (up to 4 off-home dirs a pass, autoswitch.off_home_move): at its account's wall a seat on a switchable pool account is moved onto the fleet home and relaunched there, and a seat on an excluded project home (switchrule.excluded_homes) is paged to its lead and never moved.",
       "reads": [
         "fleet autoswitch"
       ],
@@ -859,7 +871,7 @@
         "fleet elder"
       ],
       "written_by": [],
-      "doc": "The commit -> session notes, one v1 JSON line per commit under refs/notes/<work.commit_notes_ref> (and a local origin's refs/notes/<work.commit_notes_carry>/<clone>). fleetd only reads; --apply mints a cv rewind copy and writes no note. Fixture write-and-read: the test suite."
+      "doc": "The commit -> session notes, one v1 JSON line per commit under refs/notes/elder (and a local origin's refs/notes/clones/<clone>). fleetd only reads; --apply mints a cv rewind copy and writes no note. Fixture write-and-read: the test suite."
     },
     "authored_chain": {
       "prefix": "fab ship",
@@ -1187,7 +1199,7 @@
         "fleet seat freeze",
         "fleet seat thaw"
       ],
-      "doc": "A seat's freeze record (<fleet home>/_global/.state/<proxy.freeze_record_dir>/<seat>.json: seat, frozen_at, until, reason, generation, unit, units, cgroups, deadman), written by the runtime module before the seat's cgroup v2 units are frozen and removed after a verified thaw. `fleet seat thaw` is the undo. The readers that already existed parse this record; a deadman armed before the freeze thaws the units at the horizon whatever becomes of the caller. Its own domain: this verb writes that record and the kernel's cgroup.freeze, not the register."
+      "doc": "A seat's freeze record (<fleet home>/_global/.state/freeze/<seat>.json: seat, frozen_at, until, reason, generation, unit, units, cgroups, deadman), written by the runtime module before the seat's cgroup v2 units are frozen and removed after a verified thaw. `fleet seat thaw` is the undo. The readers that already existed parse this record; a deadman armed before the freeze thaws the units at the horizon whatever becomes of the caller. Its own domain: this verb writes that record and the kernel's cgroup.freeze, not the register."
     },
     "seat_relaunch": {
       "prefix": "fleet seat relaunch",
@@ -1295,9 +1307,10 @@
         "fleet projects list"
       ],
       "written_by": [
-        "fleet projects"
+        "fleet projects",
+        "fleet projects account"
       ],
-      "doc": "The project registry's membership, its authored lights and its projection rebuild: the bare activity board and `add`, `state`, `residency`, `credhome`, `forget`, `restore`, `forgotten`, `repoint` and `publish`. `publish` is the projection rebuild the hourly timer ran: it takes the lock WITHOUT waiting (a busy registry answers not-this-tick and writes nothing), derives the projection and every per-project mirror from one strict load of the two layers, stamps generated_ts, and never opens the authored layer for writing, so a hand edit at any moment survives. Its timer runs the runtime module, the same rebuild outside the resident. The owner door's light press runs the same code in fleetd's process."
+      "doc": "The project registry's membership, its authored lights and its projection rebuild: the bare activity board and `add`, `account`, `state`, `residency`, `credhome`, `forget`, `restore`, `forgotten`, `repoint` and `publish`. `publish` is the projection rebuild the hourly timer ran: it takes the lock WITHOUT waiting (a busy registry answers not-this-tick and writes nothing), derives the projection and every per-project mirror from one strict load of the two layers, stamps generated_ts, and never opens the authored layer for writing, so a hand edit at any moment survives. Its timer runs the runtime module, the same rebuild outside the resident. The owner door's light press runs the same code in fleetd's process."
     },
     "team_set": {
       "prefix": "fleet team set",
@@ -1346,7 +1359,7 @@
       "written_by": [
         "fleet stale"
       ],
-      "doc": "Aged open work, swept by one housekeeping pass. The pass reads each project's task ledger read-only (<fab home>/<project>/tasks.jsonl, or the path ledger-routes.json routes) and posts ONE digest per owner to the alerts room, each line naming a row untouched past stale.untouched_after_s and proposing CONCUR or OVERRULE."
+      "doc": "Aged open work, swept by one housekeeping pass. The pass reads each project's task ledger read-only (<fab home>/<project>/tasks.jsonl, or the path ledger-routes.json routes) and posts ONE digest per owner to the alerts room, each line naming a row untouched past 3 days (259200s) and proposing CONCUR or OVERRULE."
     },
     "upgrades": {
       "prefix": "fleet upgrades",
@@ -1653,6 +1666,21 @@
       ],
       "doc": "One push to the owner's phone: `fleet notify push --title T [--kind K] [--priority P] [--dry-run]`, the body on stdin. Gated on events.append, so a seat or a unit enrolled by scripts/unit_identity.py pages him. Each transport leg reads the caller's environment when it names one, else the resident's; it writes no file."
     },
+    "room": {
+      "prefix": "fleet room",
+      "writer": "new",
+      "reads": [
+        "fleet room fleets"
+      ],
+      "written_by": [
+        "fleet room admit",
+        "fleet room dismiss",
+        "fleet room join",
+        "fleet room leave",
+        "fleet room knows"
+      ],
+      "doc": "Which other Fleets speak in this home's shared rooms (fleetd-chat fleets.rs through cli.run): admit writes a token's hash and the Fleet's agents, dismiss takes both away, fleets lists them without secrets. Which rooms are shared stands in chat.shared_rooms. join and leave are the other side: a project of this Fleet goes into a room that another Fleet keeps, with the key on stdin and who there may call its agents as callers=ID (fleetd-front projects/room.rs writes vault and chat.join_rooms). knows, and join with an invitation file, write a computer's public key into chat.room_machines. New in fleet 0.1."
+    },
     "beacons": {
       "prefix": "fleet beacons",
       "writer": "new",
@@ -1771,7 +1799,7 @@
       "written_by": [
         "fab task mirror"
       ],
-      "doc": "It FILES NOTHING and reads the task files under task_mirror.homes only: a record whose harness source item finished and which nobody touched is closed through Follow.close, and everything else is counted."
+      "doc": "It FILES NOTHING and reads the task files under the standard Claude config homes only: a record whose harness source item finished and which nobody touched is closed through Follow.close, and everything else is counted."
     },
     "owner_decide": {
       "prefix": "fleet decide",
@@ -2010,7 +2038,7 @@
         "{fleet_home}/_global",
         "--scheduled"
       ],
-      "at": "upstream_watch.at",
+      "at": "05:52",
       "timeout_s": 900,
       "scheduled": true,
       "doc": "One daily oneshot for the Claude Code CHANGELOG watch. The service identifies itself independently of saved argv. It writes its own keyed row then its state. No model requests or resident loop; bounds come from the shipped settings. tracked issue cut the unsupported Ember repository stage."
@@ -2070,14 +2098,22 @@
     "fabd_node": {
       "unit": "fleet-fabd-node",
       "argv": "fabd_node.argv",
-      "every": "10min",
+      "every": "30s",
+      "boot": "30s",
+      "spread": "0",
       "timeout_s": 600
     },
     "seat_keys": {
       "unit": "fleet-seat-keys",
-      "argv": "seats.key_check_argv",
-      "every": "seats.key_check_every",
-      "timeout_s": "seats.key_check_timeout_s"
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "seat_keys",
+        "--enrol-missing",
+        "--apply"
+      ],
+      "every": "15min",
+      "timeout_s": 600
     },
     "tmp_quota": {
       "unit": "fleet-tmp-quota",
@@ -2102,7 +2138,7 @@
       ],
       "every": "1h",
       "timeout_s": 600,
-      "doc": "The door's release gc on a clock (scripts/deploy.py `gc --scheduled`): it keeps the current and front releases, the journal's previous one (the rollback target), pinned, seat-held, process-held and referenced releases and the newest door.gc_keep_n, and renames the rest into door.gc_trash with one moves-ledger row each (gc.moves_ledger). Before this row nothing ran it, so releases piled up until a person ran it by hand. door.gc_auto_apply off makes each pass report only."
+      "doc": "The door's release gc on a clock (scripts/deploy.py `gc --scheduled`): it keeps the current and front releases, the journal's previous one (the rollback target), pinned, seat-held, process-held and referenced releases and the newest door.gc_keep_n, and renames the rest into door.gc_trash with one moves-ledger row each (<fleet global>/.state/gc-moves.jsonl). Before this row nothing ran it, so releases piled up until a person ran it by hand. door.gc_auto_apply off makes each pass report only."
     },
     "utilization": {
       "unit": "fab-utilization",
@@ -2125,7 +2161,7 @@
         "--state-root",
         "{fleet_home}/_global"
       ],
-      "every": "stale.every",
+      "every": "30min",
       "timeout_s": 600
     },
     "tuning": {
@@ -2153,7 +2189,7 @@
         "--state-root",
         "{fleet_home}/_global"
       ],
-      "every": "offpeak.every",
+      "every": "1min",
       "timeout_s": 120
     },
     "autoswitch": {
@@ -2162,7 +2198,7 @@
         "{release}/entry-points/fleet",
         "autoswitch"
       ],
-      "every": "autoswitch.every",
+      "every": "300s",
       "boot": "120s",
       "spread": "0",
       "watch": [
@@ -2235,7 +2271,15 @@
     },
     "registry_publish": {
       "unit": "fleet-registry-publish",
-      "argv": "projects.publish_argv",
+      "argv": [
+        "{release}/bin/fleetd",
+        "tick",
+        "registry_publish",
+        "run",
+        "--state-root",
+        "{fleet_home}/_global",
+        "--scheduled"
+      ],
       "every": "1h",
       "timeout_s": 1800
     },
@@ -2247,7 +2291,7 @@
         "vitals",
         "collect"
       ],
-      "every": "vitals.timer_every",
+      "every": "120s",
       "timeout_s": 1800
     },
     "testsize": {
@@ -2260,8 +2304,9 @@
         "--state-root",
         "{fleet_home}/_global"
       ],
-      "every": "20min",
-      "timeout_s": 900
+      "at": "04:30",
+      "timeout_s": 900,
+      "doc": "One run a day: the pass reads the day that ended, once, and refuses a second reading of a day it has read. Every 20min re-read the same day up to 72 times and filed the same row again; the interval came in with 112502806e4 for a cutting hand that 2a665cf7143 took out."
     }
   },
   "old_timers_off": {
@@ -2288,7 +2333,7 @@
     "fleet-proxywatch-dark": {
       "verb": "fleet proxywatch --dark-only --post",
       "why": "",
-      "answered_by": "the same resident Pass's dark recheck every proxywatch.dark_every_s: only the seats of families the record holds dark are re-canaried, a family whose wall names a future reset is skipped, and a fleet with no dark family sends nothing."
+      "answered_by": "the same resident Pass's dark recheck every 60 s: only the seats of families the record holds dark are re-canaried, a family whose wall names a future reset is skipped, and a fleet with no dark family sends nothing."
     },
     "fleet-beacons": {
       "verb": "fleet beacons --post",
@@ -2329,7 +2374,7 @@
       "verb": "fleet offpeak --apply",
       "new_owner": "fleet-offpeak-gate",
       "why": "",
-      "answered_by": "fleetd's own gate pass, rendered by the release door as fleet-offpeak-gate.timer (routes.json timers.offpeak, offpeak.every): it reads the vendor windows from offpeak.vendors and the gated block names from offpeak.providers, and writes only the marked `disabled:` line in a seat proxy's config.yaml that the proved clock calls for. Signed `fleet offpeak` uses the front's own implementation; it is not the scheduled entry point."
+      "answered_by": "fleetd's own gate pass, rendered by the release door as fleet-offpeak-gate.timer (routes.json timers.offpeak, 1min): it reads the vendor windows from offpeak.vendors for the deepseek-direct provider block, and writes only the marked `disabled:` line in a seat proxy's config.yaml that the proved clock calls for. Signed `fleet offpeak` uses the front's own implementation; it is not the scheduled entry point."
     },
     "fleet-precompute": {
       "verb": "fleet precompute refresh --due",
@@ -2625,6 +2670,7 @@
     "fleet chat verdict": "new",
     "fleet chat claims": "new",
     "fleet chat log-flush": "new",
+    "fleet chat machine-key": "new",
     "fleet chat restore-journal": "new",
     "fleet chat pending": "new",
     "fleet chat post": "new",
@@ -2697,7 +2743,16 @@
     "fleet pr": "new",
     "fleet precompute": "new",
     "fleet proc": "new",
+    "fleet programs": "new",
+    "fleet room": "new",
+    "fleet room admit": "new",
+    "fleet room dismiss": "new",
+    "fleet room fleets": "new",
+    "fleet room join": "new",
+    "fleet room leave": "new",
+    "fleet room knows": "new",
     "fleet projects": "new",
+    "fleet projects account": "new",
     "fleet projects list": "new",
     "fleet team": "new",
     "fleet team set": "new",
@@ -3407,7 +3462,7 @@
     "fleet console-lite": {
       "owner": "",
       "why": "Observed retired spelling; explanation only, never execution.",
-      "successor": "no known successor in this release; legacy behavior remains unavailable",
+      "successor": "`fleet door` prints a sign-in link for Fleet's own page",
       "provenance": "journal/2026-11-15-path-usage-census.md:263; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
     },
     "fleet console-rollup": {
@@ -3509,7 +3564,7 @@
     "fleet identity": {
       "owner": "",
       "why": "Observed retired spelling; explanation only, never execution.",
-      "successor": "no known successor in this release; legacy behavior remains unavailable",
+      "successor": "fleet team PROJECT shows what each agent may do; fleet identity grant, reconcile and free-slots still work",
       "provenance": "journal/2026-11-15-path-usage-census.md:171; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
     },
     "fleet landgate": {
@@ -3821,7 +3876,7 @@
     "fleet web": {
       "owner": "",
       "why": "Observed retired spelling; explanation only, never execution.",
-      "successor": "no known successor in this release; legacy behavior remains unavailable",
+      "successor": "`fleet door` prints a sign-in link for Fleet's own page; `fleet web read --at URL --pages PATTERN -- \"QUESTION\"` reads a public web page",
       "provenance": "journal/2026-11-15-path-usage-census.md:179; ebdcc3352345:routes.json not_yet; docs/old-verbs.md records demand only; no established equivalent"
     },
     "fleet throughput": {
@@ -3844,35 +3899,43 @@
     },
     "fab modules": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fleet clarity": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fleet fixedtext": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fleet index": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fleet index cap": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fleet interview": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fleet modules": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fleet store share": {
       "owner": "",
-      "successor": "no known successor in this release; the word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it"
+      "successor": "no known successor in this release; taken out with tracked issue",
+      "why": "The word was called 0 times in 14 days of transcripts and no page or help text sends anyone to it."
     },
     "fab owed": {
       "owner": "",
@@ -3901,6 +3964,66 @@
     "fleet q code-mode": {
       "owner": "",
       "successor": "the seat's card in the console shows whether it runs in Code Mode"
+    },
+    "fab task assign": {
+      "owner": "",
+      "successor": "to hand a row over run `fab task handoff ID SEAT`"
+    },
+    "fab task create": {
+      "owner": "",
+      "successor": "to mint a row run `fab task add TITLE`"
+    },
+    "fab task done": {
+      "owner": "",
+      "successor": "to end a row run `fab task close ID SHA`"
+    },
+    "fab task edit": {
+      "owner": "",
+      "successor": "to change a row run `fab task update ID`"
+    },
+    "fab task finish": {
+      "owner": "",
+      "successor": "to end a row run `fab task close ID SHA`"
+    },
+    "fab task log": {
+      "owner": "",
+      "successor": "to read a row's history run `fab task history ID`"
+    },
+    "fab task ls": {
+      "owner": "",
+      "successor": "to list rows run `fab task list`"
+    },
+    "fab task mine": {
+      "owner": "",
+      "successor": "to list your rows run `fab task list --mine`"
+    },
+    "fab task new": {
+      "owner": "",
+      "successor": "to mint a row run `fab task add TITLE`"
+    },
+    "fab task note": {
+      "owner": "",
+      "successor": "to add words to a row run `fab task comment ID`"
+    },
+    "fab task owner": {
+      "owner": "",
+      "successor": "to hand a row over run `fab task handoff ID SEAT`"
+    },
+    "fab task start": {
+      "owner": "",
+      "successor": "to take a row run `fab work claim LANE --task ID`"
+    },
+    "fab task step": {
+      "owner": "",
+      "successor": "to file a step run `fleet step ID --act TEXT --due WHEN`"
+    },
+    "fab task take": {
+      "owner": "",
+      "successor": "to take a row run `fab work claim LANE --task ID`"
+    },
+    "fab task view": {
+      "owner": "",
+      "successor": "to read a row run `fab task show ID`"
     }
   }
 }

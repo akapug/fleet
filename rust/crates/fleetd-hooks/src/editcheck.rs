@@ -3,6 +3,7 @@
 //! `blocking_file:` comes out without an error of its own — past `REST_S`, the newest
 //! [`WAKE_MAX`] per such run, never twice by one mending file. A daemon that started since reads the texts
 //! still owed back from the day files, and asks them for the seat whose clean run of their crate mends them.
+//! What waited or ran when a daemon stopped is asked by the next one: see [`owed`].
 //!
 //! Flow: the PostToolUse arm of the chain ([`observe`]) records (session, path, mtime) into the worker's pending
 //! set — the observation needs the caller's environment for the check to run under, which only the chain holds —
@@ -26,6 +27,7 @@ use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
+use fleetd_infra::filecache::StatCache;
 use fleetd_infra::shell::quote;
 use fleetd_infra::time::now_epoch;
 use serde_json::{Map, Value};
@@ -37,13 +39,13 @@ use crate::effects::ValidatedEffect;
 /// site's own off switch.
 pub const COMMAND_KEY: &str = "edit_check.command";
 pub const EXTS_KEY: &str = "edit_check.extensions";
-pub const QUIET_KEY: &str = "edit_check.quiet_s";
 pub const MAXRUN_KEY: &str = "edit_check.max_running";
-pub const TIMEOUT_KEY: &str = "edit_check.timeout_s";
 pub const AGAIN_S_KEY: &str = "edit_check.ask_again_s";
 pub const AGAIN_MAX_KEY: &str = "edit_check.ask_again_max";
-pub const SUITE_HINT_KEY: &str = "edit_check.suite_hint";
 pub const HINT_KINDS_KEY: &str = "edit_check.hint_kinds";
+const DEFAULT_QUIET_S: f64 = 2.0;
+const DEFAULT_TIMEOUT_S: f64 = 120.0;
+const DEFAULT_SUITE_HINT: &str = "fab test --cores 4 --repo {root} -- sh -c 'cd go && TEST_WORKSPACE_SUITES={suite} go test ./suites -run \"^TestSuites$\" -timeout 30m -count=1'";
 const DEFAULT_WAIT_MAX: u32 = 60;
 const DEFAULT_SWEEP_AGE_S: f64 = 86_400.0;
 const SWEEP_MAX: usize = 100;
@@ -202,68 +204,38 @@ struct CachedVerdict {
     hints: Vec<Hint>,
 }
 
-struct ContentEntry<V> {
-    tick: u64,
-    bytes: usize,
-    value: V,
-}
-
-/// Bounded LRU cache keyed by `(command, path, content_sha256)` with both entry-count and byte caps.
+/// Bounded LRU cache keyed by `(command, path, content_sha256)` with both entry-count and byte caps, on the
+/// shared stat-and-stamp keeper: the key names the text itself (its sha256), so the stamp carries nothing —
+/// the cache ages entries by its own idle clock, which the hit path refreshes.
 struct ContentCache<V> {
-    tick: u64,
-    bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-    entries: HashMap<ContentKey, ContentEntry<V>>,
+    inner: StatCache<ContentKey, V, ()>,
 }
 
 impl<V> ContentCache<V> {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self { tick: 0, bytes: 0, max_entries, max_bytes, entries: HashMap::new() }
+        Self { inner: StatCache::new(max_entries).with_max_bytes(max_bytes) }
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.inner.len()
     }
 
     fn bytes(&self) -> usize {
-        self.bytes
+        self.inner.total_bytes()
     }
 
     fn get(&mut self, key: &ContentKey) -> Option<&V> {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let entry = self.entries.get_mut(key)?;
-        entry.tick = tick;
-        Some(&entry.value)
+        self.inner.get_if(key, |_, _| true)
     }
 
     fn insert(&mut self, key: ContentKey, value: V, value_bytes: usize) {
-        if let Some(old) = self.entries.remove(&key) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
         let entry_bytes = content_key_bytes(&key).saturating_add(value_bytes);
-        if self.max_entries == 0 || entry_bytes > self.max_bytes {
-            return;
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.bytes = self.bytes.saturating_add(entry_bytes);
-        self.entries.insert(key, ContentEntry { tick: self.tick, bytes: entry_bytes, value });
-        while self.entries.len() > self.max_entries || self.bytes > self.max_bytes {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                break;
-            };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.bytes = self.bytes.saturating_sub(removed.bytes);
-            }
-        }
+        self.inner.put(key, (), value, entry_bytes);
     }
 
     /// Drop `key`'s entry and its byte charge; the value back, None when the key was not cached.
     fn remove(&mut self, key: &ContentKey) -> Option<V> {
-        let removed = self.entries.remove(key)?;
-        self.bytes = self.bytes.saturating_sub(removed.bytes);
-        Some(removed.value)
+        self.inner.remove(key)
     }
 }
 
@@ -318,7 +290,7 @@ fn file_matches_meta(path: &Path, expected_mtime: SystemTime, expected_len: u64)
 #[derive(Clone)]
 struct Knobs {
     command: String,
-    /// `edit_check.suite_hint`; empty is off.
+    /// Command a script test with a `gate-suite:` pattern is told to run before landing; empty is off.
     suite_hint: String,
     exts: Vec<String>,
     quiet: Duration,
@@ -352,12 +324,13 @@ struct Knobs {
 pub struct EditCheckOverrides {
     pub wait_max: Option<u32>,
     pub sweep_age_s: Option<f64>,
+    pub quiet: Option<f64>,
+    pub timeout: Option<f64>,
 }
 
 fn knobs(settings: &BTreeMap<String, Value>, overrides: EditCheckOverrides) -> Option<Knobs> {
     let command = settings.get(COMMAND_KEY).and_then(Value::as_str).unwrap_or("").trim().to_string();
-    let suite_hint = settings.get(SUITE_HINT_KEY).and_then(Value::as_str).unwrap_or("").trim().to_string();
-    if command.is_empty() && suite_hint.is_empty() {
+    if command.is_empty() {
         return None;
     }
     let secs = |key: &str, default: f64| {
@@ -389,15 +362,19 @@ fn knobs(settings: &BTreeMap<String, Value>, overrides: EditCheckOverrides) -> O
         .collect();
     Some(Knobs {
         command,
-        suite_hint,
+        suite_hint: DEFAULT_SUITE_HINT.to_string(),
         exts,
-        quiet: fleetd_infra::time::safe_duration_secs(secs(QUIET_KEY, 2.0).min(3600.0)),
+        quiet: fleetd_infra::time::safe_duration_secs(
+            overrides.quiet.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(DEFAULT_QUIET_S).min(3600.0),
+        ),
         max_running: settings
             .get(MAXRUN_KEY)
             .and_then(Value::as_u64)
             .unwrap_or(2)
             .clamp(1, 16) as usize,
-        timeout: fleetd_infra::time::safe_duration_secs(secs(TIMEOUT_KEY, 120.0).min(3600.0)),
+        timeout: fleetd_infra::time::safe_duration_secs(
+            overrides.timeout.filter(|f| f.is_finite() && *f > 0.0).unwrap_or(DEFAULT_TIMEOUT_S).min(3600.0),
+        ),
         ask_again: fleetd_infra::time::safe_duration_secs(secs(AGAIN_S_KEY, 30.0).min(3600.0)),
         ask_again_max: settings.get(AGAIN_MAX_KEY).and_then(Value::as_u64).unwrap_or(12).min(100) as u32,
         wait_max: overrides.wait_max.unwrap_or(DEFAULT_WAIT_MAX).min(100),
@@ -498,7 +475,7 @@ struct Key {
     path: String,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 struct Attempts {
     /// How often this state of the file was asked again after an unjudged run; a new edit starts at 0.
     asks: u32,
@@ -737,6 +714,10 @@ enum Msg {
     /// A check thread ended, or one file of a shared per-file unit did (`slots` counts the gate slots back).
     /// The worker frees them and hands them on in the same step, so no newer edit slips in.
     Freed { seat: String, gate: Arc<Gate>, slots: usize },
+    /// This daemon stops: see [`owed::hand_on`].
+    HandOn { global_dir: PathBuf, reply: Sender<Vec<Owed>> },
+    /// A question the daemon before this one still owed, with the session's snapshot of now.
+    Owed(Box<(Owed, Snap)>),
 }
 
 struct Worker {
@@ -867,6 +848,8 @@ struct InFlight {
     sha256: Option<String>,
     /// The `(global_dir, session)` whose check spawned this run.
     leader: (PathBuf, String),
+    /// What the leader asked with, for the daemon that has to ask again when this one stops first.
+    asked: (Attempts, Snap),
     /// Distinct other sessions coalesced onto the same `(command, path, mtime, len)` while in flight.
     waiters: Vec<(Key, Snap)>,
 }
@@ -908,16 +891,19 @@ pub fn forget_verdict(command: &str, path: &Path, sha256: &str) {
 mod deliver;
 mod hints;
 mod output;
+mod owed;
 mod runner;
 mod sweep;
 
 use hints::*;
 use output::*;
+use owed::{ask_owed, owing, requeue, Owed};
 use runner::*;
 use sweep::*;
 
 pub use deliver::{deliver, settle_stop, spend, spend_hint};
 pub use hints::{case_window, mount_beat, BeatPass, BEAT_EVERY_S, BEAT_JOB, BEAT_MIN_RUNS, BEAT_WINDOW_S};
+pub use owed::hand_on;
 pub use sweep::{flush, note_tool_failure, note_tool_start, observe, sweep};
 pub(crate) use sweep::{observe_with, sweep_with};
 

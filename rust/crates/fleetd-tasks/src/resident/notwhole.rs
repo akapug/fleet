@@ -276,8 +276,12 @@ pub fn close_whole(
     let failed: Vec<String> = ask_seats(rows, told, first)
         .into_iter()
         .filter_map(|seat| {
+            // The rows the ask of this seat named, and whether one of them is still not whole under another seat.
+            let moved = told_rows_of(&seat, told).iter().copied()
+                .any(|row| whole.iter().any(|owed| owed.seat != seat.as_str() && owed.key() == row));
             close(&seat, &|_text, _sent| match whole.iter().find(|owed| owed.seat == seat.as_str()) {
                 Some(_) => None,
+                None if moved => Some("its rows moved or read whole".to_owned()),
                 None => Some("every row it named reads whole now".to_owned()),
             })
             .err()
@@ -285,6 +289,14 @@ pub fn close_whole(
         })
         .collect();
     if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+}
+
+fn told_rows_of<'a>(seat: &str, told: &'a BTreeSet<String>) -> Vec<&'a str> {
+    told.iter().filter_map(|key| key.strip_prefix(ASK))
+        .filter_map(|rest| rest.split_once('@'))
+        .filter(|(who, _)| *who == seat)
+        .flat_map(|(_, rows)| rows.split(',').collect::<Vec<_>>())
+        .collect()
 }
 
 fn ask_seats(rows: &BTreeMap<String, Arc<Map<String, Value>>>, told: &BTreeSet<String>, first: bool) -> BTreeSet<String> {

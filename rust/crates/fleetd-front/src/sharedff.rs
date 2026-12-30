@@ -1,6 +1,6 @@
 
 use fleetd_housekeeping::shared_ff::{git_process_at_work, heal_stale_lock, Lock, RECORD_NAME};
-use fleetd_infra::child::{capped, QUIET_GIT};
+use fleetd_gates::land::git::{front_checkout, shared_ancestor_with, SHARED_SCRUB};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{read_no_follow, shared_target, LockGuard};
 use fleetd_infra::time::now_epoch as now_epoch_f64;
@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
 use std::process::Command;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -25,7 +26,6 @@ const DROPPABLE: &[&str] = &["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"];
 const DROPPABLE_SIDE_FILES: &[&str] = &["MERGE_MSG", "MERGE_MODE", "SQUASH_MSG", "AUTO_MERGE", "MODE", "MSGID", "MESSAGES"];
 /// What `--restore` records in `<gitdir>` when it drops a left-over marker (see [`drop_left_over_markers`]).
 const RESTORE_RECORD_NAME: &str = "fleet-shared-ff.RESTORE.json";
-const SCRUB: &[&str] = &["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_PREFIX"];
 const GIT_OUTPUT_MAX: usize = 4 * 1024 * 1024;
 const FILE_READ_MAX: u64 = 4 * 1024 * 1024;
 const LOCAL_TIMEOUT_S: u64 = 60;
@@ -67,7 +67,6 @@ struct SharedFfSettings {
     branch: String,
     fetch_timeout_s: u64,
     interval_s: i64,
-    first_s: u64,
     follow_detached: bool,
     rail_profile: String,
     /// Seconds an unheld `index.lock` must age before the pass calls it dead; 0 is off.
@@ -76,7 +75,7 @@ struct SharedFfSettings {
 
 impl Default for SharedFfSettings {
     fn default() -> Self {
-        Self { checkout: String::new(), remote: "origin".into(), branch: "main".into(), fetch_timeout_s: 60, interval_s: 300, first_s: 300, follow_detached: true, rail_profile: "rail,leak".into(), stale_lock_s: 300 }
+        Self { checkout: String::new(), remote: "origin".into(), branch: "main".into(), fetch_timeout_s: 60, interval_s: 300, follow_detached: true, rail_profile: "rail,leak".into(), stale_lock_s: 300 }
     }
 }
 
@@ -96,7 +95,6 @@ fn load_settings(global: &Path) -> SharedFfSettings {
     if let Some(s) = m.get("shared_ff.checkout").and_then(Value::as_str) { out.checkout = s.to_owned(); }
     if let Some(s) = m.get("shared_ff.branch").and_then(Value::as_str).filter(|s| !s.is_empty()) { out.branch = s.to_owned(); }
     if let Some(n) = m.get("shared_ff.interval_s").and_then(Value::as_i64) { out.interval_s = n.clamp(0, 86_400); }
-    if let Some(n) = m.get("shared_ff.first_s").and_then(Value::as_i64).filter(|&n| n > 0) { out.first_s = (n as u64).min(86_400); }
     if let Some(s) = m.get("judge.rail_profile").and_then(Value::as_str) { out.rail_profile = s.to_owned(); }
     out
 }
@@ -121,10 +119,6 @@ fn realpath_checked(path: &str) -> Option<String> {
 }
 
 struct GitRes { rc: i32, stdout: Vec<u8>, stderr: Vec<u8>, timed_out: bool, truncated: bool }
-
-fn is_git_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
 
 fn has_remote_helper_prefix(s: &str) -> bool {
     s.find("::")
@@ -163,22 +157,8 @@ fn run_git_raw(root: &str, args: &[&str], timeout_s: u64) -> Result<GitRes, Stri
 fn run_git_with(root: &str, args: &[&str], timeout_s: u64, index: Option<&Path>) -> Result<GitRes, String> {
     #[cfg(test)]
     SHAREDFF_GIT_CALLS.with(|c| c.set(c.get() + 1));
-    let mut cmd = Command::new("git");
-    cmd.args(QUIET_GIT)
-        .args(["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.ext.allow=never"])
-        .arg("-C")
-        .arg(root)
-        .args(args)
-        .env("GIT_TERMINAL_PROMPT", "0");
-    for key in SCRUB { cmd.env_remove(key); }
-    if let Some(index) = index { cmd.env("GIT_INDEX_FILE", index); }
-    cmd.env("GIT_CONFIG_NOSYSTEM", "1")
-        .env_remove("GIT_CONFIG").env_remove("GIT_CONFIG_COUNT").env_remove("GIT_CONFIG_PARAMETERS");
-    // Only the two network operations may need the user's configured transport helper.
-    if !matches!(args.first().copied(), Some("ls-remote" | "fetch")) {
-        cmd.env("GIT_CONFIG_GLOBAL", "/dev/null");
-    }
-    let got = capped(&mut cmd, None, Duration::from_secs(timeout_s.max(1)), GIT_OUTPUT_MAX).map_err(|e| e.to_string())?;
+    let got = front_checkout(Path::new(root), args, Duration::from_secs(timeout_s.max(1)), GIT_OUTPUT_MAX, index)
+        .map_err(|e| e.to_string())?;
     let truncated = got.out.len() >= GIT_OUTPUT_MAX || got.err.len() >= GIT_OUTPUT_MAX;
     Ok(GitRes { rc: got.code().unwrap_or(-1), timed_out: !got.finished(), stdout: got.out, stderr: got.err, truncated })
 }
@@ -271,7 +251,7 @@ fn fetched_tip(root: &str, remote: &str, branch: &str, timeout_s: u64) -> Result
     }
     let (rc, said) = git(root, &["ls-remote", "--", remote, &format!("refs/heads/{branch}")], Some(timeout_s));
     let target = if rc == 0 { said.split_whitespace().next().unwrap_or("").to_owned() } else { String::new() };
-    if rc != 0 || !is_git_oid(&target) {
+    if rc != 0 || !fleetd_infra::crypto::is_full_oid(&target) {
         return Err(format!("{remote}/{branch} is unreadable: {}", if rc != 0 { first_line(&said) } else { "no such branch" }));
     }
     fleetd_infra::trunk::past_other_fetches(
@@ -289,21 +269,15 @@ fn resolve_ref_sha(root: &str, spec: &str) -> (i32, String) {
     }
 }
 
-fn is_ancestor_cached(root: &str, anc: &str, tip: &str) -> bool {
-    fleetd_infra::revlist_cache::is_ancestor(Path::new(root), anc, tip, || {
-        match git(root, &["merge-base", "--is-ancestor", anc, tip], None).0 {
-            0 => Ok(true),
-            1 => Ok(false),
-            _ => Err(()),
-        }
-    })
-    .unwrap_or(false)
+fn is_ancestor_cached(root: &str, anc: &str, tip: &str) -> Result<bool, String> {
+    shared_ancestor_with(Path::new(root), anc, tip, |args| git(root, args, None))
+        .map_err(|why| format!("ancestry is unreadable in {root}: git merge-base: {}", first_line(&why)))
 }
 
 fn config_local_get(root: &str, key: &str) -> (i32, String) {
     let how = fleetd_tasks::git::How {
         read: true,
-        unset: SCRUB,
+        unset: &SHARED_SCRUB,
         env: &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")],
         ..Default::default()
     };
@@ -314,15 +288,29 @@ fn config_local_get(root: &str, key: &str) -> (i32, String) {
 }
 
 /// Prove custody from the selected remote's advertised branch tips, never a stale tracking ref alone.
-fn on_remote(root: &str, remote: &str, at: &str, target: &str, timeout_s: u64) -> bool {
-    if is_ancestor_cached(root, at, target) { return true; }
-    let Ok(res) = run_git_raw(root, &["ls-remote", "--heads", "--", remote], timeout_s) else { return false };
-    if res.rc != 0 || res.timed_out || res.truncated { return false; }
+fn on_remote(root: &str, remote: &str, at: &str, target: &str, timeout_s: u64) -> Result<bool, String> {
+    let ancestry = is_ancestor_cached(root, at, target);
+    if matches!(ancestry, Ok(true)) { return Ok(true); }
+    // Even when local history is unreadable, an advertised tip can independently prove custody.
+    let res = run_git_raw(root, &["ls-remote", "--heads", "--", remote], timeout_s)?;
+    if res.rc != 0 || res.timed_out || res.truncated {
+        return Err(format!("could not verify branch tips on {remote}: {}", first_line(&String::from_utf8_lossy(&res.stderr))));
+    }
     let heads = String::from_utf8_lossy(&res.stdout);
-    let live: HashSet<&str> = heads.lines().filter_map(|l| l.split_once('\t')).filter_map(|(o, n)| n.starts_with("refs/heads/").then_some(o)).collect();
-    if live.contains(at) { return true; }
-    let (rc, held) = git(root, &["for-each-ref", "--format=%(objectname)", "--contains", at, &format!("refs/remotes/{remote}/")], None);
-    rc == 0 && held.lines().any(|oid| live.contains(oid))
+    let mut live = HashSet::new();
+    for line in heads.lines() {
+        let Some((oid, name)) = line.split_once('\t') else { return Err(format!("unreadable branch tip on {remote}")); };
+        if !fleetd_infra::crypto::is_full_oid(oid) || !name.starts_with("refs/heads/") { return Err(format!("unreadable branch tip on {remote}")); }
+        live.insert(oid);
+    }
+    if live.contains(at) { return Ok(true); }
+    let args = ["for-each-ref", "--format=%(objectname)", "--contains", at, &format!("refs/remotes/{remote}/")];
+    let held = run_git_raw(root, &args, LOCAL_TIMEOUT_S)?;
+    if held.rc != 0 || held.timed_out || held.truncated {
+        return Err(format!("git for-each-ref refused: {}", first_line(&String::from_utf8_lossy(&held.stderr))));
+    }
+    if String::from_utf8_lossy(&held.stdout).lines().any(|oid| live.contains(oid)) { return Ok(true); }
+    ancestry
 }
 
 fn in_flight(gitdir: &str, seq: bool) -> Vec<&'static str> {
@@ -380,8 +368,15 @@ fn return_stray_branch(root: &str, remote: &str, branch: &str, stray: &str, time
     };
     let (rc, at) = resolve_ref_sha(root, "HEAD");
     let at = at.trim().to_owned();
-    if rc != 0 || !on_remote(root, remote, &at, &target, timeout_s) {
-        return (Verdict::Refused, format!("left on {stray}: its {} is neither an ancestor of {remote}/{branch} {} nor on any branch of {remote}, so it holds work the trunk lacks", short_sha(&at), short_sha(&target)));
+    if rc != 0 || !fleetd_infra::crypto::is_full_oid(&at) {
+        return (Verdict::Refused, format!("left on {stray}: HEAD is unreadable: {}", first_line(&at)));
+    }
+    match on_remote(root, remote, &at, &target, timeout_s) {
+        Ok(true) => {}
+        Err(why) => return (Verdict::Refused, format!("left on {stray}: {why}")),
+        Ok(false) => {
+            return (Verdict::Refused, format!("left on {stray}: its {} is neither an ancestor of {remote}/{branch} {} nor on any branch of {remote}, so it holds work the trunk lacks", short_sha(&at), short_sha(&target)));
+        }
     }
     let full_ref = format!("refs/heads/{branch}");
     let (rc, old_raw) = match fleetd_tasks::gitfiles::answer(
@@ -389,7 +384,7 @@ fn return_stray_branch(root: &str, remote: &str, branch: &str, stray: &str, time
         &["rev-parse", "--verify", "-q", &full_ref],
         fleetd_tasks::git::How {
             read: true,
-            unset: SCRUB,
+            unset: &SHARED_SCRUB,
             env: &[("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_CONFIG_NOSYSTEM", "1")],
             ..Default::default()
         },
@@ -399,8 +394,12 @@ fn return_stray_branch(root: &str, remote: &str, branch: &str, stray: &str, time
         None => git(root, &["rev-parse", "--verify", "-q", &full_ref], None),
     };
     let old = if rc == 0 { old_raw.trim().to_owned() } else { String::new() };
-    if !old.is_empty() && !is_ancestor_cached(root, &old, &target) {
-        return (Verdict::Refused, format!("left on {stray}: local {branch} {} is not an ancestor of {remote}/{branch} {}, so moving it would drop its commits", short_sha(&old), short_sha(&target)));
+    if !old.is_empty() {
+        match is_ancestor_cached(root, &old, &target) {
+            Ok(true) => {}
+            Err(why) => return (Verdict::Refused, format!("left on {stray}: local {branch} {why}")),
+            Ok(false) => return (Verdict::Refused, format!("left on {stray}: local {branch} {} is not an ancestor of {remote}/{branch} {}, so moving it would drop its commits", short_sha(&old), short_sha(&target))),
+        }
     }
     if !apply {
         return (Verdict::Behind, format!("{root} is on {stray} {}, held by {remote}: --apply would switch it to {branch} at {remote}/{branch} {} (the {stray} ref is kept)", short_sha(&at), short_sha(&target)));
@@ -452,18 +451,20 @@ fn fast_forward(root: &str, branch: &str, head: &str, gitdir: &str, follow_detac
     }
     let (rc, at) = resolve_ref_sha(root, "HEAD");
     let at = at.trim().to_owned();
-    if rc != 0 || !is_git_oid(&at) {
+    if rc != 0 || !fleetd_infra::crypto::is_full_oid(&at) {
         return (Verdict::Refused, format!("left: {root} HEAD is unreadable: {}", first_line(&at)));
     }
     if at == head { return (Verdict::Current, format!("already at {}", short_sha(head))); }
-    if !is_ancestor_cached(root, &at, head) {
-        return (Verdict::Refused, format!("left: {root}'s {} is not an ancestor of {}", short_sha(&at), short_sha(head)));
+    match is_ancestor_cached(root, &at, head) {
+        Ok(true) => {}
+        Err(why) => return (Verdict::Refused, format!("left: {why}")),
+        Ok(false) => return (Verdict::Refused, format!("left: {root}'s {} is not an ancestor of {}", short_sha(&at), short_sha(head))),
     }
     if over > 0 {
         let (rc, out) = git(root, &["add", "-u"], None);
         if rc != 0 { return (Verdict::Refused, format!("left: git add -u refused in {root}: {}", first_line(&out))); }
     }
-    let (name, args): (&str, &[&str]) = if detached { ("checkout --detach", &["checkout", "-q", "--detach", head]) } else { ("merge --ff-only", &["merge", "-q", "--ff-only", head]) };
+    let (name, args): (&str, &[&str]) = if detached { ("checkout --detach", &["checkout", "-q", "--detach", "--no-overwrite-ignore", head]) } else { ("merge --ff-only", &["merge", "-q", "--ff-only", "--no-autostash", "--no-overwrite-ignore", head]) };
     let (rc, out) = git(root, args, None);
     if rc != 0 { return (Verdict::Refused, format!("left: git {name} refused: {}", first_line(&out))); }
     let det = if detached { " (detached)" } else { "" };
@@ -799,19 +800,14 @@ fn run_pass(root: Option<&str>, remote: &str, branch: &str, timeout_s: u64, appl
             None => git(root, &["rev-parse", "HEAD"], None),
         };
         let at = at_owned.trim();
-        if rc != 0 || !is_git_oid(at) {
+        if rc != 0 || !fleetd_infra::crypto::is_full_oid(at) {
             return (Verdict::Refused, format!("{restored}{root} HEAD is unreadable: {}", first_line(at)));
         }
         if at == target { return (Verdict::Current, format!("{restored}{root} is at {remote}/{branch} {}", short_sha(&target))); }
-        let is_anc = fleetd_infra::revlist_cache::is_ancestor(Path::new(root), at, &target, || {
-            match git(root, &["merge-base", "--is-ancestor", at, &target], None).0 {
-                0 => Ok(true),
-                1 => Ok(false),
-                _ => Err(()),
-            }
-        });
-        if is_anc != Ok(true) {
-            return (Verdict::Refused, format!("{restored}{root}'s {} is not an ancestor of {remote}/{branch} {}", short_sha(at), short_sha(&target)));
+        match is_ancestor_cached(root, at, &target) {
+            Ok(true) => {}
+            Err(why) => return (Verdict::Refused, format!("{restored}{why}")),
+            Ok(false) => return (Verdict::Refused, format!("{restored}{root}'s {} is not an ancestor of {remote}/{branch} {}", short_sha(at), short_sha(&target))),
         }
         let count_str = match fleetd_infra::revlist_cache::count_one_way(Path::new(root), at, &target, || {
             let (rc, count) = git(root, &["rev-list", "--count", &format!("{at}..{target}")], None);
@@ -938,9 +934,12 @@ pub(crate) const PASS: &str = "timer:pass:shared-ff";
 pub(crate) const PASS_DOC: &str = "fast-forward the shared checkout every shared_ff.interval_s";
 const FLOOR_S: u64 = 60;
 
-/// The first pass's delay after start (`shared_ff.first_s`).
+/// The first pass's delay after start: `min(shared_ff.interval_s, 300)` seconds (300 s when interval is 0 or default).
+const DEFAULT_FIRST_S: u64 = 300;
+
 pub(crate) fn first(global: &Path) -> Duration {
-    Duration::from_secs(load_settings(global).first_s)
+    let interval_s = load_settings(global).interval_s;
+    Duration::from_secs(if interval_s > 0 { (interval_s as u64).min(DEFAULT_FIRST_S) } else { DEFAULT_FIRST_S })
 }
 
 /// The machine sender of a dead lock's row: the registered name for word on the shared checkout.
@@ -999,6 +998,34 @@ mod security_audit7_tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+
+    #[test]
+    fn sharedff_refuses_unreadable_ancestry_without_claiming_divergence() {
+        let dir = super::hardening_tests::temp_dir("ancestry");
+        let root = dir.to_str().unwrap();
+        git_ok(&dir, &["init", "-q", "-b", "main"]);
+        git_ok(&dir, &["commit", "--allow-empty", "-q", "-m", "first"]);
+        let (_, first) = resolve_ref_sha(root, "HEAD");
+        git_ok(&dir, &["commit", "--allow-empty", "-q", "-m", "second"]);
+        let (_, at) = resolve_ref_sha(root, "HEAD");
+        let gitdir = identity(root).unwrap();
+        let missing = "1".repeat(at.len());
+        let negative = fast_forward(root, "main", &first, &gitdir, false);
+        let unknown = fast_forward(root, "main", &missing, &gitdir, false);
+        assert_eq!(on_remote(root, ".", &at, &missing, 10), Ok(true));
+        assert!(on_remote(root, "./absent", &at, &first, 10).is_err());
+        assert!(on_remote(root, ".", &first, &missing, 10).is_err());
+        git_ok(&dir, &["update-ref", "refs/remotes/origin/main", &at]);
+        git_ok(&dir, &["remote", "add", "origin", "."]);
+        assert_eq!(on_remote(root, "origin", &first, &missing, 10), Ok(true));
+        let after = resolve_ref_sha(root, "HEAD");
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(after, (0, at));
+        assert_eq!(negative.0, Verdict::Refused);
+        assert!(negative.1.contains("not an ancestor"), "{negative:?}");
+        assert_eq!(unknown.0, Verdict::Refused);
+        assert!(unknown.1.contains("ancestry is unreadable") && !unknown.1.contains("not an ancestor"), "{unknown:?}");
     }
 
     #[test]
@@ -1084,7 +1111,7 @@ mod hardening_tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    fn temp_dir(tag: &str) -> PathBuf {
+    pub(super) fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "hardening-sharedff-{tag}-{}-{}",
             std::process::id(),

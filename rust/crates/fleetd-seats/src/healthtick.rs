@@ -12,6 +12,7 @@ use crate::health::{eval_screen_mark, pane_mark, pane_reading, fold_reading, Api
 use crate::health_read::{live_fold, own_row, own_row_for_indices, recorded_failure, seat_api_reading, seat_api_reading_with_aside, seat_hold, ApiFold, HangSettings, HangWatch, HealthReadCache, WriteWatch, SCREEN_CHARS};
 use crate::accountpage::{self, Pages};
 use crate::hangrestart;
+use crate::panetail::last_lines;
 use crate::SeatsDuty;
 use fleetd_bones::bnw::Tell;
 use fleetd_bones::clock::{hold, Body, Ctx, Input, Mount, Outcome};
@@ -113,10 +114,13 @@ pub struct Bindings {
     pub resume: Option<ResumeFn>,
     pub prompt_stall_s: Option<f64>,
     pub pane_min: Option<f64>,
+    pub pane_every_s: Option<f64>,
     pub hang_confirm_s: Option<f64>,
     pub hang_proof_s: Option<f64>,
     pub hang_cpu_share: Option<f64>,
     pub hang_min_age_s: Option<f64>,
+    pub hang_detect_enabled: Option<bool>,
+    pub hang_restart_enabled: Option<bool>,
     pub errored_min: Option<f64>,
     pub transient_resume_after_s: Option<f64>,
 }
@@ -178,8 +182,8 @@ struct Settings {
     freeze_dir: String,
     hang: HangSettings,
     hang_restart: HangRestart,
-    /// `seats.write_mbps_max`: the disk write rate (MB/s, write_bytes between two looks) at which a seat's write sensor
-    /// fires; 0 turns it off.
+    /// Disk write rate (MB/s, write_bytes between two looks) at which a seat's write sensor
+    /// fires (inlined at 10 MB/s).
     write_mbps_max: f64,
     /// `seats.pane_folder_alarm_days`: how long a living seat's pane stands in another project's folder before the
     /// folder sensor fires; 0 turns it off.
@@ -230,6 +234,7 @@ impl Settings {
             idle: crate::cliprompt::markers_for(&self.idle_words, cli),
             account,
             agy_signin: crate::health::is_agy_record(record),
+            vendor_cli: !crate::duty::claude_harness(record),
             ..self.pane.clone()
         }
     }
@@ -250,6 +255,7 @@ impl Settings {
 
     fn of(s: &fleetd_bones::settings::Settings, duty: &SeatsDuty, bind: &Bindings) -> Settings {
         const PANE_MIN: f64 = 10.0;
+        const PANE_EVERY_S: f64 = 60.0;
         const PROMPT_STALL_S: f64 = 60.0;
         const HANG_CONFIRM_S: f64 = 60.0;
         const HANG_PROOF_S: f64 = 60.0;
@@ -259,7 +265,6 @@ impl Settings {
         let (duty_global, duty_state_root) = (duty.global(), duty.state_root());
         let file_map = crate::duty::read_settings_cached(duty_global);
         let hs = crate::duty::FileSettings { map: &file_map, state_root: duty_state_root };
-        let num = |key: &str, default: f64| s.raw(key).and_then(Value::as_f64).unwrap_or(default);
         let flag = |key: &str, default: bool| s.raw(key).and_then(Value::as_bool).unwrap_or(default);
         let text = |key: &str, default: &str| s.raw(key).and_then(Value::as_str).unwrap_or(default).to_owned();
         let rescuer_key = crate::fold::RESCUER;
@@ -279,7 +284,7 @@ impl Settings {
             checkpoint_every_s: 300.0,
             api,
             pane: PaneSettings {
-                pane_every_s: num("bones.seathealth.pane_every_s", 60.0),
+                pane_every_s: bind.pane_every_s.unwrap_or(PANE_EVERY_S),
                 pane_min_s: bind.pane_min.unwrap_or(PANE_MIN) * 60.0,
                 // The one table the relaunch watcher answers from (crate::cliprompt): the sensor reads the same
                 // questions, after the same boxed-dialog stripping. An answered row on a RUNNING vendor seat is typed
@@ -299,6 +304,7 @@ impl Settings {
                 min_cols: crate::health::MIN_COLS_DEFAULT,
                 account: Some(account),
                 agy_signin: false,
+                vendor_cli: false,
             },
             // The empty-prompt table the turn reader reads (crate::cliprompt), read as the chrome is: a pane at its CLI's
             // empty prompt is between turns before any row under it is weighed.
@@ -307,31 +313,31 @@ impl Settings {
             pane_tail_lines: crate::gather::PANE_TAIL_LINES_DEFAULT,
             fold_window_s: SEATHEALTH_FOLD_WINDOW_S,
             fold_bound_tokens: crate::fold::BOUND_DEFAULT,
-            freeze_dir: text("proxy.freeze_record_dir", "freeze"),
+            freeze_dir: crate::lifecycle::FREEZE_RECORD_DIR.to_owned(),
             hang: HangSettings {
-                enabled: flag("seats.hang_detect.enabled", true),
+                enabled: bind.hang_detect_enabled.unwrap_or_else(|| flag("seats.hang_detect.enabled", true)),
                 cpu_share: bind.hang_cpu_share.unwrap_or(HANG_CPU_SHARE),
                 min_sleeps_per_s: HANG_MIN_SLEEPS_PER_S,
                 confirm_s: bind.hang_confirm_s.unwrap_or(HANG_CONFIRM_S),
             },
             hang_restart: HangRestart {
-                enabled: flag("seats.hang_restart.enabled", true),
+                enabled: bind.hang_restart_enabled.unwrap_or_else(|| flag("seats.hang_restart.enabled", true)),
                 proof_s: bind.hang_proof_s.unwrap_or(HANG_PROOF_S),
                 again_s: HANG_AGAIN_S,
                 person_s: HANG_PERSON_S,
                 min_age_s: bind.hang_min_age_s.unwrap_or(HANG_MIN_AGE_S),
             },
-            write_mbps_max: num("seats.write_mbps_max", 10.0),
+            write_mbps_max: crate::health_read::WRITE_MBPS_MAX_DEFAULT,
             folder_days: PANE_FOLDER_ALARM_DAYS,
             turn_stall_s: crate::host::Settings::number(&hs, crate::gather::keys::TURN_STALL_S).unwrap_or(0.0),
             working_write_s: crate::working::WORKING_WRITE_DEFAULT_S,
             transcript_tail_bytes: crate::gather::TRANSCRIPT_TAIL_BYTES_DEFAULT,
             rescuer: s.raw(rescuer_key).cloned().unwrap_or(Value::Null),
             integrator: text("seats.integrator_seat", "").trim().to_owned(),
-            continue_remedy: flag("bones.seathealth.continue_remedy", true),
+            continue_remedy: true,
             continues_per_hour: SEATHEALTH_CONTINUES_PER_HOUR,
             continue_wait_max_s: 21_600.0,
-            wall_door: true,
+            wall_door: flag(crate::walldoor::ENABLED_KEY, true),
             wall_door_min_s: crate::walldoor::WALL_DOOR_MIN_DEFAULT_S,
             mass_crash_min: MASS_CRASH_MIN,
             mass_crash_window_s: MASS_CRASH_WINDOW_S,
@@ -388,11 +394,6 @@ type PrefetchedPanes = BTreeMap<(String, String), PaneTailResult>;
 type HostListResult = (String, Result<Vec<crate::host::Pane>, String>);
 type FetchedTail = (String, String, Option<f64>, Result<String, String>);
 type PassSeat = (String, Arc<Map<String, Value>>, Option<String>, bool);
-
-fn last_lines(text: &str, lines: usize) -> String {
-    let all: Vec<&str> = text.split('\n').collect();
-    all[all.len().saturating_sub(lines)..].join("\n")
-}
 
 pub(crate) fn remote_node_map(record: &Map<String, Value>) -> Option<&str> {
     let node = record.get("node")?.as_str()?;
@@ -1025,8 +1026,8 @@ impl Held {
     }
 }
 
-/// Cache key for per-CLI `PaneSettings` variants within a `settings_gen`: `(cli, own_login, is_agy)`.
-type PaneKey = (Option<String>, bool, bool);
+/// Cache key for per-CLI `PaneSettings` variants within a `settings_gen`: `(cli, own_login, is_agy, vendor_cli)`.
+type PaneKey = (Option<String>, bool, bool, bool);
 
 /// A held seat's last live-CLI look; screen evaluation itself is memoized in `PaneWatch::screen_cache`.
 struct RestedLook {
@@ -1124,7 +1125,7 @@ impl Tick {
             .filter(|s| !s.is_empty())
             .or_else(|| crate::recipe::program_row(record).map(|f| f.cli.unwrap_or(f.name)))
             .map(str::to_owned);
-        (cli, own_login(record), crate::health::is_agy_record(record))
+        (cli, own_login(record), crate::health::is_agy_record(record), !crate::duty::claude_harness(record))
     }
 
     fn refresh_settings_if_changed(&mut self, live: Arc<fleetd_bones::settings::Settings>) {
@@ -1241,7 +1242,7 @@ impl Tick {
         let duty = Arc::clone(&self.duty);
         let mut answer = |seat: &str, prompt: &crate::cliprompt::Prompt| crate::duty::seat_prompt_answer(&duty, seat, prompt);
         // The seat's own turn sensor, read only for a pane that holds still with nothing known on it: a hook record whose
-        // call or turn start is newer than its turn end and inside seats.hook_recent_s (BUSY), or a turn end with its work
+        // call or turn start is newer than its turn end and inside HOOK_RECENT_DEFAULT_S (300 s, BUSY), or a turn end with its work
         // still in flight (WORKING), is a turn running whatever the pane draws.
         let mut live = || {
             let session = record.get("session").and_then(Value::as_str).filter(|s| !s.trim().is_empty())?;
@@ -1379,10 +1380,10 @@ impl Tick {
     }
 
     /// The write sensor (crate::health_read::WriteWatch): the seat CLI's disk write rate between two looks, over its own
-    /// CLI window in the census, firing at `seats.write_mbps_max`.
+    /// CLI window in the census, firing at [`crate::health_read::WRITE_MBPS_MAX_DEFAULT`] (10 MB/s).
     fn write(&mut self, seat: &str, record: &Map<String, Value>, now: f64, own_cli: Option<&Result<(i64, u64), String>>, pass: &mut Pass) -> Option<Map<String, Value>> {
         let cli = if self.settings.write_mbps_max.is_nan() || self.settings.write_mbps_max <= 0.0 {
-            Some(Err("seats.write_mbps_max is 0: the write sensor is off".to_owned()))
+            Some(Err("write_mbps_max is 0: the write sensor is off".to_owned()))
         } else if let Some(node) = remote_node_map(record) {
             Some(Err(format!("its CLI runs on node {node}, not here")))
         } else {
@@ -1597,6 +1598,47 @@ impl Tick {
         crate::gather::main_hook_at(self.duty.global(), session, now).is_some_and(|at| at > since)
     }
 
+    const MOVED_TURN_WAIT_S: f64 = 600.0;
+
+    fn check_moved_at(&self, seat: &str, record: &Map<String, Value>, now: f64) {
+        let Some(m) = record.get(crate::duty::seatset::MOVED_AT).and_then(Value::as_object) else { return };
+        let Some(at) = m.get("at").and_then(Value::as_f64) else { return };
+        let session = record.get("session").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+        let ran = session
+            .and_then(|s| crate::working::turn_completed_after(self.duty.global(), record, s, at, now, self.settings.transcript_tail_bytes))
+            .is_some()
+            || session
+                .and_then(|s| crate::gather::main_hook_at(self.duty.global(), Some(s), now))
+                .is_some_and(|t| t > at)
+            || self.bind.posted.as_ref().and_then(|f| f(seat, at)).is_some_and(|t| t > at)
+            || crate::served::answered_since(record, at).is_some();
+        if ran {
+            crate::duty::seatset::clear_moved_at(&self.duty, seat, at);
+            return;
+        }
+        if m.get("told_at").is_some_and(Value::is_f64) {
+            return;
+        }
+        let Some(typed_at) = m.get("typed_at").and_then(Value::as_f64) else { return };
+        if now - typed_at < Self::MOVED_TURN_WAIT_S {
+            return;
+        }
+        let from = m.get("from").and_then(Value::as_str).unwrap_or("?");
+        let to = m.get("to").and_then(Value::as_str).unwrap_or("?");
+        let who = seats_keeper(self.duty.global(), &self.settings.integrator, seat);
+        let text = format!(
+            "[fleet seat-health] @{seat} moved from {from} to {to} at {}, a message was typed at {}, and no turn has run in the new folder in {}m. Check `fleet seat status {seat}` and its pane (`fleet seat where {seat}`).",
+            clock_hm(at),
+            clock_hm(typed_at),
+            ((now - typed_at) / 60.0) as i64
+        );
+        let key = format!("bones/seat-health/moved-no-turn/{seat}@{}", at as i64);
+        let said = send(self.bind.tell.as_ref(), who, &key, &text);
+        if said.starts_with("paged ") {
+            crate::duty::seatset::note_moved_told(&self.duty, seat, at, now);
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn read_seat(
         &mut self,
@@ -1608,6 +1650,7 @@ impl Tick {
         pass: &mut Pass,
         fact_pass: &mut crate::duty::FactPass<'_>,
     ) -> Vec<Map<String, Value>> {
+        self.check_moved_at(seat, record, now);
         if let Some(why) = hold_why {
             let mut held = self.rested(seat, why, record, now, pass);
             // A hold explains a seat that is down, never one that runs twice.
@@ -1854,7 +1897,7 @@ impl Body for Tick {
                     }
                     let index = pass.owed.get_or_insert_with(|| owed_index_cached(&self.bind, &mut self.open_rows_cache, now));
                     if let Ok(idx) = index {
-                        if own_login(record) || crate::health::is_agy_record(record) || idx.owes(seat) || !self.settings.pane.prompts.is_empty() {
+                        if own_login(record) || crate::health::is_agy_record(record) || !crate::duty::claude_harness(record) || idx.owes(seat) || !self.settings.pane.prompts.is_empty() {
                             needed.push((host.to_owned(), handle.to_owned(), false));
                         }
                     }
@@ -2048,12 +2091,26 @@ impl Body for Page {
 
 const NO_UNDO: &str = "no `fleet seat fold undo` is bound in this release";
 
+fn seats_keeper(global: &Path, integrator: &str, seat: &str) -> Option<String> {
+    crate::realms::keeper_of(global, None, &["rust/crates/fleetd-seats"])
+        .filter(|k| !k.eq_ignore_ascii_case(seat))
+        .or_else(|| (!integrator.is_empty() && !integrator.eq_ignore_ascii_case(seat)).then(|| integrator.to_owned()))
+}
+
 /// One row to `who` through the chat door; what became of it.
 fn send(tell: Option<&Tell>, who: Option<String>, key: &str, text: &str) -> String {
     let Some(who) = who else { return "page undelivered: no eligible recipient".to_owned() };
     match tell.map_or(Err("no chat door is bound here".to_owned()), |t| t(&who, text, key)) {
         Ok(()) => format!("paged @{who}"),
         Err(err) => format!("page undelivered to @{who}: {err}"),
+    }
+}
+
+/// A page's [ACT] is put to whoever it is sent to.
+fn put_to(who: &str, seat: &str, text: String) -> String {
+    match text.strip_prefix(&format!("[ACT] @{seat}")) {
+        Some(rest) => format!("[ACT] @{who}: {seat}{rest}"),
+        None => text,
     }
 }
 
@@ -2067,6 +2124,7 @@ struct Pager {
     continued: BTreeMap<String, Vec<f64>>,
     /// Dedup keys already posted for a mid-length walled notice (`bones/seat-health-walled/<seat>/api@<since>`).
     walled_told: BTreeSet<String>,
+    api_held: BTreeMap<String, f64>,
     proving: BTreeMap<String, Proving>,
     acts: BTreeMap<String, Act>,
 }
@@ -2087,6 +2145,10 @@ impl Pager {
     fn route(&self, seat: &str) -> (Vec<(String, String)>, Vec<String>) {
         let (mut chosen, mut missed) = (Vec::new(), Vec::new());
         let mut choose = |name: String, role: String, missed: &mut Vec<String>| {
+            if name.eq_ignore_ascii_case(seat) {
+                missed.push(format!("{role} is the broken agent itself"));
+                return false;
+            }
             match self.bind.blocked.as_ref().and_then(|b| b(&name)) {
                 Some(why) => { missed.push(format!("{role} @{name} {why}")); false }
                 None => { chosen.push((name, role)); true }
@@ -2099,7 +2161,15 @@ impl Pager {
         let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
         let leads = match &self.bind.leads {
             Some(f) => f(seat, &record),
-            None => (!self.settings.integrator.is_empty()).then(|| (self.settings.integrator.clone(), "the integrator".to_owned())).into_iter().collect(),
+            None => {
+                let mut named: Vec<_> = (!self.settings.integrator.is_empty()).then(|| (self.settings.integrator.clone(), "the integrator".to_owned())).into_iter().collect();
+                if self.settings.integrator.eq_ignore_ascii_case(seat) {
+                    let settings = crate::duty::read_settings_map(self.duty.global()).unwrap_or_default();
+                    let leads = crate::lead::candidates(self.duty.global(), self.duty.chat_dir(), &record, &|key| settings.get(key).cloned(), crate::record::now_epoch());
+                    named.extend(leads.into_iter().map(|name| (name, "a lead".to_owned())));
+                }
+                named
+            }
         };
         for (name, role) in leads {
             if choose(name, role, &mut missed) {
@@ -2116,7 +2186,7 @@ impl Pager {
             return [format!("page undelivered: no eligible recipient for {seat}")].into_iter().chain(missed).collect::<Vec<_>>().join("; ");
         };
         let which = std::iter::once(role.clone()).chain(missed).collect::<Vec<_>>().join("; ");
-        let text = text(&which);
+        let text = put_to(who, seat, text(&which));
         match self.bind.tell.as_ref().map_or(Err("no chat door is bound here".to_owned()), |t| t(who, &text, key)) {
             Ok(()) => format!("paged @{who} ({which})"),
             Err(err) => format!("page undelivered to @{who} ({which}): {err}"),
@@ -2191,8 +2261,8 @@ impl Pager {
         if let Some(until) = fresh.wait_until.filter(|u| u.is_finite()) {
             if self.settings.wall_door && until - now >= self.settings.wall_door_min_s && self.wall_door_owns(seat, &record, ended.as_ref(), now) {
                 return Continued::Answer(Answer::Done(format!(
-                    "not continued: {seat} is walled until {}, which the wall door's own pass rests, reroutes and resumes",
-                    clock_hm(until)
+                    "not continued: {seat} is walled until {}, which the wall door's own pass rests, reroutes and resumes ({})",
+                    clock_hm(until), crate::walldoor::ENABLED_KEY
                 )));
             }
             if until - now > self.settings.continue_wait_max_s {
@@ -2252,6 +2322,56 @@ impl Pager {
         }
     }
 
+    fn api_usage_limit_look(&mut self, seat: &str, since: i64, held: &FiringSensor, record: &Map<String, Value>) -> Option<Answer> {
+        let now = wall_at(self.bind.wall.as_ref(), SystemTime::now());
+        if now - held.at >= self.settings.fresh_s() {
+            return Some(Answer::Done(format!("not paged: {seat}'s api reading is stale")));
+        }
+        if (held.since * 1e6).round() as i64 != since {
+            return Some(Answer::Done(format!("not paged: {seat}'s api episode ended and a new one began")));
+        }
+        let (fresh, _) = read_seat_api(&self.duty, &self.fold, &self.settings, &self.bind, seat, record, now, true, None);
+        if !matches!(fresh.reading, Reading::Unwell(_)) {
+            return Some(Answer::Done(format!("not paged: {seat}'s api episode is no longer firing")));
+        }
+        let key = format!("{seat}@{since}");
+        let qualifies = fresh.usage_limited && self.pool_has_room(record, &fresh.accounts, now);
+        match self.api_held.get(&key).copied() {
+            // The second look: still every failure a usage limit and the pool still reads room — speak unless
+            // a request went through since the hold (a success breaks the run, so this is the rare edge).
+            Some(held_at) if qualifies => {
+                self.api_held.remove(&key);
+                if fresh.last_ok.is_some_and(|ok| ok.is_finite() && ok > held_at) {
+                    return Some(Answer::Done(format!("not paged: {seat} had a successful request after its alarm was held")));
+                }
+                None
+            }
+            Some(_) => {
+                self.api_held.remove(&key);
+                None
+            }
+            None if qualifies => {
+                // A held mark for an episode that ended is never revisited; bound the map like `walled_told`.
+                if self.api_held.len() >= 256 {
+                    self.api_held.clear();
+                }
+                self.api_held.insert(key, now);
+                let look = if self.settings.look_s.is_finite() { self.settings.look_s.clamp(1.0, 86_400.0 * 365.0) } else { 60.0 };
+                Some(Answer::Retry {
+                    why: format!("{seat}'s api failures are all usage limits and another account of its pool reads room: the proxy reroutes itself; the alarm speaks on the next look if no request has gone through"),
+                    after: fleetd_infra::time::safe_duration_secs(look),
+                })
+            }
+            None => None,
+        }
+    }
+
+    /// [`crate::wallfront::seat_pool_room`] with this seat's settings and its record's family candidates.
+    fn pool_has_room(&self, record: &Map<String, Value>, failed: &std::collections::BTreeSet<String>, now: f64) -> bool {
+        let settings = crate::duty::read_settings_cached(self.duty.global()).unwrap_or_default();
+        crate::wallfront::seat_pool_room(self.duty.global(), record, &|k| settings.get(k).cloned(), failed, now)
+    }
+
     fn page(&mut self, b: &Breach) -> Answer {
         self.settings.refresh(&self.live.now(), &self.duty, &self.bind);
         let a = b.args;
@@ -2267,6 +2387,14 @@ impl Pager {
         let since = a["since"].as_i64().unwrap_or(0);
         if sensor == "hang" && self.settings.hang_restart.enabled {
             return self.hung(b, seat, since);
+        }
+        if sensor == "pane" && crate::health::is_folder_gone_reading(&reading) {
+            let who = seats_keeper(self.duty.global(), &self.settings.integrator, seat);
+            let text = format!(
+                "[fleet seat-health] @{seat} cannot run turns: {reading} (pane since {}). Check its room and symlink (`fleet seat status {seat}`).",
+                clock_hm(since as f64 / 1e6)
+            );
+            return Answer::Done(send(self.bind.tell.as_ref(), who, &format!("bones/seat-health/{seat}/pane@{since}"), &text));
         }
         let helpers = self.duty.register().get_map(seat).ok().flatten().and_then(|record| {
             match self.bind.census.as_ref() {
@@ -2295,6 +2423,11 @@ impl Pager {
         let press = if sensor == "pane" { self.account_question_press(seat, &reading) } else { None };
         let Some((press, id)) = press else {
             let record = self.duty.register().get_map(seat).ok().flatten().unwrap_or_default();
+            if sensor == "api" {
+                if let Some(answer) = self.api_usage_limit_look(seat, since, &held, &record) {
+                    return answer;
+                }
+            }
             let session = record.get("session").and_then(Value::as_str);
             let (_, pages) = account_pages(&self.duty);
             let own_prompt = pages.is_own_prompt_reading(&reading);
@@ -2309,7 +2442,7 @@ impl Pager {
                 }
             }
             let lead = self.deliver(b, seat, |which| seathealth_page_text(seat, sensor, &reading, since, which, &undo, held.screen.as_deref(), helpers) + &skipped);
-            if unknown_pane && lead.starts_with("paged @") && !lead.starts_with(&format!("paged @{seat} ")) {
+            if unknown_pane && lead.starts_with("paged @") {
                 let is_unknown = self.bind.pane.as_ref()
                     .and_then(|p| p(seat, &record, false).0)
                     .is_some_and(|tail| accountpage::unknown(&tail, 1, &pages, &self.settings.pane.prompts).is_some());
@@ -2343,9 +2476,9 @@ impl Pager {
         }
         let text = |which: &str| format!("[ACT] @{seat} is stopped: pane since {} ({which}). {reading}. {press}", clock_hm(since));
         let (mut lead, front) = (self.deliver(b, seat, text), self.deliver_front(b, seat, text));
-        // A page into the stopped seat's own pane told nobody, so the owner is phoned now; what did not go is left to the
-        // autoswitch pass, which phones him too.
-        let mut told = (lead.starts_with("paged @") && !lead.starts_with(&format!("paged @{seat} "))) || front.starts_with("; paged @");
+        // No page goes to the stopped seat itself: where no other took one, the owner is phoned now; what did not go is left
+        // to the autoswitch pass, which phones him too.
+        let mut told = lead.starts_with("paged @") || front.starts_with("; paged @");
         if !told {
             match self.phone_owner(seat) {
                 Ok(()) => { told = true; lead.push_str("; the owner's phone was paged"); }
@@ -2673,24 +2806,22 @@ impl Pager {
     }
 
     /// THE QUESTION IS FLEET'S TO ANSWER FIRST while `autoswitch.account_copy_auto_send` is on: how long after its
-    /// first sight the page waits for the pass, two of its periods (`autoswitch.every`), so that a pass that is dead or
-    /// skips never keeps it silent. None: off, no wait.
+    /// first sight the page waits for the pass, two of its 300 s periods, so that a pass that is dead or skips never
+    /// keeps it silent. None: off, no wait.
     fn pass_answers_s(&self) -> Option<f64> {
+        const AUTOSWITCH_EVERY_S: f64 = 300.0;
         let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
         let on = crate::host::Settings::get(&hs, crate::harnesskeys::ACCOUNT_COPY_KEY).is_ok_and(|on| on == true);
-        let every = crate::host::Settings::text(&hs, "autoswitch.every").ok().and_then(|e| fleetd_infra::time::span_secs(&e)).filter(|s| *s > 0.0);
-        on.then(|| 2.0 * every.unwrap_or(300.0))
+        on.then_some(2.0 * AUTOSWITCH_EVERY_S)
     }
 
     fn pass_state(&self) -> PathBuf {
         self.duty.global().join(".state").join("autoswitch.json")
     }
 
-    /// The owner's phone page for `seat`, whose lead and front are itself or nobody, when `autoswitch.push_alarm_classes` names
-    /// `account_question`: the autoswitch pass's own words and settings.
+    /// The owner's phone page for `seat`, whose lead and front are itself or nobody: the autoswitch pass's own words and title.
     fn phone_owner(&self, seat: &str) -> Result<(), String> {
-        let hs = crate::duty::DutyHostSettings { global: self.duty.global(), state_root: self.duty.state_root() };
-        let (title, body) = accountpage::phone_alarm_target(&hs, seat, false)?;
+        let (title, body) = accountpage::phone_alarm_target(seat, false);
         let phone = self.bind.phone.as_ref().ok_or("no phone door is bound here")?;
         phone(&title, &body).map(|_| ())
     }
@@ -2730,7 +2861,7 @@ Choose it only if this conversation may be shared with that account; this sensor
         if let Some(why) = self.bind.blocked.as_ref().and_then(|blocked| blocked(front)) {
             return format!("; {} @{front} {why}", accountpage::FRONT_KEY);
         }
-        match self.bind.tell.as_ref().map_or(Err("no chat door is bound here".to_owned()), |t| t(front, &text(accountpage::FRONT_KEY), &format!("bones/{}/front", b.id))) {
+        match self.bind.tell.as_ref().map_or(Err("no chat door is bound here".to_owned()), |t| t(front, &put_to(front, seat, text(accountpage::FRONT_KEY)), &format!("bones/{}/front", b.id))) {
             Ok(()) => format!("; paged @{front} ({})", accountpage::FRONT_KEY),
             Err(err) => format!("; page undelivered to @{front} ({}): {err}", accountpage::FRONT_KEY),
         }
@@ -2779,6 +2910,7 @@ pub fn mount(bones: &Bones, duty: Arc<SeatsDuty>, mut bind: Bindings) -> Result<
         bind: bind.clone(),
         continued: BTreeMap::new(),
         walled_told: BTreeSet::new(),
+        api_held: BTreeMap::new(),
         proving: BTreeMap::new(),
         acts: BTreeMap::new(),
     });
@@ -3022,7 +3154,7 @@ mod two_windows_tests {
         let _ = std::fs::remove_dir_all(&root);
         let (to, text) = told.expect("two live windows of one seat were told to nobody");
         assert_eq!(to, "the-lead");
-        for says in ["@two-seat", "pid 888 in pane pane-a", "pid 889 in pane pane-b", "its record names pane-b", "Fleet closed nothing"] {
+        for says in ["[ACT] @the-lead: two-seat is broken", "pid 888 in pane pane-a", "pid 889 in pane pane-b", "its record names pane-b", "Fleet closed nothing"] {
             assert!(text.contains(says), "{says}: {text}");
         }
         assert!(again.is_err(), "told twice: {again:?}");
@@ -3400,6 +3532,7 @@ mod working_pane_tests {
             },
             continued: BTreeMap::new(),
             walled_told: BTreeSet::new(),
+            api_held: BTreeMap::new(),
             proving: BTreeMap::new(),
             acts: BTreeMap::new(),
         };
@@ -3599,6 +3732,7 @@ mod working_pane_tests {
             },
             continued: BTreeMap::new(),
             walled_told: BTreeSet::new(),
+            api_held: BTreeMap::new(),
             proving: BTreeMap::new(),
             acts: BTreeMap::new(),
         };
@@ -3782,7 +3916,7 @@ mod working_pane_tests {
 
     /// TOOTH: a working Devin pane, mid-turn with a subagent running, whose own hooks date a call seconds ago, is never
     /// paged "its pane shows no prompt", read from its screen or from its stream; the same pane with no hook record, or a
-    /// record quiet past `seats.hook_recent_s`, still pages as it does today, and a pane at its idle composer reads as before.
+    /// record quiet past `HOOK_RECENT_DEFAULT_S` (300 s), still pages as it does today, and a pane at its idle composer reads as before.
     #[test]
     fn a_working_pane_whose_hooks_are_live_is_never_paged_as_showing_no_prompt() {
         let live = |now: f64| Some(json!({"turn-open": 1, "turn-opened-at": 500.0, "turn-ended-at": 400.0, "call-at": now - 2.0}));
@@ -3793,7 +3927,7 @@ mod working_pane_tests {
             let none = looks(&format!("none-{name}"), tail, &|_| None);
             assert!(fired(&none).iter().any(|r| r.contains("its pane shows no prompt")), "no hook record: the still {name} pane still pages: {none:?}");
             let quiet = looks(&format!("quiet-{name}"), tail, &|_| Some(json!({"turn-open": 1, "turn-opened-at": 500.0, "turn-ended-at": 400.0, "call-at": 600.0})));
-            assert!(fired(&quiet).iter().any(|r| r.contains("its pane shows no prompt")), "hooks quiet past seats.hook_recent_s: the {name} pane still pages: {quiet:?}");
+            assert!(fired(&quiet).iter().any(|r| r.contains("its pane shows no prompt")), "hooks quiet past HOOK_RECENT_DEFAULT_S: the {name} pane still pages: {quiet:?}");
         }
         let subagents = |now: f64| Some(json!({"turn-open": 0, "turn-opened-at": now - 900.0, "call-at": now - 310.0, "turn-ended-at": now - 300.0, "helper-call-at": now - 28.0}));
         assert_eq!(fired(&looks("subagents", DEVIN_NARROW_STREAM, &subagents)), Vec::<String>::new(), "subagent calls after the turn end are a turn running: never paged");
@@ -3888,8 +4022,8 @@ mod working_pane_tests {
         const FOOTER: &str = "> ,jh,kj lkj lj\n────────────────────────────────────────\n  ● [07:23:01] bash call.sh 'fleet chat wait' running\n────────────────────────────────────────\n                    Gemini Neon · high · 1 task(s) · /tasks\n";
         const PAGE: &str = "Settings\n  Theme\n  enter to confirm · esc to cancel\n";
         let clock = fleetd_infra::time::UtcTimestamp::now().unwrap().as_unix_f64();
-        let ended = json!({"turn-opened-at": clock - 900.0, "call-at": clock - 800.0, "turn-ended-at": clock - 790.0});
-        let open = json!({"turn-ended-at": clock - 9000.0, "turn-opened-at": clock - 8000.0, "call-at": clock - 7000.0, "helper-call-at": clock - 400.0});
+        let ended = json!({"turn-opened-at": clock - 250.0, "call-at": clock - 220.0, "turn-ended-at": clock - 210.0});
+        let open = json!({"turn-ended-at": clock - 9000.0, "turn-opened-at": clock - 8000.0, "call-at": clock - 7000.0, "helper-call-at": clock - 100.0});
         // The last pane event after `minutes` on one screen: (firing, reading). `turn`: None, or a turn the seat state calls
         // Working, with (true) or without (false) a live tool process under the seat's own.
         let stood_for = |minutes: f64, name: &str, tail: &'static str, hooks: &Value, waits: bool, turn: Option<bool>| {
@@ -3897,8 +4031,9 @@ mod working_pane_tests {
             let _ = std::fs::remove_dir_all(&root);
             std::fs::create_dir_all(root.join("seats")).unwrap();
             std::fs::create_dir_all(root.join("proc")).unwrap();
-            std::fs::write(root.join("settings.json"), json!({"seats.hook_recent_s": 3600}).to_string()).unwrap();
+            std::fs::write(root.join("settings.json"), json!({}).to_string()).unwrap();
             let (bones, mut tick) = tick_over(&root, tail);
+            tick.settings.pane.pane_min_s = 120.0;
             tick.bind.proc = Some(root.join("proc"));
             tick.bind.census = Some(Arc::new(move || {
                 let mut census = crate::census::Census::default();
@@ -3930,7 +4065,7 @@ mod working_pane_tests {
             let _ = std::fs::remove_dir_all(&root);
             (last["firing"] == json!(true), format!("{} [seat state {state:?}]", last["reading"].as_str().unwrap_or("")))
         };
-        let stood = |name: &str, tail: &'static str, hooks: &Value, waits: bool, turn: Option<bool>| stood_for(11.0, name, tail, hooks, waits, turn);
+        let stood = |name: &str, tail: &'static str, hooks: &Value, waits: bool, turn: Option<bool>| stood_for(3.0, name, tail, hooks, waits, turn);
         const SPINNER: &str = "✻ Pondering… (4m 32s · ↓ 114.0k tokens)\n                    Gemini Neon · high\n";
         for (name, tail) in [("stream", STREAM), ("footer", FOOTER), ("spinner", SPINNER)] {
             let (firing, said) = stood(&format!("drawn-turn-{name}"), tail, &open, true, Some(false));
@@ -4187,6 +4322,26 @@ no prompt here
         assert_eq!(asked.waiting.len(), 2, "both unknown seats must receive Orca waiting questions: {asked:?}");
 
         bones.stop();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hang_and_wall_door_rollback_switches_read_from_settings() {
+        let root = std::env::temp_dir().join(format!("healthtick-switches-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let duty = SeatsDuty::new(&root, &root, None);
+        let defaults = fleetd_bones::settings::Settings::defaults();
+        let s_def = Settings::of(&defaults, &duty, &Bindings::default());
+        assert!(s_def.hang.enabled && s_def.hang_restart.enabled && s_def.wall_door);
+
+        let mut off = serde_json::Map::new();
+        off.insert("seats.hang_detect.enabled".into(), json!(false));
+        off.insert("seats.hang_restart.enabled".into(), json!(false));
+        off.insert(crate::walldoor::ENABLED_KEY.into(), json!(false));
+        let off_settings = fleetd_bones::settings::Settings::from_values(off).unwrap();
+        let s_off = Settings::of(&off_settings, &duty, &Bindings::default());
+        assert!(!s_off.hang.enabled && !s_off.hang_restart.enabled && !s_off.wall_door);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

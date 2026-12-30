@@ -801,7 +801,7 @@ fn render(
 
     /// Default CLIProxyAPI config constants (previously untouched proxy.* settings).
     const CONFIG_HOST: &str = "127.0.0.1";
-    const CONFIG_CONTROL_PANEL_DISABLED: bool = true;
+    const CONFIG_DEBUG: bool = false;
     const CONFIG_USAGE_STATISTICS: bool = true;
     const CONFIG_USAGE_RETENTION_S: i64 = 3600;
     const CONFIG_NONSTREAM_KEEPALIVE_S: i64 = 15;
@@ -823,13 +823,13 @@ fn render(
 
     out.extend([
         kv("api-keys", YamlVal::Seq(vec![YamlVal::Str(token.to_owned())])),
-        kv("debug", YamlVal::Bool(s.bool("proxy.config_debug")?)),
+        kv("debug", YamlVal::Bool(CONFIG_DEBUG)),
         kv("usage-statistics-enabled", YamlVal::Bool(CONFIG_USAGE_STATISTICS)),
         kv("redis-usage-queue-retention-seconds", YamlVal::Int(CONFIG_USAGE_RETENTION_S)),
         kv("remote-management", YamlVal::Map(vec![
             kv("allow-remote", YamlVal::Bool(s.bool("proxy.config_remote_allow")? && !is_openai)),
             kv("secret-key", YamlVal::Str(carried_secret)),
-            kv("disable-control-panel", YamlVal::Bool(CONFIG_CONTROL_PANEL_DISABLED)),
+            kv("disable-control-panel", YamlVal::Bool(s.bool("proxy.config_control_panel_disabled")?)),
         ])),
         kv("nonstream-keepalive-interval", YamlVal::Int(CONFIG_NONSTREAM_KEEPALIVE_S)),
         kv("transient-error-cooldown-seconds", YamlVal::Int(CONFIG_TRANSIENT_COOLDOWN_S)),
@@ -929,13 +929,12 @@ fn render(
 /// The `routing` keys this renderer owns for a pooled family.
 ///
 /// Any other family has the affinity keys, `plan-weights` and `weighting` taken out of a carried `routing`, and its `strategy` too
-/// when it is the renderer's `quota-weighted`.
+/// when it is the renderer's `quota-weighted`, so emptying the family list rolls all of it back at the next render.
 /// Every other `routing` key (a hand-set strategy or ttl) is kept as it stands; a block left empty is dropped.
 fn pool_routing(out: &mut YamlMap, s: &Settings<'_>, named: &[String]) -> Result<(), String> {
     const AFFINITY: &str = "session-affinity";
     const REBIND: &str = "session-affinity-rebind-on";
     const REBIND_ON: &str = "quota";
-    const AFFINITY_FAMILIES: &[&str] = &["codex"];
     const SUBAGENTS: &str = "session-affinity-subagents";
     const STRATEGY: &str = "strategy";
     const PLAN_WEIGHTS: &str = "plan-weights";
@@ -946,27 +945,22 @@ fn pool_routing(out: &mut YamlMap, s: &Settings<'_>, named: &[String]) -> Result
         Some(YamlVal::Map(entries)) => entries.clone(),
         Some(_) => return Err("routing: the existing block is not a mapping".to_owned()),
     };
+    const SESSION_AFFINITY_FAMILIES: &[&str] = &["codex"];
     let drop_key = |block: &mut YamlMap, key: &str| block.retain(|(k, _)| k != key);
-    if named.iter().any(|family| AFFINITY_FAMILIES.contains(&family.as_str())) {
+    if named.iter().any(|family| SESSION_AFFINITY_FAMILIES.contains(&family.as_str())) {
         map_set(&mut block, AFFINITY, YamlVal::Bool(true));
         map_set(&mut block, REBIND, YamlVal::Str(REBIND_ON.to_owned()));
         map_set(&mut block, SUBAGENTS, YamlVal::Bool(s.bool("proxy.session_affinity_subagents")?));
-        let strategy = s.str("proxy.routing_strategy")?;
-        map_set(&mut block, STRATEGY, YamlVal::Str(strategy.clone()));
-        if strategy == QUOTA_WEIGHTED {
-            let weights = [
-                kv("pro", YamlVal::Int(12)),
-                kv("plus", YamlVal::Int(2)),
-                kv("team", YamlVal::Int(1)),
-                kv("default", YamlVal::Int(1)),
-            ]
-            .to_vec();
-            map_set(&mut block, PLAN_WEIGHTS, YamlVal::Map(weights));
-            map_set(&mut block, WEIGHTING, YamlVal::Str(s.str("proxy.routing_weighting")?));
-        } else {
-            drop_key(&mut block, PLAN_WEIGHTS);
-            drop_key(&mut block, WEIGHTING);
-        }
+        map_set(&mut block, STRATEGY, YamlVal::Str(QUOTA_WEIGHTED.to_owned()));
+        let weights = [
+            kv("pro", YamlVal::Int(12)),
+            kv("plus", YamlVal::Int(2)),
+            kv("team", YamlVal::Int(1)),
+            kv("default", YamlVal::Int(1)),
+        ]
+        .to_vec();
+        map_set(&mut block, PLAN_WEIGHTS, YamlVal::Map(weights));
+        map_set(&mut block, WEIGHTING, YamlVal::Str(s.str("proxy.routing_weighting")?));
     } else {
         for key in [AFFINITY, REBIND, SUBAGENTS, PLAN_WEIGHTS, WEIGHTING] {
             drop_key(&mut block, key);

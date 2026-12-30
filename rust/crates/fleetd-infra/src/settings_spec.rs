@@ -348,6 +348,9 @@ impl SettingSpec {
         if self.cadence.is_at_start() {
             obj.insert("reads".to_owned(), Value::from("start"));
         }
+        if self.product == Product::Fab && fab::is_fabd_policy_key(self.key) {
+            obj.insert("fabd_policy".to_owned(), Value::from(self.cadence.as_str()));
+        }
         if let Some(why) = not_a_switch_reason(self.key) {
             obj.insert("not_a_switch".to_owned(), Value::from(why));
         }
@@ -568,19 +571,9 @@ impl<'a> SpecReader<'a> {
     }
 }
 
-/// First migrated consumer (`fleetd-chat/src/repeatask.rs`): all `chat.repeat_ask_*` specs.
+/// First migrated consumer (`fleetd-chat/src/repeatask.rs`): `chat.repeat_ask_shadow` spec.
 pub mod repeat_ask {
     use super::{Product, ReadCadence, SettingSpec, SpecKind, SpecScope};
-
-    pub const ENABLED: SettingSpec = SettingSpec {
-        key: "chat.repeat_ask_enabled",
-        product: Product::Fleet,
-        kind: SpecKind::bool(true),
-        cadence: ReadCadence::Live,
-        doc: "Whether the resident's beacon pass runs the repeat-ask clock (fleetd-chat repeatask.rs): a program's same unanswered bad-news row posted a second time earns one [ACT] row to the area's owner naming the program and both row ids, latched in <state root>/.state/repeat-ask.json. Off counts nothing and asks nothing.",
-        was: &[],
-        scope: SpecScope::Host,
-    };
 
     pub const SHADOW: SettingSpec = SettingSpec {
         key: "chat.repeat_ask_shadow",
@@ -592,7 +585,7 @@ pub mod repeat_ask {
         scope: SpecScope::Host,
     };
 
-    pub const ALL: &[&SettingSpec] = &[&ENABLED, &SHADOW];
+    pub const ALL: &[&SettingSpec] = &[&SHADOW];
 }
 
 #[path = "settings_spec_planner.rs"]

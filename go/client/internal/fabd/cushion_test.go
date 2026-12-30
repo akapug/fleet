@@ -42,7 +42,7 @@ func TestCushionFreeFloors(t *testing.T) {
 		var line string
 		logDiskOverride = func(s string) { line = s }
 		if code := CheckSubmitDisk(""); code != 0 || !strings.Contains(line, "/disk (holds ") ||
-			strings.Contains(line, cushionWarnFree) != c.warn || strings.Contains(line, "REFUSED this new job") != c.refuse {
+			strings.Contains(line, "at or over 90% used and under 60 GiB free") != c.warn || strings.Contains(line, "REFUSED this new job") != c.refuse {
 			t.Fatalf("%d GiB with %d bytes free: exit=%d log=%q", c.size, c.free, code, line)
 		}
 	}

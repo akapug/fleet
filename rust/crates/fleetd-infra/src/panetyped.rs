@@ -37,7 +37,7 @@ pub fn path(global: &Path) -> PathBuf {
 
 /// `panetyped.digest(text)`: sha256 of `" ".join(text.split())`, the form a transcript's words are asked by.
 pub fn digest(text: &str) -> String {
-    let folded = text.split(crate::attribution::py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
+    let folded = text.split(crate::shell::is_py_space).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ");
     crate::crypto::sha256_hex(folded.as_bytes())
 }
 
@@ -55,7 +55,7 @@ pub fn record_capped(global: &Path, via: &str, to: Option<&str>, text: &str, at:
 
 /// [`record_capped`] for a door that may not hold a call up: it waits `wait` for the record's lock, no longer.
 pub fn record_within(global: &Path, via: &str, to: Option<&str>, text: Option<&str>, at: f64, cap: Cap, wait: Duration) -> std::io::Result<bool> {
-    if text.is_some_and(|t| t.trim_matches(crate::attribution::py_space).is_empty()) {
+    if text.is_some_and(|t| t.trim_matches(crate::shell::is_py_space).is_empty()) {
         return Ok(false);
     }
     let to = to.filter(|t| !t.is_empty());
@@ -80,7 +80,7 @@ pub struct Submitted<'a> {
 
 pub fn record_submitted_capped(global: &Path, via: &str, to: Option<&str>, text: &str, verdict: Submitted<'_>, at: f64, cap: Cap) -> std::io::Result<bool> {
     let Submitted { submitted, enters, proof } = verdict;
-    if text.trim_matches(crate::attribution::py_space).is_empty() {
+    if text.trim_matches(crate::shell::is_py_space).is_empty() {
         return Ok(false);
     }
     let to = to.filter(|t| !t.is_empty());

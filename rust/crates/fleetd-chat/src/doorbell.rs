@@ -24,6 +24,10 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub const HOUR_S: f64 = 3600.0;
+/// Seconds a running turn's tool-boundary hook has to hand a held row to its seat before the waiter rings anyway.
+pub const BUSY_HOOK_S: f64 = 300.0;
+/// Characters of a lead row's body a doorbell ring carries whole on its one line.
+const LEAD_CHARS: usize = 1200;
 /// Seconds a quiet row or standing-room FYI waits before ringing an idle seat's beacon.
 pub const PAIR_FYI_WAKE_WINDOW_S: f64 = 600.0;
 pub const FIRST_LINE_CHARS: usize = 160;
@@ -75,7 +79,7 @@ fn same_dev_ino(m: &Map<String, Value>, dev: u64, ino: u64) -> bool { mu64(m, "d
 fn entry_at_idx(st: &DoorbellState, is_u: bool, idx: usize) -> &Map<String, Value> { if is_u { &st.unrung[idx] } else { &st.owed[idx] } }
 
 fn row_is_broadcast(settings: &Settings, row: &Row) -> bool {
-    address::broadcast(mstr_or(row, "text", ""), true, needs_act::owner_message(row, settings))
+    address::broadcast(fleetd_infra::chat_lead::heard(row).unwrap_or_default(), settings.flag("wake.broadcast_lead_only"), needs_act::owner_message(row, settings))
 }
 
 fn state_dir(store: &ChatStore) -> PathBuf {
@@ -219,7 +223,7 @@ fn chars_cut(text: &str, rid: Option<&str>) -> String {
     format!("{head}{suffix}")
 }
 
-fn body_cut(settings: &Settings, text: &str, rid: Option<&str>, byte_cap: Option<usize>) -> (String, bool) {
+fn body_cut(text: &str, rid: Option<&str>, byte_cap: Option<usize>) -> (String, bool) {
     let joined = one_line(text);
     if let Some(cap) = byte_cap {
         if joined.len() <= cap { return (joined, true); }
@@ -231,12 +235,11 @@ fn body_cut(settings: &Settings, text: &str, rid: Option<&str>, byte_cap: Option
         return (format!("{} (cut, {rest_chars} more chars{pull})", joined[..end].trim_end()), false);
     }
     let chars: Vec<char> = joined.chars().collect();
-    let cap = settings.usize("beacon_doorbell.lead_chars");
-    if chars.len() <= cap { return (joined, true); }
+    if chars.len() <= LEAD_CHARS { return (joined, true); }
     let rid = launder(rid.unwrap_or(""));
     let pull = if pull_id_ok(&rid) { format!(": {}", whole_command(&rid)) } else { String::new() };
-    let prefix: String = chars[..cap].iter().collect();
-    (format!("{} (cut, {} more chars{pull})", prefix.trim_end(), chars.len() - cap), false)
+    let prefix: String = chars[..LEAD_CHARS].iter().collect();
+    (format!("{} (cut, {} more chars{pull})", prefix.trim_end(), chars.len() - LEAD_CHARS), false)
 }
 
 fn headline_sources<'a>(after: &str, text: &'a str) -> Vec<std::borrow::Cow<'a, str>> {
@@ -263,8 +266,8 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
                 for source in headline_sources(after, text) {
                     let (rendered, rendered_cut) = (scrub_cut(&source, cap).0, crate::names::row_text(&source, rid, cap));
                     if !rendered.is_empty() && (after.starts_with(rendered.as_str()) || after.starts_with(rendered_cut.as_str())) {
-                        let (body, whole) = body_cut(settings, &source, rid, Some(cap));
-                        return (format!("{}{body}", &line[..head_len + rel + marker.len()]), whole);
+                        let (body, whole) = body_cut(&source, rid, Some(cap));
+                        return (format!("{}{body}{}", &line[..head_len + rel + marker.len()], crate::render::shared_note(row)), whole);
                     }
                 }
             }
@@ -283,7 +286,7 @@ pub fn headline(settings: &Settings, line: &str, rows: &[Row]) -> (String, bool)
                 if whole_rendered.is_empty() { continue; }
                 let act_cut = crate::names::row_text(&source, rid, act_cap);
                 if after_clean == whole_rendered.as_str() || after_clean == act_cut.as_str() {
-                    let (body, whole) = body_cut(settings, &source, rid, None);
+                    let (body, whole) = body_cut(&source, rid, None);
                     return (format!("{}{body}", &line[..head_len + rel + marker.len()]), whole);
                 }
             }
@@ -301,7 +304,7 @@ fn addressed(row: &Row, seat: &str, names: &[String]) -> bool {
     if let Some(dm) = row.get("dm").filter(|v| truthy(Some(v))) {
         return names_match(&py_str(dm), names.iter()) || (!seat.is_empty() && mstr(row, "room") == Some(crate::store::dm_room(seat).as_str()));
     }
-    address::mentions_any(mstr_or(row, "text", ""), names) || mstr(row, "rfrom").is_some_and(|rf| names_match(rf, names.iter()))
+    address::mentions_any(fleetd_infra::chat_lead::heard(row).unwrap_or_default(), names) || mstr(row, "rfrom").is_some_and(|rf| names_match(rf, names.iter()))
 }
 
 fn row_kind(settings: &Settings, row: &Row, room: &str, seat: &str, names: &[String]) -> &'static str {
@@ -319,7 +322,7 @@ fn pointed(settings: &Settings, row: &Row, names: &[String]) -> bool {
 
 /// A row the post door sends ahead of a question: the opening of the pair's room, or the pointer to it.
 fn sent_ahead(row: &Row) -> bool {
-    let text = mstr_or(row, "text", "");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or_default();
     address::has_tag(text, "STANDING-OPEN") || text.split_once(' ').is_some_and(|(_, said)| said.starts_with("I asked you something in meld-0-standing-"))
 }
 
@@ -338,7 +341,7 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
         "lead": lead, "start": ev.start, "held_at": now,
     }));
     if whole && row.get("id").is_some_and(|v| truthy(Some(v))) { entry.insert("whole".into(), json!(true)); }
-    let pair_q = pair_row(settings, row, &ev.room, names) && needs_act::has_question_or_ask(mstr_or(row, "text", ""));
+    let pair_q = pair_row(settings, row, &ev.room, names) && needs_act::has_question_or_ask(fleetd_infra::chat_lead::heard(row).unwrap_or_default());
     let at_once = pair_q || needs_act::from_fleet(settings, row, "OWNER");
     let quiet = !at_once && settings.int("chat.wake_coalesce_s") > 0 && needs_act::asks_nothing(settings, row, &ev.room, names);
     let is_fyi = quiet || (!at_once && !truthy(row.get("react"))
@@ -419,48 +422,16 @@ fn acked_keys(store: &ChatStore, entries: &[&Map<String, Value>], seat: &str) ->
     let mut out = BTreeSet::new();
     for (room, group) in by_room {
         let (ack_map, _) = crate::pending::ack_map_shared(store, &room);
-        let in_room = ack_ids_since(store, &room, &group, seat);
         for e in group {
             if let (Some(id), Some(key)) = (mstr(e, "id"), mstr(e, "key")) {
-                let acked = in_room.contains(id)
-                    || seat_canon
-                        .as_deref()
-                        .is_some_and(|c| ack_map.get(id).is_some_and(|s| s.contains_str(c)));
+                let acked = seat_canon
+                    .as_deref()
+                    .is_some_and(|c| ack_map.get(id).is_some_and(|s| s.contains_str(c)));
                 if acked { out.insert(key.to_string()); }
             }
         }
     }
     out
-}
-
-fn ack_ids_since(store: &ChatStore, room: &str, group: &[&Map<String, Value>], seat: &str) -> BTreeSet<String> {
-    const SMALL_TAIL_BYTES: u64 = 64 * 1024;
-    let path = store.room_path(room);
-    let meta = fs::metadata(&path).ok();
-    let matched_from = meta.as_ref().and_then(|meta| {
-        let mut min_start: Option<u64> = None;
-        for e in group {
-            let (Some((dev, ino, _)), Some(start)) = (entry_at(e), mu64(e, "start")) else { return None };
-            if (dev, ino) != (meta.dev(), meta.ino()) || start > meta.size() { return None; }
-            min_start = Some(min_start.map_or(start, |f| f.min(start)));
-        }
-        min_start
-    });
-    if let (Some(meta), Some(from)) = (meta.as_ref(), matched_from) {
-        if meta.size().saturating_sub(from) <= SMALL_TAIL_BYTES {
-            if let Some(data) =
-                delivery::read_range_from(&path, meta.dev(), meta.ino(), from, SMALL_TAIL_BYTES)
-            {
-                let mut out = BTreeSet::new();
-                for row in &crate::rows::parse(&data).rows {
-                    out.extend(delivery::acks_of(row, seat, &delivery::SessionKey::Every));
-                }
-                return out;
-            }
-        }
-    }
-    let from = matched_from.unwrap_or(0);
-    crate::span_index::ack_ids_for_seat_from_path(&path, seat, from).unwrap_or_default()
 }
 
 fn file_stat(store: &ChatStore, room: &str) -> (Option<(u64, u64)>, Option<u64>, bool) {
@@ -651,8 +622,7 @@ fn gap_waited(settings: &Settings, st: &DoorbellState, w: &[&Map<String, Value>]
 pub fn due(settings: &Settings, st: &DoorbellState, now: f64, catch_up: bool, busy: bool) -> Option<&'static str> {
     let w = waking(&st.unrung);
     if busy {
-        let window = settings.number("beacon_doorbell.busy_hook_s");
-        return w.iter().any(|e| now - held_at(st, e, now) >= window).then_some("hook-missed");
+        return w.iter().any(|e| now - held_at(st, e, now) >= BUSY_HOOK_S).then_some("hook-missed");
     }
     if held_by_gap(settings, st, &w, now).is_some() { return None; }
     if let Some(why) = urgent_reason(settings, &w) { return Some(why); }
@@ -668,7 +638,7 @@ pub fn due(settings: &Settings, st: &DoorbellState, now: f64, catch_up: bool, bu
 /// When `due` can next change with no new row (`doorbell.next_check`).
 pub fn next_check(settings: &Settings, st: &DoorbellState, now: f64, busy: bool) -> Option<f64> {
     let w = waking(&st.unrung);
-    if busy { return Some(w.iter().map(|e| held_at(st, e, now)).reduce(f64::min)? + settings.number("beacon_doorbell.busy_hook_s")); }
+    if busy { return Some(w.iter().map(|e| held_at(st, e, now)).reduce(f64::min)? + BUSY_HOOK_S); }
     let held = held_by_gap(settings, st, &w, now);
     if urgent_reason(settings, &w).is_some() { return Some(held.unwrap_or(now)); }
     let mut at = if !w.is_empty() {
@@ -694,7 +664,7 @@ pub fn bundle_due(settings: &Settings, st: &DoorbellState, now: f64, busy: bool,
     if w.is_empty() { return (due(settings, st, now, false, busy), next_check(settings, st, now, busy)); }
     let first = |urgent: bool| w.iter().filter(|e| mstr(e, "key").is_some_and(|k| at_once.contains(k)) == urgent)
         .map(|e| held_at(st, e, now)).reduce(f64::min);
-    let hook = if busy { settings.number("beacon_doorbell.busy_hook_s") } else { 0.0 };
+    let hook = if busy { BUSY_HOOK_S } else { 0.0 };
     let urgent = first(true).map(|t| t + hook);
     let rest = first(false).map(|t| flush.map_or(t + every, |end| end.min(t + every)));
     let why = if urgent.is_some_and(|t| t <= now) { Some(if busy { "hook-missed" } else { "direct" }) }

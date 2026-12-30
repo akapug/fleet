@@ -6,7 +6,7 @@
 //!
 //! THE ACCOUNTS (`accounts`). Each account's 5h and weekly readings become its record (`read`), then the pane host's
 //! live reading overlays it: a reading the host carries is the account's level now; one it does not carry leaves the
-//! native reading AGED (shown, never authority), unless the account is idle in its pane inside `switchrule.idle_fresh_s`. The
+//! native reading AGED (shown, never authority), unless the account is idle in its pane inside `IDLE_FRESH_S` (8h). The
 //! switch's evidence (`crate::autoswitch::evidence`) says which members the switch may move onto and in what order.
 
 use fleetd_infra::filecache::FileStamp;
@@ -78,8 +78,11 @@ fn real(path: &Path) -> PathBuf {
 }
 
 
-/// The switch rule as the adapter reads it: the switch's own (`crate::autoswitch::rule::Rule`) with the two words it reads
-/// as spelled (`switchrule.pool_plan`, case kept) and the idle bound.
+/// Unused-account reading freshness window (8 hours), shared between the switch and pace publisher.
+const IDLE_FRESH_S: f64 = 28_800.0;
+
+/// The switch rule as the adapter reads it: the switch's own (`crate::autoswitch::rule::Rule`) with the pool plan
+/// prefix (`"Max"`) and the idle bound.
 pub struct Rule {
     pub sw: switch::Rule,
     pub pool_plan: String,
@@ -88,7 +91,7 @@ pub struct Rule {
 
 impl Rule {
     pub fn of(s: &Settings) -> Rule {
-        Rule { sw: switch::Rule::of(s), pool_plan: s.text("switchrule.pool_plan"), idle_fresh_s: s.number("switchrule.idle_fresh_s").unwrap_or_default() }
+        Rule { sw: switch::Rule::of(s), pool_plan: "Max".to_owned(), idle_fresh_s: IDLE_FRESH_S }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -314,7 +317,7 @@ fn week_pace(cfg: &Cfg, points: &[Point], now: f64, reset: &Value, breaks: &[f64
         return Value::Null;
     }
     let (word, secs) = (&cfg.dry_window.0, cfg.dry_window.1);
-    let got = super::fold::window_pace(&points, now, word, secs, cfg.reset_tolerance_s, cfg.reset_drop_pct, breaks);
+    let got = super::fold::window_pace(&points, now, word, secs, cfg.reset_tolerance_s, cfg.reset_drop_pct, breaks, super::fold::settled_s(&cfg.settings));
     if got["pct_per_h"].is_null() {
         return Value::Null;
     }
@@ -857,8 +860,7 @@ impl ClaudeFacts {
             let mut guard = identities.lock().unwrap_or_else(|e| e.into_inner());
             census(s, user, &says, max, Some(&mut guard))
         };
-        let default_account = (s.text("claudepace.default_identity_source") == "probe")
-            .then(|| says.get(&real(&user.join(".claude")).to_string_lossy().into_owned()).cloned().flatten()).flatten();
+        let default_account = says.get(&real(&user.join(".claude")).to_string_lossy().into_owned()).cloned().flatten();
         let usage = file_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -869,11 +871,12 @@ impl ClaudeFacts {
             .unwrap_or(Value::Null);
         let dormant = dormant(&usage, now, cfg.max_age_s);
         let horizon = load_horizon(&state, now, max, file_cache);
-        let (reading, points) = read(cfg, &rule, s, &rows, now, &prior, census, None, default_account, Some(homed), policies, dormant);
+        let baseline_weight = crate::settings::claude_baseline_capacity_weight(root);
+        let (reading, points) = read(cfg, &rule, s, baseline_weight, &rows, now, &prior, census, None, default_account, Some(homed), policies, dormant);
         let switch = doc(crate::autoswitch::STATE_FILE).filter(Value::is_object).unwrap_or_else(|| json!({}));
         ClaudeFacts {
             reading, points, horizon,
-            orca: orca.map(|o| super::adapters::orca_readings(cfg, o, now)).unwrap_or_default(),
+            orca: orca.map(|o| super::adapters::orca_readings(cfg, o, &fleetd_infra::statusline_readings(root), now)).unwrap_or_default(),
             observed: observed_words(&s.words(OBSERVED_KEY), FAMILY),
             evidence: switch["candidate_evidence"].clone(),
             proven: switch["switch_proven"].clone(),
@@ -883,10 +886,12 @@ impl ClaudeFacts {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &Value, census: BTreeMap<String, String>,
+fn read(cfg: &Cfg, rule: &Rule, s: &Settings, baseline_weight_num: f64, rows: &[Value], now: f64, prior: &Value, census: BTreeMap<String, String>,
         census_error: Option<String>, default_account: Option<String>, homed: Option<BTreeSet<String>>, policies: &Result<(), String>,
         dormant: BTreeMap<String, (f64, f64)>) -> (Value, BTreeMap<String, Vec<Point>>) {
-    let mut rows: Vec<Value> = rows.iter().filter(|r| r.is_object() && r["provider"].as_str().filter(|p| !p.is_empty()).unwrap_or(FAMILY) == FAMILY)
+    let mut rows: Vec<Value> = rows.iter()
+        .filter(|r| r.is_object() && r["provider"].as_str().filter(|p| !p.is_empty()).unwrap_or(FAMILY) == FAMILY
+            && r["source"] != crate::statusreading::SOURCE)
         .map(|r| { let mut r = r.clone(); r["account"] = account_identity(&r); r }).collect();
     let mut census: BTreeMap<String, String> = census.into_iter().filter(|(k, _)| !k.is_empty()).map(|(k, v)| (identity_of(&k), v)).collect();
     let mut homed: Option<BTreeSet<String>> = homed.map(|h| h.iter().map(|n| n.split('#').next().unwrap_or_default().to_lowercase()).collect());
@@ -911,7 +916,11 @@ fn read(cfg: &Cfg, rule: &Rule, s: &Settings, rows: &[Value], now: f64, prior: &
     let (last, newest) = last_rows(&rows);
     let dormant: BTreeMap<String, (f64, f64)> = dormant.into_iter().map(|(k, v)| (identity_of(&k), v)).collect();
     let excluded: BTreeSet<String> = rule.sw.excluded.iter().map(|n| identity_of(n)).collect();
-    let baseline_weight = s.get("claudepace.baseline_capacity_weight");
+    let baseline_weight = if baseline_weight_num.fract() == 0.0 && baseline_weight_num.abs() < 1e15 {
+        json!(baseline_weight_num as i64)
+    } else {
+        json!(baseline_weight_num)
+    };
     let names: BTreeSet<String> = five.keys().chain(weekly.keys()).chain(tiers.keys()).chain(census.keys()).cloned().collect();
     let mut out = Map::new();
     for name in names {

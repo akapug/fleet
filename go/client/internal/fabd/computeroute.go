@@ -20,7 +20,6 @@ package fabd
 // missing enrolled roots, sibling name collision, bad --client-root) fails closed with nothing sent.
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"encoding/base32"
 	"encoding/json"
@@ -28,18 +27,16 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"math"
 	"os"
 	"os/exec"
-	"os/user"
 	"path/filepath"
-	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/akapug/fleet/client/internal/envhome"
@@ -63,6 +60,8 @@ var (
 	remoteSCP        = regexp.MustCompile(`^[\w.+-]+@([^:]+):(.+)$`)
 	remoteScheme     = regexp.MustCompile(`^(?:https?|ssh|git)://`)
 	routePartialEnv  = []string{"FABD_TOKEN_FILE", "FABD_PROJECT", "FABD_REPO"}
+
+	RoutePartialEnv = routePartialEnv
 )
 
 const (
@@ -87,6 +86,27 @@ const (
 	nodePinTimeout = 10 * time.Second
 )
 
+// RouteUnknownExitCode is the exit a routed call's UNKNOWN result ends on (computeUnknownExitCode).
+const RouteUnknownExitCode = computeUnknownExitCode
+
+// UnregisteredProject is the project a dispatch from a checkout of no registered project runs as.
+const UnregisteredProject = unregisteredProject
+
+// OnboardTimeout is the bound project.onboard and the front's own `cli projects onboard` ask run under.
+const OnboardTimeout = onboardTimeout
+
+// BoxRootKey is the fabd.box_client_root setting key.
+const BoxRootKey = boxRootKey
+
+// ModuleRunnerKey is the fabd.module_runner setting key.
+const ModuleRunnerKey = moduleRunnerKey
+
+// IsValidProjectAtom reports whether name is a fabd project atom (a letter or digit, then letters, digits, dot,
+// underscore or dash, at most 64 characters).
+func IsValidProjectAtom(name string) bool {
+	return name != "" && fabdAtom.MatchString(name)
+}
+
 // Probe windows are vars so tests can shrink them without waiting 30 s.
 var (
 	probeFast     = 1500 * time.Millisecond
@@ -95,23 +115,12 @@ var (
 
 // ----------------------------------------------------------------------------------------------- homes & settings law
 
-type routeSettingLaw struct {
-	Type    string       `json:"type"`
-	Scope   string       `json:"scope"`
-	Default any          `json:"default"`
-	Choices []string     `json:"choices"`
-	Min     json.Number  `json:"min"`
-	Max     *json.Number `json:"max"`
-	EmptyOK bool         `json:"empty_ok"`
-	Was     []string     `json:"was"`
-}
-
 func jsonNumPtr(s string) *json.Number {
 	n := json.Number(s)
 	return &n
 }
 
-var shippedRouteLaws = map[string]*routeSettingLaw{
+var shippedRouteLaws = map[string]*fabsettings.Law{
 	routeKey:        {Type: "choice", Scope: "project", Default: "test", Choices: []string{"test", "land"}},
 	clientRootKey:   {Type: "text", Scope: "project", Default: "", EmptyOK: true},
 	boxRootKey:      {Type: "text", Default: "", EmptyOK: true},
@@ -121,25 +130,17 @@ var shippedRouteLaws = map[string]*routeSettingLaw{
 	// The attached client's hub-port carrier (hubports.go).
 	HubPortAllowedKey: {Type: "bool", Default: true},
 	// Submission disk cushion (diskcushion.go).
-	cushionWarnKey:    {Type: "int", Default: json.Number("90"), Min: "0", Max: jsonNumPtr("100")},
 	cushionRefuseKey:  {Type: "int", Default: json.Number("97"), Min: "0", Max: jsonNumPtr("100")},
-	cushionWarnFree:   {Type: "int", Default: json.Number("60"), Min: "0", Max: jsonNumPtr("9223372036854775807")},
 	cushionRefuseFree: {Type: "int", Default: json.Number("20"), Min: "0", Max: jsonNumPtr("9223372036854775807")},
+	// The node gc pass bound `fab gc` waits (status_job_node_ops.go). fleetd-fab node_gc.rs reads it as
+	// DEFAULT_GC_TIMEOUT_S 1800, whole seconds, min 0: 0 is no bound.
+	nodeGCTimeoutKey: {Type: "int", Default: json.Number("1800"), Min: "0", Max: jsonNumPtr("9223372036854775807")},
 }
 
-type routeSettingsFile struct {
-	doc map[string]any
-	why string
-}
-
-type routeSettingsReader struct {
-	tree, fabHome string
-	files         map[string]routeSettingsFile
-	laws          map[string]*routeSettingLaw
-}
-
-func newRouteSettings(tree, fabHome string) *routeSettingsReader {
-	return &routeSettingsReader{tree: tree, fabHome: fabHome, files: map[string]routeSettingsFile{}, laws: map[string]*routeSettingLaw{}}
+func newRouteSettings(tree, fabHome string) *fabsettings.Reader {
+	r := fabsettings.New(tree, fabHome)
+	r.Shipped = shippedRouteLaws
+	return r
 }
 
 func readJSONFile(path string, dst any) error {
@@ -151,231 +152,6 @@ func readJSONFile(path string, dst any) error {
 		return fmt.Errorf("%s: %v", path, err)
 	}
 	return nil
-}
-
-func decodeJSONNumbers(raw []byte, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.UseNumber()
-	return dec.Decode(dst)
-}
-
-func routeCatalogEntry(path, key string) (json.RawMessage, error) {
-	var index struct {
-		Keys  map[string]json.RawMessage `json:"keys"`
-		Parts []string                   `json:"parts"`
-	}
-	if err := readJSONFile(path, &index); err != nil {
-		return nil, err
-	}
-	if entry, ok := index.Keys[key]; ok {
-		return entry, nil
-	}
-	base := filepath.Dir(path)
-	for _, name := range index.Parts {
-		files := []string{filepath.Join(base, name)}
-		if strings.Contains(name, "*") {
-			var err error
-			if files, err = filepath.Glob(filepath.Join(base, name)); err != nil {
-				return nil, err
-			}
-			slices.Sort(files)
-		}
-		for _, file := range files {
-			var part struct {
-				Keys map[string]json.RawMessage `json:"keys"`
-			}
-			if err := readJSONFile(file, &part); err != nil {
-				return nil, err
-			}
-			if entry, ok := part.Keys[key]; ok {
-				return entry, nil
-			}
-		}
-	}
-	return nil, errors.New(path + " ships no " + key)
-}
-
-func (r *routeSettingsReader) law(key string) (*routeSettingLaw, error) {
-	if law, ok := r.laws[key]; ok {
-		return law, nil
-	}
-	if r.tree != "" {
-		catPath := filepath.Join(r.tree, "fleetd", "fab-defaults.json")
-		if _, statErr := os.Stat(catPath); statErr == nil {
-			raw, err := routeCatalogEntry(catPath, key)
-			if err != nil {
-				return nil, err
-			}
-			law := &routeSettingLaw{}
-			if err := decodeJSONNumbers(raw, law); err != nil {
-				return nil, fmt.Errorf("fab setting %s: its catalog entry does not read: %v", key, err)
-			}
-			r.laws[key] = law
-			return law, nil
-		}
-	}
-	if law, ok := shippedRouteLaws[key]; ok {
-		r.laws[key] = law
-		return law, nil
-	}
-	return nil, fmt.Errorf("fab setting %s: unknown setting key", key)
-}
-
-func (l *routeSettingLaw) valueError(key string, value any) string {
-	switch l.Type {
-	case "int", "number":
-		n, ok := value.(json.Number)
-		if !ok {
-			return fmt.Sprintf("%s must be a whole number, not %v", key, value)
-		}
-		v, err := n.Float64()
-		if err != nil || math.IsInf(v, 0) || math.IsNaN(v) {
-			return fmt.Sprintf("%s must be a finite number, not %v", key, value)
-		}
-		if l.Type == "int" && strings.ContainsAny(n.String(), ".eE") {
-			return fmt.Sprintf("%s must be a whole number, not %v", key, value)
-		}
-		if l.Min != "" {
-			if floor, err := l.Min.Float64(); err == nil && v < floor {
-				return fmt.Sprintf("%s %v is under its floor of %v", key, value, l.Min)
-			}
-		}
-		if l.Max != nil {
-			if ceiling, err := l.Max.Float64(); err == nil && v > ceiling {
-				return fmt.Sprintf("%s %v is over its ceiling of %v", key, value, *l.Max)
-			}
-		}
-	case "bool":
-		if _, ok := value.(bool); !ok {
-			return fmt.Sprintf("%s must be true or false, not %v", key, value)
-		}
-	case "text":
-		text, ok := value.(string)
-		if !ok || strings.TrimSpace(text) == "" && !l.EmptyOK {
-			return fmt.Sprintf("%s must be non-empty text, not %v", key, value)
-		}
-	case "choice":
-		text, ok := value.(string)
-		if !ok || !slices.Contains(l.Choices, text) {
-			return fmt.Sprintf("%s must be one of %s, not %v", key, strings.Join(l.Choices, ", "), value)
-		}
-	case "words":
-		words, ok := value.([]any)
-		if !ok || len(words) == 0 && !l.EmptyOK {
-			return fmt.Sprintf("%s must be a list of words, not %v", key, value)
-		}
-		for _, word := range words {
-			if text, isText := word.(string); !isText || strings.TrimSpace(text) == "" {
-				return fmt.Sprintf("%s must be a list of words, not %v", key, value)
-			}
-		}
-	default:
-		return fmt.Sprintf("%s names no known settings type (%q)", key, l.Type)
-	}
-	return ""
-}
-
-func (r *routeSettingsReader) file(path string) routeSettingsFile {
-	if got, ok := r.files[path]; ok {
-		return got
-	}
-	var got routeSettingsFile
-	raw, err := os.ReadFile(path)
-	switch {
-	case errors.Is(err, os.ErrNotExist):
-	case err != nil:
-		got.why = "did not read: " + err.Error()
-	default:
-		var doc any
-		if err := decodeJSONNumbers(raw, &doc); err != nil {
-			got.why = "did not read: " + err.Error()
-		} else if obj, ok := doc.(map[string]any); !ok {
-			got.why = "is not a JSON object"
-		} else {
-			got.doc = obj
-		}
-	}
-	r.files[path] = got
-	return got
-}
-
-var resolveWordsDelta = fabsettings.ResolveWordsDelta
-
-func (r *routeSettingsReader) pick(key, path string, law *routeSettingLaw, base any) (any, bool, error) {
-	got := r.file(path)
-	if got.why != "" {
-		return nil, false, fmt.Errorf("fab setting %s: %s %s", key, path, got.why)
-	}
-	doc := got.doc
-	if doc == nil {
-		return nil, false, nil
-	}
-	value, named := doc[key]
-	if records, ok := doc["_settings_until"].(map[string]any); ok && named {
-		if rec, ok := records[key].(map[string]any); ok && reflect.DeepEqual(rec["value"], value) {
-			if until, ok := rec["until"].(json.Number); ok {
-				if at, err := until.Float64(); err == nil && at > 0 && !math.IsInf(at, 0) &&
-					float64(time.Now().UnixNano())/1e9 >= at {
-					if present, _ := rec["prior_present"].(bool); present {
-						value = rec["prior"]
-					} else {
-						named = false
-					}
-				}
-			}
-		}
-	}
-	if !named {
-		if _, held := doc[key]; !held {
-			for _, old := range law.Was {
-				if v, ok := doc[old]; ok {
-					value, named = v, true
-					break
-				}
-			}
-		}
-	}
-	if !named {
-		return nil, false, nil
-	}
-	if law.Type == "words" {
-		if merged, ok := resolveWordsDelta(base, value); ok {
-			value = merged
-		}
-	}
-	if bad := law.valueError(key, value); bad != "" {
-		return nil, false, fmt.Errorf("fab setting %s: %s refused: %s", key, path, bad)
-	}
-	return value, true, nil
-}
-
-// Setting reads the project override over the host override over the catalog default, enforcing law.
-func (r *routeSettingsReader) Setting(key, project string) (any, error) {
-	law, err := r.law(key)
-	if err != nil {
-		return nil, err
-	}
-	host, named, err := r.pick(key, filepath.Join(r.fabHome, routeGlobalDir, "settings.json"), law, law.Default)
-	if err != nil {
-		return nil, err
-	}
-	if project != "" && law.Scope == "project" {
-		base := law.Default
-		if named {
-			base = host
-		}
-		value, own, err := r.pick(key, filepath.Join(r.fabHome, project, "settings.json"), law, base)
-		if err != nil {
-			return nil, err
-		}
-		if own {
-			return value, nil
-		}
-	}
-	if named {
-		return host, nil
-	}
-	return law.Default, nil
 }
 
 // RouteUnknownExit returns the built-in UNKNOWN exit code (90).
@@ -399,8 +175,9 @@ type RouteState struct {
 	FabHome            string
 	Registry           string
 	Stderr             io.Writer
-	settings           *routeSettingsReader
+	settings           *fabsettings.Reader
 	deferSubmitOnboard bool
+	OnboardViaFront func(project string) string
 }
 
 func NewRouteState(release string) (*RouteState, error) {
@@ -430,8 +207,12 @@ func (s *RouteState) stderr() io.Writer {
 	return os.Stderr
 }
 
-// Setting reads one fab setting through the catalog-validated reader.
+// Setting reads one fab setting through the catalog-validated reader. The reader is built on first use so a
+// RouteState constructed as a literal (by a test, or a caller that holds no release tree) is never half-nil.
 func (s *RouteState) Setting(key, project string) (any, error) {
+	if s.settings == nil {
+		s.settings = newRouteSettings(s.Tree, s.FabHome)
+	}
 	return s.settings.Setting(key, project)
 }
 
@@ -449,7 +230,7 @@ func (s *RouteState) text(key, project string) (string, error) {
 func (s *RouteState) rootSetting(key, project, fallbackDir string) (string, error) {
 	named, err := s.text(key, project)
 	if err != nil || named != "" {
-		return ExpandUser(named), err
+		return envhome.ExpandUser(named), err
 	}
 	if fallbackDir == "" {
 		return "", nil
@@ -474,6 +255,12 @@ func HoldsClient(root string) bool {
 	}
 	info, err := os.Stat(filepath.Join(root, routeClientFile))
 	return err == nil && info.Mode().IsRegular()
+}
+
+func BoxBookRefusal(root string) string {
+	return fmt.Sprintf("fab book: REFUSED: the box root %s holds no %s: enroll this box once (`fabd client-init "+
+		"DIR --socket PATH --project P --repo R` for its client root, `fabd admin` for its login, with "+
+		"fabd_node.onboard_fleets naming its fleet), or bind a root with --client-root", root, routeClientFile)
 }
 
 // RecordedName returns the fabd project name the box root onboarded project as, or "" when none matches root.
@@ -623,7 +410,7 @@ func NormalizeRemote(url string) string {
 		u = u[at+1:]
 	}
 	if strings.HasPrefix(u, "/") || strings.HasPrefix(u, ".") || strings.HasPrefix(u, "~") {
-		u = RealPath(ExpandUser(u))
+		u = RealPath(envhome.ExpandUser(u))
 	}
 	u = strings.TrimRight(u, "/")
 	u = strings.TrimSuffix(u, ".git")
@@ -642,36 +429,161 @@ func RealPath(path string) string {
 	return abs
 }
 
-// ExpandUser mirrors os.path.expanduser over HOME and os/user.
-func ExpandUser(path string) string {
-	if path == "" || path[0] != '~' {
-		return path
+// GitOverrideEnv names the git environment variables that move the toplevel git itself would read (a worktree or
+// GIT_DIR override): the fast path falls back to git whenever any of them is set.
+var GitOverrideEnv = []string{
+	"GIT_DIR",
+	"GIT_WORK_TREE",
+	"GIT_COMMON_DIR",
+	"GIT_CEILING_DIRECTORIES",
+	"GIT_DISCOVERY_ACROSS_FILESYSTEM",
+	"GIT_ALTERNATE_OBJECT_DIRECTORIES",
+}
+
+func statDevice(info os.FileInfo) (uint64, bool) {
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, false
 	}
-	i := strings.IndexByte(path, '/')
-	if i < 0 {
-		i = len(path)
+	return uint64(st.Dev), true
+}
+
+// gitConfigDefaultWorktree checks that a .git/config file does not override core.bare, core.worktree,
+// or include external files that might do so. Any uncertainty returns false so git itself decides.
+func gitConfigDefaultWorktree(configPath string) bool {
+	raw, err := os.ReadFile(configPath)
+	if errors.Is(err, os.ErrNotExist) {
+		return true
 	}
-	var home string
-	if i == 1 {
-		if h, ok := os.LookupEnv("HOME"); ok {
-			home = h
-		} else if u, err := user.Current(); err == nil {
-			home = u.HomeDir
-		} else {
-			return path
+	if err != nil {
+		return false
+	}
+	inCore := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
 		}
-	} else {
-		u, err := user.Lookup(path[1:i])
-		if err != nil {
-			return path
+		if strings.HasPrefix(line, "[") {
+			lower := strings.ToLower(line)
+			if strings.HasPrefix(lower, "[include]") || strings.HasPrefix(lower, "[includeif") {
+				return false
+			}
+			inCore = lower == "[core]"
+			continue
 		}
-		home = u.HomeDir
+		if !inCore {
+			continue
+		}
+		name, val, hasEq := strings.Cut(line, "=")
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "worktree" {
+			return false
+		}
+		if key == "bare" {
+			if !hasEq {
+				return false
+			}
+			if idx := strings.IndexAny(val, "#;"); idx >= 0 {
+				val = val[:idx]
+			}
+			if strings.ToLower(strings.TrimSpace(val)) != "false" {
+				return false
+			}
+		}
 	}
-	home = strings.TrimRight(home, "/")
-	if out := home + path[i:]; out != "" {
-		return out
+	return true
+}
+
+// GitTopLevel resolves `git -C dir rev-parse --show-toplevel` in-process for ordinary checkouts and linked
+// worktrees, returning ok=false to fall back to git on overrides, symlinks, bare repos, or mount crossings.
+func GitTopLevel(dir string) (string, bool) {
+	if dir == "" {
+		return "", false
 	}
-	return "/"
+	for _, name := range GitOverrideEnv {
+		if _, set := os.LookupEnv(name); set {
+			return "", false
+		}
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", false
+	}
+	real, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", false
+	}
+	startInfo, err := os.Stat(real)
+	if err != nil || !startInfo.IsDir() {
+		return "", false
+	}
+	startDev, haveDev := statDevice(startInfo)
+	cur := real
+	for {
+		if filepath.Base(cur) == ".git" {
+			return "", false
+		}
+		dot := filepath.Join(cur, ".git")
+		linfo, err := os.Lstat(dot)
+		if err == nil {
+			if linfo.Mode()&os.ModeSymlink != 0 {
+				return "", false
+			}
+			if linfo.IsDir() {
+				if _, herr := os.Stat(filepath.Join(dot, "HEAD")); herr != nil {
+					return "", false
+				}
+				if !gitConfigDefaultWorktree(filepath.Join(dot, "config")) {
+					return "", false
+				}
+				return cur, true
+			}
+			if linfo.Mode().IsRegular() {
+				raw, rerr := routeReadHead(dot, 4096)
+				if rerr != nil || !strings.HasPrefix(raw, "gitdir: ") {
+					return "", false
+				}
+				gitdir := strings.TrimSpace(strings.SplitN(strings.TrimPrefix(raw, "gitdir: "), "\n", 2)[0])
+				if gitdir == "" {
+					return "", false
+				}
+				if !filepath.IsAbs(gitdir) {
+					gitdir = filepath.Join(cur, gitdir)
+				}
+				if _, herr := os.Stat(filepath.Join(gitdir, "HEAD")); herr != nil {
+					return "", false
+				}
+				if !gitConfigDefaultWorktree(filepath.Join(gitdir, "config")) {
+					return "", false
+				}
+				return cur, true
+			}
+			return "", false
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return "", false
+		}
+		if _, herr := os.Stat(filepath.Join(cur, "HEAD")); herr == nil {
+			if oinfo, oerr := os.Stat(filepath.Join(cur, "objects")); oerr == nil && oinfo.IsDir() {
+				return "", false
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return "", true
+		}
+		if haveDev {
+			pinfo, perr := os.Stat(parent)
+			if perr != nil {
+				return "", false
+			}
+			if pdev, pok := statDevice(pinfo); !pok || pdev != startDev {
+				return "", false
+			}
+		}
+		cur = parent
+	}
 }
 
 // RepoOf returns the git toplevel of --repo (before --), else the working directory; "" outside a git repo.
@@ -686,6 +598,9 @@ func RepoOf(args []string) string {
 		} else if v, ok := strings.CutPrefix(word, "--repo="); ok {
 			here = v
 		}
+	}
+	if top, ok := GitTopLevel(here); ok {
+		return top
 	}
 	cmd := exec.Command("git", "-C", here, "rev-parse", "--show-toplevel")
 	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL=/dev/null")
@@ -793,6 +708,14 @@ func (s *RouteState) Onboard(project, root, name string) string {
 		"", onboardTimeout)
 	var refused *Refused
 	var already *Unchanged
+	if errors.As(err, &refused) && refused.Code == "FORBIDDEN" && name == project && s.OnboardViaFront != nil {
+		if said := s.OnboardViaFront(project); said != "" {
+			return fmt.Sprintf("fabd refused to onboard %s through the box root %s: %v\n%s", project, root, refused, said)
+		}
+		refused = nil
+		reply, err = Call(binding, proto.Request{Op: "project.onboard", Fields: map[string]any{"project": name, "repo": name}},
+			"", onboardTimeout)
+	}
 	if errors.As(err, &refused) {
 		return fmt.Sprintf("fabd refused to onboard %s through the box root %s: %v", project, root, refused)
 	}
@@ -840,9 +763,8 @@ func (s *RouteState) ResolveBinding(project string, canonicalName, onboardProjec
 		return "", nil, "", err
 	}
 	if !HoldsClient(box) {
-		return "", nil, fmt.Sprintf("%s has no fabd client root of its own (%s), and the box root %s holds no %s: enroll this box "+
-			"once (`python3 -I scripts/fabd_enroll.py enroll --fleet-home FLEET_HOME` from the release, with "+
-			"fabd_node.onboard_fleets naming its fleet), or enroll %s by hand", project, own, box, routeClientFile, project), nil
+		return "", nil, fmt.Sprintf("%s has no fabd client root of its own (%s), and the box root %s holds no %s: initialize a client root "+
+			"(`fabd client-init DIR --socket PATH --project P --repo R`), or enroll %s by hand", project, own, box, routeClientFile, project), nil
 	}
 	if !canonicalName {
 		return box, nil, "", nil
@@ -1236,7 +1158,14 @@ func (s *RouteState) RootHolding(job, named string) (string, map[string]string) 
 				g = &routeRootGroup{root: root}
 				groups[ownReal] = g
 			}
-			g.lead = &JobRootBinding{Root: root, Bound: map[string]string{"FABD_PROJECT": named, "FABD_REPO": named}}
+			namedBinding := JobRootBinding{Root: root, Bound: map[string]string{"FABD_PROJECT": named, "FABD_REPO": named}}
+			if g.lead != nil {
+				if g.lead.Bound["FABD_PROJECT"] != named {
+					g.variants = append(g.variants, namedBinding)
+				}
+			} else {
+				g.lead = &namedBinding
+			}
 		}
 		if box, err := s.BoxRoot(); err == nil {
 			boxReal := RealPath(box)
@@ -1245,8 +1174,10 @@ func (s *RouteState) RootHolding(job, named string) (string, map[string]string) 
 					if i := slices.IndexFunc(g.variants, func(v JobRootBinding) bool { return v.Bound["FABD_PROJECT"] == name }); i >= 0 {
 						lead := g.variants[i]
 						lead.Root = box
-						g.lead = &lead
-						g.variants = slices.Delete(g.variants, i, i+1)
+						if g.lead == nil || g.lead.Bound["FABD_PROJECT"] != name {
+							g.lead = &lead
+							g.variants = slices.Delete(g.variants, i, i+1)
+						}
 						order = append([]string{boxReal}, slices.DeleteFunc(order, func(r string) bool { return r == boxReal })...)
 						split = 1
 					}
@@ -1611,7 +1542,8 @@ func (s *RouteState) resolveReadJob(job string, args []string) *RouteDecision {
 	return routeRefusal(unknown, "fab: UNKNOWN: no enrolled fabd client root could read %s; nothing was sent", job)
 }
 
-func checkRouteStart(args []string, lookup func(string) string) *RouteDecision {
+// CheckRouteStart is routewrap.py native's partial-binding refusal: a binding name with no root or socket.
+func CheckRouteStart(args []string, lookup func(string) string) *RouteDecision {
 	if len(args) == 0 {
 		return &RouteDecision{ExitCode: 2}
 	}
@@ -1622,6 +1554,11 @@ func checkRouteStart(args []string, lookup func(string) string) *RouteDecision {
 		return &RouteDecision{ExitCode: 2, Refusal: msg}
 	}
 	return nil
+}
+
+// checkRouteStart is the internal spelling ResolveCall and the resolvers use.
+func checkRouteStart(args []string, lookup func(string) string) *RouteDecision {
+	return CheckRouteStart(args, lookup)
 }
 
 func (s *RouteState) resolveJobRead(args []string) *RouteDecision {
@@ -1684,9 +1621,7 @@ func (s *RouteState) ResolveBind(args []string, lookup func(string) string) *Rou
 				return routeRefusal(2, "fab: REFUSED: the front could not read this box's fabd client root (%v); nothing was sent", err)
 			}
 			if !HoldsClient(root) {
-				return routeRefusal(2, "fab book: REFUSED: the box root %s holds no %s: enroll this box once (`python3 -I "+
-					"scripts/fabd_enroll.py enroll --fleet-home FLEET_HOME` from the release, with fabd_node.onboard_fleets "+
-					"naming its fleet), or bind a root with --client-root", root, routeClientFile)
+				return routeRefusal(2, "%s", BoxBookRefusal(root))
 			}
 			return s.clientDecision(args, root, nil, false)
 		}

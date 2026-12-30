@@ -98,10 +98,13 @@ fn the_lapse_pace_keeps_the_hard_reserve() {
 #[test]
 fn the_lapse_pace_holds_under_a_landing_margin() {
     let now = LAPSE - 50.0 * 3600.0;
-    let s = settings(&[("capacity.mode_table", json!(["expiring:when=resets_expire_unspent>=10:share=1:says=spend them",
-                                                      "middle:when=always:says=spend to the reserve by the reset"]))]);
+    let s = Settings::empty();
+    let rows = parse_table([
+        "expiring:when=resets_expire_unspent>=10:share=1:says=spend them",
+        "middle:when=always:says=spend to the reserve by the reset",
+    ]);
     assert!(land_margin("codex", &s).is_some(), "codex names a landing margin by default");
-    let cx = Ctx { s: &s, rows: table(&s), now };
+    let cx = Ctx { s: &s, rows, now };
     let (pace, why) = cx.allowed(&pool("codex", 180.0, &[100.0], now), "EXPIRING", None);
     assert!((pace.expect("a pace") - 80.0 / 50.0).abs() < 1e-9, "{pace:?}: {why}");
 }

@@ -170,6 +170,32 @@ impl Drop for Checking<'_> {
     }
 }
 
+/// Ends the making when the wait for a room is over, also by a panic: else [Door::stand] never leaves its scope.
+struct There<'a>(&'a AtomicBool, &'a Line);
+
+impl Drop for There<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+        self.1.moved.notify_all();
+    }
+}
+
+/// The one that stands for a room. By a panic there it leaves the line and frees its place, so the next one stands.
+struct Standing<'a>(&'a Line, Spot);
+
+impl Drop for Standing<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut now = self.0.lock();
+            now.stands = false;
+            now.checking -= 1;
+            now.waits.remove(&self.1);
+            drop(now);
+            self.0.moved.notify_all();
+        }
+    }
+}
+
 /// Those that are checked together, the place at the checks that they have, and the rank they wait for one with. Whoever has heard nothing when this ends
 /// finds out by itself, so nobody waits for ever.
 struct Group<'a>(&'a Line, RefCell<BTreeSet<Spot>>, RefCell<Option<Checking<'a>>>, Rank);
@@ -415,7 +441,10 @@ impl Line {
             now.takes(Rank::Plain);
             now.stands = true;
             drop(now);
-            let found = stand();
+            let found = {
+                let _standing = Standing(self, me);
+                stand()
+            };
             now = self.lock();
             now.stands = false;
             self.moved.notify_all();
@@ -527,9 +556,10 @@ impl Door<'_> {
         let there = AtomicBool::new(false);
         std::thread::scope(|s| {
             let made = s.spawn(|| self.joins_behind() && self.make_ready(&there));
-            let room = self.others.run.room(For::Door, self.limits.check_ms);
-            there.store(true, Ordering::SeqCst);
-            self.line.moved.notify_all();
+            let room = {
+                let _there = There(&there, &self.line);
+                self.others.run.room(For::Door, self.limits.check_ms)
+            };
             let made = made.join().unwrap_or(false) && room.is_some();
             Found { room, made, moved: made && *held(&self.main) != *on }
         })

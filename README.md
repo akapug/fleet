@@ -11,16 +11,18 @@ Run two coding agents and you become the messenger. You copy context from one to
 
 - **They talk to each other.** A message wakes an idle agent.
 - **They stay out of each other's way.** Each job gets its own folder, its own branch and one owner.
-- **Your tests decide.** They run on the change merged with the newest `main`. If they fail, `main` doesn't move.
+- **Your tests decide.** They run right behind a change, on the `main` it made, and one that breaks them goes out again by itself. Or let every change [wait for its tests](docs/landing.md#tests-behind-main-or-before-it).
 - **Your words survive.** When Claude Code shortens a long conversation, Fleet puts back what you typed. You get this with one agent too.
 - **You decide what only you can.** Questions for you wait on one page, with the answers to choose from.
-- **Your own things stay yours.** Your skills, tool servers, rules and settings live beside Fleet, not inside it, so an update leaves them as they were: [where they go](docs/your-own-additions.md).
+- **Your own things stay yours.** Your skills, tool servers, rules and settings live beside Fleet, not inside it, so an update leaves them alone: [where they go](docs/your-own-additions.md).
 
-You need Linux x86-64 or an Apple silicon Mac, Git 2.41 or newer, the OpenSSH client (`ssh-keygen`), and an agent program such as Claude Code with your own account. **Agents start with permission prompts off, and Fleet pushes a passing change to your remote's `main` without asking** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
+**With windows or without, it is the same Fleet**: on a laptop, on a server or in a container. Watch your agents in Orca, herdr or tmux, or use tmux and open no window: you talk to them in the browser. [What you lose and gain](docs/thin-client-and-box.md#with-no-window).
+
+You need Linux x86-64 or an Apple silicon Mac, Git 2.41 or newer, the OpenSSH client (`ssh-keygen`), and an agent program such as Claude Code with your own account. **Agents start with permission prompts off, and Fleet pushes changes to your remote's `main` without asking, before your tests have run on them** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
 
 ## Quickstart
 
-You need two terminals, [tmux](https://github.com/tmux/tmux/wiki/Installing), [Claude Code](https://code.claude.com/docs/en/setup), and a Git repository with at least one commit, whose remote `main` you can push to without typing a password.
+You need two terminals, [tmux](https://github.com/tmux/tmux/wiki/Installing), an agent program ([Claude Code](https://code.claude.com/docs/en/setup), Codex, Devin, ...), and a Git repository with at least one commit, whose remote `main` you can push to without typing a password. On Windows, run all of this inside WSL2, which we have not tried yet; see [On Windows](docs/install.md#on-windows).
 
 A model on your own server works too, in Claude Code (step 4) or [in OpenCode](docs/which-agent-runs-best-where.md#opencode-with-your-own-model-server).
 
@@ -49,7 +51,7 @@ fleet settings set seats.pane_host tmux --because "I use tmux"
 fleet projects add "$PWD" --name app
 ```
 
-**4. Start an agent.** Fleet calls a named agent a *seat*, named for the project and the maker of its model (`app-claude`, `app-qwen`). The ending `-claude` picks Claude Code with your own Claude account, and nothing else has to be set (`claude auth status` shows whether you have signed in). `--approve-start` lets the agent trust this folder. At its first start and every later one, the agent may read and edit files and run `fleet`, `fab` and everyday `git` commands; Claude Code refuses most others and asks nobody (`fleet settings get seat.dont_ask_tools` prints the list). That stays so until you yourself accept Claude Code's own page about skipped permission prompts in that agent's settings folder.
+**4. Start an agent.** Fleet calls a named agent a *seat*, named for the project and the maker of its model (`app-claude`, `app-qwen`). The ending `-claude` picks Claude Code with your own Claude account, and nothing else has to be set (`claude auth status` shows whether you have signed in). Other endings pick other programs (`-codex`, `-devin`, `-agy`, `-grok`), and [each program's sign-in and model names](docs/which-agent-runs-best-where.md#add-one). `--approve-start` lets the agent trust this folder. At every start, the agent may read and edit files and run `fleet`, `fab` and everyday `git` commands; Claude Code refuses most others and asks nobody (`fleet settings get seat.dont_ask_tools` prints the list). That stays so until you yourself accept Claude Code's own page about skipped permission prompts in that agent's settings folder.
 
 With these default permissions, it can commit in the folder it starts in, and in no other. So give it one: a *lane* is a folder and branch of its own for one change. The first line makes it and prints the folder, the second goes there. If `add` names a command you still have to run, run it.
 
@@ -74,25 +76,25 @@ tmux attach -t seat-app-claude
 fleet chat post --room app '[ACT] @app-claude: fix it in the folder you are in, a lane of your own. Commit it there and tell me the commit.'
 ```
 
-If you like the change, run `fleet land enter` in that folder, and again if it says `no answer yet`. Your tests run before it goes in.
+If you like the change, run `fleet land enter` in that folder, and again if it says `no answer yet`. Your tests run behind it, and take it out again if it breaks them.
 
 For the next job, wait until the agent says it is done. Then run `fab work claim second-fix` from the first lane or your project folder, and start the agent again in the folder it prints: `fleet seat relaunch app-claude --cwd FOLDER`. You can post the job at once: Fleet gives it to the agent when it has moved.
 
-To stop, run `fleet seat stop app-claude`, then press Ctrl-C in terminal 1. It names any program that did not end; one that cut itself loose, such as a daemon, can go on.
+To stop, run `fleet seat stop app-claude`, then press Ctrl-C in terminal 1. It names any program that did not end.
 
 Next: [install guide](docs/install.md), if the agent sits idle or you want other windows · [two agents that review each other](docs/two-agents.md) · [another agent program](docs/which-agent-runs-best-where.md#add-one) · [remove Fleet](docs/remove.md).
 
 ## How a change gets in
 
-To *land* a change is to put it on `main`. An agent commits it and runs `fleet land enter`. Fleet merges the commit with the newest `main`, runs your test command on the result and pushes if it passes; without a test command no tests run. `fleet land undo NAME WHY` takes the change out again. When you add a project, Fleet lists files that deserve a second look, such as database migrations and code about money or logins. A change to them lands flagged on your Work page, where one press takes it out, and where your agents come from more than one maker, another maker's model is asked to read it after (or set `land.dangers_mode` to `read_first` to make it wait). [More about landing](docs/landing.md). A public remote needs one allowance, once: `fleet settings set judge.outward_allowed --add OWNER/REPO --because "why"`. `fleet projects add` asks the same itself, and a refusal names the exact target.
+To *land* a change is to put it on `main`. An agent commits it and runs `fleet land enter`. Fleet merges the commit with the newest `main`, runs your quick check on the result, if you have one, and pushes. Then your test command runs, and a change that breaks it goes out again by itself; without a test command no tests run. `fleet land undo NAME WHY` takes a change out by hand. When you add a project, Fleet lists files that deserve a second look, such as database migrations and code about money or logins. A change to them lands flagged on your Work page, where one press takes it out, and where your agents come from more than one maker, another maker's model is asked to read it after (or set `land.dangers_mode` to `read_first` to make it wait). [More about landing](docs/landing.md). A public remote needs one allowance, once: `fleet settings set judge.outward_allowed --add OWNER/REPO --because "why"`. `fleet projects add` asks the same itself, and a refusal names the exact target.
 
-**For many agents at once there is a second way.** A change goes in after a quick look at the merge, the tests run behind `main`, and a change that breaks one is looked for and usually taken out by itself. In Fleet's own repository:
+**Why behind and not before?** With many agents, changes that wait for their tests stand in line. In Fleet's own repository:
 
 | | 14 to 20 December, tests first | 25 December, tests behind |
 |---|---|---|
 | Commits on `main` in a day | 242 to 334 | 1,359 |
 
-The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing test for 881 of 1,440 minutes. Over our seven projects 1,484 changes landed in that time, half within 34 seconds of asking, and 47 went out again. These are counts of changes, not of quality, from our own landing log, which is not in the download. [How it works, how we counted, what it cost and when not to use it](docs/landing-at-scale.md).
+The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing test for 881 of 1,440 minutes. Counts of changes, not quality; our log is not in the download. [How it works, how we counted, what it cost and when not to use it](docs/landing-at-scale.md).
 
 ## What else is different
 
@@ -109,8 +111,8 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 | | |
 |---|---|
 | Agent programs | Claude Code has the most complete support. Antigravity (Gemini), Codex (GPT), Devin, Grok and OpenCode work too. [Other models](docs/which-agent-runs-best-where.md#how-each-program-connects) run in Claude Code through a proxy that you install. |
-| Windows | [Orca](https://github.com/stablyai/orca), a desktop app (the default), tmux, [herdr](https://github.com/herdrdev/herdr), or `headless`: no window, a log file. In [T3 Code](https://github.com/pingdotgg/t3code) Fleet only passes messages to an open thread so far. |
-| Tests | your own command, on this machine or [on others over SSH](docs/more-machines.md) with Fab, Fleet's test runner |
+| Windows | [Orca](https://github.com/stablyai/orca), a desktop app, [herdr](https://github.com/herdrdev/herdr), tmux, or `headless`: none, each message starts a turn. Fleet takes the first of them that is installed, in this order. In [T3 Code](https://github.com/pingdotgg/t3code) Fleet only passes messages to an open thread so far. |
+| Tests | your own command, on this machine or [on others over SSH](docs/more-machines.md) with Fab, Fleet's test runner; [which of your computers can do what](docs/which-computer.md) |
 | Phone | [the console in its browser](docs/other-computers.md#read-the-console-from-your-laptop); questions also through [ntfy](https://ntfy.sh) |
 
 ## Security and privacy
@@ -124,11 +126,11 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 ## Status and limits
 
-This is version 0.1.11. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.12. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
 - Test jobs that run on the same computer as Fleet have no sandbox: they can read and change what you can. Jobs sent to another Linux machine run in one by default.
-- On a Mac there is no start at login, and the test jobs it runs for itself run without memory limits or a sandbox. [What we ran there](docs/install.md#macos-notes).
+- On a Mac, `sh install --service` writes two LaunchAgents that start Fleet and Fab at login; the test jobs it runs for itself run without memory limits or a sandbox, and Fleet's own proxy service stays Linux-only. [What we ran there](docs/install.md#macos-notes).
 - An agent on another computer can join as a full member, and a test can run on a Mac through Fab. [What we saw of each, and what not](docs/what-we-tested.md#on-another-computer).
 - Without Orca, some quota numbers read `UNKNOWN`.
 

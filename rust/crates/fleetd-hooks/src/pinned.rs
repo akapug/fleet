@@ -618,7 +618,7 @@ pub fn pinned_alarm(admitted: &PinnedAdmission, config: &PinnedConfig) -> Option
     };
     if admitted.by_prompt {
         return Some(format!(
-            "[fleet pinned] {} more rule(s) this prompt's words did not reach (inject.prompt_budget): {}{}",
+            "[fleet pinned] {} more rule(s) this prompt's words did not reach (prompt budget): {}{}",
             admitted.dropped.len(),
             shown.join(", "),
             tail

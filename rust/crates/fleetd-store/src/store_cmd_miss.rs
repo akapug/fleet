@@ -12,7 +12,7 @@ use crate::store_miss_readers::{self, Reader};
 use crate::store_model::{
     cells, host_generic_words, routes, Generic, StoreEntry, ENGLISH_GENERIC_KEYWORDS,
 };
-use crate::store_resolve::{rank_multi, Census};
+use crate::store_resolve::{Census, RANK_MULTI};
 use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
@@ -101,14 +101,6 @@ fn guard_command(bare: &str, typed: &str, cell: Option<&str>) -> String {
     )
 }
 
-fn transcript_tail_bytes(
-    _settings: &Product,
-    _state_root: &Path,
-    _now: f64,
-) -> u64 {
-    TAIL_DEFAULT
-}
-
 const KEY_CAP: &str = "store.resolve_prompt_cap";
 
 /// The replay's cap, read the way the live injector reads it: `store.resolve_prompt_cap` from the
@@ -153,16 +145,13 @@ fn unread_verdict(read: &store_jit::LaneRead) -> Option<String> {
 type Readers = (Option<Vec<Reader>>, Option<String>);
 
 fn read_transcript(
-    settings: &Product,
-    state_root: &Path,
-    now: f64,
     cwd: &str,
     raw: &str,
     said: &str,
 ) -> Readers {
     let p = Path::new(raw);
     let path = if p.is_absolute() { p.to_path_buf() } else { Path::new(cwd).join(p) };
-    store_miss_readers::readers_before(&path, said, transcript_tail_bytes(settings, state_root, now))
+    store_miss_readers::readers_before(&path, said, TAIL_DEFAULT)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,12 +216,12 @@ pub(crate) fn cmd_miss(
         }
     };
 
-    let readers = transcript.map(|raw| read_transcript(settings, state_root, now, cwd, raw, said));
+    let readers = transcript.map(|raw| read_transcript(cwd, raw, said));
 
     let lane_read = store_jit::lane_read(state_root, project, now);
     let lane = &lane_read.lane;
     let census = Census::load(state_root);
-    let multi = rank_multi(state_root);
+    let multi = RANK_MULTI;
     let generic = Generic::new(&host_generic_words(state_root));
     let owner_low = owner.to_ascii_lowercase();
 

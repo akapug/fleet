@@ -45,10 +45,6 @@ thread_local! {
     static GITREAD_EXECS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn is_full_oid(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn spawn_git_within(root: &str, args: &[&str], timeout: Duration) -> (Option<i32>, Vec<u8>) {
     spawn_git_io(root, args, None, None, timeout)
 }
@@ -103,7 +99,7 @@ pub fn git_within(root: &str, args: &[&str], timeout: Duration) -> (Option<i32>,
             return (Some(0), text.into_bytes());
         }
         if let ["merge-base", "--is-ancestor", anc, tip] = args {
-            if is_full_oid(anc) && is_full_oid(tip) {
+            if fleetd_infra::crypto::is_full_sha(anc) && fleetd_infra::crypto::is_full_sha(tip) {
                 return match fleetd_infra::revlist_cache::is_ancestor(dir, anc, tip, || {
                     let res = spawn_git_within(root, args, timeout);
                     match res.0 {

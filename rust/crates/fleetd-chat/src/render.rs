@@ -96,6 +96,39 @@ pub fn foreign_note(row: &Row) -> String {
     format!(" [foreign: {} via fab; not a seat here]", who.replace(']', ")"))
 }
 
+/// Where the owner wrote a row that came here from a shared room, and what he answered with it, in the words a room's own row
+/// has for both: ` [in #general of library ↳Baker "the oven is hot"]`. Names and words of others, so it never stands before his.
+pub fn shared_note(row: &Row) -> String {
+    let Some(shared) = row.get("shared").and_then(Value::as_object) else { return String::new() };
+    let part = |of: &Map<String, Value>, k: &str| launder(&field(of, k, "?")).replace(']', ")");
+    let answers = shared.get("answers").and_then(Value::as_object).map(|a| format!(" \u{21b3}{} \"{}\"", part(a, "from"), snip(&part(a, "text")))).unwrap_or_default();
+    format!("{SHARED_NOTE}{} of {}{answers}]", part(shared, "room"), part(shared, "project"))
+}
+/// How it begins.
+pub const SHARED_NOTE: &str = " [in #";
+
+pub fn shown(row: &Row) -> String {
+    let text = field(row, "text", "");
+    if text.is_empty() || !fleetd_infra::chat_lead::is_foreign(row) {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = Some(text.as_str());
+    while let Some(chunk) = rest {
+        // One line: up to its break, or to the end of the text.
+        let end = chunk.find(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}']).unwrap_or(chunk.len());
+        let line = &chunk[..end];
+        // Past the break: "\r\n" as one, each other break one character.
+        let tail = &chunk[end..];
+        let tail = if tail.starts_with("\r\n") { &tail[2..] } else { &tail[tail.chars().next().map_or(0, char::len_utf8)..] };
+        if !out.is_empty() { out.push('\n'); }
+        if line.is_empty() { out.push('>'); } else { out.push_str("> "); out.push_str(line); }
+        if tail.is_empty() { break; }
+        rest = Some(tail);
+    }
+    out
+}
+
 /// One read's signature verdicts: the keyring and machine ledger read once (sig.py `reading()`).
 pub struct Verifier<'a> {
     store: &'a ChatStore,
@@ -296,12 +329,12 @@ impl<'r> Index<'r> {
         }
         Some(match self.parent_of(m) {
             None => (field(m, "rfrom", "?"), "(parent rotated out)".into()),
-            Some(p) => (field(p, "from", "?"), snip(&field(p, "text", ""))),
+            Some(p) => (field(p, "from", "?"), snip(&shown(p))),
         })
     }
 }
 
-fn snip(text: &str) -> String {
+pub(crate) fn snip(text: &str) -> String {
     let s = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if s.chars().count() <= QUOTE_CHARS {
         s
@@ -324,39 +357,7 @@ pub fn printed(text: &[u8], row: &Row, v: &Verifier, idx: Option<&Index>) -> Opt
         .map(|n| n + words.len())
 }
 
-pub fn helper_short_id(seat: &str, helper_id: &str) -> String {
-    let trimmed = helper_id.trim();
-    let seat_trim = seat.trim();
-    let prefix = format!("helper-{}-", seat_trim.to_lowercase());
-    let lowered = trimmed.to_lowercase();
-    let stripped = if !seat_trim.is_empty() && lowered.starts_with(&prefix) && trimmed.len() > prefix.len() {
-        &trimmed[prefix.len()..]
-    } else {
-        trimmed
-    };
-    let is_uuid = stripped.len() == 36
-        && stripped.as_bytes()[8] == b'-'
-        && stripped.as_bytes()[13] == b'-'
-        && stripped.as_bytes()[18] == b'-'
-        && stripped.as_bytes()[23] == b'-'
-        && stripped
-            .bytes()
-            .enumerate()
-            .all(|(i, b)| matches!(i, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit());
-    let cap = if is_uuid {
-        8
-    } else if stripped.len() != trimmed.len() {
-        24
-    } else {
-        12
-    };
-    let clean: String = launder(stripped)
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != ':')
-        .take(cap)
-        .collect();
-    if clean.is_empty() { "?".to_owned() } else { clean }
-}
+pub use fleetd_infra::helperplaces::helper_short_id;
 
 /// Sender label as wake, read and pending lines print it when `row` carries a non-empty `helper` field:
 /// `<seat>/helper/<short-id>` (no whitespace or colons so wake-line parsers read it as one author token).
@@ -391,7 +392,8 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
     } else {
         String::new()
     };
-    let tag = words + &display_note(m) + &foreign_note(m) + &v.tag(m);
+    let asked = fleetd_infra::outside::label(m).map(|who| format!(" [asked from outside by {who}]")).unwrap_or_default();
+    let tag = words + &display_note(m) + &foreign_note(m) + &shared_note(m) + &asked + &v.tag(m);
     if truthy(m.get("react")) {
         return format!(
             "{stamp} {} {} {} -> {}@{}{tag}",
@@ -411,7 +413,7 @@ pub fn fmt(m: &Row, v: &Verifier, idx: Option<&Index>, body: Option<&str>) -> St
         .unwrap_or_default();
     let n = idx.and_then(|i| i.replies.get(&tkey(m)).copied()).unwrap_or(0);
     let thread = if n > 0 { format!(" \u{21a9}{n}") } else { String::new() };
-    let text = body.map(str::to_string).unwrap_or_else(|| field(m, "text", ""));
+    let text = body.map(str::to_string).unwrap_or_else(|| shown(m));
     // Beside the name, where no row's text can put it.
     let his = if owner_origin(m) && crate::needs_act::owner_message(m, &v.store.settings()) { crate::ownerproof::typed_record(&v.store.settings(), m) } else { None };
     let base_from = helper_sender_label(m).unwrap_or_else(|| dsan_field(m, "from", "?"));
@@ -433,11 +435,9 @@ pub fn fmt_acks(rows: &[&Row], v: &Verifier) -> String {
     let stamp = v.stamp(&field(m, "ts", ""));
     let mut notes: Vec<String> = Vec::new();
     for r in rows {
-        if truthy(r.get("text")) {
-            let t = py_str(&r["text"]);
-            if !notes.contains(&t) {
-                notes.push(t);
-            }
+        let t = shown(r);
+        if !t.is_empty() && !notes.contains(&t) {
+            notes.push(t);
         }
     }
     let note = if notes.is_empty() {
@@ -484,7 +484,7 @@ pub struct Prefix {
 
 /// read.py _ROW_ID: a row id a read prints and a continuation may name.
 pub fn is_row_id(s: &str) -> bool {
-    (ID_SHOWN..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    fleetd_infra::crypto::is_lower_hex_range(s, ID_SHOWN, 64)
 }
 
 impl Prefix {
@@ -661,7 +661,7 @@ pub fn cut_line(
         return Line { text: line, partial: false };
     }
     let big = full || owner_origin(m);
-    let text = field(m, "text", "");
+    let text = shown(m);
     const READ_FULL_ROW_BYTES: usize = 65_536;
     let (mut body, mut dropped, mut unit) = if big {
         clip(&text, None, Some(READ_FULL_ROW_BYTES))
@@ -688,7 +688,7 @@ pub const SHORT_CHARS: usize = 160;
 pub fn short_line(run: &[(usize, &Row)], prefix: &Prefix, idx: Option<&Index>, v: &Verifier) -> Option<Line> {
     let (i, m) = run[0];
     if run.len() > 1 || truthy(m.get("react")) || truthy(m.get("ack")) { return None; }
-    let body = field(m, "text", "").split_whitespace().collect::<Vec<_>>().join(" ");
+    let body = shown(m).split_whitespace().collect::<Vec<_>>().join(" ");
     let (cut, dropped, unit) = clip(&body, Some(SHORT_CHARS), None);
     (dropped > 0).then(|| Line { text: prefix.tag(i) + &fmt(m, v, idx, Some(&format!("{cut}\u{2026} [+{dropped} {unit}]"))), partial: true })
 }

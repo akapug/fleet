@@ -1,0 +1,27 @@
+[package]
+name = "fleetd-line"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+autotests = false
+description = "The line with which this Fleet calls out to a room that lives elsewhere. It opens no port."
+
+[lints]
+workspace = true
+
+[dependencies]
+# A room's words become rows here, and an agent's row becomes its answer there.
+fleetd-chat = { path = "../fleetd-chat" }
+fleetd-infra = { path = "../fleetd-infra" }
+# The JSON between a home and a Fleet.
+fleetd-room = { path = "../fleetd-room" }
+# Which agents stand in a project.
+fleetd-seats = { path = "../fleetd-seats" }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
+fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }
+# The fields of a post, to compare with what the mark covers.
+fleetd-room = { path = "../fleetd-room" }

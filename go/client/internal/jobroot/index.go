@@ -100,6 +100,12 @@ func Write(path, jobID, root string, bound map[string]string) error {
 	if len(kept) > Max {
 		kept = kept[len(kept)-Max:]
 	}
+	return Replace(path, kept)
+}
+
+// Replace serialises kept into a temp file, fsyncs it and swaps it in for path. Any error before
+// the rename removes the temp file and returns that error.
+func Replace(path string, kept []Entry) error {
 	var out bytes.Buffer
 	out.WriteByte('{')
 	for i, entry := range kept {
@@ -119,24 +125,27 @@ func Write(path, jobID, root string, bound map[string]string) error {
 	if err != nil {
 		return err
 	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			tmp.Close()
+			os.Remove(tmpName)
+		}
+	}()
 	if _, err := tmp.Write(out.Bytes()); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		tmp.Close()
-		os.Remove(tmp.Name())
 		return err
 	}
 	if err := tmp.Close(); err != nil {
-		os.Remove(tmp.Name())
 		return err
 	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
-		os.Remove(tmp.Name())
+	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
+	ok = true
 	return nil
 }
 

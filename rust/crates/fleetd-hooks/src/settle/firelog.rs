@@ -1,7 +1,6 @@
 
+#[cfg(test)]
 use std::fs::{self, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -61,10 +60,12 @@ fn seat_key(seat: Option<&str>) -> String {
     if trimmed.is_empty() { "_unnamed".to_string() } else { trimmed.to_string() }
 }
 
-/// `<inject.fire_log_dir>/<seat_key>.jsonl`: the one seat's fire log, for its writer here and its reader, the
+/// `<global>/.state/whisper-fires/<seat_key>.jsonl`: the one seat's fire log, for its writer here and its reader, the
 /// power-compact carry's PRACTICES (crate::powercompact::practices).
-pub(crate) fn log_path(global_dir: &Path, settings: &std::collections::BTreeMap<String, Value>, home: Option<&str>, seat: Option<&str>) -> PathBuf {
-    super::expand_dir(global_dir, settings, home, "inject.fire_log_dir", Some("{global}/.state/whisper-fires"))
+pub(crate) fn log_path(global_dir: &Path, _settings: &std::collections::BTreeMap<String, Value>, _home: Option<&str>, seat: Option<&str>) -> PathBuf {
+    global_dir
+        .join(".state")
+        .join("whisper-fires")
         .join(format!("{}.jsonl", seat_key(seat.filter(|s| !s.is_empty()))))
 }
 
@@ -92,9 +93,6 @@ fn fire_checks(env: &Env<'_>) -> Vec<(String, Regex)> {
 /// `firelog.record`: close the session's prior check window, append this turn's line to `<log_dir>/<seat>.jsonl`,
 /// and arm any `inject.fire_checks` matching its fired notes. Fail-open: never fails a turn.
 pub(crate) fn record(env: &Env<'_>, turn: Turn<'_>) {
-    if env.settings.get("inject.fire_log").and_then(Value::as_bool) == Some(false) {
-        return;
-    }
     let seat = turn.seat.filter(|s| !s.is_empty());
     let session = turn.session.filter(|s| !s.is_empty());
     let path = log_path(env.global_dir, env.settings, env.home, seat);
@@ -265,32 +263,10 @@ pub fn followed(env: &Env<'_>, payload: &Map<String, Value>) {
     }
 }
 
-/// `firelog._append`: past 4 MiB the log rotates to `.1` first; one append, 0600, no symlink follow.
 fn append(_env: &Env<'_>, path: &Path, lines: &str) {
     const FIRE_LOG_MAX: u64 = 4 * 1024 * 1024;
-    let limit = FIRE_LOG_MAX;
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() > limit => {
-            let mut rotated = path.as_os_str().to_os_string();
-            rotated.push(".1");
-            let _ = fs::rename(path, rotated);
-        }
-        Ok(_) => {}
-        Err(_) => {
-            if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-    }
-    let mut opts = OpenOptions::new();
-    opts.append(true).create(true).mode(0o600);
-    let Ok(mut f) = fleetd_infra::fs::open_no_follow(path, &mut opts, true) else {
-        return;
-    };
-    if f.metadata().is_ok_and(|m| m.is_file()) {
-        let _ = f.write_all(lines.as_bytes());
-    }
+    let _ = super::append_log(path, lines.as_bytes(), Some(super::Roll::After(FIRE_LOG_MAX)), None);
 }
 
 #[cfg(test)]

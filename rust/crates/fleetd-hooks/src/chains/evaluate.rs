@@ -46,11 +46,17 @@ impl ProductionRuleHost {
         let mut lane_reservation: Option<ValidatedEffect> = None;
         let mut row_note: Option<String> = None;
         // What the owner made of each guard, read once a call; the refusals it took out of this one are in `turned`.
-        let modes = GuardModes::of_value(self.live_settings().get(fleetd_infra::guardmodes::KEY));
+        let live_pass = self.live_settings();
+        let mut modes = GuardModes::of_value(live_pass.get(fleetd_infra::guardmodes::KEY));
+        let mut owner_pass = crate::owner_turn_pass::TurnPass::new(call, call.peer_environ().unwrap_or(&self.config.environ), &self.config.global_dir, &live_pass);
+        // A turn somebody from outside called for (crate::outside_turn): what the owner eased is eased for his Fleet alone.
+        let outside = self.outside_marks(call, &live_pass);
+        if outside.as_ref().is_some_and(|(_, marks, _)| !matches!(marks, Ok(rows) if rows.is_empty())) {
+            owner_pass.shut();
+            modes = modes.only(crate::outside_turn::RULE);
+        }
         let turned = std::cell::RefCell::new(Vec::new());
         let stands = |rung: &str, reason: String| modes.stands(rung, reason, &mut turned.borrow_mut());
-        let live_pass = self.live_settings();
-        let mut owner_pass = crate::owner_turn_pass::TurnPass::new(call, call.peer_environ().unwrap_or(&self.config.environ), &self.config.global_dir, &live_pass);
         // The seat the caller's key proves (crate::Bound, set once by the duty), by name.
         let proved = call.bound().map(|b| b.seat.as_str());
         let scalars = Scalars::of_call(call);
@@ -81,11 +87,12 @@ impl ProductionRuleHost {
         let mut drop_take = DropTake { root: &self.config.state_root, id: None };
 
         if event == Event::PreToolUse {
+            let guest = outside.as_ref().and_then(|(seat, marks, kinds)| self.outside_refusal(call, &live_pass, seat, marks, kinds)).and_then(|r| Some((crate::outside_turn::RULE, stands(crate::outside_turn::RULE, r)?)));
             let max_chars = self.config.effective_max_command_chars();
             let max_chars_refusal = check_max_command_chars(&scalars, max_chars).and_then(|r| stands("max-command-chars", r)).and_then(|r| {
                 (!owner_pass.passes("max-command-chars", None)).then_some(("max-command-chars", r))
             });
-            let gate = max_chars_refusal.or_else(|| {
+            let gate = guest.or(max_chars_refusal).or_else(|| {
                 crate::holds::nested(&self.config.settings, call.payload()).and_then(|r| Some(("nested-spawn", stands("nested-spawn", r)?)))
             }).or_else(|| {
                 let tool = call.payload().get("tool_name").and_then(Value::as_str).filter(|t| fleetd_seats::helperdoor::SPAWNS.contains(t))?;
@@ -146,6 +153,9 @@ impl ProductionRuleHost {
             fence_note = note;
         }
 
+        if event == Event::UserPromptSubmit { self.outside_turn_begins(call); }
+        if event == Event::PostToolUse { self.outside_left_running(call); }
+
         // 1.7. The harmless pre-judge rewrite (a supported `git grep | wc -l` -> `pa grep | wc -l`):
         //      rewritten BEFORE the hosted batch so every rung still judges the rewritten command (zero relaxation).
         let pa_hints = self.config.effective_pa_hints();
@@ -168,7 +178,8 @@ impl ProductionRuleHost {
         //    publishes and its cursor moves are After effects, settled with the answer and never for a call left unanswered.
         let payload = eval_base.payload();
         let text = |key: &str| payload.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
-        let seam = self.config.chat.as_ref().filter(|_| matches!(event, Event::PostToolUse | Event::PostToolUseFailure));
+        let no_post = event == Event::PreToolUse && crate::adapters::sends_no_post_tool_use(call.adapter());
+        let seam = self.config.chat.as_ref().filter(|_| no_post || matches!(event, Event::PostToolUse | Event::PostToolUseFailure));
         let seat = seam.and_then(|seam| {
             crate::facts::seat::seat_of(scalars.seat.as_deref(), environ, text("session_id"), &self.config.state_root, seam.0.chat_dir(), &self.config.global_dir, self.config.front_state_root())
         });
@@ -192,7 +203,8 @@ impl ProductionRuleHost {
             harness: text("session_id"),
             session: environ.get("FLEET_CHAT_SESSION").map(String::as_str).filter(|s| !s.is_empty()).or(text("session_id")),
             cwd: text("cwd"),
-            sidechain: payload.get("agent_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()),
+            // A headless helper of such a program is marked by its environment alone.
+            sidechain: payload.get("agent_id").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty()) || (no_post && helper_agent.is_some()),
             key_file: environ.get("FLEETD_KEY_FILE").map(String::as_str).filter(|s| !s.is_empty()),
             rest,
             tool_use_id: text("tool_use_id"),
@@ -536,38 +548,38 @@ impl ProductionRuleHost {
                         judgment.notes.clear();
                     } else {
                         const BG_DEFAULT: usize = 480;
-                        let budget = match self.config.setting_usize("inject.bg_result_budget", BG_DEFAULT) {
-                            0 => BG_DEFAULT,
-                            n => n,
-                        };
+                        let budget = BG_DEFAULT;
                         let chat_dir = self.call_chat_dir(call.peer_environ().unwrap_or(&self.config.environ));
-                        // Render whole notice intact; `keep_directives_within` enforces `budget` whole-notes-only so a
-                        // tight budget never silently clips `[fleet posture] ` or truncates owner words without a held count.
                         let bg_notice = crate::prompt_lanes::posture_lane_with_canonical(
                             &self.config.global_dir,
                             Some(&chat_dir),
                             usize::MAX,
                         );
                         let bg_notice = self.filter_posture_notice(call, prompt, bg_notice, false, &mut rendered);
+                        // The notice rides in its own room: out of `judgment.notes` before the budget sees them.
                         if let Some(ref notice) = bg_notice {
-                            judgment.notes.insert(0, notice.clone());
+                            judgment.notes.retain(|n| n != notice);
                         }
-                        // The mood ask is marked said (`unsaid_on_background`), so the budget does not drop it.
-                        let ask: Vec<String> = judgment.notes.iter().filter(|n| n.starts_with("MOOD: last check-in: ")).cloned().collect();
+                        // The mood ask and the lead-sentence nudge are marked said (`unsaid_on_background`), so the budget does not drop them.
+                        let ask: Vec<String> = judgment.notes.iter()
+                            .filter(|n| n.starts_with("MOOD: last check-in: ") || n.starts_with("The owner may ask how "))
+                            .cloned()
+                            .collect();
                         // The ending rides in its own room, said once per change: this budget must not drop what is remembered.
                         if let Some(ending) = &rendered.ending { judgment.notes.retain(|n| n != ending); }
-                        crate::prompt_lanes::keep_directives_within(&mut judgment.notes, budget, "inject.bg_result_budget");
-                        // If `keep_directives_within` held the owner notice, do not stamp it heard in `seen.posture_notice`.
-                        if let Some(ref line) = bg_notice {
-                            if !judgment.notes.iter().any(|n| n == line) {
-                                rendered.posture_notice = None;
-                            }
+                        let held = crate::prompt_lanes::keep_directives_within(&mut judgment.notes, budget);
+                        if held > 0 {
+                            rendered.withheld_budget.push(format!("bg_result_budget:{held}"));
                         }
                         if rendered.ending.is_none() && bg_notice.is_some() && rendered.posture_notice.is_some() {
                             rendered.ending = rendered.ending_short.take();
                         }
                         judgment.notes.extend(ask);
                         judgment.notes.extend(rendered.ending.clone());
+                        // The owner notice rides last and whole, ahead of every lane and past every budget.
+                        if let Some(notice) = bg_notice {
+                            judgment.notes.insert(0, notice);
+                        }
                         rendered.posture = judgment
                             .notes
                             .iter()
@@ -582,7 +594,7 @@ impl ProductionRuleHost {
                     after.extend(crate::hooktext::over_budget_effect(
                         "away",
                         past,
-                        crate::hooktext::POSTURE_LINE_KEY,
+                        crate::hooktext::POSTURE_LINE_LABEL,
                     ));
                 }
                 after.extend(rendered.effect());
@@ -600,6 +612,10 @@ impl ProductionRuleHost {
                     // Ahead of every lane and past every budget: his words come first.
                     if let Some((words, moves)) = rendered.his.take() {
                         judgment.notes.insert(0, words);
+                        after.extend(ValidatedEffect::from_value(&json!({"op": "chat_delivery_spend", "args": {"moves": moves}})));
+                    }
+                    if let Some((bundle, moves)) = rendered.room_bundle.take() {
+                        judgment.notes.push(bundle);
                         after.extend(ValidatedEffect::from_value(&json!({"op": "chat_delivery_spend", "args": {"moves": moves}})));
                     }
                     {
@@ -667,6 +683,7 @@ impl ProductionRuleHost {
             }
             Event::SubagentStart => {
                 let _ = self.enrich_subagent_start(call, &mut judgment)?;
+                self.outside_helper(call, true);
                 crate::history::History::started(&self.config.global_dir, &self.live_settings(), call.payload(), self.call_seat(call));
             }
             Event::PreCompact | Event::PostCompact => {
@@ -747,6 +764,7 @@ impl ProductionRuleHost {
                 }
             }
             Event::SubagentStop => {
+                self.outside_helper(call, false);
                 let chat_dir = self.call_chat_dir(environ);
                 let chat_s = chat_dir.to_string_lossy().into_owned();
                 if let Some(agent) = payload.get("agent_id").and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
@@ -816,7 +834,11 @@ impl ProductionRuleHost {
                     self.deliver_post_compact_rules_on_tool(call, &mut judgment, &mut staged_notes, &mut after)?;
                 }
                 if event == Event::PostToolUse {
+                    if matches!(judgment.verdict, Verdict::Allow { .. }) {
+                        self.deliver_lent_rules_on_tool(call, &mut staged_notes, &mut after);
+                    }
                     staged_notes.extend(self.brief_lost(call, event));
+                    staged_notes.extend(self.no_edit_yet(call));
                 }
             }
             Event::Stop => {
@@ -928,6 +950,7 @@ impl ProductionRuleHost {
                     && text("agent_id").is_some_and(|a| !a.trim().is_empty())
                     && matches!(text("agent_type"), Some(crate::duty::HEADLESS_HELPER | "agy-subagent")) =>
             {
+                self.outside_helper(call, true);
                 if let (Some(pinned_text), Some(session)) = (
                     self.enrich_subagent_start(call, &mut judgment)?,
                     text("session_id").or_else(|| text("conversationId")),
@@ -959,6 +982,7 @@ impl ProductionRuleHost {
                 self.idle_answers.on_tool(call.payload());
                 crate::editcheck::note_tool_failure(&self.config.global_dir, &self.live_settings(), call.payload());
                 staged_notes.extend(self.brief_lost(call, event));
+                staged_notes.extend(self.no_edit_yet(call));
                 if matches!(judgment.verdict, Verdict::Allow { .. }) && call.adapter() == Some("devin") {
                     self.enrich_devin_post_tool(call, &mut judgment, &mut after)?;
                 }
@@ -1033,34 +1057,10 @@ impl ProductionRuleHost {
                 if let Some(note) = self.grep_hint(call, &compose_opts.pa, composer_rewrite.is_some()) {
                     judgment.notes.push(note);
                 }
-                // OpenCode has no PostToolUse; its plugin appends PreToolUse additionalContext to the tool answer.
-                if call.adapter() == Some("opencode") && helper_agent.is_some() {
-                    let oc_seat = self.call_seat(call);
-                    let oc_boundary = crate::chatdelivery::Boundary {
-                        seat: oc_seat.as_deref(),
-                        harness: text("session_id"),
-                        session: environ.get("FLEET_CHAT_SESSION").map(String::as_str).filter(|s| !s.is_empty()).or(text("session_id")),
-                        cwd: text("cwd"),
-                        sidechain: true,
-                        key_file: environ.get("FLEETD_KEY_FILE").map(String::as_str).filter(|s| !s.is_empty()),
-                        rest: Ok(None),
-                        tool_use_id: text("tool_use_id"),
-                        held: false,
-                        global_dir: &self.config.global_dir,
-                        now,
-                        payload: Some(&**payload),
-                        helper_agent,
-                        helper_to,
-                        tasks: self.config.tasks.get(),
-                    };
-                    if let Some((note, effect)) = crate::chatdelivery::helper_row_comments(&oc_boundary) {
-                        if let Some(text) = note {
-                            judgment.notes.push(text);
-                        }
-                        if let Ok(valid) = ValidatedEffect::from_host_effect(&effect) {
-                            after.push(valid);
-                        }
-                    }
+                if let Some(seam) = seam.filter(|_| self.config.rungs.iter().any(|r| r == crate::chatdelivery::RULE)) {
+                    let (note, effects) = crate::chatdelivery::before_tool(seam, &boundary);
+                    judgment.notes.extend(note);
+                    after.extend(effects.iter().filter_map(|e| ValidatedEffect::from_host_effect(e).ok()));
                 }
             }
             if matches!(event, Event::PostToolUse | Event::PostToolUseFailure) {
@@ -1080,6 +1080,8 @@ impl ProductionRuleHost {
 
         // Every notice is joined: one that only explains, and this context has heard, is left out (crate::answer_limit).
         crate::answer_limit::explain_once(&self.config.state_root, event, call.payload(), &mut judgment, &mut after);
+
+        if event == Event::Stop && stop_halt.is_none() && matches!(judgment.verdict, Verdict::Allow { .. }) { self.outside_turn_ends(call); }
 
         // A refused or missing answer renders no door note (adapters.rs drops judgment.notes on PreToolUse deny),
         // so door-note latches must not be spent or stamp `door-last-line` when another rung refused the call.

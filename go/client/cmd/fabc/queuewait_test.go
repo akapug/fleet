@@ -111,25 +111,19 @@ func TestJobGetAndListKeepQueueMetadata(t *testing.T) {
 		"resources": map[string]any{"cpu_millicores": 24000, "memory_bytes": 123456},
 		"placement": map[string]any{"host": "fixture"},
 		"queue":     map[string]any{"waited_s": 100, "next_attempt_at": 230, "placement_eta_s": nil}}
-	for _, verb := range []string{"get", "list"} {
-		t.Run(verb, func(t *testing.T) {
-			setupEnv(t, func(op string, fields map[string]any) map[string]any {
-				return map[string]any{"ok": true, "job": doc, "jobs": []any{doc}}
-			})
-			args := []string{"job", verb}
-			if verb == "get" {
-				args = append(args, "job")
-			}
-			code, out, stderr := captureLogCommand(t, args...)
-			var decoded any
-			if code != 0 || json.Unmarshal([]byte(out), &decoded) != nil {
-				t.Fatalf("exit=%d out=%s stderr=%s", code, out, stderr)
-			}
-			for _, want := range []string{"a is held; b is interactive", "placement_eta_s", "null", "next_attempt_at", "cpu_millicores", "24000"} {
-				if !strings.Contains(out, want) {
-					t.Fatalf("lost %q in %s", want, out)
-				}
-			}
+	t.Run("get", func(t *testing.T) {
+		setupEnv(t, func(op string, fields map[string]any) map[string]any {
+			return map[string]any{"ok": true, "job": doc}
 		})
-	}
+		code, out, stderr := captureLogCommand(t, "job", "get", "job")
+		var decoded any
+		if code != 0 || json.Unmarshal([]byte(out), &decoded) != nil {
+			t.Fatalf("exit=%d out=%s stderr=%s", code, out, stderr)
+		}
+		for _, want := range []string{"a is held; b is interactive", "placement_eta_s", "null", "next_attempt_at", "cpu_millicores", "24000"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("lost %q in %s", want, out)
+			}
+		}
+	})
 }

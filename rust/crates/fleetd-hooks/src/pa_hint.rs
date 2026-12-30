@@ -114,6 +114,7 @@ impl PaHints {
     /// grep (`rewrote`) is not told again. None when `assistant.command` is empty or no literal pattern is read.
     pub fn grep_hint(&self, payload: &Map<String, Value>, rewrote: bool) -> Option<String> {
         if self.assistant.is_empty()
+            || fleetd_infra::assistant::is_opt_out(&self.assistant)
             || self.assistant.iter().any(|w| w.is_empty() || !w.bytes().all(|b| b.is_ascii_alphanumeric() || b"_./+-".contains(&b)))
         {
             return None;

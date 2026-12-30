@@ -9,7 +9,7 @@
 //! worked out once per finished run. A run added or dropped is named until it is written (`unwritten`), so a commit
 //! copies and compares no history.
 
-use crate::engine::{DEFAULT_LEARNED_CLAIM_PRIOR_FRESH_S, LEARNED_CLAIM_PRIOR_FRESH_S};
+use crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S;
 use crate::measured_speed::{SpeedPolicy, SpeedSums};
 use crate::store::{StoreSnapshot, WallSample};
 use crate::FabConfig;
@@ -41,7 +41,7 @@ impl Keep {
         let live = |key: &str| snap.settings.get(key).or_else(|| config.extra.get(key)).and_then(Value::as_u64);
         let count = |key: &str, set: usize| live(key).and_then(|n| usize::try_from(n).ok()).unwrap_or(set);
         Self {
-            age_ms: learned_fresh_ms(config, snap).max(FINISH_KEPT_MS).max(crate::MEASURED_SPEED_HALF_LIFE_S * 1000 * SPEED_HALF_LIVES),
+            age_ms: learned_fresh_ms().max(FINISH_KEPT_MS).max(crate::MEASURED_SPEED_HALF_LIFE_S * 1000 * SPEED_HALF_LIVES),
             per_node: crate::FINISH_RUNS_KEPT
                 .max(count("placement.learned_claim_runs", config.book_policy.learned_claim_runs))
                 .max(count("placement.finish_runs_min", config.finish_runs_min))
@@ -51,10 +51,9 @@ impl Keep {
     }
 }
 
-/// placement.learned_claim_prior_fresh_s in ms: how old a run may be to count in a learned width.
-pub(crate) fn learned_fresh_ms(config: &FabConfig, snap: &StoreSnapshot) -> u64 {
-    snap.settings.get(LEARNED_CLAIM_PRIOR_FRESH_S).or_else(|| config.extra.get(LEARNED_CLAIM_PRIOR_FRESH_S)).and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_LEARNED_CLAIM_PRIOR_FRESH_S).max(1).saturating_mul(1000)
+/// How old a run may be, in ms, to count in a learned width.
+pub(crate) fn learned_fresh_ms() -> u64 {
+    LEARNED_CLAIM_PRIOR_FRESH_S.max(1).saturating_mul(1000)
 }
 
 #[derive(Debug)]
@@ -294,9 +293,8 @@ mod tests {
         let config = FabConfig::for_dir(std::path::Path::new("/nonexistent"));
         let mut snap = StoreSnapshot::new("d", 1, "i".into());
         assert_eq!(Keep::of(&config, &snap), Keep { age_ms: 30 * HOUR, per_node: 12, max_bytes: 16 << 20 });
-        snap.settings.insert(LEARNED_CLAIM_PRIOR_FRESH_S.into(), 172_800.into());
         snap.settings.insert("placement.learned_claim_runs".into(), 20.into());
-        assert_eq!(Keep::of(&config, &snap), Keep { age_ms: 48 * HOUR, per_node: 20, max_bytes: 16 << 20 }, "a rule set wider keeps its own runs");
+        assert_eq!(Keep::of(&config, &snap), Keep { age_ms: 30 * HOUR, per_node: 20, max_bytes: 16 << 20 }, "a rule set wider keeps its own runs");
     }
 
     #[test]

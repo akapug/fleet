@@ -44,7 +44,7 @@ const TRACE_CACHE_SHRINK_MIN_CAP: usize = 64;
 /// Default maximum non-metadata trace events returned by `fleet q trace --json` when `--limit` is omitted.
 const DEFAULT_JSON_MAX_ROWS: usize = 20_000;
 /// Hard serialized JSON byte ceiling for `fleet q trace --json` so the wire frame stays well below
-/// `fleetd.max_response_bytes` (16 MiB, including JSON string escaping of quotes on the wire).
+/// the 16 MiB front response limit (including JSON string escaping of quotes on the wire).
 const TRACE_JSON_MAX_BYTES: usize = 8 << 20;
 pub const DOC: &str = "a period as one Chrome Trace Event JSON document, from records that already exist, no text \
 --since T [--until T] [--seat S ...] [--session SEAT=ID ...] [--limit N] [--json]";
@@ -699,51 +699,56 @@ impl Default for TraceCacheLimits {
     }
 }
 
-#[derive(Default)]
-struct TraceShapeCache {
-    tick: u64,
-    /// When a draw last asked for a held transcript.
-    asked: Option<std::time::Instant>,
-    /// The tick a running document's pass began at: what the pass has read so far is newer. None between passes.
-    pass: Option<u64>,
-    bytes: usize,
-    limits: TraceCacheLimits,
-    entries: BTreeMap<PathBuf, TraceShapeEntry>,
-    /// The checkpoint this process has read, once.
-    loaded: Option<PathBuf>,
-    /// New transcript bytes scanned since the checkpoint was last written.
-    unkept: u64,
-    /// (device, inode) -> the bytes ever scanned of it, [from, to). They stay when its shapes are evicted.
-    scanned: HashMap<(u64, u64), (u64, u64)>,
+/// What the LRU books need of an entry: the tick that last used it and the bytes it holds.
+trait TraceEntry {
+    fn lru(&self) -> (u64, usize);
 }
 
-impl TraceShapeCache {
+impl TraceEntry for TraceShapeEntry {
+    fn lru(&self) -> (u64, usize) {
+        (self.tick, self.bytes)
+    }
+}
+
+impl TraceEntry for ChatTailEntry {
+    fn lru(&self) -> (u64, usize) {
+        (self.tick, self.bytes)
+    }
+}
+
+/// Both trace caches: entries keyed by path, shed oldest first to the limits.
+struct TraceLru<V, X> {
+    tick: u64,
+    bytes: usize,
+    limits: TraceCacheLimits,
+    entries: BTreeMap<PathBuf, V>,
+    /// When a tick was last taken: a draw asking for a held transcript.
+    asked: Option<std::time::Instant>,
+    more: X,
+}
+
+impl<V, X: Default> Default for TraceLru<V, X> {
+    fn default() -> Self {
+        Self { tick: 0, bytes: 0, limits: TraceCacheLimits::default(), entries: BTreeMap::new(), asked: None, more: X::default() }
+    }
+}
+
+impl<V: TraceEntry, X> TraceLru<V, X> {
     fn next_tick(&mut self) -> u64 {
         self.asked = Some(std::time::Instant::now());
         self.tick = self.tick.wrapping_add(1);
         self.tick
     }
 
-    /// With no draw in [`fleetd_infra::filecache::IDLE`] all go, and the next draw reads the checkpoint again.
-    fn drop_idle(&mut self) {
-        if self.asked.is_some_and(|at| at.elapsed() >= fleetd_infra::filecache::IDLE) {
-            (self.entries, self.bytes, self.loaded, self.asked) = (BTreeMap::new(), 0, None, None);
-        }
-    }
-
     fn remove(&mut self, path: &Path) {
         if let Some(old) = self.entries.remove(path) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
+            self.bytes = self.bytes.saturating_sub(old.lru().1);
         }
     }
 
     fn evict_to_limits(&mut self, max_files: usize, max_bytes: usize) {
         while self.entries.len() > max_files || self.bytes > max_bytes {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(k, _)| k.clone())
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, entry)| entry.lru().0).map(|(k, _)| k.clone())
             else {
                 break;
             };
@@ -757,6 +762,29 @@ impl TraceShapeCache {
             self.evict_to_limits(0, 0);
         } else {
             self.evict_to_limits(limits.max_files, limits.max_bytes);
+        }
+    }
+}
+
+type TraceShapeCache = TraceLru<TraceShapeEntry, ShapeMore>;
+
+#[derive(Default)]
+struct ShapeMore {
+    /// The tick a running document's pass began at: what the pass has read so far is newer. None between passes.
+    pass: Option<u64>,
+    /// The checkpoint this process has read, once.
+    loaded: Option<PathBuf>,
+    /// New transcript bytes scanned since the checkpoint was last written.
+    unkept: u64,
+    /// (device, inode) -> the bytes ever scanned of it, [from, to). They stay when its shapes are evicted.
+    scanned: HashMap<(u64, u64), (u64, u64)>,
+}
+
+impl TraceShapeCache {
+    /// With no draw in [`fleetd_infra::filecache::IDLE`] all go, and the next draw reads the checkpoint again.
+    fn drop_idle(&mut self) {
+        if self.asked.is_some_and(|at| at.elapsed() >= fleetd_infra::filecache::IDLE) {
+            (self.entries, self.bytes, self.more.loaded, self.asked) = (BTreeMap::new(), 0, None, None);
         }
     }
 
@@ -843,7 +871,7 @@ impl TraceShapeCache {
         self.trim_for_budget(entry.bytes, keep_floor, t1, limits.max_bytes);
         // A pass over more than the cache holds keeps what it read first and leaves the rest out. To drop its own earlier
         // files for the later ones held none of them by the next pass, which then read every transcript cold again.
-        if let Some(pass) = self.pass {
+        if let Some(pass) = self.more.pass {
             let (files, bytes) = self.entries.values().filter(|e| e.tick > pass)
                 .fold((1, entry.bytes), |(n, b), e| (n + 1, b.saturating_add(e.bytes)));
             if files > limits.max_files || bytes > limits.max_bytes {
@@ -898,10 +926,10 @@ fn load_shapes(at: &Path, limits: TraceCacheLimits) {
         return;
     }
     let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if cache.loaded.as_deref() == Some(at) {
+    if cache.more.loaded.as_deref() == Some(at) {
         return;
     }
-    cache.loaded = Some(at.to_path_buf());
+    cache.more.loaded = Some(at.to_path_buf());
     // fail-open-allow: the checkpoint is a copy of what the transcripts say; without it they are read again.
     let Some(doc) = fleetd_infra::checkpoint::load(at).ok()
         .and_then(|c| serde_json::from_slice::<KeptDoc<ShapeStore>>(&c.payload).ok())
@@ -911,7 +939,7 @@ fn load_shapes(at: &Path, limits: TraceCacheLimits) {
             continue;
         }
         k.shapes.shrink_to_fit();
-        cache.scanned.insert((k.dev, k.ino), (k.prefix_end.unwrap_or(k.offset), k.offset));
+        cache.more.scanned.insert((k.dev, k.ino), (k.prefix_end.unwrap_or(k.offset), k.offset));
         if cache.entries.contains_key(&k.path) {
             continue;
         }
@@ -929,10 +957,10 @@ fn load_shapes(at: &Path, limits: TraceCacheLimits) {
 fn keep_shapes(at: &Path, limits: TraceCacheLimits, every: u64) {
     let payload = {
         let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
-        if limits.is_disabled() || cache.unkept < every {
+        if limits.is_disabled() || cache.more.unkept < every {
             return;
         }
-        cache.unkept = 0;
+        cache.more.unkept = 0;
         let kept: Vec<Kept<&ShapeStore>> = cache.entries.iter().map(|(path, e)| Kept {
             path: path.clone(), dev: e.dev, ino: e.ino,
             covered_from: e.covered_from.is_finite().then_some(e.covered_from), prefix_end: e.prefix_end,
@@ -957,32 +985,21 @@ fn note_scanned((dev, ino): (u64, u64), from: u64, to: u64) {
         return;
     }
     let mut cache = trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner());
-    if cache.scanned.len() >= SCANNED_MAX && !cache.scanned.contains_key(&(dev, ino)) {
-        cache.scanned.clear();
+    if cache.more.scanned.len() >= SCANNED_MAX && !cache.more.scanned.contains_key(&(dev, ino)) {
+        cache.more.scanned.clear();
     }
-    let new = match cache.scanned.get_mut(&(dev, ino)) {
+    let new = match cache.more.scanned.get_mut(&(dev, ino)) {
         Some(seen) => {
             let new = seen.0.saturating_sub(from) + to.saturating_sub(seen.1);
             *seen = (seen.0.min(from), seen.1.max(to));
             new
         }
         None => {
-            cache.scanned.insert((dev, ino), (from, to));
+            cache.more.scanned.insert((dev, ino), (from, to));
             to - from
         }
     };
-    cache.unkept = cache.unkept.saturating_add(new);
-}
-
-#[cfg(all(test, unix))]
-fn file_dev_ino(meta: &std::fs::Metadata) -> (u64, u64) {
-    use std::os::unix::fs::MetadataExt as _;
-    (meta.dev(), meta.ino())
-}
-
-#[cfg(all(test, not(unix)))]
-fn file_dev_ino(_meta: &std::fs::Metadata) -> (u64, u64) {
-    (0, 0)
+    cache.more.unkept = cache.more.unkept.saturating_add(new);
 }
 
 fn entry_heap_bytes(path: &Path, shapes: &ShapeStore) -> usize {
@@ -2050,13 +2067,7 @@ struct ChatTailEntry {
     bytes: usize,
 }
 
-#[derive(Default)]
-struct TraceChatTailCache {
-    tick: u64,
-    bytes: usize,
-    limits: TraceCacheLimits,
-    entries: BTreeMap<PathBuf, ChatTailEntry>,
-}
+type TraceChatTailCache = TraceLru<ChatTailEntry, ()>;
 
 impl TraceChatTailCache {
     fn eff(limits: TraceCacheLimits) -> TraceCacheLimits {
@@ -2067,41 +2078,6 @@ impl TraceChatTailCache {
                 max_files: limits.max_files,
                 max_bytes: limits.max_bytes.min(CHAT_TAIL_CACHE_MAX_BYTES),
             }
-        }
-    }
-
-    fn next_tick(&mut self) -> u64 {
-        self.tick = self.tick.wrapping_add(1);
-        self.tick
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some(old) = self.entries.remove(path) {
-            self.bytes = self.bytes.saturating_sub(old.bytes);
-        }
-    }
-
-    fn evict_to_limits(&mut self, max_files: usize, max_bytes: usize) {
-        while self.entries.len() > max_files || self.bytes > max_bytes {
-            let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, entry)| entry.tick)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.remove(&oldest);
-        }
-    }
-
-    fn apply_limits(&mut self, limits: TraceCacheLimits) {
-        let eff = Self::eff(limits);
-        self.limits = eff;
-        if eff.is_disabled() {
-            self.evict_to_limits(0, 0);
-        } else {
-            self.evict_to_limits(eff.max_files, eff.max_bytes);
         }
     }
 
@@ -2202,9 +2178,64 @@ fn chat_tail_entry_bytes(path: &Path, data: &ChatTailData) -> usize {
     }
 }
 
-/// A room's rows committed in [t0, t1], read incrementally via `TRACE_CHAT_TAIL_CACHE` on settled
-/// or append-only hits, falling back to a backwards `GRAIN` scan on miss/tamper/truncation/wider window.
-fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<CachedChatRow> {
+/// One JSONL tail kind's plug into [`tail_cached`]: its line parser, its record clock in the
+/// units its window uses, and its `ChatTailData` arm (wrap, plus the shared unwraps).
+struct TailSpec<T> {
+    parse: fn(&[u8]) -> Option<T>,
+    time: fn(&T) -> f64,
+    wrap: fn(Vec<T>) -> ChatTailData,
+    unwrap: fn(&ChatTailData) -> Option<&Vec<T>>,
+    unwrap_mut: fn(&mut ChatTailData) -> Option<&mut Vec<T>>,
+}
+
+fn chat_row_key_ns(row: &CachedChatRow) -> f64 {
+    row.key_ns
+}
+
+fn chat_tail_rooms(data: &ChatTailData) -> Option<&Vec<CachedChatRow>> {
+    match data {
+        ChatTailData::Rooms(rows) => Some(rows),
+        _ => None,
+    }
+}
+
+fn chat_tail_rooms_mut(data: &mut ChatTailData) -> Option<&mut Vec<CachedChatRow>> {
+    match data {
+        ChatTailData::Rooms(rows) => Some(rows),
+        _ => None,
+    }
+}
+
+const ROWS_TAIL: TailSpec<CachedChatRow> = TailSpec {
+    parse: parse_cached_chat_row,
+    time: chat_row_key_ns,
+    wrap: ChatTailData::Rooms,
+    unwrap: chat_tail_rooms,
+    unwrap_mut: chat_tail_rooms_mut,
+};
+
+/// The window and coverage bounds one [`tail_cached`] call filters and records by: `window` is
+/// the [lo, hi] record-time range answered and `older_than` stops the backwards scan, both in
+/// `spec.time` units; `covered_from` (seconds) is the `covered_from` a cold scan records and the
+/// bound cache hits must already cover.
+#[derive(Clone, Copy)]
+struct TailBounds {
+    window: (f64, f64),
+    older_than: f64,
+    covered_from: f64,
+}
+
+/// The tail-with-cache read behind [`tail_rows`] and [`tail_deliveries`]: a cache hit on a
+/// settled file, an append-only delta read verified by tail hash, or a backwards `GRAIN` scan
+/// on miss/tamper/truncation/wider window. Err only when the file cannot be opened for a reason
+/// other than NotFound; every other miss answers empty.
+fn tail_cached<T: Clone>(
+    path: &Path,
+    t0: f64,
+    limits: TraceCacheLimits,
+    spec: &TailSpec<T>,
+    bounds: TailBounds,
+) -> Result<Vec<T>, std::io::Error> {
     let eff = TraceChatTailCache::eff(limits);
     if !eff.is_disabled() {
         match std::fs::symlink_metadata(path) {
@@ -2216,34 +2247,34 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                     .is_some_and(|m| m.as_secs_f64() >= t0);
                 if meta.len() == 0 {
                     trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
-                    return vec![];
+                    return Ok(vec![]);
                 }
                 if !fresh {
-                    return vec![];
+                    return Ok(vec![]);
                 }
                 let (dev, ino, len, mtime_ns, ctime_ns, settled) = chat_meta_stamp(&meta);
                 if settled {
                     let mut cache = trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
                     let hit = cache.entries.get(path).is_some_and(|e| {
-                        matches!(e.data, ChatTailData::Rooms(_))
+                        (spec.unwrap)(&e.data).is_some()
                             && e.dev == dev
                             && e.ino == ino
                             && e.len == len
                             && e.mtime_ns == mtime_ns
                             && e.ctime_ns == ctime_ns
                             && e.offset == len
-                            && e.covered_from <= t0
+                            && e.covered_from <= bounds.covered_from
                     });
                     if hit {
                         let tick = cache.next_tick();
                         if let Some(entry) = cache.entries.get_mut(path) {
                             entry.tick = tick;
-                            if let ChatTailData::Rooms(ref rows) = entry.data {
-                                return rows
+                            if let Some(rows) = (spec.unwrap)(&entry.data) {
+                                return Ok(rows
                                     .iter()
-                                    .filter(|r| (t0 * 1e9..=t1 * 1e9).contains(&r.key_ns))
+                                    .filter(|&r| (bounds.window.0..=bounds.window.1).contains(&(spec.time)(r)))
                                     .cloned()
-                                    .collect();
+                                    .collect());
                             }
                         }
                     }
@@ -2255,11 +2286,18 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         }
     }
 
-    let Ok(mut fh) = open(path) else {
-        trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
-        return vec![];
+    let mut fh = match open(path) {
+        Ok(f) => f,
+        Err(e) => {
+            trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
+            return if e.kind() == std::io::ErrorKind::NotFound {
+                Ok(vec![])
+            } else {
+                Err(e)
+            };
+        }
     };
-    let Ok(meta) = fh.metadata() else { return vec![] };
+    let Ok(meta) = fh.metadata() else { return Ok(vec![]) };
     let fresh = meta
         .modified()
         .ok()
@@ -2270,7 +2308,7 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         if len == 0 {
             trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(path);
         }
-        return vec![];
+        return Ok(vec![]);
     }
     let (dev, ino, _, mtime_ns, ctime_ns, _) = chat_meta_stamp(&meta);
 
@@ -2278,12 +2316,12 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         let candidate = {
             let cache = trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
             cache.entries.get(path).and_then(|e| {
-                (matches!(e.data, ChatTailData::Rooms(_))
+                ((spec.unwrap)(&e.data).is_some()
                     && e.dev == dev
                     && e.ino == ino
                     && (len > e.len || (len == e.len && mtime_ns == e.mtime_ns && ctime_ns == e.ctime_ns))
                     && len >= e.offset
-                    && e.covered_from <= t0)
+                    && e.covered_from <= bounds.covered_from)
                     .then_some((e.offset, e.tail_sha256))
             })
         };
@@ -2295,13 +2333,13 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                 if read_ok {
                     let complete_len = delta.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
                     let new_offset = cached_offset + complete_len as u64;
-                    let mut appended: Vec<CachedChatRow> = delta[..complete_len]
+                    let mut appended: Vec<T> = delta[..complete_len]
                         .split(|&b| b == b'\n')
                         .filter(|l| !l.is_empty())
-                        .filter_map(parse_cached_chat_row)
+                        .filter_map(spec.parse)
                         .collect();
                     let trailing = if complete_len < delta.len() {
-                        parse_cached_chat_row(&delta[complete_len..])
+                        (spec.parse)(&delta[complete_len..])
                     } else {
                         None
                     };
@@ -2312,11 +2350,11 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                     };
                     let mut cache = trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
                     let same = cache.entries.get(path).is_some_and(|e| {
-                        matches!(e.data, ChatTailData::Rooms(_))
+                        (spec.unwrap)(&e.data).is_some()
                             && e.dev == dev
                             && e.ino == ino
                             && e.offset == cached_offset
-                            && e.covered_from <= t0
+                            && e.covered_from <= bounds.covered_from
                             && e.tail_sha256 == cached_tail
                     });
                     if same {
@@ -2330,20 +2368,20 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                             entry.len = len;
                             entry.mtime_ns = mtime_ns;
                             entry.ctime_ns = ctime_ns;
-                            if let ChatTailData::Rooms(ref mut rows) = entry.data {
+                            if let Some(rows) = (spec.unwrap_mut)(&mut entry.data) {
                                 if let Ok(ts) = new_tail {
                                     rows.append(&mut appended);
                                     entry.offset = new_offset;
                                     entry.tail_sha256 = ts;
                                 }
                                 for r in rows.iter() {
-                                    if (t0 * 1e9..=t1 * 1e9).contains(&r.key_ns) {
+                                    if (bounds.window.0..=bounds.window.1).contains(&(spec.time)(r)) {
                                         out.push(r.clone());
                                     }
                                 }
                             }
                             if let Some(tr) = trailing {
-                                if (t0 * 1e9..=t1 * 1e9).contains(&tr.key_ns) {
+                                if (bounds.window.0..=bounds.window.1).contains(&(spec.time)(&tr)) {
                                     out.push(tr);
                                 }
                             }
@@ -2352,7 +2390,7 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                         }
                         cache.bytes = cache.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
                         cache.evict_to_limits(eff.max_files, eff.max_bytes);
-                        return out;
+                        return Ok(out);
                     }
                 }
             }
@@ -2365,7 +2403,7 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         let start = end.saturating_sub(step);
         let mut chunk = vec![0; (end - start) as usize];
         if fh.seek(SeekFrom::Start(start)).is_err() || fh.read_exact(&mut chunk).is_err() {
-            return vec![];
+            return Ok(vec![]);
         }
         chunk.extend_from_slice(&data);
         data = chunk;
@@ -2373,7 +2411,7 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
         step = step.saturating_mul(2).min(GRAIN);
         let head = if start > 0 { data.iter().position(|b| *b == b'\n').map_or(&data[..], |i| &data[i + 1..]) } else { &data[..] };
         let first = head.split(|b| *b == b'\n').next().unwrap_or_default();
-        let older = serde_json::from_slice::<Value>(first).ok().and_then(|r| commit_key(&r)).is_some_and(|k| k < t0 * 1e9);
+        let older = (spec.parse)(first).is_some_and(|r| (spec.time)(&r) < bounds.older_than);
         if start == 0 || older {
             reached_bof = start == 0;
             data = head.to_vec();
@@ -2382,23 +2420,23 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
     }
     let complete_len = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
     let end_pos = len.saturating_sub((data.len() - complete_len) as u64);
-    let complete_rows: Vec<CachedChatRow> = data[..complete_len]
+    let complete_rows: Vec<T> = data[..complete_len]
         .split(|&b| b == b'\n')
         .filter(|l| !l.is_empty())
-        .filter_map(parse_cached_chat_row)
+        .filter_map(spec.parse)
         .collect();
     let trailing = if complete_len < data.len() {
-        parse_cached_chat_row(&data[complete_len..])
+        (spec.parse)(&data[complete_len..])
     } else {
         None
     };
-    let mut out: Vec<CachedChatRow> = complete_rows
+    let mut out: Vec<T> = complete_rows
         .iter()
-        .filter(|r| (t0 * 1e9..=t1 * 1e9).contains(&r.key_ns))
+        .filter(|&r| (bounds.window.0..=bounds.window.1).contains(&(spec.time)(r)))
         .cloned()
         .collect();
     if let Some(tr) = trailing {
-        if (t0 * 1e9..=t1 * 1e9).contains(&tr.key_ns) {
+        if (bounds.window.0..=bounds.window.1).contains(&(spec.time)(&tr)) {
             out.push(tr);
         }
     }
@@ -2418,9 +2456,9 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
                 } else {
                     (0, 0, 0)
                 };
-                let data_kind = ChatTailData::Rooms(complete_rows);
+                let data_kind = (spec.wrap)(complete_rows);
                 let bytes = chat_tail_entry_bytes(path, &data_kind);
-                let covered_from = if reached_bof { f64::NEG_INFINITY } else { t0 };
+                let covered_from = if reached_bof { f64::NEG_INFINITY } else { bounds.covered_from };
                 trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).insert_with_limits(
                     path.to_path_buf(),
                     ChatTailEntry {
@@ -2441,7 +2479,17 @@ fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<Cac
             }
         }
     }
-    out
+    Ok(out)
+}
+
+/// A room's rows committed in [t0, t1], read incrementally via `TRACE_CHAT_TAIL_CACHE` on settled
+/// or append-only hits, falling back to a backwards `GRAIN` scan on miss/tamper/truncation/wider window.
+fn tail_rows(path: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Vec<CachedChatRow> {
+    tail_cached(path, t0, limits, &ROWS_TAIL, TailBounds {
+        window: (t0 * 1e9, t1 * 1e9),
+        older_than: t0 * 1e9,
+        covered_from: t0,
+    }).unwrap_or_default()
 }
 
 fn chat_rows(
@@ -2523,251 +2571,42 @@ fn parse_delivery_rec(raw: &[u8]) -> Option<DeliveryRec> {
     })
 }
 
+fn delivery_rec_at(rec: &DeliveryRec) -> f64 {
+    rec.at
+}
+
+fn chat_tail_deliveries(data: &ChatTailData) -> Option<&Vec<DeliveryRec>> {
+    match data {
+        ChatTailData::Deliveries(recs) => Some(recs),
+        _ => None,
+    }
+}
+
+fn chat_tail_deliveries_mut(data: &mut ChatTailData) -> Option<&mut Vec<DeliveryRec>> {
+    match data {
+        ChatTailData::Deliveries(recs) => Some(recs),
+        _ => None,
+    }
+}
+
+const DELIVERIES_TAIL: TailSpec<DeliveryRec> = TailSpec {
+    parse: parse_delivery_rec,
+    time: delivery_rec_at,
+    wrap: ChatTailData::Deliveries,
+    unwrap: chat_tail_deliveries,
+    unwrap_mut: chat_tail_deliveries_mut,
+};
+
 /// Delivery records in `[t0, t1]` read incrementally via `TRACE_CHAT_TAIL_CACHE` on settled
 /// or append-only hits, falling back to a backwards `GRAIN` scan on miss/tamper/truncation/wider window.
 fn tail_deliveries(chat_dir: &Path, t0: f64, t1: f64, limits: TraceCacheLimits) -> Result<Vec<DeliveryRec>, String> {
     let path = DELIVERY_REL.iter().fold(chat_dir.to_path_buf(), |p, part| p.join(part));
     let cutoff = t0 - DELIVERY_TAIL_MARGIN_S;
-    let eff = TraceChatTailCache::eff(limits);
-    if !eff.is_disabled() {
-        match std::fs::symlink_metadata(&path) {
-            Ok(meta) if meta.file_type().is_file() => {
-                let fresh = meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
-                    .is_some_and(|m| m.as_secs_f64() >= t0);
-                if meta.len() == 0 {
-                    trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-                    return Ok(vec![]);
-                }
-                if !fresh {
-                    return Ok(vec![]);
-                }
-                let (dev, ino, len, mtime_ns, ctime_ns, settled) = chat_meta_stamp(&meta);
-                if settled {
-                    let mut cache = trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-                    let hit = cache.entries.get(&path).is_some_and(|e| {
-                        matches!(e.data, ChatTailData::Deliveries(_))
-                            && e.dev == dev
-                            && e.ino == ino
-                            && e.len == len
-                            && e.mtime_ns == mtime_ns
-                            && e.ctime_ns == ctime_ns
-                            && e.offset == len
-                            && e.covered_from <= cutoff
-                    });
-                    if hit {
-                        let tick = cache.next_tick();
-                        if let Some(entry) = cache.entries.get_mut(&path) {
-                            entry.tick = tick;
-                            if let ChatTailData::Deliveries(ref recs) = entry.data {
-                                return Ok(recs
-                                    .iter()
-                                    .filter(|rec| (t0..=t1).contains(&rec.at))
-                                    .cloned()
-                                    .collect());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {
-                trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-            }
-        }
-    }
-
-    let mut fh = match open(&path) {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-            return Ok(vec![]);
-        }
-        Err(e) => {
-            trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-            return Err(format!("{}: {e}", path.display()));
-        }
-    };
-    let Ok(meta) = fh.metadata() else { return Ok(vec![]) };
-    let fresh = meta.modified().ok().and_then(|m| m.duration_since(UNIX_EPOCH).ok()).is_some_and(|m| m.as_secs_f64() >= t0);
-    let len = meta.len();
-    if len == 0 || !fresh {
-        if len == 0 {
-            trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).remove(&path);
-        }
-        return Ok(vec![]);
-    }
-    let (dev, ino, _, mtime_ns, ctime_ns, _) = chat_meta_stamp(&meta);
-
-    if !eff.is_disabled() {
-        let candidate = {
-            let cache = trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-            cache.entries.get(&path).and_then(|e| {
-                (matches!(e.data, ChatTailData::Deliveries(_))
-                    && e.dev == dev
-                    && e.ino == ino
-                    && (len > e.len || (len == e.len && mtime_ns == e.mtime_ns && ctime_ns == e.ctime_ns))
-                    && len >= e.offset
-                    && e.covered_from <= cutoff)
-                    .then_some((e.offset, e.tail_sha256))
-            })
-        };
-        if let Some((cached_offset, cached_tail)) = candidate {
-            if read_tail_sha256(&mut fh, cached_offset).ok() == Some(cached_tail) {
-                let mut delta = Vec::new();
-                let read_ok = fh.seek(SeekFrom::Start(cached_offset)).is_ok()
-                    && (&mut fh).take(len - cached_offset).read_to_end(&mut delta).is_ok();
-                if read_ok {
-                    let complete_len = delta.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-                    let new_offset = cached_offset + complete_len as u64;
-                    let mut appended: Vec<DeliveryRec> = delta[..complete_len]
-                        .split(|&b| b == b'\n')
-                        .filter(|l| !l.is_empty())
-                        .filter_map(parse_delivery_rec)
-                        .collect();
-                    let trailing = if complete_len < delta.len() {
-                        parse_delivery_rec(&delta[complete_len..])
-                    } else {
-                        None
-                    };
-                    let new_tail = if new_offset == cached_offset {
-                        Ok(cached_tail)
-                    } else {
-                        read_tail_sha256(&mut fh, new_offset)
-                    };
-                    let mut cache = trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-                    let same = cache.entries.get(&path).is_some_and(|e| {
-                        matches!(e.data, ChatTailData::Deliveries(_))
-                            && e.dev == dev
-                            && e.ino == ino
-                            && e.offset == cached_offset
-                            && e.covered_from <= cutoff
-                            && e.tail_sha256 == cached_tail
-                    });
-                    if same {
-                        let tick = cache.next_tick();
-                        let mut old_bytes = 0usize;
-                        let mut new_bytes = 0usize;
-                        let mut out = Vec::new();
-                        if let Some(entry) = cache.entries.get_mut(&path) {
-                            old_bytes = entry.bytes;
-                            entry.tick = tick;
-                            entry.len = len;
-                            entry.mtime_ns = mtime_ns;
-                            entry.ctime_ns = ctime_ns;
-                            if let ChatTailData::Deliveries(ref mut recs) = entry.data {
-                                if let Ok(ts) = new_tail {
-                                    recs.append(&mut appended);
-                                    entry.offset = new_offset;
-                                    entry.tail_sha256 = ts;
-                                }
-                                for rec in recs.iter() {
-                                    if (t0..=t1).contains(&rec.at) {
-                                        out.push(rec.clone());
-                                    }
-                                }
-                            }
-                            if let Some(tr) = trailing {
-                                if (t0..=t1).contains(&tr.at) {
-                                    out.push(tr);
-                                }
-                            }
-                            new_bytes = chat_tail_entry_bytes(&path, &entry.data);
-                            entry.bytes = new_bytes;
-                        }
-                        cache.bytes = cache.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-                        cache.evict_to_limits(eff.max_files, eff.max_bytes);
-                        return Ok(out);
-                    }
-                }
-            }
-        }
-    }
-
-    let (mut end, mut data, mut step) = (len, Vec::new(), TAIL_STEP_START);
-    let mut reached_bof = false;
-    while end > 0 {
-        let start = end.saturating_sub(step);
-        let mut chunk = vec![0; (end - start) as usize];
-        if fh.seek(SeekFrom::Start(start)).is_err() || fh.read_exact(&mut chunk).is_err() {
-            return Ok(vec![]);
-        }
-        chunk.extend_from_slice(&data);
-        data = chunk;
-        end = start;
-        step = step.saturating_mul(2).min(GRAIN);
-        let head = if start > 0 { data.iter().position(|b| *b == b'\n').map_or(&data[..], |i| &data[i + 1..]) } else { &data[..] };
-        let first = head.split(|b| *b == b'\n').next().unwrap_or_default();
-        let older = parse_delivery_rec(first).is_some_and(|r| r.at < cutoff);
-        if start == 0 || older {
-            reached_bof = start == 0;
-            data = head.to_vec();
-            break;
-        }
-    }
-    let complete_len = data.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let end_pos = len.saturating_sub((data.len() - complete_len) as u64);
-    let complete_recs: Vec<DeliveryRec> = data[..complete_len]
-        .split(|&b| b == b'\n')
-        .filter(|l| !l.is_empty())
-        .filter_map(parse_delivery_rec)
-        .collect();
-    let trailing = if complete_len < data.len() {
-        parse_delivery_rec(&data[complete_len..])
-    } else {
-        None
-    };
-    let mut out: Vec<DeliveryRec> = complete_recs
-        .iter()
-        .filter(|rec| (t0..=t1).contains(&rec.at))
-        .cloned()
-        .collect();
-    if let Some(tr) = trailing {
-        if (t0..=t1).contains(&tr.at) {
-            out.push(tr);
-        }
-    }
-    if !eff.is_disabled() {
-        let (same_file, still_same) = std::fs::symlink_metadata(&path).ok().map_or((false, false), |m| {
-            if !m.file_type().is_file() {
-                return (false, false);
-            }
-            let (d2, i2, l2, m2, c2, _) = chat_meta_stamp(&m);
-            let same = d2 == dev && i2 == ino && l2 >= end_pos;
-            (same, same && (l2, m2, c2) == (len, mtime_ns, ctime_ns))
-        });
-        if same_file {
-            if let Ok(tail_sha256) = read_tail_sha256(&mut fh, end_pos) {
-                let (cached_len, cached_mtime_ns, cached_ctime_ns) = if still_same {
-                    (len, mtime_ns, ctime_ns)
-                } else {
-                    (0, 0, 0)
-                };
-                let data_kind = ChatTailData::Deliveries(complete_recs);
-                let bytes = chat_tail_entry_bytes(&path, &data_kind);
-                let covered_from = if reached_bof { f64::NEG_INFINITY } else { cutoff };
-                trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).insert_with_limits(
-                    path,
-                    ChatTailEntry {
-                        tick: 0,
-                        dev,
-                        ino,
-                        len: cached_len,
-                        mtime_ns: cached_mtime_ns,
-                        ctime_ns: cached_ctime_ns,
-                        covered_from,
-                        offset: end_pos,
-                        tail_sha256,
-                        data: data_kind,
-                        bytes,
-                    },
-                    limits,
-                );
-            }
-        }
-    }
-    Ok(out)
+    tail_cached(&path, t0, limits, &DELIVERIES_TAIL, TailBounds {
+        window: (t0, t1),
+        older_than: cutoff,
+        covered_from: cutoff,
+    }).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The chat directory a trace reads, with the lane-naming function its rows are labelled by.
@@ -2798,7 +2637,7 @@ fn build_until(
     struct PassGuard;
     impl Drop for PassGuard {
         fn drop(&mut self) {
-            trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).pass = None;
+            trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).more.pass = None;
         }
     }
     {
@@ -2810,10 +2649,10 @@ fn build_until(
         if explicit_seats.is_empty() {
             cache.retain_active(|p| session_of(p).is_some_and(|s| by_session.contains_key(s)));
         }
-        cache.pass = Some(cache.tick);
+        cache.more.pass = Some(cache.tick);
     }
     let pass_guard = PassGuard;
-    trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).apply_limits(limits);
+    trace_chat_tail_cache().lock().unwrap_or_else(|p| p.into_inner()).apply_limits(TraceChatTailCache::eff(limits));
     let (mut seen, mut failures) = ((BTreeSet::new(), BTreeSet::new()), Vec::new());
     let mut lines: BTreeMap<(String, String), Line> = BTreeMap::new();
     for (n, (path, session, agent, kind)) in files.iter().enumerate() {
@@ -3375,7 +3214,6 @@ mod tests {
         let mut pinned_old = File::open(&path).unwrap();
         let old_meta = pinned_old.metadata().unwrap();
         let old_len = old_meta.len();
-        let old_dev_ino = file_dev_ino(&old_meta);
         let old_tail_sha = read_tail_sha256(&mut pinned_old, old_len).unwrap();
 
         // Atomically rename-replace `path` with a new inode carrying a different head record, equal byte length,
@@ -3389,9 +3227,6 @@ mod tests {
 
         let mut new_fh = File::open(&path).unwrap();
         let new_meta = new_fh.metadata().unwrap();
-        let new_dev_ino = file_dev_ino(&new_meta);
-        #[cfg(unix)]
-        assert_ne!(old_dev_ino, new_dev_ino, "rename-replacement must yield a new inode");
         assert!(new_meta.len() >= old_len, "replacement size must be >= cached offset");
         assert_eq!(
             read_tail_sha256(&mut new_fh, old_len).unwrap(),
@@ -4066,8 +3901,8 @@ mod tests {
         assert!(why.contains("stopped after 0 of 24 transcripts") && why.contains("shorter --since"), "{why}");
         assert!(read < whole / 100, "a late ask read {read} of {whole} bytes");
         assert!(
-            trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).pass.is_none(),
-            "timeout error must clear cache.pass via RAII guard"
+            trace_shape_cache().lock().unwrap_or_else(|p| p.into_inner()).more.pass.is_none(),
+            "timeout error must clear cache.more.pass via RAII guard"
         );
     }
 

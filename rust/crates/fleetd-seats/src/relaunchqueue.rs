@@ -7,12 +7,13 @@
 //!
 //! THE FIRE is the seat waker's look (crate::waketick, every `bones.seat_wake.look_s`), [`step`] per record:
 //! * the queued process still runs and its pane shows Claude Code's exit dialog (its "Background work is running"
-//!   question, a `seats.blocking_prompts` row, whose menu draws `seats.relaunch_now_dialog`, "Exit and stop tasks";
-//!   shown when background work runs, which the seat's own waiter always is; crate::relaunchstop::exit_dialog): the
-//!   dialog is confirmed on that option only when no background work of its own is live ([`live_work`]); while some
-//!   is, or its reading is UNKNOWN, Esc backs the dialog out and the record becomes a [`TURN_END`] one with
-//!   [`WAITS`], nothing typed, so a relaunch never ends an agent or a shell mid-flight and the seat is never left
-//!   deaf at the dialog. Both keys go through the one gated key door. `--force` confirms;
+//!   question, a `seats.blocking_prompts` row, whose menu draws "Exit and stop tasks"
+//!   ([`crate::relaunchstop::RELAUNCH_NOW_DIALOG`]); shown when background work runs, which the seat's own waiter
+//!   always is; crate::relaunchstop::exit_dialog): the dialog is confirmed on that option only when no background
+//!   work of its own is live ([`live_work`]); while some is, or its reading is UNKNOWN, Esc backs the dialog out
+//!   and the record becomes a [`TURN_END`] one with [`WAITS`], nothing typed, so a relaunch never ends an agent or
+//!   a shell mid-flight and the seat is never left deaf at the dialog. Both keys go through the one gated key door.
+//!   `--force` confirms;
 //! * every queued process has ended and the seat runs nothing: the seat is started again by the relaunch verb
 //!   itself (its rest, proxy and placement refusals asked again), the same start `--now` makes; a refusal keeps the
 //!   record and says why;
@@ -48,21 +49,19 @@ pub const TURN_END: &str = "turn_end";
 /// say what it waits on. The look types the exit (by asking the relaunch again) at the first look the seat reads between
 /// turns with none running.
 pub const WAITS: &str = "waits";
-/// When a [`TURN_END`] queue was first asked (epoch seconds): its `seats.relaunch_drain_s` runs from here, past which its
+/// When a [`TURN_END`] queue was first asked (epoch seconds): its 600 s drain bound runs from here, past which its
 /// status names the pid that outlived the bound.
 pub const QUEUED_AT: &str = "queued_at";
 
 pub const QUIET_AT: &str = "quiet_at";
 pub const TAKEN_BACK: &str = "taken_back";
-/// Seconds from the quiet turn to the restart, past which the word is taken back (0: never).
-pub const PROMISE_S: &str = "seats.restart_promise_s";
+/// Seconds from the quiet turn to the restart, past which the word is taken back (600 s).
+pub const PROMISE_DEFAULT_S: f64 = 600.0;
 /// Marks a queued relaunch as a fresh start (memory bound, node bound, or explicit `--fresh`).
 pub const FRESH_START: &str = "fresh_start";
 /// Recorded on a fresh-start queue once its hours bound elapsed without the start coming.
 pub const DRAIN_EXPIRED: &str = "drain_expired";
-/// Hours a queued fresh start (memory or node bound) pauses new helper work before ending the pause (0: off).
-pub const FRESH_START_DRAIN_H: &str = "seats.fresh_start_drain_h";
-/// Default hours for [`FRESH_START_DRAIN_H`].
+/// Hours a queued fresh start (memory or node bound) pauses new helper work before ending the pause.
 pub const FRESH_START_DRAIN_DEFAULT_H: f64 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -91,15 +90,6 @@ impl FreshStartDrain {
             Self::Draining { why, .. } | Self::Expired { why, .. } => why,
         }
     }
-}
-
-/// Read `seats.fresh_start_drain_h` from a settings map, falling back to [`FRESH_START_DRAIN_DEFAULT_H`].
-pub fn fresh_start_drain_h(values: &Map<String, Value>) -> f64 {
-    values
-        .get(FRESH_START_DRAIN_H)
-        .and_then(Value::as_f64)
-        .filter(|h| h.is_finite() && *h >= 0.0)
-        .unwrap_or(FRESH_START_DRAIN_DEFAULT_H)
 }
 
 fn format_hours(h: f64) -> String {
@@ -177,14 +167,14 @@ pub fn fresh_start_drain_of(doc: &Map<String, Value>, now: f64, bound_h: f64) ->
     if let Some(since) = since {
         if now - since >= bound_h * 3600.0 {
             return Some(FreshStartDrain::Expired {
-                why: format!("fresh-start drain pause ended after {hours} ({FRESH_START_DRAIN_H}): queued relaunch never came ({detail})"),
+                why: format!("fresh-start drain pause ended after {hours}: queued relaunch never came ({detail})"),
                 since,
                 bound_h,
             });
         }
     }
     Some(FreshStartDrain::Draining {
-        why: format!("drains for its fresh start ({detail}; bound {hours} via {FRESH_START_DRAIN_H})"),
+        why: format!("drains for its fresh start ({detail}; bound {hours})"),
         since,
         bound_h,
     })
@@ -233,7 +223,7 @@ pub fn owed_restart(records_dir: &Path, seat: &str, intent: Option<(f64, String)
     let at = crate::record::epoch_ts(since).unwrap_or_else(|| "an unread time".to_owned());
     Some(match held {
         Some(why) => (false, format!("the restart asked by {by} at {at} {}: {why}", crate::state::NOT_BACK)),
-        None if bound_s > 0.0 && now - since > bound_s => (false, format!("the restart asked by {by} {}: no process {bound_s:.0} s after {at} ({PROMISE_S})", crate::state::NOT_BACK)),
+        None if bound_s > 0.0 && now - since > bound_s => (false, format!("the restart asked by {by} {}: no process {bound_s:.0} s after {at}", crate::state::NOT_BACK)),
         None => (true, format!("it is restarting since {at}, asked by {by}")),
     })
 }
@@ -535,7 +525,7 @@ mod fresh_start_drain_tests {
 
         // Past the hours bound if the start never came: pause ends and says so.
         let expired = fresh_start_drain(&dir, "seat-a", t0 + 4.0 * 3600.0 + 1.0, 4.0).expect("expired");
-        assert!(matches!(expired, FreshStartDrain::Expired { .. }) && expired.why().contains("4h") && expired.why().contains(FRESH_START_DRAIN_H), "{expired:?}");
+        assert!(matches!(expired, FreshStartDrain::Expired { .. }) && expired.why().contains("4h"), "{expired:?}");
 
         // Bound 0 turns pause off.
         assert_eq!(fresh_start_drain(&dir, "seat-a", t0 + 60.0, 0.0), None);

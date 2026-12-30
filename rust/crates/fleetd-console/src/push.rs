@@ -141,6 +141,7 @@ impl PushHub {
             Some((Value::Object(map), _)) => {
                 let mut view = fleetd_infra::settings_until::until_view(&map, self.now_s());
                 fleetd_infra::settings_keyed::merge_shipped(&mut view, fleetd_infra::settings_read::shipped_fleet_json());
+                fleetd_infra::device_map::state_shipped(&mut view);
                 Ok(view)
             }
             Some(_) => Err("settings.json is not a JSON object".to_owned()),
@@ -312,7 +313,7 @@ impl PushHub {
             .into_iter()
             .find(|r| r.device == device && r.endpoint == endpoint)
         else {
-            return (404, json!({"error": "fleet can no longer reach this device. Switch Messages on this device off and on again."}));
+            return (404, json!({"error": "fleet can no longer reach this device. Turn messages off and on again."}));
         };
         // Its id is on record like any push's, so the device's "shown" of it counts.
         let id = fleetd_infra::crypto::random_bytes::<6>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_default();
@@ -321,9 +322,9 @@ impl PushHub {
             Ok(status) if (200..300).contains(&status) => (200, json!({"ok": true})),
             Ok(status) if status == 404 || status == 410 => {
                 let _ = self.update_rows(|rows| rows.retain(|r| r.endpoint != endpoint));
-                (502, json!({"error": format!("fleet can no longer reach this device. Switch Messages on this device off and on again. ({status})")}))
+                (502, json!({"error": "fleet can no longer reach this device. Turn messages off and on again."}))
             }
-            Ok(status) => (502, json!({"error": format!("the message service of this phone answered {status}. Try again in a few minutes.")})),
+            Ok(_status) => (502, json!({"error": "the message service of this phone did not take it. Try again in a few minutes."})),
             Err(why) => (502, json!({"error": why})),
         }
     }
@@ -410,9 +411,15 @@ impl PushHub {
         self.send(&json!({"card": card_id, "id": id, "kind": kind}))
     }
 
-    /// An alarm no card stands for: `{"alarm":"its title"}`, which the worker shows; the link is `/on-you`.
-    pub fn send_alarm(&self, title: &str, id: &str, kind: &str) -> Result<(), String> {
-        self.send(&json!({"alarm": title.chars().take(200).collect::<String>(), "id": id, "kind": kind}))
+    /// What no card stands for: the worker shows `title` with `text` under it, and a press opens `page` of this console.
+    pub fn send_alarm(&self, title: &str, text: &str, page: &str, id: &str, kind: &str) -> Result<(), String> {
+        // A push service takes 4,096 bytes, sealed.
+        let mut room = 3_000;
+        let text: String = text.trim().chars().take_while(|c| {
+            room -= if c.is_ascii_control() || matches!(c, '"' | '\\') { 6 } else { c.len_utf8() as i32 };
+            room >= 0
+        }).collect();
+        self.send(&json!({"alarm": title.chars().take(200).collect::<String>(), "text": text, "page": page, "id": id, "kind": kind}))
     }
 
     /// Every device at once, each under its own curl bound. Ok when one push service took it; else why each refused,
@@ -481,8 +488,88 @@ impl PushHub {
             .vapid
             .authorization(&origin, self.now_s() as i64, &self.subject())
             .map_err(|e| format!("the VAPID assertion would not sign: {e}"))?;
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(status) = try_test_deliver(&self.state_root, &row.device, &row.endpoint, &authorization, &body, plaintext) {
+            return status;
+        }
         post_push(&row.endpoint, &authorization, &body)
     }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_transport {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
+
+    #[derive(Clone, Debug)]
+    pub struct DeliveredPush {
+        pub device: String,
+        pub endpoint: String,
+        pub authorization: String,
+        pub sealed_len: usize,
+        pub payload: Value,
+    }
+
+    type Sink = Arc<dyn Fn(DeliveredPush) -> Result<u16, String> + Send + Sync>;
+
+    fn sinks() -> &'static Mutex<BTreeMap<PathBuf, Sink>> {
+        static SINKS: OnceLock<Mutex<BTreeMap<PathBuf, Sink>>> = OnceLock::new();
+        SINKS.get_or_init(|| Mutex::new(BTreeMap::new()))
+    }
+
+    fn key(state_root: &Path) -> PathBuf {
+        std::fs::canonicalize(state_root).unwrap_or_else(|_| state_root.to_path_buf())
+    }
+
+    pub struct TestPushGuard {
+        key: PathBuf,
+    }
+
+    impl Drop for TestPushGuard {
+        fn drop(&mut self) {
+            sinks().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.key);
+        }
+    }
+
+    /// Intercept sealed Web Push deliveries for `state_root` AFTER full admission, allow-list,
+    /// RFC 8291 encryption and VAPID signing, so a toy-fleet test never touches the network or a real phone.
+    pub fn intercept(state_root: &Path, sink: Sink) -> TestPushGuard {
+        let key = key(state_root);
+        sinks().lock().unwrap_or_else(|e| e.into_inner()).insert(key.clone(), sink);
+        TestPushGuard { key }
+    }
+
+    pub(super) fn deliver(
+        state_root: &Path,
+        device: &str,
+        endpoint: &str,
+        authorization: &str,
+        sealed: &[u8],
+        plaintext: &[u8],
+    ) -> Option<Result<u16, String>> {
+        let sink = sinks().lock().unwrap_or_else(|e| e.into_inner()).get(&key(state_root)).cloned()?;
+        let payload = serde_json::from_slice(plaintext).unwrap_or(Value::Null);
+        Some(sink(DeliveredPush {
+            device: device.to_owned(),
+            endpoint: endpoint.to_owned(),
+            authorization: authorization.to_owned(),
+            sealed_len: sealed.len(),
+            payload,
+        }))
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn try_test_deliver(
+    state_root: &Path,
+    device: &str,
+    endpoint: &str,
+    authorization: &str,
+    sealed: &[u8],
+    plaintext: &[u8],
+) -> Option<Result<u16, String>> {
+    test_transport::deliver(state_root, device, endpoint, authorization, sealed, plaintext)
 }
 
 /// The `rows` array of a decoded store document as `Row`s: a row that does not decode is
@@ -874,6 +961,14 @@ mod tests {
                 bad
             ), "{bad}");
         }
+    }
+
+    /// danger: login: on a fresh install no list of worker devices is written, and the owner's phone is refused
+    #[test]
+    fn live_settings_of_a_fresh_install_enroll_the_owners_phone() {
+        let (_state, global, hub) = hub();
+        fs::write(global.0.join("settings.json"), r#"{"console.owner_logins":["owner"]}"#).unwrap();
+        assert!(device_enrolled(&hub.live_settings().expect("live settings load"), "owner/phone"));
     }
 
     #[test]

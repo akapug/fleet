@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 
 /// The table setting.
 pub const KEY: &str = "seats.blocking_prompts";
-/// How long a start watches its new pane for a question it answers.
-pub const WATCH_KEY: &str = "seats.blocking_prompt_watch_s";
+/// How long a start watches its new pane for a question it answers (120 s).
+pub const WATCH_DEFAULT_S: f64 = 120.0;
 /// The bottom screen window a question is looked for in (non-blank lines).
 const WINDOW: usize = 30;
 /// The most non-blank rows one question or option is read across: a narrow pane wraps it (Claude Code 2.1.355's exit
@@ -135,7 +135,7 @@ fn with_pages(rows: Vec<Prompt>) -> Vec<Prompt> {
     }
     let page = |text: &&str| Prompt { text: (*text).to_owned(), answer: Some(Answer::Keys(crate::relaunchstop::ESCAPE.to_owned())), spelled: "esc".to_owned() };
     let named = |text: &&str| Prompt { text: (*text).to_owned(), answer: None, spelled: String::new() };
-    HELPER_PAGES.iter().map(page).chain(NO_KEY_PAGES.iter().map(named)).chain(rows).chain(MENU_FEET.iter().map(named)).collect()
+    NO_KEY_PAGES.iter().map(named).chain(HELPER_PAGES.iter().map(page)).chain(rows).chain(MENU_FEET.iter().map(named)).collect()
 }
 
 /// KEYS' bytes: a `fleet seat key` name's bytes, else the word as typed; None when empty or a word holds a control byte.
@@ -621,38 +621,40 @@ pub fn trust_page(screen: &str, rows: &[Prompt]) -> bool {
     asking(screen, rows).is_some_and(|p| p.text.to_lowercase().contains("trust"))
 }
 
-/// How long a start watches its new pane ([`WATCH_KEY`]), in seconds. Zero: it does not.
-pub fn watch_s(settings: &dyn Settings) -> f64 {
-    settings.number(WATCH_KEY).ok().filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(120.0).min(86_400.0)
+/// How long a start watches its new pane, in seconds (default 120 s; overrideable in tests). Zero: it does not.
+pub fn watch_s(override_s: Option<f64>) -> f64 {
+    override_s.filter(|v| v.is_finite() && *v >= 0.0).unwrap_or(WATCH_DEFAULT_S).min(86_400.0)
 }
 
 /// Claude Code's folder-trust page under each heading an installed release may draw, with its option that trusts. The first
 /// two are older releases'; since 2.1.357 a main checkout is asked for its folder and a linked worktree for its repository.
-const TRUST_PAGES: [(&str, &str); 4] = [
+pub const TRUST_PAGES: [(&str, &str); 4] = [
     ("Do you trust the files in this folder?", "Yes, proceed"),
     ("Quick safety check: Is this a project you created or one you trust?", "Yes, I trust this folder"),
     ("Trust this folder?", "Yes, I trust this folder"),
     TRUST_REPOSITORY,
 ];
-const TRUST_REPOSITORY: (&str, &str) = ("Trust this repository?", "Yes, I trust this repository");
+pub const TRUST_REPOSITORY: (&str, &str) = ("Trust this repository?", "Yes, I trust this repository");
+
+/// Whether the row of `rows` that reads the trust page `(heading, yes)` walks to the option that trusts.
+pub fn trusts(rows: &[Prompt], (heading, yes): &(&str, &str)) -> bool {
+    let page = format!("{heading}\n \u{276f} No, exit\n   {yes}\n");
+    let Some(row) = asking(&page, rows) else { return false };
+    matches!(&row.answer, Some(Answer::Option(option)) if menu(&page, row, option).is_ok_and(|at| at.option == 2))
+}
 
 /// WHETHER A START'S WATCH TRUSTS THE FOLDER for a pane that stops at Claude Code's folder-trust page: every heading the page
 /// may have in this folder (`linked`: a linked worktree) is read here by the readers the watch itself uses ([`asking`],
 /// [`menu`]), and the row that reads it must walk to the option that trusts. -> the seconds the watch lasts, else what the
 /// table does not answer. A row that only names the page, keys, another option, or a table that does not read: not answered.
-pub fn answers_trust(settings: &dyn Settings, linked: bool) -> Result<f64, String> {
-    let window_s = watch_s(settings);
+pub fn answers_trust(settings: &dyn Settings, linked: bool, watch_override_s: Option<f64>) -> Result<f64, String> {
+    let window_s = watch_s(watch_override_s);
     if window_s == 0.0 {
-        return Err(format!("no start watches its pane ({WATCH_KEY} is 0)"));
+        return Err("no start watches its pane (watch window is 0)".to_owned());
     }
     settings.words(KEY).map_err(|why| format!("{KEY} does not read ({why})"))?;
     let rows = table(settings);
-    let trusts = |(heading, yes): &(&str, &str)| {
-        let page = format!("{heading}\n \u{276f} No, exit\n   {yes}\n");
-        let Some(row) = asking(&page, &rows) else { return false };
-        matches!(&row.answer, Some(Answer::Option(option)) if menu(&page, row, option).is_ok_and(|at| at.option == 2))
-    };
-    match TRUST_PAGES.iter().filter(|page| linked || **page != TRUST_REPOSITORY).find(|page| !trusts(page)) {
+    match TRUST_PAGES.iter().filter(|page| linked || **page != TRUST_REPOSITORY).find(|page| !trusts(&rows, page)) {
         Some((heading, _)) => Err(format!("no row of {KEY} answers {heading:?}, which Claude Code may ask there")),
         None => Ok(window_s),
     }
@@ -1095,7 +1097,7 @@ where
             }
             let now = Instant::now();
             if now >= until {
-                break format!("no known CLI prompt showed in its pane within {}s", deadline.as_secs());
+                break format!("its CLI put no known question of its own (trust, account, permission) in its first {}s; nothing was pressed", deadline.as_secs());
             }
             thread::sleep(step.min(until - now));
         };
@@ -1411,6 +1413,18 @@ pub(crate) mod tests {
         "\x1b[48;2;8;8;8m  \x1b[38;2;128;128;128m/private/tmp/fl/demo:main\x1b[38;2;255;255;255m                                                                                                                           \x1b[38;2;128;128;128m6.6K (5%)\x1b[38;2;255;255;255m  ctrl+p \x1b[38;2;128;128;128mcommands\x1b[38;2;255;255;255m  \x1b[48;2;20;20;20m  \x1b[38;2;128;128;128m/private/tmp/fl/demo:main\x1b[38;2;255;255;255m\n",
     );
 
+    /// The window of an agent killed as its line went in, started again: its last message has no answer, so it stands
+    /// right on the empty box.
+    pub(crate) fn opencode_251_killed() -> String {
+        let box_at = OPENCODE_251_IDLE.rfind("\n\n  \u{2503}\n").unwrap();
+        format!("     + 4 commands, 1 thought\n\n  \u{2503}\n  \u{2503}  [from beacons] read room box: fleet chat read --room box\n  \u{2503}{}", &OPENCODE_251_IDLE[box_at..])
+    }
+
+    /// A screen as Orca's read answers it.
+    pub(crate) fn without_empty_rows(screen: &str) -> String {
+        screen.lines().filter(|row| !row.trim().is_empty()).collect::<Vec<_>>().join("\n")
+    }
+
     /// TOOTH: OpenCode 2.5.1 with a non-OpenCode provider (`Build auto · Qwen4 local Local`) reads as idle on both
     /// plain and ANSI captures (including after a short turn whose previous `┃` prompt sits inside the 12-row window),
     /// while a typed draft inside the `┃` box or an active turn spinner (`esc interrupt`) NEVER reads as idle.
@@ -1431,6 +1445,12 @@ pub(crate) mod tests {
         // Short turn: previous user prompt box (`  ┃  hi`) is within the bottom 12 non-blank rows.
         let short_turn = format!("  \u{2503}\n  \u{2503}  hi\n  \u{2503}\n     Hello!\n     Build \u{b7} Qwen4 local \u{b7} 1.2s\n{}", &OPENCODE_251_IDLE[OPENCODE_251_IDLE.rfind("\n\n  \u{2503}\n").unwrap()..]);
         assert!(at_idle_prompt(&short_turn, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "short turn with prior prompt box inside 12 rows is still idle");
+        let killed = opencode_251_killed();
+        for (host, screen) in [("tmux", killed.clone()), ("orca", without_empty_rows(&killed))] {
+            assert!(at_idle_prompt(&screen, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some(), "{host}: an unanswered message over an empty box is idle");
+            let typed = screen.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}  hello draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
+            assert!(typed != screen && at_idle_prompt(&typed, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "{host}: a draft under an unanswered message is not idle");
+        }
         // Negative teeth: typed draft inside the composer box must NOT read as idle.
         let typed = OPENCODE_251_IDLE.replacen("  \u{2503}\n  \u{2503}\n  \u{2503}\n  \u{2503}  Build auto", "  \u{2503}\n  \u{2503}  hello draft\n  \u{2503}\n  \u{2503}  Build auto", 1);
         assert!(at_idle_prompt(&typed, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "typed draft in OpenCode 2.5.1 box must NOT read as idle");
@@ -1441,6 +1461,12 @@ pub(crate) mod tests {
         assert!(at_idle_prompt(&streaming, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "actively streaming OpenCode 2.5.1 turn must NOT read as idle");
         let subagents = OPENCODE_251_IDLE.replacen("6.6K (5%)", "\u{2193} 2 subagents \u{b7} 6.6K (5%)", 1);
         assert!(at_idle_prompt(&subagents, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_none(), "OpenCode 2.5.1 with running subagents must NOT read as idle");
+        let start = "  \u{2503}\n  \u{2503}  Ask anything\u{2026} \"Fix a TODO in the codebase\"\n  \u{2503}\n  \u{2503}  Build auto \u{b7} qwen4-35b-a3b Local\n  \u{2579}\u{2580}\u{2580}\u{2580}\n  ~/box:main                shift+tab agents  ctrl+p commands\n\n\n                                                         2.5.1\n";
+        let idle = |screen: &str| at_idle_prompt(screen, &words, fleetd_bones::seat_passes::PaneChrome::shipped()).is_some();
+        assert!(idle(start), "the start page with its version row is an empty prompt");
+        assert!(!idle(&start.replace("2.5.1", "2.5.1 update")), "a word after the version is no version row");
+        assert!(!idle(&start.replace("Ask anything\u{2026} \"Fix a TODO in the codebase\"", "hello draft")), "a typed line over a version row must NOT read as idle");
+        assert!(!idle(&start.replace("~/box:main ", "\u{2b1d}\u{25a0}  esc interrupt ")), "a running turn over a version row must NOT read as idle");
     }
 
     /// The folder-trust dialog as Claude Code 2.1.346 draws it: the heading and option texts are the binary's own
@@ -2073,8 +2099,9 @@ pub(crate) mod tests {
             Prompt::parse("Antigravity CLI  quota limit reached => enter").unwrap(),
             Prompt::parse("Purchase top-up credits in your browser => esc").unwrap(),
         ]);
+        let with_helper_footer = format!("{AGY_LIMIT_PAGE}esc back\n");
         for (name, rows) in [("shipped", shipped()), ("custom", custom), ("hostile", hostile)] {
-            for screen in [AGY_LIMIT_PAGE, with_header.as_str()] {
+            for screen in [AGY_LIMIT_PAGE, with_header.as_str(), with_helper_footer.as_str()] {
                 let row = asking(screen, &rows).unwrap_or_else(|| panic!("{name}: agy limit page not caught:\n{screen}"));
                 assert_eq!(row.answer, None, "{name}: limit page must be named-only (answer == None): {row:?}");
                 assert!(choices(screen, row).is_empty(), "{name}: console choices must be empty on limit page");

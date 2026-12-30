@@ -45,7 +45,7 @@ impl fleetd_infra::duty::Roster for NoRoster {
 /// (to, text, key) of each row posted.
 type Rows = Arc<Mutex<Vec<(String, String, String)>>>;
 
-struct Estate { root: PathBuf, global: PathBuf, duty: SeatsDuty, pty: Arc<Mutex<Pty>>, rows: Rows, post_fails: Arc<AtomicBool> }
+struct Estate { root: PathBuf, global: PathBuf, duty: SeatsDuty, pty: Arc<Mutex<Pty>>, rows: Rows, post_fails: Arc<AtomicBool>, down: Arc<AtomicBool> }
 
 impl Drop for Estate {
     fn drop(&mut self) { let _ = fs::remove_dir_all(&self.root); }
@@ -67,8 +67,16 @@ impl Estate {
         let rows: Rows = Arc::default();
         let post_fails = Arc::new(AtomicBool::new(false));
         let (host, posted, fails) = (Panes(Arc::clone(&pty)), Arc::clone(&rows), Arc::clone(&post_fails));
+        // The agent's program runs, as its live pane says, unless a test puts it down.
+        let down = Arc::new(AtomicBool::new(false));
+        let gone = Arc::clone(&down);
+        let census = move |_: &std::path::Path| {
+            let mut census = crate::census::Census::default();
+            if !gone.load(Ordering::SeqCst) { census.by_seat.insert(SEAT.to_owned(), vec![4242]); }
+            census
+        };
         let mut duty = SeatsDuty::new(&global, &state, None)
-            .with_runtime(root.join("proc"), Arc::new(|_| crate::census::Census::default()), Arc::new(|| Ok(vec![])))
+            .with_runtime(root.join("proc"), Arc::new(census), Arc::new(|| Ok(vec![])))
             .with_seat_tell(Arc::new(move |to: &str, text: &str, key: &str| {
                 if fails.load(Ordering::SeqCst) { return Err("the fixture chat store refused".to_owned()); }
                 posted.lock().unwrap().push((to.into(), text.into(), key.into()));
@@ -77,7 +85,7 @@ impl Estate {
         duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(host.clone()) as Box<dyn PaneHost>)));
         let mut rec = json!({"v": 2, "seat": SEAT, "harness": "claude-native", "pane_host": "orca", "handle": PANE});
         record::put_map(&duty.register(), SEAT, rec.as_object_mut().unwrap()).unwrap();
-        Estate { root, global, duty, pty, rows, post_fails }
+        Estate { root, global, duty, pty, rows, post_fails, down }
     }
 
     fn end(&self, words: &[&str]) -> (i64, String) { self.seat_as("lead-a", true, &[&["rest", SEAT, "--end"][..], words].concat()) }
@@ -91,7 +99,7 @@ impl Estate {
 
     /// The wall door rests the seat until `until`, through its own door. -> what it said.
     fn walled(&self, until: f64) -> String {
-        let wall = Wall { until, reading: "walled", since: until - 7200.0, meter: &|| Err("no meter is bound here".into()), login: None };
+        let wall = Wall { until, reading: "walled", since: until - 7200.0, meter: &|| Err("no meter is bound here".into()), login: None, refused_at: None };
         seams(|s| Door::new(&self.global).enter(s, SEAT, &wall, record::now_epoch()))
     }
 
@@ -363,4 +371,35 @@ fn every_other_rest_is_as_free_as_it_was() {
     assert!(!e.resting());
     rest::mark(&e.global, SEAT, "a nap", HIM, "owner", Some(since + 60.0), since).unwrap();
     assert_eq!(e.seat_as("worker-a", false, &["rest", SEAT, "--because", "nothing to do"]).0, 0);
+}
+
+#[test]
+fn a_stopped_agent_that_does_not_rest_is_named_stopped_with_the_command_that_starts_it() {
+    let e = Estate::new(Some(CLAUDE_BOX));
+    e.down.store(true, Ordering::SeqCst);
+    let put = |key: &str, value: Value| {
+        let mut rec = e.duty.register().get_map(SEAT).unwrap().unwrap();
+        rec.insert(key.into(), value);
+        record::put_map(&e.duty.register(), SEAT, &mut rec).unwrap();
+    };
+    let project = e.root.join("home/projects/p");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join("s-1.jsonl"), "{}\n").unwrap();
+    put("config_home", json!(e.root.join("home")));
+    put("session", json!("s-1"));
+    put("stopped", json!({"by": "lead-a", "at": "2026-12-29T18:00:00Z"}));
+    let state = e.seat_as("lead-a", true, &["state", SEAT]).1;
+    let why = state.split_once(" - ").expect("the state line has a reason").1;
+    assert!(why.starts_with("stopped on purpose by lead-a at 2026-12-29T18:00:00Z; saved"), "{state}");
+    let answers = |start: &str| for words in [&["rest", SEAT, "--end"][..], &["rest", SEAT][..]] {
+        let (rc, text) = e.seat_as("lead-a", true, words);
+        assert!(rc == 0 && text.contains("not resting") && text.contains(why) && text.contains(start), "{words:?}: {rc} {text}");
+    };
+    answers("`fleet seat resume walled-seat`");
+    put("expert", json!({"topic": "land", "until": record::now_epoch() - 60.0}));
+    answers("`fleet expert open land --goal TEXT --apply`");
+    // A state that does not read is said as unknown, never as stopped or as plainly not resting.
+    put("retired", json!("?"));
+    let text = e.end(&[]).1;
+    assert!(text.contains("UNKNOWN") && !text.contains("is stopped"), "{text}");
 }

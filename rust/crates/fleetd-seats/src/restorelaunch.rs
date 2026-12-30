@@ -176,6 +176,8 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>, a
         Err(why) => return refused(format!("{say}: {why}")),
     };
     let record = &record;
+    // Orca opened a window for this start: the seat's program runs in it as in any window, also where its record names none.
+    turn.insert(super::start::IN_A_WINDOW, "");
     let start = match build_relaunch_start(duty, seat, record, &cwd, Some(&session), None, &turn, false, true) {
         Ok(start) => start,
         Err(err) => return refused(format!("{say} is seat {seat}'s, and its start did not build ({err}); nothing started, so it never comes up bare: `fleet seat relaunch {seat}` names why")),
@@ -186,7 +188,7 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>, a
     };
     // claude finds a session only under the project folder of the cwd it starts in: the seat's own folder, not the pane's.
     let line = start.line();
-    let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), format!("cd {} && {}", crate::recipe::quote(start.outer_cwd()), line)];
+    let argv = vec!["/bin/sh".to_owned(), "-c".to_owned(), format!("cd {} && {}", crate::recipe::quote(&start.cwd), line)];
     if argv.iter().any(|w| w.contains('\0') || (!nul && w.contains('\n'))) {
         return refused(format!("{say}: seat {seat}'s start has an unrepresentable character; nothing started"));
     }

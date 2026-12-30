@@ -188,6 +188,11 @@ impl Finished {
         Finished { rules, waits: VersionWaits::new(), seat_aliases, root: root.to_path_buf(), now }
     }
 
+    /// The clock instant this pass's judge was built at.
+    pub fn now(&self) -> f64 {
+        self.now
+    }
+
     pub fn held(&self, row: &Map<String, Value>) -> bool {
         self.rules.held_apart_why(row, self.now).is_some()
             || crate::close_proposal::proposal_unanswered(row, Some(&self.root), &self.seat_aliases)

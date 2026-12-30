@@ -277,6 +277,8 @@ class RealClimbLiveParityTest(unittest.TestCase):
                 SCCACHE_SERVER_UDS=stale_sccache_uds,
                 TEST_CARGO_LOG=cargo_log,
                 TEST_ENGINE_ENV_LOG=engine_env_log,
+                # The settle before compiles() is for a real climb's engine log to land; here the fake engine has said all it says.
+                CLIMB_SETTLE_S="0",
             )
 
             ran = subprocess.run(

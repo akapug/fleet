@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use crate::cursor;
 use crate::deliverable::{self, Scope};
-use crate::delivery::{self, SessionKey};
+use crate::delivery;
 use crate::settings::Settings;
 use crate::store::{dm_room, slug, ChatStore, DM_PREFIX};
 
@@ -49,10 +49,8 @@ impl ChatRooms {
 
     /// Bind pass-scoped owed-index snapshot for the duration of one multi-seat census pass; dropped automatically at pass end.
     pub(crate) fn begin_pass(&self) -> Option<PassRoomsGuard<'_>> {
-        if self.settings.int("beacons.census_rooms_from_index") != 0 {
-            let snap = std::sync::Arc::new(crate::owedindex::rooms_snapshot(&self.store));
-            *self.pass_rooms.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
-        }
+        let snap = std::sync::Arc::new(crate::owedindex::rooms_snapshot(&self.store));
+        *self.pass_rooms.lock().unwrap_or_else(|e| e.into_inner()) = Some(snap);
         Some(PassRoomsGuard { rooms: self })
     }
 }
@@ -83,7 +81,7 @@ impl Rooms for ChatRooms {
             "project_only": scope.project_only,
             "tracked": scope.tracked,
             "pair_room_addressed": crate::deliverable::PAIR_ROOM_ADDRESSED,
-            "broadcast_lead_only": true,
+            "broadcast_lead_only": s.flag("wake.broadcast_lead_only"),
             "broadcast_any_room": true,
             "broadcast_act_crosses_projects": true,
             "owner_names": crate::needs_act::owner_names(&s),
@@ -113,10 +111,6 @@ impl Rooms for ChatRooms {
                 && std::fs::symlink_metadata(self.store.chat_dir.join("dm")).is_ok_and(|m| m.is_dir())));
             rooms
         };
-        if self.settings.int("beacons.census_rooms_from_index") == 0 {
-            let rooms = scan(None);
-            return Ok(Choice { rooms, basis: "every room (no owed index)".to_owned(), unfolded: 0, complete: true });
-        }
         let names = deliverable::seat_names(seat, scope);
         let mut keys: BTreeSet<String> = ["*".to_owned(), format!("room:{lane}")].into();
         keys.extend(names.iter().filter_map(|n| crate::names::canonical(n)));
@@ -183,10 +177,6 @@ impl Rooms for ChatRooms {
 
     fn deliverable(&self, row: &Row, seat: &str, room: &str, scope: &Scope) -> bool {
         deliverable::deliverable(&self.settings, row, seat, room, scope, false, true)
-    }
-
-    fn acks(&self, row: &Row, seat: &str, session: &str) -> Vec<String> {
-        delivery::acks_of(row, seat, &SessionKey::Of(Some(session.to_owned())))
     }
 
     fn recorded(&self, room: &str, seat: &str, session: &str) -> Result<(BTreeSet<String>, Value), String> {

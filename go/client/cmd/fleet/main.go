@@ -1491,11 +1491,26 @@ func chatSession() string {
 	return ""
 }
 
-func chatCall(sockPath, keyFile string, timeoutMs int, op string, fields map[string]any) chatAnswer {
+func chatCall(sockPath, keyFile string, timeoutMs int, op string, fields map[string]any, read bool) chatAnswer {
 	timeoutMs = opTimeoutMs(sockPath, op, timeoutMs)
-	resp, err := callOp(sockPath, keyFile, time.Duration(timeoutMs)*time.Millisecond, proto.Request{Op: op, Fields: fields})
+	req := proto.Request{Op: op, Fields: fields}
+	var resp proto.Response
+	var err error
+	if read {
+		resp, err = chatRetry(sockPath, keyFile, time.Duration(timeoutMs)*time.Millisecond, chatPatience, req)
+	} else {
+		resp, err = callOp(sockPath, keyFile, time.Duration(timeoutMs)*time.Millisecond, req)
+	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "fleetc:", err)
+		// The new line says "ask again", which only makes sense when the call actually asked and rode out the
+		// patience. An error that never asked — a missing socket path or seat key, which callTarget answers as
+		// unretried at once — keeps the old line, and a writing verb's own error keeps it too.
+		var ur unretried
+		if read && !errors.As(err, &ur) {
+			fmt.Fprintln(os.Stderr, chatNoAnswerLine(op, err, timeoutMs))
+		} else {
+			fmt.Fprintln(os.Stderr, "fleetc:", err)
+		}
 		os.Exit(2)
 	}
 	if !resp.OK {
@@ -1508,6 +1523,17 @@ func chatCall(sockPath, keyFile string, timeoutMs int, op string, fields map[str
 		os.Exit(2)
 	}
 	return data
+}
+
+// chatNoAnswerLine is the line a chat verb says when its patience ran out and the front never answered: it names the
+// way on the row asks for, rather than leaving the bare transport error. A half answer is never printed: the call ends
+// here, before any line is read back.
+func chatNoAnswerLine(op string, err error, timeoutMs int) string {
+	seconds := timeoutMs / 1000
+	if seconds <= 0 {
+		seconds = 1
+	}
+	return fmt.Sprintf("fleetc: %s did not answer in %d s; Fleet may be changing its version. Ask again; `fleet ping` says whether it is there (%v)", op, seconds, err)
 }
 
 // chatAnswerOf reads a chat answer. An answer that does not parse prints nothing.
@@ -1677,11 +1703,11 @@ func runChatRead(args []string) {
 			fmt.Fprintln(os.Stderr, refusal)
 			os.Exit(2)
 		}
-		data := chatCall(sockPath, keyFile, timeoutMs, "chat.caught_up", up)
+		data := chatCall(sockPath, keyFile, timeoutMs, "chat.caught_up", up, false)
 		chatPrint(data)
 		os.Exit(data.RC)
 	}
-	data := chatCall(sockPath, keyFile, timeoutMs, "chat.read", fields)
+	data := chatCall(sockPath, keyFile, timeoutMs, "chat.read", fields, true)
 	// A room read prints and delivers nothing, so it does not scan /proc for a pipe filter. A delivering read asks
 	// before the first row is printed, while a `head` is still there to be seen (pull_delivery.filtered).
 	cut := ""
@@ -1754,7 +1780,8 @@ func runChatPending(args []string) {
 	if session := chatSession(); session != "" {
 		fields["session"] = session
 	}
-	data := chatCall(*sockPath, *keyFile, *timeoutMs, "chat.pending", fields)
+	// chat.pending reads your rows; --withdraw/--expire-older write, so that spelling is not a read.
+	data := chatCall(*sockPath, *keyFile, *timeoutMs, "chat.pending", fields, *withdraw == "" && *expireOlder == "")
 	chatPrint(data)
 	os.Exit(data.RC)
 }
@@ -1770,7 +1797,7 @@ func runChatRooms(args []string) {
 	if *showLast {
 		fields["show_last"] = true
 	}
-	data := chatCall(*sockPath, *keyFile, *timeoutMs, "chat.rooms", fields)
+	data := chatCall(*sockPath, *keyFile, *timeoutMs, "chat.rooms", fields, true)
 	chatPrint(data)
 	os.Exit(data.RC)
 }
@@ -2595,7 +2622,7 @@ func runChatWait(args []string) {
 		if session := chatSession(); session != "" {
 			up["session"] = session
 		}
-		chatPrint(chatCall(*sockPath, *keyFile, chatJoinCallMs, "chat.caught_up", up))
+		chatPrint(chatCall(*sockPath, *keyFile, chatJoinCallMs, "chat.caught_up", up, false))
 		return
 	}
 	var deadline time.Time
@@ -2711,7 +2738,7 @@ func runChatWait(args []string) {
 				}
 				room, _ := fields["room"].(string)
 				if chatWaitNoRoster(own, room, joined, func(op string, joinFields map[string]any) chatAnswer {
-					return chatCall(*sockPath, *keyFile, chatJoinCallMs, op, joinFields)
+					return chatCall(*sockPath, *keyFile, chatJoinCallMs, op, joinFields, false)
 				}, os.Stderr) {
 					joined = true
 					continue
@@ -2798,7 +2825,7 @@ func runChatWait(args []string) {
 			ackUntil, bounded := time.Now().Add(chatPatience), !carryUntil.IsZero()
 			if bounded && until.Before(ackUntil) {
 				// A carry owed bounds the acknowledgement by the loop's one cutoff, the earlier of the carry window and
-				// --timeout (fleet-demoxb-codex, meld-1795650172, meld-1795650609).
+				// --timeout (fleet-demobc-codex, meld-1795650172, meld-1795650609).
 				ackUntil = until
 			}
 			if *data.Ring == printed {
@@ -2849,7 +2876,7 @@ func runIdentityAdd(args []string) {
 	kind := fs.String("kind", "seat", "seat or human")
 	name := fs.String("name", "", "the label")
 	public := fs.String("public-key", "", "the seat's public_key_hex")
-	caps := fs.String("capabilities", "", "comma list (default: what the declared role holds)")
+	caps := fs.String("capabilities", "", "comma list (default: the setting seats.default_grants)")
 	role := fs.String("role", "", "immutable intended seat role; custom capability enrollment without one stays untyped")
 	fs.Parse(args)
 	noPositional(fs, "usage: fleetc identity-add --name N --public-key HEX [--kind seat|human] [--role ROLE] [--capabilities A,B] [--sock PATH] [--timeout MS] [--key-file PATH]")

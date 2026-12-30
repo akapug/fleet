@@ -68,7 +68,8 @@ impl JobEngine {
         let Some(bid) = req.extra.get(super::BOOKING_KEY).and_then(Value::as_str) else { return Ok(()) };
         let (host, cpus) = {
             let guard = self.lock_store()?;
-            let Some(b) = guard.snapshot().bookings.values().find(|b| b.book_id() == Some(bid) && b.is_fixed() && b.is_live_at(now_ms()) && (b.owner == actor || b.made_by(actor))) else { return Ok(()) };
+            let g = self.config.fleet_global_dir();
+            let Some(b) = guard.snapshot().bookings.values().find(|b| b.book_id() == Some(bid) && b.is_fixed() && b.is_live_at(now_ms()) && (b.held_by_in(g, actor) || b.made_by(actor))) else { return Ok(()) };
             (b.host.clone(), b.booked_cores().and_then(|c| u32::try_from(c).ok()).unwrap_or(0))
         };
         if req.pin_host.as_ref().is_some_and(|h| *h != host) { return Ok(()); } // draw_booking refuses it in words

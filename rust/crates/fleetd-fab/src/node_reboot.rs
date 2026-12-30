@@ -196,7 +196,7 @@ type Span = (u32, u32);
 /// The restart settings, read at each round. A malformed one is an error: nothing restarts on a guess.
 struct Policy {
     /// The boxes that may restart, each with the day it was last power-cycled from afar and came back.
-    boxes: BTreeMap<String, String>, unproven: BTreeSet<String>, seats: Vec<String>, reported: BTreeSet<String>, only_reported: BTreeSet<String>, windows: Vec<(Option<String>, Span)>, zone: Zone, drain_max_s: i64,
+    boxes: BTreeMap<String, String>, unproven: BTreeSet<String>, seats: Vec<String>, reported: BTreeSet<String>, only_reported: BTreeSet<String>, windows: Vec<(Option<String>, Span)>, zone: Zone, tz: String, drain_max_s: i64,
     back_wait_s: i64, back_waits: BTreeMap<String, i64>, paths: Vec<String>, procs: Vec<String>, modules: Vec<String>, command: Vec<String>,
     page: Vec<String>, intent: Vec<String>, check_s: i64, retry_s: i64, check_repo: String, own_host: String,
 }
@@ -253,7 +253,7 @@ impl Policy {
         let command = words("node.reboot_command", &["sudo", "-n", "systemd-run", "--quiet", "--on-active=5", "/usr/bin/systemctl", "reboot"])?;
         if command.is_empty() { return Err("node.reboot_command is empty".to_owned()); }
         Ok(Self {
-            boxes, unproven, seats: words("node.reboot_seats_argv", &[])?, reported, only_reported, windows, zone, back_waits, command,
+            boxes, unproven, seats: words("node.reboot_seats_argv", &[])?, reported, only_reported, windows, zone, tz, back_waits, command,
             drain_max_s: secs("node.reboot_drain_max_s", 3600)?, back_wait_s: secs("node.reboot_back_wait_s", 900)?,
             paths: words("node.reboot_defer_paths", &["/run/fab-reboot-hold", "~/.fab-reboot-hold"])?, procs: words("node.reboot_defer_procs", &[])?,
             modules: words("node.reboot_modules", &["nvidia", "xe", "i915", "amdgpu"])?,
@@ -946,8 +946,8 @@ impl NodeReboot {
             let host = host.ok_or_else(|| FabError::bad_request("node.reboot needs a node"))?;
             self.act(actor, action, host, params, acks)?;
         }
-        let nodes = self.status()?;
-        let mut out = json!({ "ok": true, "nodes": nodes, "read_at": now_s() });
+        let (nodes, policy) = self.status()?;
+        let mut out = json!({ "ok": true, "nodes": nodes, "policy": policy, "read_at": now_s() });
         if let Some(host) = host.filter(|_| action != "status") {
             out["action"] = json!(action);
             out["node"] = json!(host);
@@ -996,7 +996,9 @@ impl NodeReboot {
         }
     }
 
-    fn status(&self) -> Result<Vec<Value>, FabError> {
+    /// The boxes and their lines, and the policy they are read under: `fab maint reboot` answers with both, so a person sees
+    /// the words fabd read before it acts on them.
+    fn status(&self) -> Result<(Vec<Value>, Value), FabError> {
         let (policy, executors, left) = {
             let guard = self.store().map_err(FabError::internal)?;
             let snap = guard.snapshot();
@@ -1004,13 +1006,15 @@ impl NodeReboot {
             (Policy::read(snap, &self.config), snap.nodes.iter().map(|(h, n)| (h.clone(), n.executor.clone())).collect::<BTreeMap<_, _>>(), left)
         };
         let rows = self.rows();
-        let broken = policy.as_ref().err().or(rows.as_ref().err()).cloned();
+        let read = policy.as_ref().err().cloned();
+        let broken = read.clone().or_else(|| rows.as_ref().err().cloned());
         let policy = policy.ok();
+        let said = Self::policy_word(policy.as_ref(), read.as_deref());
         let rows = rows.unwrap_or_default();
         let hosts: BTreeSet<String> = policy.iter().flat_map(Policy::listed).chain(rows.keys().cloned()).filter(|h| executors.contains_key(h)).collect();
         // With the settings unreadable there is no list of boxes to say it on: every node says it.
         let hosts = if hosts.is_empty() && broken.is_some() { executors.keys().cloned().collect() } else { hosts };
-        Ok(hosts.into_iter().map(|host| {
+        Ok((hosts.into_iter().map(|host| {
             let row = rows.get(&host).cloned().unwrap_or_default();
             let mode = policy.as_ref().map_or("off", |p| p.mode(&host));
             let line = match (&broken, &policy) {
@@ -1020,7 +1024,48 @@ impl NodeReboot {
             };
             json!({ "node": host, "executor": executors.get(&host), "mode": mode, "phase": row.phase, "need": row.need, "defer": row.defer, "stuck": row.stuck,
                 "notes": row.notes, "manual": row.manual, "last": row.last, "refused": row.refused, "missing": row.missing, "line": line })
-        }).collect())
+        }).collect::<Vec<_>>(), said))
+    }
+
+    /// The policy fabd reads for these restarts, as `fab maint reboot` answers it: the boxes that may restart and those it
+    /// only reads, the windows and the zone they are read in, the paths and processes that defer one, and the limits. A
+    /// policy that does not read is said and nothing is guessed: no box restarts on it.
+    fn policy_word(policy: Option<&Policy>, read: Option<&str>) -> Value {
+        let Some(p) = policy else {
+            let why = read.unwrap_or("unknown");
+            return json!({ "read": "UNKNOWN", "line": format!("POLICY: nothing restarts, the settings could not be read ({why})") });
+        };
+        let words = |list: &[String]| if list.is_empty() { "none".to_owned() } else { list.join(",") };
+        let hhmm = |m: u32| format!("{:02}:{:02}", m / 60, m % 60);
+        // The words as they were read, so the answer names what the settings say, not what fabd made of them. Each box stands
+        // under the one mode its own line says: a box node.reboot_report names stays report only whatever else names it, and
+        // one named bare in node.reboot_boxes has no proven remote power, so it too is only read.
+        let (mut auto, mut report) = (Vec::new(), Vec::new());
+        for host in p.listed() {
+            let word = p.boxes.get(&host).map_or_else(|| host.clone(), |day| format!("{host}={day}"));
+            match p.mode(&host) {
+                "auto" => auto.push(word),
+                "report" => report.push(word),
+                _ => {}
+            }
+        }
+        let windows: Vec<String> = p.windows.iter()
+            .map(|(host, (a, b))| format!("{}{}-{}", host.as_deref().map(|h| format!("{h}=")).unwrap_or_default(), hhmm(*a), hhmm(*b)))
+            .collect();
+        let mut parts = vec![
+            format!("auto={}", words(&auto)),
+            format!("report={}", words(&report)),
+            format!("windows={}", words(&windows)),
+            p.tz.clone(),
+            format!("defer paths={}", words(&p.paths)),
+            format!("defer procs={}", words(&p.procs)),
+            format!("drain<={}s", p.drain_max_s),
+            format!("back<={}s", p.back_wait_s),
+        ];
+        if !p.own_host.is_empty() { parts.push(format!("fabd runs on {}", p.own_host)); }
+        json!({ "read": "ok", "auto": auto, "report": report,
+            "windows": windows, "zone": p.tz, "defer_paths": p.paths, "defer_procs": p.procs,
+            "drain_max_s": p.drain_max_s, "back_wait_s": p.back_wait_s, "line": format!("POLICY {}", parts.join("; ")) })
     }
 
     fn line(&self, policy: &Policy, mode: &str, host: &str, row: &Row, left: usize) -> String {

@@ -63,3 +63,28 @@ func TestABodyFlagBeforeTheChatVerbIsToldToFollowIt(t *testing.T) {
 		t.Fatalf("code=%d out=%q err=%q", code, out, stderr)
 	}
 }
+
+func TestAFlagFarFromEveryOtherIsNotGivenANearestOne(t *testing.T) {
+	read := transportFlags().with(chatFlags{"after": true, "dm": false, "full": false, "id": true, "last": true, "limit": true,
+		"room": true, "seat": true, "seq": true, "short": false, "since": true})
+	for word, way := range map[string]string{
+		"--unread":    "fleet chat read --dm",
+		"--from":      "fleet chat search",
+		"--from=anna": "fleet chat search",
+	} {
+		line := chatUnknownFlagLine("fleet chat read", word, read)
+		if strings.Contains(line, "nearest") || !strings.Contains(line, "unknown flag "+word) || !strings.Contains(line, "`"+way) ||
+			!strings.Contains(line, "it takes --after VALUE") {
+			t.Errorf("%s: want `%s and no nearest flag in %q", word, way, line)
+		}
+	}
+	// The same word at another verb has no such way, and still no false one.
+	if line := chatUnknownFlagLine("fleet chat rooms", "--unread", transportFlags().with(chatFlags{"show-last": false, "seat": true})); strings.Contains(line, "nearest") || strings.Contains(line, "--dm") {
+		t.Errorf("rooms --unread: %q", line)
+	}
+	for word, near := range map[string]string{"--limt": "--limit", "--rooms": "--room", "-sinc": "--since", "--sea": "--seat"} {
+		if line := chatUnknownFlagLine("fleet chat read", word, read); !strings.Contains(line, "the nearest is "+near+";") {
+			t.Errorf("%s: want the nearest %s in %q", word, near, line)
+		}
+	}
+}

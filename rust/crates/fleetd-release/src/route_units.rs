@@ -197,11 +197,8 @@ pub fn render_route_units(
             TimeoutSpec::Key(key) => positive(&setting(settings(key)?, key)?)
                 .ok_or_else(|| row.bad(format!("{key} must be positive whole seconds")))?,
         };
-        let slice = settings("servicetier.slice")?.unwrap_or_else(|| Value::from("fleet.slice"));
-        let slice = slice
-            .as_str()
-            .filter(|s| allowed_slice(s))
-            .ok_or_else(|| row.bad("invalid servicetier.slice"))?;
+        const SERVICE_TIER_SLICE: &str = "fleet.slice";
+        let slice = SERVICE_TIER_SLICE;
         const PASS_MEMORY_MAX_GB: u64 = 2;
         let memory = PASS_MEMORY_MAX_GB;
         let service = units::scoped_unit_name(scope.as_deref(), &format!("{}.service", row.unit))?;
@@ -623,19 +620,6 @@ fn scheduler_pin<'a>(
     Ok(pin)
 }
 
-fn allowed_slice(value: &str) -> bool {
-    let Some(stem) = value.strip_suffix(".slice") else {
-        return false;
-    };
-    !matches!(stem, "app" | "session" | "background" | "agents")
-        && (!stem.starts_with("agents-")
-            || stem == "agents-tools"
-            || stem.starts_with("agents-tools-"))
-        && stem.split('-').all(|part| {
-            !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        })
-}
-
 fn clock(value: &str) -> bool {
     matches!(value.as_bytes(), [a @ b'0'..=b'2', b @ b'0'..=b'9', b':', b'0'..=b'5', b'0'..=b'9'] if *a != b'2' || *b <= b'3')
 }
@@ -794,7 +778,7 @@ mod tests {
             json!({
                 "daily.argv":["{release}/bin/fleetd", "tick", "daily"], "daily.at":"05:52",
                 "path.argv":["{release}/entry-points/fab", "watch", "--home={fleet_home}"], "path.every":"1h 30.5min", "path.boot":"3min", "path.spread":"0", "path.watch":["~/.settings/selected", "/tmp/clock"],
-                "time":47, "servicetier.slice":"my-worker.slice"
+                "time":47
             }),
         )
     }
@@ -847,7 +831,7 @@ mod tests {
             "Environment=FLEET_ESTATE_SCOPE=try-it",
             "Environment=FLEETD_SCHEDULED=fleet-scope-try-it--z-daily",
             "SuccessExitStatus=3 7",
-            "Slice=my-worker.slice",
+            "Slice=fleet.slice",
             "MemoryMax=2G",
             "TimeoutStartSec=47",
         ] {
@@ -874,7 +858,6 @@ mod tests {
             ("path.watch", json!(["relative/file"])),
             ("time", json!(0)),
             ("time", json!(null)),
-            ("servicetier.slice", json!("app.slice")),
         ] {
             let mut effective = settings.clone();
             effective[key] = bad;
@@ -984,6 +967,26 @@ mod tests {
         .unwrap();
         assert!(text(&plan, "fleet-fabd-node.timer").contains("\nOnUnitActiveSec=7min\n"));
         assert!(text(&plan, "fleet-fabd-node.service").contains("\nTimeoutStartSec=600\n"));
+    }
+
+    #[test]
+    fn the_shipped_fabd_node_pass_runs_within_a_minute_of_boot_and_of_the_last_one() {
+        let all: Value = serde_json::from_str(include_str!("../../../../go/kept-client/routes.json")).unwrap();
+        let routes = json!({ "timers": { "fabd_node": all["timers"]["fabd_node"] } });
+        let plan = render(&routes, live(RELEASE), &json!({"fabd_node.argv": ["{release}/bin/fleetd", "tick", "fabd_node", "follow", "--fleet-home", "{fleet_home}"]})).unwrap();
+        let timer = text(&plan, "fleet-fabd-node.timer");
+        // systemd may hold a timer 1 min past due (AccuracySec), so 30 s is at most 90 s.
+        assert!(timer.contains("\nOnBootSec=30s\nRandomizedDelaySec=0\nOnUnitActiveSec=30s\n"), "{timer}");
+    }
+
+    #[test]
+    fn the_shipped_testsize_pass_runs_once_a_day_and_never_on_an_interval() {
+        let all: Value = serde_json::from_str(include_str!("../../../../go/kept-client/routes.json")).unwrap();
+        let routes = json!({ "timers": { "testsize": all["timers"]["testsize"] } });
+        let plan = render(&routes, live(RELEASE), &json!({})).unwrap();
+        let timer = text(&plan, "fleet-testsize.timer");
+        assert!(timer.contains("\nOnCalendar=*-*-* "), "one run a day must be a clock hour, not an interval: {timer}");
+        assert!(!timer.contains("OnUnitActiveSec"), "an interval fires the once-a-day pass again inside the day: {timer}");
     }
 
     #[test]

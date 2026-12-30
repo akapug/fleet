@@ -25,6 +25,16 @@ pub fn post_reply(url: &str, body: &str, headers: &[(String, String)], timeout: 
 }
 
 pub fn post_reply_bytes(url: &str, content_type: &str, body: &[u8], headers: &[(String, String)], timeout: Duration) -> std::io::Result<Reply> {
+    post_while(url, content_type, body, headers, timeout, None)
+}
+
+/// How soon a request nobody wants any more is given up.
+const WANTED_EVERY: Duration = Duration::from_millis(100);
+
+/// The same, given up as soon as `wanted` says no: the connection closes, and a model server stops writing.
+pub fn post_while(
+    url: &str, content_type: &str, body: &[u8], headers: &[(String, String)], timeout: Duration, wanted: Option<&dyn Fn() -> bool>,
+) -> std::io::Result<Reply> {
     let bad = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidInput, why.to_string());
     // One budget for the request, name lookup, connect and all socket I/O.
     let deadline = Deadline::after(timeout).ok_or_else(|| bad("invalid HTTP timeout"))?;
@@ -76,12 +86,17 @@ pub fn post_reply_bytes(url: &str, content_type: &str, body: &[u8], headers: &[(
     let mut content_type = String::new();
     let mut buf = [0; 8192];
     loop {
-        s.set_read_timeout(Some(remaining()?))?;
+        if wanted.is_some_and(|wanted| !wanted()) {
+            return Err(ErrorKind::ConnectionAborted.into());
+        }
+        let left = remaining()?;
+        s.set_read_timeout(Some(if wanted.is_some() { left.min(WANTED_EVERY) } else { left }))?;
         let limit = expected.map_or(buf.len(), |len| buf.len().min(len - reply.len()));
         let n = match s.read(&mut buf[..limit]) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if wanted.is_some() && socket_error_kind(&e) == ErrorKind::TimedOut => continue,
             Err(e) => return Err(socket_error(e)),
         };
         let start = reply.len().saturating_sub(3);
@@ -151,7 +166,11 @@ fn resolve(address: String, deadline: Deadline) -> io::Result<SocketAddr> {
 
 // On Unix a socket timeout can be reported as WouldBlock rather than TimedOut.
 fn socket_error(e: io::Error) -> io::Error {
-    if e.kind() == ErrorKind::WouldBlock { ErrorKind::TimedOut.into() } else { e }
+    if socket_error_kind(&e) != e.kind() { ErrorKind::TimedOut.into() } else { e }
+}
+
+fn socket_error_kind(e: &io::Error) -> ErrorKind {
+    if e.kind() == ErrorKind::WouldBlock { ErrorKind::TimedOut } else { e.kind() }
 }
 
 #[cfg(test)]

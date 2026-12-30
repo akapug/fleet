@@ -27,8 +27,8 @@ const BUILT_FROM: &str = "begins, built from ";
 pub struct SpeedSamples {
     /// `(landed_at_ms, took_min)` for asked landings (`undoes.is_none()`).
     pub ask_to_main: Vec<(u64, f64)>,
-    /// `(ended_at_ms, round_min, round_core_s)` for completed behind rounds (`ended.answered > 0`). `round_core_s` is
-    /// the work the round cost, read from the round's end beat (`in N core s`); 0 when the beat did not say it.
+    /// `(ended_at_ms, round_min, round_test_s)` for completed behind rounds (`ended.answered > 0`). `round_test_s` is the
+    /// tests' own time added up, read from the round's end beat (`in N s of test time`); 0 when the beat did not say it.
     pub rounds: Vec<(u64, f64, u64)>,
     /// `(taken_out_at_ms, red_to_out_min)` for test-triggered take-outs (`Because::Test`).
     pub red_to_out: Vec<(u64, f64)>,
@@ -105,12 +105,11 @@ impl SpeedState {
                             if let Some((prev_r, prev_ms)) = self.prev_behind {
                                 if *round == prev_r.saturating_add(1) {
                                     let min = at_ms.saturating_sub(prev_ms) as f64 / 60_000.0;
-                                    let core_s = did.split_once(" not answered in ")
+                                    let test_s = did.split_once(" not answered in ")
                                         .and_then(|(_, rest)| rest.split_once(';'))
-                                        .and_then(|(head, _)| head.strip_suffix(" core s"))
-                                        .and_then(|n| n.trim().parse().ok())
+                                        .and_then(|(took, _)| behind::test_time_s(took))
                                         .unwrap_or(0);
-                                    self.rounds.push_back((at_ms, min, core_s));
+                                    self.rounds.push_back((at_ms, min, test_s));
                                     prune(&mut self.rounds, at_ms, ROUND_WINDOW, |s| s.0);
                                 }
                             }

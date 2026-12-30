@@ -130,12 +130,11 @@ pub fn row_text(s: &str, rid: Option<&str>, cap: usize) -> String {
 /// names.py _sentence_safe: a value fit for one line of a stderr sentence (`_scrub(str(value))`, laundered).
 pub fn sentence_safe(value: &str) -> String { crate::render::launder(value) }
 
-pub(crate) fn safe_reason_cap(settings: &crate::settings::Settings) -> usize {
-    settings
-        .foreign("freetext.reason_cap")
-        .and_then(|v| v.as_i64())
-        .filter(|&n| (16..=8192).contains(&n))
-        .map_or(360, |n| n as usize)
+/// Default elision cap for laundered reason strings (holds, faults, dispatch notes).
+const REASON_CAP: usize = 360;
+
+pub(crate) fn safe_reason_cap(_settings: &crate::settings::Settings) -> usize {
+    REASON_CAP
 }
 
 pub(crate) fn safe_reason(settings: &crate::settings::Settings, reason: &str) -> String {
@@ -173,10 +172,10 @@ mod tests {
 
     #[test]
     fn suggest_is_difflibs_nearest() {
-        let names = vec!["fleet-demotb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
+        let names = vec!["fleet-demowb-claude".to_string(), "seat-b".to_string(), "seat-a".to_string()];
         assert_eq!(fleetd_infra::argv::suggest("seat-c", &names), " — did you mean 'seat-b'?");
         assert_eq!(fleetd_infra::argv::suggest("zzzz", &names), "");
-        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demotb-claude'?");
+        assert_eq!(fleetd_infra::argv::suggest("claude", &names), " — did you mean 'fleet-demowb-claude'?");
     }
 
     #[test]
@@ -205,7 +204,7 @@ mod tests {
     }
 
     #[test]
-    fn safe_reason_respects_freetext_reason_cap() {
+    fn safe_reason_respects_reason_cap() {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-reason-cap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -216,10 +215,7 @@ mod tests {
         assert!(capped_default.chars().count() <= 360, "default cap 360: len={}", capped_default.chars().count());
         assert!(capped_default.starts_with("HEAD-") && capped_default.ends_with("-TAIL") && capped_default.contains("chars elided"));
 
-        std::fs::write(dir.join("settings.json"), br#"{"freetext.reason_cap": 64}"#).unwrap();
-        let custom_settings = crate::settings::Settings::new(&dir);
-        assert_eq!(safe_reason_cap(&custom_settings), 64);
-        let capped_custom = safe_reason(&custom_settings, &long);
+        let capped_custom = safe_reason_with_cap(&long, 64);
         assert!(capped_custom.chars().count() <= 64, "custom cap 64: len={}", capped_custom.chars().count());
         assert!(capped_custom.starts_with("HEAD-") && capped_custom.ends_with("-TAIL"));
         let _ = std::fs::remove_dir_all(&dir);

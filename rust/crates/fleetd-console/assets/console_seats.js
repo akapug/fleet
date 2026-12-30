@@ -9,6 +9,7 @@ const say = (text, bad) => {
   }
   out.textContent = text;
   out.classList.toggle("bad", !!bad);
+  return out;
 };
 const ASK = {
   resume: ["Resume", "Starting…", "It starts again where it left off. A rest it is on ends."],
@@ -82,12 +83,17 @@ export async function open(b) {
     const a = await resp.json().catch(() => ({error: "The answer was cut off, so it is not known whether this was sent. Look here again before pressing twice."}));
     bad = !resp.ok || !!a.error;
     said = a.error || a.said || "Done.";
-    if (!bad) { form.elements.text.value = ""; try { if (localStorage[uk] === mine) localStorage.removeItem(uk); } catch {} }
-    else document.dispatchEvent(new Event("fleet:back"));
+    if (!bad) {
+      // What he writes while the press is on its way stays.
+      const box = form.elements.text;
+      if (box.value.trim() === text) { box.value = ""; box.dispatchEvent(new Event("input", {bubbles: true})); }
+      try { if (localStorage[uk] === mine) localStorage.removeItem(uk); } catch {}
+    } else document.dispatchEvent(new Event("fleet:back"));
   } catch {
     said = "No answer. Your words are in the box. Check the conversation before sending again.";
   }
   if (!bad) await window.refresh?.();
-  say(said, bad);
+  // On Home the row may stand elsewhere now, or be gone.
+  say(said, bad).scrollIntoView({block: "nearest"});
   busy = false;
 }

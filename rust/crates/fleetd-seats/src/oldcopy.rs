@@ -18,12 +18,11 @@ pub struct OldCopy {
     pub date: Option<String>,
 }
 
+const LEGACY_TREE_MARKERS: &[&str] = &["scripts/deploy.py", "fabd/releasefollow.py"];
+
 impl Known {
-    pub fn read(setting: &dyn Fn(&str) -> Option<Value>) -> Known {
-        let words = |key: &str| setting(key).and_then(|v| v.as_array().cloned()).unwrap_or_default().iter()
-            .filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)).collect::<Vec<_>>();
-        let named = words("legacy_fence.old_copies").iter().filter_map(|p| fs::canonicalize(p).ok()).collect();
-        Known { markers: words("legacy_fence.tree_markers"), named }
+    pub fn read(_setting: &dyn Fn(&str) -> Option<Value>) -> Known {
+        Known { markers: LEGACY_TREE_MARKERS.iter().map(|s| (*s).to_owned()).collect(), named: Vec::new() }
     }
 
     /// The old copy `real`, a path with no link in it, stands in. The markers are looked for no higher than the checkout

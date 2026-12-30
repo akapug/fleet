@@ -1,6 +1,6 @@
 //! THE RULE, one pass every 300 s, for each registered seat whose family has a word in
 //! `seats.memory_ceiling_mb`: its own window's VmRSS + VmSwap (`memory`), the ONE conversation its process holds
-//! (`session`), its hook record IDLE or ERRORED for `bones.seat_memory.idle_s` (`idle`), and nothing its process still
+//! (`session`), its hook record IDLE or ERRORED for 120 s (`idle`), and nothing its process still
 //! holds (`busy`: an open tool call or a live subagent, an unread answer being no proof of none). Over its ceiling and
 //! idle and holding nothing, `relaunch(seat, --expect-pid PID, --keep-rest, --why ...)`; one ask per process (pid and
 //! starttime) per `bones.seat_memory.retry_s`; the replacement's first reading within FRESH_LOOKS look intervals of its
@@ -52,6 +52,13 @@ pub fn held_work(duty: &SeatsDuty, pid: i64, session: &str) -> Result<Vec<String
 pub fn processes_work(duty: &SeatsDuty, record: &Map<String, Value>, pids: &[i32]) -> Result<(), String> {
     let what = what_ends(duty, record, pids);
     if what.is_empty() { Ok(()) } else { Err(what.join("; ")) }
+}
+
+/// How many tool shells the processes `pids` run, when each only waits on a fab job ([`crate::gather::job_calls`]): with it,
+/// helpers that only wait on a job may be ended now. None when one does more, and with no pid to ask.
+pub fn job_calls(duty: &SeatsDuty, pids: &[i32]) -> Option<usize> {
+    if pids.is_empty() { return None; }
+    pids.iter().map(|&pid| crate::gather::job_calls(duty.process_table().as_ref(), i64::from(pid))).sum()
 }
 
 /// Everything that ends with the processes `pids` of the seat of `record`, one phrase each: their open tool calls and live
@@ -153,22 +160,21 @@ pub(crate) fn devin_helpers(duty: &SeatsDuty, record: &Map<String, Value>, pids:
 }
 
 /// Every live seat's process memory (VmRSS + VmSwap over its own window) beside its family's ceiling, largest first: the
-/// stack board's reading, by the bound's own readers. Err when the register or the process census did not read.
-pub fn sizes(duty: &SeatsDuty, ceilings: &BTreeMap<String, i64>) -> Result<Vec<SeatMemory>, String> {
-    let (live, records) = duty.live_seat_pids_and_shared_records()?.ok_or("the live seat census did not read complete")?;
-    let census = duty.walk_census_cached_with_shared_records(&records);
+/// stack board's reading, over this look's census, not a second process table.
+pub fn sizes(duty: &SeatsDuty, live: &crate::duty::StackSeats, ceilings: &BTreeMap<String, i64>) -> Vec<SeatMemory> {
     let proc = duty.proc_dir().to_string_lossy();
     let mut out: Vec<SeatMemory> = Vec::new();
-    for seat in live.into_iter().filter(|(_, rows)| !rows.is_empty()).map(|(seat, _)| seat) {
-        let Some(record) = records.get(&seat) else { continue };
+    for (seat, rows) in &live.rows {
+        if rows.is_empty() { continue; }
+        let Some(record) = live.records.get(seat) else { continue };
         let family = crate::recipe::program_row(record).map_or("unknown", |f| f.name).to_owned();
-        let pids = crate::health_read::mains_of(&census, &seat, record);
+        let pids = crate::health_read::mains_of(&live.census, seat, record);
         let kb = if pids.is_empty() { None } else { pids.iter().map(|p| crate::health::memory_kb(*p, &proc)).sum::<Option<i64>>() };
         let ceiling_kb = ceilings.get(&family).copied();
-        out.push(SeatMemory { seat, family, kb, ceiling_kb });
+        out.push(SeatMemory { seat: seat.clone(), family, kb, ceiling_kb });
     }
     out.sort_by(|a, b| b.kb.cmp(&a.kb).then_with(|| a.seat.cmp(&b.seat)));
-    Ok(out)
+    out
 }
 
 pub trait Readers: Send {
@@ -392,7 +398,7 @@ impl<R: Readers> Watch<R> {
         // THE ASK PROMISED A RESTART (crate::relaunchqueue `QUIET_AT`). A queued one ends its own word; where the verb
         // refused and nothing is queued, this pass takes it back, once. Its lead has the page below.
         if let Some(asked_at) = seat_asked.filter(|_| clock.get("taken_back").is_none()) {
-            let bound = num(&self.seams.setting, crate::relaunchqueue::PROMISE_S, 600.0);
+            let bound = crate::relaunchqueue::PROMISE_DEFAULT_S;
             let refused = st.asked.get(o.seat).is_some_and(|a| same_process(a, o.pid, o.starttime) && a.get("rc").and_then(Value::as_i64).is_some_and(|rc| rc != 0));
             let queued = crate::relaunchqueue::read(self.duty.seat_register().records_dir(), o.seat).is_some();
             if bound > 0.0 && o.now - asked_at >= bound && refused && !queued {
@@ -582,7 +588,7 @@ impl<R: Readers> Watch<R> {
             return self.waits(&over, Some(&session), true, None, format!("its last edge does not date: {edge_why}"), st, out);
         };
         if now - edge < idle_s {
-            let why = format!("idle only {}s (bones.seat_memory.idle_s {})", (now - edge) as i64, idle_s as i64);
+            let why = format!("idle only {}s (min {}s)", (now - edge) as i64, idle_s as i64);
             return self.waits(&over, Some(&session), true, None, why, st, out);
         }
         let work = self.readers.work(seat, pid, &session);
@@ -627,7 +633,8 @@ impl<R: Readers> Pass for Watch<R> {
         let mut st = PassState { asked, unchanged, busy, unchanged_max: UNCHANGED_MAX,
                                  busy_page_s: BUSY_PAGE_S,
                                  retry_s: RETRY_S };
-        let idle_s = num(&s, "bones.seat_memory.idle_s", 120.0);
+        const IDLE_S: f64 = 120.0;
+        let idle_s = IDLE_S;
         let Some(scan) = crate::relaunchwatch::scan_seats(
             &self.duty,
             &mut self.why,

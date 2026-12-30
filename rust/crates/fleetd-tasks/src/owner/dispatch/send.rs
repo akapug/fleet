@@ -862,10 +862,12 @@ fn send_as(
             return Ok(say_line(&format!("{none}; nothing sent, and the land does not wait for one")));
         }
     }
+    /// Preflight/land review dispatch deadline in seconds; formerly `land.read.deadline_s`.
+    const LAND_READ_DEADLINE_S: u64 = 86_400;
     let Some(deadline) = a
         .deadline
         .or_else(|| match (a.land.is_some(), a.kind) {
-            (true, _) => product.lookup("land.read.deadline_s", None).and_then(|(v, _)| val::to_serde(&v).as_u64()),
+            (true, _) => Some(LAND_READ_DEADLINE_S),
             (_, "build") => Some(BUILD_DEADLINE_S),
             _ => Some(DEADLINE_S),
         })

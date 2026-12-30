@@ -1,0 +1,12 @@
+/* What an agent said to him, in its row on Home (crate::look_home): its beginning under the status line, and opened the whole of
+   it over the box, which stays in sight while he reads. */
+.sheet .saying{grid-column:2;margin:0 0 8px;font-size:var(--t-sm)}
+.saying>summary{list-style:none;padding:3px 0 3px 10px;border-left:3px solid var(--accent);font-weight:400}.saying>summary::-webkit-details-marker{display:none}.saying>summary:hover{background:var(--hover)}
+.saying>summary a{color:inherit!important;text-decoration:none!important;overflow-wrap:anywhere}.saying small,.saying .sub{color:var(--mut)}
+.saying.old>summary{border-color:var(--line2);color:var(--mut)}
+.saying[open]>summary{border:0;padding-left:0;color:var(--accent)}.saying[open]>summary a{display:none}.saying[open]>summary::before{content:"Close"}
+.saying .at{max-width:80ch;font-size:var(--t-base)}.saying .words{padding-left:10px;border-left:3px solid var(--accent)}
+.sheet .saying .words p{margin:0 0 10px;color:var(--fg);white-space:pre-wrap;overflow-wrap:anywhere;cursor:pointer}.sheet .saying .words .li{margin:0 0 4px 10px}.saying .words p:hover{background:var(--hover)}
+.saying form{position:sticky;bottom:0;padding:8px 0;background:var(--card)}
+.saying textarea{display:block;width:100%;min-height:3rem;max-height:30dvh;field-sizing:content;margin-bottom:6px;padding:8px;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line2);border-radius:6px}.saying .button{background:none;font:inherit;cursor:pointer}
+@media (max-width:760px){.sheet .saying{grid-column:1/-1;margin-top:-8px}.saying textarea{font-size:16px}}

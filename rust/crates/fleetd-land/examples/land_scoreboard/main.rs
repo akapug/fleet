@@ -1347,7 +1347,7 @@ fn write_change(s: &Settings, toy: &Toy, p: &Plan, i: usize, desk: &Desk, writer
         message: None,
         because: None,
         request: None,
-        read_first: false,
+        read_first: false, reader: None,
     };
     Some((base, change))
 }

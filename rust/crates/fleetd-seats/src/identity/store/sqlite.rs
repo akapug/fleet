@@ -400,10 +400,7 @@ fn check_ro_store_files(root: &Path) -> Result<(), StoreError> {
     use std::os::unix::fs::MetadataExt;
     let uid = fleetd_infra::peer::effective_uid();
     let rmeta = std::fs::symlink_metadata(root).map_err(|_| StoreError::bare(code::FENCED))?;
-    if !rmeta.is_dir()
-        || rmeta.uid() != uid
-        || rmeta.mode() & fleetd_infra::os_user::state_root_forbidden_mode_bits(root) != 0
-    {
+    if !rmeta.is_dir() || rmeta.uid() != uid || rmeta.mode() & 0o077 != 0 {
         return Err(StoreError::bare(code::UNSAFE_PATH));
     }
     for (name, required) in [
@@ -490,7 +487,7 @@ pub(super) fn live_key_ro(root: &Path, limits: &Limits, public_key_hex: &str) ->
     let conn = open_ro(root, limits)?;
     let row = rows_on(
         &conn,
-        "SELECT k.principal_id,k.session_id,s.incarnation_id,k.label,k.seat_id \
+        "SELECT k.principal_id,k.session_id,s.incarnation_id,replace(k.label,' (new key)',''),k.seat_id \
          FROM identity_keys k JOIN sessions s USING (project_id,session_id) \
          JOIN projects p ON p.project_id=k.project_id \
          WHERE k.public_key_hex=? AND k.revoked=0 AND s.state='ACTIVE' \
@@ -503,6 +500,43 @@ pub(super) fn live_key_ro(root: &Path, limits: &Limits, public_key_hex: &str) ->
     .pop();
     let text = |row: &[Sql], n: usize| row.get(n).and_then(Sql::as_text).map(str::to_owned);
     Ok(row.map(|r| super::shared::LiveKey { principal_id: text(&r, 0), session_id: text(&r, 1), incarnation_id: text(&r, 2), label: text(&r, 3), seat_id: text(&r, 4) }))
+}
+
+/// Whether another live key stands for `(project_id, principal_id, session_id)` with matching active
+/// incarnation (if any), via a read-only SQLite open (`mode=ro`, never taking `writer.lock`). Any path,
+/// open, or query error returns `Err` so callers fail closed.
+pub(super) fn has_renewed_key_ro(
+    root: &Path,
+    limits: &Limits,
+    public_key_hex: &str,
+    project_id: &str,
+    principal_id: &str,
+    session_id: &str,
+    incarnation_id: Option<&str>,
+) -> Result<bool, StoreError> {
+    let conn = open_ro(root, limits)?;
+    let inc = incarnation_id.map_or(Sql::Null, |v| Sql::Text(v.to_owned()));
+    let row = rows_on(
+        &conn,
+        "SELECT 1 FROM identity_keys k JOIN sessions s USING (project_id,session_id) \
+         JOIN projects p ON p.project_id=k.project_id \
+         WHERE k.project_id=? AND k.principal_id=? AND k.session_id=? \
+         AND k.public_key_hex<>? AND k.revoked=0 AND s.state='ACTIVE' \
+         AND s.incarnation_id IS ? \
+         AND (s.incarnation_id IS NULL OR EXISTS (SELECT 1 FROM seat_incarnations i \
+         WHERE i.project_id=s.project_id AND i.incarnation_id=s.incarnation_id \
+         AND i.principal_id=s.principal_id AND i.state='ACTIVE'))",
+        &[
+            Sql::Text(project_id.to_owned()),
+            Sql::Text(principal_id.to_owned()),
+            Sql::Text(session_id.to_owned()),
+            Sql::Text(public_key_hex.to_owned()),
+            inc,
+        ],
+        true,
+    )?
+    .pop();
+    Ok(row.is_some())
 }
 
 #[cfg(test)]

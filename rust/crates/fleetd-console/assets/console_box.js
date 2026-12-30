@@ -1,13 +1,20 @@
 // What the boxes he answers an agent in share, on Chat and on an agent's own page. Served as a module and loaded
 // by his first mark, his first step into the box (both change the selection: BOX_PRESS in http.rs) or a press on
-// Picture, so neither page pays for it; an agent's lane on Chat and its own page ask for it as they are drawn (the
-// taps below). Two things only a pane did: 442 of 1,759 messages quoted a line of the agent's own words, and 118
-// showed a picture.
+// Picture, so neither page pays for it; an agent's lane on Chat, its own page and its opened row on Home ask for
+// it as they are drawn (the taps below). Two things only a pane did: 442 of 1,759 messages quoted a line of the
+// agent's own words, and 118 showed a picture.
 const box = () => document.querySelector("form[data-write] textarea");
 const say = (text, bad) => {
   const s = document.querySelector("#said");
   if (s) { s.textContent = text; s.classList.toggle("bad", !!bad); }
 };
+
+// His pictures for an agent wait under the name of their lane, wherever he writes to it, and so do the words he types in its
+// row on Home, which a closed row takes off the page: Chat (console_chat.js) finds them there and he can go on.
+const lane = () => document.querySelector("form[data-seat]");
+const at = () => { const name = lane()?.dataset.lane; return name ? "/chat/" + name : location.pathname; };
+const kept = to => { if (lane()?.closest(".saying")) try { if (to) box().value ||= localStorage["fleet.draft." + at()] || ""; else localStorage["fleet.draft." + at()] = box().value; } catch {} };
+document.addEventListener("input", ev => { if (ev.target === box()) kept(); });
 
 // Quote: mark any words of a message and press Quote under them. They go into the box as "> ..." lines, below what he has
 // written so far; a second quote goes below the first.
@@ -19,6 +26,7 @@ function put() {
   document.dispatchEvent(new CustomEvent("fleet:quote", {detail: row}));
   const before = b.value.replace(/\n*$/, "\n");
   b.value = (b.value ? before : "") + lines(text) + "\n";
+  kept();
   text = "";
   button.hidden = true;
   b.focus();
@@ -60,8 +68,8 @@ function mark() {
 
 // A picture: each is kept as a file and waits as a small picture above the box, where he can take it out. Its address, which
 // the agent opens, goes behind his words as they are sent; what the console refuses comes back as he had it.
-const ADDRESS = /\s*\[image ([^\]]*\/chat-images\/[0-9a-f]{64}\.(?:png|jpg|webp))\]/g, SEATS = location.pathname === "/seats";
-const place = () => "fleet.pics." + location.pathname + (SEATS ? ":" + lane()?.dataset.seat : "");
+const ADDRESS = /\s*\[image ([^\]]*\/chat-images\/[0-9a-f]{64}\.(?:png|jpg|webp))\]/g;
+const place = () => "fleet.pics." + at();
 let waiting = {};
 const held = () => { try { return JSON.parse(localStorage[place()] || "[]"); } catch { return waiting[place()] || []; } };
 function hold(paths) {
@@ -86,6 +94,7 @@ function strip() {
   paint();
 }
 function lift() {
+  kept(true);
   const b = box(), found = b ? [...b.value.matchAll(ADDRESS)].map(m => m[1]) : [];
   if (found.length) { b.value = b.value.replace(ADDRESS, ""); hold([...held(), ...found]); }
   else strip();
@@ -165,10 +174,9 @@ document.addEventListener("fleet:renew", ev => { if (picker || adding) ev.preven
 // In an agent's lane any sentence it said can be answered: a tap on it, or on words he marked, puts them above the box, as
 // Reply on its newest answer does with that answer's first line. Sending writes them as "> ..." above his words. A drag or a
 // double tap marks words, and is left alone. A tap while the box holds words goes below them, so that he answers point by
-// point in one message, each line over its own answer. On the agent's own page every tap goes into the box, also the first:
-// its Send takes what the box shows.
-const SAID = "#rows .turn:not(.asked) .txt,.pane .words:not(.none)", KEPT = "fleet.quote." + location.pathname;
-const lane = () => document.querySelector("form[data-seat]");
+// point in one message, each line over its own answer. On the agent's own page and on Home every tap goes into the box, also
+// the first: its Send takes what the box shows. On Home a tap takes the whole paragraph.
+const SAID = "#rows .turn:not(.asked) .txt,.pane .words:not(.none),.saying .words p", KEPT = "fleet.quote." + location.pathname;
 function quote(words) {
   const form = lane();
   if (!form) return;
@@ -207,6 +215,7 @@ function below(words) {
   // A second tap on it takes it out again.
   b.value = (before.endsWith(last) ? before.slice(0, -last.length).trimEnd() : before + "\n" + last + "\n").trimStart();
   quote("");
+  kept();
   b.setSelectionRange(b.value.length, b.value.length);
   b.scrollTop = b.scrollHeight;
 }
@@ -227,14 +236,21 @@ document.addEventListener("click", ev => {
   if (!form) return;
   const now = getSelection().toString().trim();
   const words = reply ? reply.closest("article").querySelector(".txt").textContent.trim().split("\n")[0].slice(0, 200)
-    : element && (!now || now === marked) && (marked || sentence(element, ev.clientX, ev.clientY));
+    : element && (!now || now === marked) && (marked || (element.closest(".saying") ? element.textContent.trim() : sentence(element, ev.clientX, ev.clientY)));
   if (!words) return;
   if (!reply && form.dataset.quote === words) return quote("");
-  if (box().value.trim() || element?.closest(".pane")) below(words); else quote(words);
+  if (box().value.trim() || element?.closest(".pane,.saying")) below(words); else quote(words);
   // On a phone a stray tap while he reads brings no keyboard up, and one while he writes leaves it up.
   if (reply || typing || !matchMedia("(pointer:coarse)").matches) box().focus({preventScroll: true});
+  // The finger that then opens the box lands on the quote: he writes below it all the same.
+  else box().addEventListener("click", ev => ev.target.setSelectionRange(ev.target.value.length, ev.target.value.length), {once: true});
 });
-document.addEventListener("keydown", ev => { if (ev.key === "Escape" && ev.target === box()) quote(""); });
+document.addEventListener("keydown", ev => {
+  if (ev.target !== box()) return;
+  if (ev.key === "Escape") quote("");
+  // On Home as in Chat: Enter sends, Shift+Enter starts a new line.
+  if (ev.key === "Enter" && !ev.shiftKey && !ev.isComposing && box().closest(".saying")) { ev.preventDefault(); box().form.querySelector("[data-act=dm]").click(); }
+});
 // Before console_chat.js reads the box; what the console refuses comes back into it with the quote.
 document.addEventListener("submit", ev => {
   const form = ev.target, field = form.elements?.text, words = form.dataset.quote;

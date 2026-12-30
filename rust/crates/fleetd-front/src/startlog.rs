@@ -117,18 +117,115 @@ pub fn console_url() -> Option<&'static str> {
     CONSOLE.get().map(String::as_str)
 }
 
+/// Beneath `<global>/.state/`: records the version + unread-settings fingerprint last emitted to stderr so a
+/// service/upgrade start announces dropped/retired keys once on first start of a new version without spamming restarts.
+const SETTINGS_UPGRADE_SEEN: &str = "settings-upgrade-seen.json";
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct SettingsUpgradeSeen {
+    version: String,
+    keys: Vec<fleetd_store::settings::products::UnreadEntry>,
+}
+
+/// Stable version identifier for the running binary/release: `<package_version>:<commit|dir>` from the running
+/// release's `artifact-manifest.json` (or release dir name) when available, else `CARGO_PKG_VERSION`.
+pub fn running_version_id() -> String {
+    let fallback = env!("CARGO_PKG_VERSION").to_owned();
+    let Some(root) = fleetd_store::settings::products::running_release_root() else {
+        return fallback;
+    };
+    // fail-open-allow: a release without an artifact-manifest.json falls back to its dir name or CARGO_PKG_VERSION
+    let manifest = fleetd_infra::fs::read_regular(&root.join("artifact-manifest.json"))
+        .ok()
+        .and_then(|raw| fleetd_infra::json::decode::<serde_json::Value>(&raw).ok());
+    let pkg = manifest
+        .as_ref()
+        .and_then(|m| m.get("package_version")?.as_str())
+        .filter(|s| !s.is_empty());
+    let rev = manifest
+        .as_ref()
+        .and_then(|m| m.get("commit")?.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| root.file_name().and_then(|n| n.to_str()).map(str::to_owned));
+    match (pkg, rev) {
+        (Some(p), Some(r)) => format!("{p}:{r}"),
+        (Some(p), None) => p.to_owned(),
+        (None, Some(r)) => format!("{fallback}:{r}"),
+        (None, None) => fallback,
+    }
+}
+
+/// On first start of a version (or when the set of unread keys/values changes), emit one clear line to stderr
+/// naming every dropped/retired set key with its old and new value, and persist the marker in `<global>/.state/`.
+/// Works for BOTH service/upgrade starts (`hand_start::log().is_none()`) and hand-starts (where stderr is `fleetd.log`).
+/// Never fails startup and never mutates `settings.json`.
+pub fn announce_unread_settings(
+    global: &std::path::Path,
+    entries: &[fleetd_store::settings::products::UnreadEntry],
+) -> bool {
+    announce_unread_settings_for_version(global, &running_version_id(), entries)
+}
+
+/// Version-parameterized core of [`announce_unread_settings`].
+pub fn announce_unread_settings_for_version(
+    global: &std::path::Path,
+    version: &str,
+    entries: &[fleetd_store::settings::products::UnreadEntry],
+) -> bool {
+    let Some(notice) = fleetd_store::settings::products::format_unread_notice(entries) else {
+        return false;
+    };
+    let state_dir = global.join(".state");
+    let marker_path = state_dir.join(SETTINGS_UPGRADE_SEEN);
+    let current = SettingsUpgradeSeen {
+        version: version.to_owned(),
+        keys: entries.to_vec(),
+    };
+    // fail-open-allow: absent, corrupt, or unreadable upgrade-seen marker falls back to emitting the notice; never fails start
+    let seen = fleetd_infra::fs::read_regular(&marker_path)
+        .ok()
+        .and_then(|raw| fleetd_infra::json::decode::<SettingsUpgradeSeen>(&raw).ok());
+    if seen.as_ref() == Some(&current) {
+        return false;
+    }
+    let line = format!("fleetd: {notice}\n");
+    // fail-open-allow: a log that does not take the line never stops the start, and never panics it as `eprintln!` would
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // fail-open-allow: failing to create .state never stops the start
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&state_dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(&current) {
+        // fail-open-allow: failing to persist the dedupe marker never stops the start
+        let _ = fleetd_infra::fs::replace_atomic(
+            &marker_path,
+            &bytes,
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        );
+    }
+    true
+}
+
 /// A start by hand that is ready says what the person needs on their terminal: it runs, where the console is, what to do
 /// next, and the file every other line went to (`fleetd_infra::hand_start`). Any other start says nothing here.
-/// `unread`: how many settings of theirs this release does not read (`settings::unread`).
-pub fn welcome(unread: usize) {
+/// `unread`: settings of theirs this release does not read (`settings::unread_entries`).
+pub fn welcome(unread: &[fleetd_store::settings::products::UnreadEntry]) {
     use fleetd_infra::hand_start::{log, show};
     let Some(log) = log() else { return };
     show("Fleet is running. Leave this terminal open; Ctrl-C stops it.");
     if let Some(url) = console_url() {
         show(&format!("fleetd: console {url}"));
     }
-    if unread > 0 {
-        show(&format!("{unread} of your settings no longer change anything in this version: `fleet settings diff` names them"));
+    if !unread.is_empty() {
+        show(&format!(
+            "{} of your settings no longer change anything in this version: `fleet settings diff` names them",
+            unread.len()
+        ));
+        if let Some(notice) = fleetd_store::settings::products::format_unread_notice(unread) {
+            show(&notice);
+        }
     }
     show("Next, in a second terminal: fleet chat post --room lobby 'hello'");
     show(&format!("Everything else it says is in {}", log.display()));
@@ -154,5 +251,86 @@ mod hardening_tests {
         }
         stage("hardening-clock-race");
         begin();
+    }
+
+    #[test]
+    fn announce_unread_settings_dedupes_per_version_and_re_emits_on_upgrade_or_change() {
+        use fleetd_store::settings::products::UnreadEntry;
+        let dir = std::env::temp_dir().join(format!("fleet-startlog-unread-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let entry_a = UnreadEntry {
+            key: "old.key".into(),
+            project: None,
+            had: "42".into(),
+            now: "removed / default stands".into(),
+        };
+        let entry_b = UnreadEntry {
+            key: "old.key".into(),
+            project: None,
+            had: "99".into(),
+            now: "removed / default stands".into(),
+        };
+
+        assert!(!announce_unread_settings_for_version(&dir, "0.1.9", &[]));
+        assert!(!dir.join(".state").join(SETTINGS_UPGRADE_SEEN).exists());
+
+        assert!(announce_unread_settings_for_version(&dir, "0.1.9", std::slice::from_ref(&entry_a)));
+        assert!(!announce_unread_settings_for_version(&dir, "0.1.9", std::slice::from_ref(&entry_a)));
+        assert!(announce_unread_settings_for_version(&dir, "0.1.10", std::slice::from_ref(&entry_a)));
+        assert!(!announce_unread_settings_for_version(&dir, "0.1.10", std::slice::from_ref(&entry_a)));
+        assert!(announce_unread_settings_for_version(&dir, "0.1.10", std::slice::from_ref(&entry_b)));
+
+        // Corrupt marker fails open to emitting without failing startup.
+        std::fs::write(dir.join(".state").join(SETTINGS_UPGRADE_SEEN), "{bad json").unwrap();
+        assert!(announce_unread_settings_for_version(&dir, "0.1.10", std::slice::from_ref(&entry_b)));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn announce_unread_settings_ignores_credhome_siblings_with_registry() {
+        let root = std::env::temp_dir().join(format!("fleet-startlog-reg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        let alpha = root.join("alpha");
+        let credhome = root.join("fleet-claude-home");
+        for d in [&global, &alpha, &credhome] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            global.join("registry.json"),
+            serde_json::json!({
+                "version": 1,
+                "projects": { "alpha": { "name": "alpha", "path": "/work/alpha" } }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(alpha.join("settings.json"), serde_json::json!({"foo.old": 7}).to_string()).unwrap();
+        std::fs::write(
+            credhome.join("settings.json"),
+            serde_json::json!({
+                "statusLine": {"type": "command"},
+                "theme": "dark",
+                "skipAutoPermissionPrompt": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let entries = crate::settings::unread_entries(&global);
+        assert_eq!(entries.len(), 1, "credhome keys must never be included: {entries:?}");
+        assert_eq!(entries[0].key, "foo.old");
+        assert_eq!(entries[0].project.as_deref(), Some("alpha"));
+        assert!(announce_unread_settings_for_version(&global, "0.1.12", &entries));
+        let seen_raw = std::fs::read_to_string(global.join(".state").join(SETTINGS_UPGRADE_SEEN)).unwrap();
+        assert!(seen_raw.contains("foo.old"), "{seen_raw}");
+        for noise in ["fleet-claude-home", "statusLine", "theme", "skipAutoPermissionPrompt"] {
+            assert!(!seen_raw.contains(noise), "marker must not contain {noise}: {seen_raw}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

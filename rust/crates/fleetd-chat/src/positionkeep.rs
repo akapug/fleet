@@ -1,13 +1,13 @@
 
+use crate::lenient::{Lenient, Soft};
 use crate::store::ChatStore;
 use fleetd_infra::heap::shallow_hash;
 use fleetd_infra::wait::{Signal, Waiter};
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::MapAccess;
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -48,11 +48,12 @@ const WATCH_BUF_BYTES: usize = 64 * 1024;
 /// Output buffer for writing `.positions.json` and `.positions.stamps`.
 const WRITE_BUF_BYTES: usize = 256 * 1024;
 
-/// `<state root>/<chat.durable_dir>/.positions.json` (`positionkeep.durable_path`, beside `roster.durable_path`); None when
-/// `chat.durable_dir` is empty, which turns the copy off.
+/// Subdirectory under `<state root>` where durable copies of the roster and kept families live.
+pub const DURABLE_DIR: &str = "chat-durable";
+
+/// `<state root>/chat-durable/.positions.json` (`positionkeep.durable_path`, beside `roster.durable_path`).
 pub fn durable_path(store: &ChatStore) -> Option<PathBuf> {
-    let dir = store.settings().text("chat.durable_dir");
-    (!dir.is_empty()).then(|| store.global_dir.join(dir).join(NAME))
+    Some(store.global_dir.join(DURABLE_DIR).join(NAME))
 }
 
 fn stamps_path(durable: &Path) -> PathBuf {
@@ -179,63 +180,19 @@ pub struct Keeper {
     delta_needs_compact: bool,
 }
 
-struct MaybeString(Option<String>);
-
-impl<'de> Deserialize<'de> for MaybeString {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = MaybeString;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("a JSON value") }
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(MaybeString(Some(v.to_owned()))) }
-            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> { Ok(MaybeString(Some(v))) }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(MaybeString(None)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> {
-                while s.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(MaybeString(None))
-            }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
-                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(MaybeString(None))
-            }
-        }
-        d.deserialize_any(V)
+/// One family's files as the durable copy holds them; a name whose text is not a string is left out.
+impl<'de> Soft<'de> for Option<Saved> {
+    fn other() -> Self {
+        None
     }
-}
-
-struct MaybeHeld(Option<Saved>);
-
-impl<'de> Deserialize<'de> for MaybeHeld {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = MaybeHeld;
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str("a family map") }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
-                let mut held = Saved::with_capacity(m.size_hint().unwrap_or(0));
-                while let Some((name, MaybeString(text))) = m.next_entry::<String, MaybeString>()? {
-                    if let Some(text) = text {
-                        held.insert(name, Entry { stamp: None, text });
-                    }
-                }
-                Ok(MaybeHeld(Some(held)))
-            }
-            fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(MaybeHeld(None)) }
-            fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(MaybeHeld(None)) }
-            fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(MaybeHeld(None)) }
-            fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(MaybeHeld(None)) }
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(MaybeHeld(None)) }
-            fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> { Ok(MaybeHeld(None)) }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Self::Value, A::Error> {
-                while s.next_element::<IgnoredAny>()?.is_some() {}
-                Ok(MaybeHeld(None))
+    fn object<A: MapAccess<'de>>(mut m: A) -> Result<Self, A::Error> {
+        let mut held = Saved::with_capacity(m.size_hint().unwrap_or(0));
+        while let Some((name, Lenient(text))) = m.next_entry::<String, Lenient<Option<String>>>()? {
+            if let Some(text) = text {
+                held.insert(name, Entry { stamp: None, text });
             }
         }
-        d.deserialize_any(V)
+        Ok(Some(held))
     }
 }
 
@@ -243,7 +200,7 @@ impl<'de> Deserialize<'de> for MaybeHeld {
 struct DurableDoc {
     v: Option<i64>,
     at: Option<String>,
-    families: Option<BTreeMap<String, MaybeHeld>>,
+    families: Option<BTreeMap<String, Lenient<Option<Saved>>>>,
 }
 
 struct SortedFamily<'a>(&'a [(&'a str, &'a Entry)]);
@@ -452,7 +409,7 @@ fn read_durable_state(durable: &Path, load_stamps: bool) -> Option<LoadedDurable
     let raw = doc.families?;
     let mut families: BTreeMap<String, Saved> = raw
         .into_iter()
-        .filter_map(|(f, MaybeHeld(h))| h.map(|h| (f, h)))
+        .filter_map(|(f, Lenient(h))| h.map(|h| (f, h)))
         .collect();
     if load_stamps {
         if let Some(stamps) = read_stamps_sidecar(durable, durable_stamp) {
@@ -1219,11 +1176,7 @@ pub fn put_back(store: &ChatStore) -> io::Result<BTreeMap<String, usize>> {
 }
 
 pub fn put_back_roster(store: &ChatStore) -> io::Result<usize> {
-    let dir = store.settings().text("chat.durable_dir");
-    if dir.is_empty() {
-        return Ok(0);
-    }
-    let copy = store.global_dir.join(dir).join(".roster.json");
+    let copy = store.global_dir.join(DURABLE_DIR).join(".roster.json");
     if fs::symlink_metadata(&copy).is_err() {
         return Ok(0);
     }

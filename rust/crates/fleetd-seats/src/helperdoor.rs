@@ -1,28 +1,8 @@
-//! 1. ASKED ([`open`]): its one end is known and said ([`Door::end`]). A Claude Code seat works on till then and starts
-//!    helpers; only in the last `seats.restart_helpers_cut_s` is a new one refused ([`pauses`], [`refusal`], the hooks'
-//!    spawn gate). A counted vendor seat and a drain refuse from the ask on.
-//! 2. LISTED ([`living`]) from Claude Code's own files, never from the seat's word: `agent-<id>.meta.json` is on disk from a
-//!    helper's start, outlives a SIGKILL, and says `finished` once it ended by itself (taken back when a message continues
-//!    it). So a crash without the door leaves the same list. Its transcript gives the brief, the folder and lane it works
-//!    in, its last act, the call it was inside and the last fab job it named.
-//! 3. WAITED FOR, at most `seats.restart_helpers_wait_s`, for those that end by themselves ([`step`]).
-//! 4. TOLD at their next tool call to commit and leave a two-line note ([`tell`]), within
-//!    `seats.restart_helpers_cut_s`; then a turn that still runs is ended between two tool calls
-//!    (crate::relaunchqueue `ENDS_TURN`), the process ends, and what still ran is cut with it.
-//! 5. CONTINUED: the seat's first turn carries one list with the exact calls ([`first_turn`]). A message to a cut helper's
-//!    own id continues it with its context after a resume, from another home, folder or model too: measured on Claude Code
-//!    2.1.357 and held by scripts/helper-resume-toy, which turns red on the version that changes it.
-//!    UNKNOWN IS NEVER NOBODY: what does not read (a folder, a meta file, a transcript) is named in the record's `unread` and
-//!    holds the restart; its running time cuts helpers that are known and no others. Only `--now` by the owner or the seat's
-//!    lead goes past it, and the record names who did.
-//! 6. COUNTED from the transcripts after the restart ([`count`]): before = finished + continued + restarted, lost 0. The count
-//!    stands in the seat's relaunch log and in `fleet seat where`.
-//!
 //! One record per seat, `<seat>.helpers.json` beside its relaunch queue; at rest there is none and nothing is read.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::transcript::{in_folder, open_own};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
@@ -56,6 +36,8 @@ const TAIL_GROWTH: u64 = 4;
 const CALLS_BYTES: u64 = 8 * 1024 * 1024;
 /// The code-mode tools: one answers `(dispatched #N)` at once and its script runs on until a `repl-eval` event says N ended.
 const SCRIPT_TOOLS: [&str; 2] = ["REPL", "Eval"];
+/// What becomes of a fab job a cut leaves with nobody waiting (`CLIENT_LOST`), said beside every job a restarted agent is told of.
+const WAITER_GONE: &str = "a test job whose waiter is gone is stopped about 10 minutes later";
 /// What one look reads of its start: the brief is its first message.
 const HEAD_INITIAL_BYTES: u64 = 16 * 1024;
 const HEAD_BYTES: u64 = 256 * 1024;
@@ -116,7 +98,10 @@ pub enum Runs {
     Working,
     /// Its turn ended and only its own background shell still runs, which dies with the process.
     Shell,
-    /// It wrote nothing for `subagent_cap.live_max_age_s` (a permission question, a long call): the board leaves it out.
+    /// Its turn ended and all it has open waits on a fab job (agy): it may be ended now, as the job runs on about 10 minutes
+    /// with nobody waiting and `fab job wait` keeps it.
+    Job,
+    /// It wrote nothing for `DEFAULT_LIVE_MAX_AGE_S` (4 h; a permission question, a long call): the board leaves it out.
     Silent,
 }
 
@@ -137,7 +122,7 @@ pub struct Helper {
     /// The calls that still run, newest last ([`running_calls`]).
     #[serde(default)]
     pub calls: Vec<String>,
-    /// The last fab job its last acts name. It runs on its node whatever happens to the helper; the door never cancels it.
+    /// The last fab job its last acts name. The door never cancels it, but see [`WAITER_GONE`].
     pub job: Option<String>,
     /// The fab jobs of its lane that ran or had just ended when it was stopped ([`name_jobs`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -675,59 +660,12 @@ fn tail_digest_sized(path: &Path, mode: TailMode, min_tail_bytes: u64) -> io::Re
     Ok(digest)
 }
 
-struct MetaEntry {
-    stamp: FileStamp,
-    raw: Arc<[u8]>,
-    bytes: usize,
-    tick: u64,
-}
-
-#[derive(Default)]
-struct MetaCache {
-    tick: u64,
-    total_bytes: usize,
-    entries: HashMap<PathBuf, MetaEntry>,
-}
-
-impl MetaCache {
-    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<Arc<[u8]>> {
-        let tick = self.tick.wrapping_add(1);
-        let entry = self.entries.get_mut(path)?;
-        if entry.stamp != stamp {
-            return None;
-        }
-        self.tick = tick;
-        entry.tick = tick;
-        Some(Arc::clone(&entry.raw))
-    }
-
-    fn insert(&mut self, path: PathBuf, stamp: FileStamp, raw: Arc<[u8]>) {
-        let bytes = path.as_os_str().len() + raw.len() + 128;
-        if bytes > META_CACHE_MAX_BYTES {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&path) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(path, MetaEntry { stamp, raw, bytes, tick });
-        while self.entries.len() > META_CACHE_CAP || self.total_bytes > META_CACHE_MAX_BYTES {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                break;
-            };
-            if let Some(dropped) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(dropped.bytes);
-            }
-        }
-    }
-}
+type MetaCache = StatCache<PathBuf, Arc<[u8]>>;
 
 fn meta_cache() -> &'static Mutex<MetaCache> {
     static CACHE: OnceLock<Mutex<MetaCache>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Mutex::new(MetaCache::default())
+        Mutex::new(StatCache::new(META_CACHE_CAP).with_max_bytes(META_CACHE_MAX_BYTES))
     })
 }
 
@@ -737,7 +675,7 @@ fn read_meta_cached(path: &Path) -> io::Result<Option<Value>> {
     let pre = std::fs::symlink_metadata(path)?;
     let pre_stamp = pre.file_type().is_file().then(|| FileStamp::from_meta(&pre));
     if let Some(stamp) = pre_stamp.filter(FileStamp::settled) {
-        let hit = meta_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, stamp);
+        let hit = meta_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp).cloned();
         if let Some(raw) = hit {
             return Ok(serde_json::from_slice(&raw).ok());
         }
@@ -751,11 +689,8 @@ fn read_meta_cached(path: &Path) -> io::Result<Option<Value>> {
             .map(|m| FileStamp::from_meta(&m))
             == Some(stamp)
         {
-            meta_cache().lock().unwrap_or_else(|e| e.into_inner()).insert(
-                path.to_path_buf(),
-                stamp,
-                bytes,
-            );
+            let cost = path.as_os_str().len() + bytes.len() + 128;
+            meta_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), stamp, bytes, cost);
         }
     }
     Ok(parsed)
@@ -835,11 +770,14 @@ fn ended_scripts(text: &str) -> impl Iterator<Item = &str> {
 /// THE CALLS STILL RUNNING at the end of `records`, oldest first: a call with no answer, and a code-mode script
 /// that was dispatched and whose end no event told yet. `Poll` only waits, so it is never named. An event counts
 /// from a `Poll` or script tool's result and from the harness's `poll_events` record, never from other text.
-fn running_calls(records: &[&Value]) -> Vec<String> {
+fn running_calls(records: &[&Value]) -> Vec<String> { open_calls(records).into_iter().map(act).collect() }
+
+/// The `tool_use` blocks [`running_calls`] names.
+fn open_calls<'a>(records: &[&'a Value]) -> Vec<&'a Value> {
     let mut names: BTreeMap<&str, &str> = BTreeMap::new();
     let mut seen: BTreeSet<&str> = BTreeSet::new();
-    // (the call's id, its script's number once dispatched, what it does)
-    let mut open: Vec<(&str, Option<String>, String)> = Vec::new();
+    // (the call's id, its script's number once dispatched, the call)
+    let mut open: Vec<(&str, Option<String>, &Value)> = Vec::new();
     for record in records {
         let envelopes = record.pointer("/attachment/envelopes").and_then(Value::as_array);
         for text in envelopes.into_iter().flatten().filter_map(Value::as_str) {
@@ -851,7 +789,7 @@ fn running_calls(records: &[&Value]) -> Vec<String> {
                 (Some("tool_use"), Some(id), _) if !names.contains_key(id) => {
                     let name = word("name").unwrap_or_default();
                     names.insert(id, name);
-                    if name != "Poll" { open.push((id, None, act(block))); }
+                    if name != "Poll" { open.push((id, None, block)); }
                 }
                 (Some("tool_result"), _, Some(id)) if seen.insert(id) => {
                     let name = names.get(id).copied().unwrap_or_default();
@@ -870,6 +808,107 @@ fn running_calls(records: &[&Value]) -> Vec<String> {
         }
     }
     open.into_iter().map(|c| c.2).collect()
+}
+
+/// Whether the helper `id` does nothing but wait on a fab job, by its own transcript: the last record of a turn is its own (the
+/// end of its turn, or a call it stands in: after a call's answer it is writing its next one), every call still running is a
+/// `Bash` command or a one-wait script that only waits ([`crate::gather::job_wait`]), and so is the command of every
+/// background shell it has open. UNKNOWN IS NEVER A WAIT.
+fn waits_on_job(dirs: &[PathBuf], id: &str) -> bool {
+    let [transcript] = &parts(dirs, id)[..] else { return false };
+    let Ok(records) = last_records_from(transcript, CALLS_BYTES, false) else { return false };
+    let records: Vec<&Value> = records.iter().filter(|r| r["type"] != "api-request-blob").collect();
+    let Some(last) = records.iter().rev().find(|r| is_spoke(r)) else { return false };
+    let stands = last["type"] == "assistant"
+        && (last["message"]["stop_reason"] == "end_turn" || blocks(last).iter().any(|b| b["type"] == "tool_use"));
+    if !stands { return false; }
+    let waits = |call: &Value| match call["name"].as_str() {
+        Some("Bash") => call["input"]["command"].as_str().is_some_and(crate::gather::job_wait),
+        Some(tool) if SCRIPT_TOOLS.contains(&tool) => call["input"]["code"].as_str().is_some_and(script_job_wait),
+        _ => false,
+    };
+    let deadline = Some(budget_deadline(Instant::now(), StopSettings::default().count_budget_s));
+    let OpenBgLookup::Open(shells) = open_bg_shells_parts_with(std::slice::from_ref(transcript), deadline) else { return false };
+    // The call that launched a background shell, by the id its answer gave.
+    let launched = |shell: &str| {
+        let answered = records.iter().find(|r| r["toolUseResult"]["backgroundTaskId"] == shell)?;
+        let call = blocks(answered).into_iter().find_map(|b| b["tool_use_id"].as_str())?;
+        records.iter().flat_map(|r| blocks(r)).find(|b| b["type"] == "tool_use" && b["id"] == call)
+    };
+    let calls = open_calls(&records);
+    calls.len() + shells.len() > 0 && calls.into_iter().all(waits) && shells.iter().all(|shell| launched(shell).is_some_and(waits))
+}
+
+/// Whether a code-mode script is one `await` of one shell template that only waits on a fab job, with nothing to run after it:
+/// its answer named, read and shown, no more. Whatever else a script holds may be work, so it is not such a script.
+fn script_job_wait(code: &str) -> bool {
+    let ident = |s: &str| !s.starts_with(|c: char| c.is_ascii_digit()) && !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    let mut rest = code.trim();
+    let mut name = None;
+    if let Some(declared) = ["const ", "let ", "var "].iter().find_map(|word| rest.strip_prefix(word)) {
+        let Some((given, value)) = declared.split_once('=') else { return false };
+        if !ident(given.trim()) { return false; }
+        (name, rest) = (Some(given.trim()), value.trim_start());
+    }
+    let mut paren = false;
+    if let Some(inside) = rest.strip_prefix('(') { (paren, rest) = (true, inside.trim_start()); }
+    let Some(template) = rest.strip_prefix("await $`") else { return false };
+    // The template goes to the shell as written; an interpolated name is one quoted word, anything else there is code.
+    let (mut command, mut at) = (String::new(), 0);
+    loop {
+        let Some(c) = template[at..].chars().next() else { return false };
+        at += c.len_utf8();
+        match c {
+            '`' => break,
+            '\\' => {
+                let Some(next) = template[at..].chars().next() else { return false };
+                at += next.len_utf8();
+                if next != '`' && next != '$' { command.push('\\'); }
+                command.push(next);
+            }
+            '$' if template[at..].starts_with('{') => {
+                let Some(close) = template[at..].find('}') else { return false };
+                if !ident(&template[at + 1..at + close]) { return false; }
+                command.push('X');
+                at += close + 1;
+            }
+            c => command.push(c),
+        }
+    }
+    rest = template[at..].trim_start();
+    loop {
+        if let Some(after) = [".nothrow()", ".quiet()", ".text()", ".lines()", ".output", ".stdout", ".exitCode"].iter().find_map(|m| rest.strip_prefix(m)) {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(".timeout(").and_then(|r| r.trim_start_matches(|c: char| c.is_ascii_digit()).strip_prefix(')')) {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(')').filter(|_| paren) {
+            (paren, rest) = (false, after);
+        } else {
+            break;
+        }
+        rest = rest.trim_start();
+    }
+    let shown = rest.trim_start_matches(';').trim();
+    let shown = shown.strip_suffix(';').unwrap_or(shown).trim_end();
+    // The answer, or a property or slice of it: a call or a comma there is something still to run.
+    let of_name = |name: &str| {
+        let said = shown.strip_prefix("preview(").and_then(|s| s.strip_suffix(')')).map_or(shown, |inside| {
+            inside.split_once(',').filter(|(_, n)| n.trim().chars().all(|c| c.is_ascii_digit())).map_or(inside, |(value, _)| value)
+        });
+        let Some(mut after) = said.strip_prefix(name) else { return false };
+        while !after.is_empty() {
+            after = if let Some((_, rest)) = after.strip_prefix(".slice(").and_then(|r| r.split_once(')')).filter(|(n, _)| n.chars().all(|c| c.is_ascii_digit() || "-, ".contains(c))) {
+                rest
+            } else {
+                let Some(property) = after.strip_prefix('.') else { return false };
+                let rest = property.trim_start_matches(|c: char| c.is_ascii_alphanumeric() || c == '_');
+                if rest.len() == property.len() { return false; }
+                rest
+            };
+        }
+        true
+    };
+    !paren && (shown.is_empty() || name.is_some_and(of_name)) && crate::gather::job_wait(&command)
 }
 
 fn helper_with_detail(parts: &[PathBuf], id: &str, meta: &Value, detail: Detail, pre_tail: Option<&TailDigest>) -> Helper {
@@ -1191,7 +1230,7 @@ fn modified(path: &Path) -> Option<f64> {
 /// The helpers that are counted here and not on the board, in words; empty when there is none.
 pub fn silent(helpers: &[Helper]) -> String {
     let quiet: Vec<String> = helpers.iter().filter(|h| h.fate == Fate::Running && h.runs == Runs::Silent).map(|h| format!("{} ({})", h.what, h.id)).collect();
-    if quiet.is_empty() { String::new() } else { format!(", {} of them silent for longer than the board looks back (subagent_cap.live_max_age_s), so not counted there: {}", quiet.len(), quiet.join(", ")) }
+    if quiet.is_empty() { String::new() } else { format!(", {} of them silent for longer than the board looks back (4 h), so not counted there: {}", quiet.len(), quiet.join(", ")) }
 }
 
 fn unknown(unread: &[String]) -> Option<String> {
@@ -1261,7 +1300,7 @@ fn meta_finished_settled(dir: &Path, id: &str, meta: Option<&Value>, stop: &Stop
 
 /// Is the parent's newest word on helper `id`, last written at `at`, that it only paused for work of its own?
 /// Claude Code writes `finished: true` at a pause as at an end, so the flag alone freed the row of one that goes on
-/// when its background command ends. Bounded by `subagent_cap.live_max_age_s`: a pause whose process died is told
+/// when its background command ends. Bounded by `DEFAULT_LIVE_MAX_AGE_S` (4 h): a pause whose process died is told
 /// by nobody. A search out of time says no, and the flag is believed.
 pub fn paused_for_own_work(dir: &Path, id: &str, at: f64, stop: &StopSettings, deadline: Option<Instant>) -> bool {
     paused_for_own_work_at(dir, id, at, crate::record::now_epoch(), stop, deadline)
@@ -1303,7 +1342,7 @@ pub const DEFAULT_TAIL_BYTES: u64 = 65_536;
 pub const DEFAULT_NOTIFY_WINDOW_BYTES: u64 = 67_108_864;
 /// Default deadline budget in seconds for parent stop scans (`subagent_cap.count_budget_s`, the spawn door's budget).
 pub const DEFAULT_STOP_BUDGET_S: f64 = 0.7;
-/// Default `subagent_cap.live_max_age_s`.
+/// Maximum age (seconds, 4 h) an untouched subagent transcript counts as live.
 pub const DEFAULT_LIVE_MAX_AGE_S: f64 = 14_400.0;
 /// How far before a paused helper's last write its pause note may stand.
 const PAUSE_NOTE_SLACK_S: f64 = 60.0;
@@ -1325,7 +1364,7 @@ pub struct StopSettings {
     pub tail_bytes: u64,
     /// `subagent_cap.count_budget_s`: deadline budget in seconds for parent stop scans (default 0.7 s, the spawn door's budget).
     pub count_budget_s: f64,
-    /// `subagent_cap.live_max_age_s`: a helper paused over its own work and silent for this long holds no longer.
+    /// Maximum age (seconds, 4 h default): a helper paused over its own work and silent for this long holds no longer.
     pub live_max_age_s: f64,
 }
 
@@ -1660,17 +1699,50 @@ pub fn counted_reading(family: &str, count: Result<usize, String>) -> Reading {
     }
 }
 
-/// [`counted_reading`] by the census's own lines of an agy seat (`fleetd_planner::census::helpers_of`): each running helper
-/// by the id agy knows it by, with its job, its folder and, in `brief`, the file its brief stands in.
+impl Helper {
+    pub(crate) fn named_devin(&self) -> bool {
+        self.kind == "devin" && !self.brief.is_empty()
+    }
+
+    fn devin_pointer(&self) -> String {
+        let folder = self.folder.as_ref().map(|f| format!(" in {f}")).unwrap_or_default();
+        let job = self.job.as_ref().map(|j| format!("; brief mentions {j}")).unwrap_or_default();
+        format!("\n- [{}] {}{folder}{job}; run_subagent brief in Devin session {}", self.id, self.what, self.brief)
+    }
+}
+
+/// One running Devin id. Keep only pointers from the matching spawn, never the task or a transcript.
+/// The private handoff is stripped by `seat helpers` before returning the census to callers.
+pub fn devin_line(session: &str, id: &str, brief: Option<&crate::devinlive::Brief>) -> Value {
+    let brief = brief.filter(|b| b.agent == id);
+    let label: String = brief.map_or("", |b| b.title.trim()).chars().take(60).filter(|c| !c.is_control()).collect();
+    json!({"id": id, "label": label, "act": null, "age_s": null, "state": "working",
+        "handoff": {"session": session, "folder": brief.and_then(|b| tree_named(&b.task)), "job": brief.and_then(|b| job_in(&b.task))}})
+}
+
+/// A named vendor reading. `brief` holds a locator: agy's file or Devin's source conversation.
 pub fn named_reading(family: &str, lines: Result<Vec<Value>, String>) -> Reading {
     let lines = match lines { Ok(lines) => lines, Err(why) => return Reading { helpers: Vec::new(), unread: vec![why] } };
     let mut reading = counted_reading(family, Ok(lines.len()));
     for (helper, line) in reading.helpers.iter_mut().zip(&lines) {
         let word = |key: &str| line.get(key).and_then(Value::as_str).filter(|w| !w.is_empty()).map(str::to_owned);
+        if family == "devin" {
+            let Some(id) = word("id").filter(|id| id.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_'))) else {
+                return counted_reading(family, Err("a Devin helper has no readable id".into()));
+            };
+            helper.id = id;
+            helper.what = word("label").unwrap_or_default();
+            let pointer = |key: &str| line["handoff"][key].as_str().filter(|v| !v.is_empty()).map(str::to_owned);
+            helper.brief = pointer("session").unwrap_or_else(|| "unknown".into());
+            helper.folder = pointer("folder");
+            helper.job = pointer("job");
+            continue;
+        }
         if let Some(id) = word("id") { helper.id = id; }
         if let Some(label) = word("label") { helper.what = label; }
         helper.brief = word("brief").unwrap_or_default();
         helper.folder = word("folder");
+        if line["job_only"].as_bool() == Some(true) { helper.runs = Runs::Job; }
     }
     reading
 }
@@ -1731,9 +1803,15 @@ fn merge(door: &mut Door, dirs: &[PathBuf], running: Reading) {
 }
 
 fn merge_with(door: &mut Door, dirs: &[PathBuf], Reading { helpers: running, unread }: Reading, summary_only: bool) {
+    // A Devin id belongs to its conversation. One seat may hold more than one lock.
+    let same = |a: &Helper, b: &Helper| a.id == b.id && (!a.named_devin() || a.brief == b.brief);
+    if door.counted && running.iter().any(Helper::named_devin) {
+        // Supersede pre-upgrade slots, which were never individual helpers.
+        door.helpers.retain(|h| h.kind != "devin" || h.named_devin());
+    }
     door.unread = unread;
     for old in &mut door.helpers {
-        if door.unread.is_empty() && old.fate == Fate::Running && !running.iter().any(|h| h.id == old.id) {
+        if door.unread.is_empty() && old.fate == Fate::Running && !running.iter().any(|h| same(h, old)) {
             if door.counted {
                 old.fate = Fate::Finished;
                 continue;
@@ -1748,7 +1826,14 @@ fn merge_with(door: &mut Door, dirs: &[PathBuf], Reading { helpers: running, unr
         }
     }
     for mut new in running {
-        match door.helpers.iter_mut().find(|h| h.id == new.id) {
+        match door.helpers.iter_mut().find(|h| same(h, &new)) {
+            Some(old) if door.counted && new.kind == "devin" => {
+                // The bounded brief lookup may succeed on a later tick or miss one we already have.
+                if !new.what.is_empty() { old.what = new.what; }
+                if new.folder.is_some() { old.folder = new.folder; }
+                if new.job.is_some() { old.job = new.job; }
+                old.fate = new.fate;
+            }
             Some(old) if summary_only => {
                 old.what = new.what;
                 old.kind = new.kind;
@@ -1777,6 +1862,19 @@ pub fn step_counted(records_dir: &Path, seat: &str, running: Reading, busy: bool
     step_with(records_dir, seat, &[], |_| running, busy, knobs, now)
 }
 
+/// [`step`] while no tool shell of the seat does more than wait on a fab job: a helper that does no more either, by its own
+/// transcript ([`waits_on_job`]), is not waited for.
+#[allow(clippy::too_many_arguments)]
+pub fn step_over_job_waits(records_dir: &Path, seat: &str, dirs: &[PathBuf], busy: bool, knobs: Knobs, now: f64, census: Option<&SubagentCensus>) -> Result<Step, String> {
+    step_with(records_dir, seat, dirs, |since| {
+        let mut running = living_summary(dirs, since, census);
+        for helper in &mut running.helpers {
+            if waits_on_job(dirs, &helper.id) { helper.runs = Runs::Job; }
+        }
+        running
+    }, busy, knobs, now)
+}
+
 fn step_with(records_dir: &Path, seat: &str, dirs: &[PathBuf], read_live: impl FnOnce(f64) -> Reading, busy: bool, knobs: Knobs, now: f64) -> Result<Step, String> {
     change(records_dir, seat, |was| {
         let Some(mut door) = was else { return (None, Step::Due) };
@@ -1791,7 +1889,9 @@ fn step_with(records_dir: &Path, seat: &str, dirs: &[PathBuf], read_live: impl F
         }
         let end = if door.counted || door.drain_at.is_some() { String::new() } else { format!("; it restarts by {} at the latest", owner_clock(door.end(knobs))) };
         let (unread, quiet) = (unknown(&door.unread), silent(&door.helpers));
+        let jobs = unread.is_none() && door.helpers.iter().filter(|h| h.fate == Fate::Running).all(|h| h.runs == Runs::Job);
         let step = match door.phase {
+            _ if left > 0 && jobs => Step::Due,
             _ if left == 0 && now < door.until && (unread.is_some() || busy && door.phase == Phase::Wait) => Step::Waits(format!("{}it is waited for until {}{end}", unread.map(|why| format!("{why}; ")).unwrap_or_default(), clock(door.until))),
             _ if left == 0 && unread.is_none() => Step::Due,
             _ if left == 0 => Step::Unread(unread.unwrap_or_default()),
@@ -1826,8 +1926,13 @@ pub fn ending(was: Option<Door>, seat: &str, session: &str, dirs: &[PathBuf], si
             h
         }).collect();
         cut.helpers.extend(kept);
+        // The files alone do not say who only waited on a job; the last look did.
+        let waited: BTreeSet<String> = door.helpers.iter().filter(|h| h.runs == Runs::Job).map(|h| h.id.clone()).collect();
         merge(&mut door, dirs, cut);
-        for h in &mut door.helpers { if h.fate == Fate::Running { h.fate = Fate::Cut; } }
+        for h in &mut door.helpers {
+            if waited.contains(&h.id) { h.runs = Runs::Job; }
+            if h.fate == Fate::Running { h.fate = Fate::Cut; }
+        }
         (door.phase, door.until) = (Phase::Stopped, now);
     }
     door
@@ -2058,9 +2163,9 @@ pub fn tell(records_dir: &Path, seat: &str, agent: &str, now: f64) -> Option<Str
         }
     }).ok().filter(|told| *told)?;
     if door.counted {
-        return Some(format!("Your seat {seat} restarts at {}. Commit and push what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for; it keeps running).", clock(door.until)));
+        return Some(format!("Your seat {seat} restarts at {}. Commit and push what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for: {WAITER_GONE}).", clock(door.until)));
     }
-    Some(format!("Your seat {seat} restarts at {}. Commit what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for; it keeps running). You are continued with your context right after the restart.", clock(door.until)))
+    Some(format!("Your seat {seat} restarts at {}. Commit what you have on your lane now, broken or not, then end your turn with a two-line note: what is done, and the very next step (name any fab job you wait for: {WAITER_GONE}). You are continued with your context right after the restart.", clock(door.until)))
 }
 
 /// How long before its stop an ended fab job is still named to the helper that comes back.
@@ -2123,13 +2228,31 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
                 door.helpers.len(),
             ))
         };
-        // An agy helper outlives its parent's process: a message to its id wakes it in the same conversation. One with no
-        // brief on record (Devin's, by count alone) is not named.
-        let named = cut.iter().filter(|h| !h.brief.is_empty()).map(|h| format!(
-            "\n- {} [{}]{}: send_message with Recipient \"{}\" and a Message that says it was cut by your restart, to check git status and go on with its brief. In another conversation than {}, or if it does not answer, start it again with invoke_subagent; its brief is the [Message] near the start of {}.",
-            h.what, h.id, h.folder.as_ref().map(|f| format!(" in {f}")).unwrap_or_default(), h.id, door.session, h.brief,
+        // An agy helper outlives its parent's process: a message to its id wakes it in the same conversation. This is not
+        // a Devin continuation.
+        let mut named = cut.iter().filter(|h| h.kind == "agy" && !h.brief.is_empty()).map(|h| format!(
+            "\n- {} [{}]{}: send_message with Recipient \"{}\" and a Message that says it was cut by your restart, to check git status and go on with its brief.{} In another conversation than {}, or if it does not answer, start it again with invoke_subagent; its brief is the [Message] near the start of {}.",
+            h.what, h.id, h.folder.as_ref().map(|f| format!(" in {f}")).unwrap_or_default(), h.id,
+            if h.runs == Runs::Job { format!(" It only waited on a fab job: tell it to run `fab job wait JOB` on that job at once (fab job list names it) and not to start it again; {WAITER_GONE}.") } else { String::new() },
+            door.session, h.brief,
         )).collect::<String>();
-        let summary = summary.map(|s| if named.is_empty() { s } else { format!("{s} Do this once for each:{named}") });
+        let mut outcomes = String::new();
+        for h in door.helpers.iter().filter(|h| h.named_devin()) {
+            match h.fate {
+                Fate::Cut | Fate::Running => named.push_str(&h.devin_pointer()),
+                Fate::Finished => outcomes.push_str(&h.devin_pointer()),
+                _ => {}
+            }
+        }
+        let summary = summary.map(|mut s| {
+            if !named.is_empty() {
+                s.push_str(&format!(" Check each cut helper and continue only unfinished work:{named}"));
+            }
+            if !outcomes.is_empty() {
+                s.push_str(&format!("\nCheck outcomes separately: these helpers were no longer observed running. Finished does not prove a final result reached you. If missing, recover the brief and check the work before reassigning:{outcomes}"));
+            }
+            s
+        });
         return match (summary, work) {
             (Some(s), Some(w)) => Some(format!("{s}\n{w}")),
             (s, w) => s.or(w),
@@ -2156,8 +2279,12 @@ pub fn first_turn(door: &Door, records_dir: &Path) -> Option<String> {
         if door.unread.iter().any(|why| why.contains(&h.id)) {
             message.push_str(" Your transcript did not read, so what you were running is not known: check what your last calls did before you run anything again.");
         }
-        if let Some(job) = &h.job { message.push_str(&format!(" The restart did not cancel your fab job {job}: fab job get {job} says where it is.")); }
-        if !h.jobs.is_empty() { message.push_str(&format!(" Fab jobs of your lane that ran or had ended in the 15 minutes before the stop: {}. Do not start these again, read them: fab job get JOB, fab job log JOB.", h.jobs.join("; "))); }
+        if h.runs == Runs::Job {
+            message.push_str(&format!(" You only waited on a fab job: run `fab job wait JOB` on it at once (fab job list names it) and do not start it again; {WAITER_GONE}."));
+        } else if let Some(job) = &h.job {
+            message.push_str(&format!(" The restart did not cancel your fab job {job}, but {WAITER_GONE}: if it still runs, run `fab job wait {job}` at once."));
+        }
+        if !h.jobs.is_empty() { message.push_str(&format!(" Fab jobs of your lane that ran or had ended in the 15 minutes before the stop: {}. Do not start these again: run `fab job wait JOB` at once on each that still runs ({WAITER_GONE}), and read it with fab job log JOB.", h.jobs.join("; "))); }
         for child in door.helpers.iter().filter(|c| c.parent.as_deref() == Some(h.id.as_str()) && cut.iter().any(|o| o.id == c.id)) {
             message.push_str(&format!(" Your own helper {} ({}) was cut too: continue it the same way.", child.id, child.what));
         }

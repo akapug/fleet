@@ -13,8 +13,8 @@
 use super::*;
 use crate::host::{tab_of, GroupMove, HadPane, HostError, PaneHost, TabGroup, TabGroups};
 
-/// The tier words, left to right.
-const TIER_GROUPS: &[&str] = &["paced", "scheduled", "always-on"];
+/// The tier words, left to right; empty places no tab.
+const TIER_GROUPS_KEY: &str = "seats.orca_tier_groups";
 
 /// Where the seat's tab was last left ([`crate::record::TAB_GROUP`]).
 #[derive(Clone, PartialEq)]
@@ -58,7 +58,8 @@ struct Around {
 impl Around {
     /// None: the setting is empty, or the seat has no tier it names.
     fn read(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>) -> Option<Self> {
-        let order: Vec<String> = TIER_GROUPS.iter().map(|w| (*w).to_owned()).collect();
+        let order = setting_words_of(&DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root }, TIER_GROUPS_KEY);
+        if order.is_empty() { return None; }
         let table = crate::tiers::load_tier_table(&duty.global_dir);
         let rank = |seat: &str, record: &Map<String, Value>| {
             let tier = crate::tiers::seat_tier(&table, seat, record)?;

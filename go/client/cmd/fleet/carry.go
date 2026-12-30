@@ -25,6 +25,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 	"github.com/akapug/fleet/client/internal/sock"
 )
 
@@ -256,9 +258,17 @@ func scoreMissedFold(sockPath, session, fold, status string, carryBytes int) {
 	default:
 		family = "claude"
 	}
+	root := sock.StateRoot(sockPath)
+	rawSeat := os.Getenv("FLEET_CHAT_NAME")
+	seat := ownkey.CurrentName(ownkey.GlobalFromState(root), rawSeat)
+	if seat == rawSeat {
+		if global, err := envhome.GlobalDir(); err == nil {
+			seat = ownkey.CurrentName(global, rawSeat)
+		}
+	}
 	row := map[string]any{
 		"v": 1, "scored_at": float64(time.Now().UnixNano()) / 1e9,
-		"seat": os.Getenv("FLEET_CHAT_NAME"), "family": family, "session_id": session,
+		"seat": seat, "family": family, "session_id": session,
 		"compact_epoch": "", "witness_sha": "", "fold_id": "", "after_fold": fold, "status": status, "reason": "no-answer",
 		"fidelity": map[string]any{
 			"owner_words_kept": 0, "owner_words_total": 0, "obligations_kept": 0, "obligations_total": 0,
@@ -283,7 +293,6 @@ func scoreMissedFold(sockPath, session, fold, status string, carryBytes int) {
 	if err != nil {
 		return
 	}
-	root := sock.StateRoot(sockPath)
 	if fold != "" && !claimFold(root, session, fold, line) {
 		return
 	}

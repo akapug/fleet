@@ -1,0 +1,7 @@
+/* An open shared room: what stands under a call and under a card. */
+.rx .card{width:100%}.rx .opts{list-style:none;margin:4px 0 2px;padding:0;display:flex;flex-wrap:wrap;gap:8px}.rx .opts li{max-width:100%}
+.rx .opts :is(button,li:not(:has(button))){padding:8px 14px;font:inherit;text-align:left;overflow-wrap:anywhere;color:inherit;background:var(--elev);border:1px solid var(--accent);border-radius:8px}
+.rx .opts button{cursor:pointer}.rx .opts button:hover{background:var(--hover)}
+.rx [data-thread]{color:var(--accent)}.thread{margin:6px 0 0 10px;padding-left:8px;border-left:2px solid var(--line2)}
+/* The bar comes over a card's row, never into it: a line more would move the choices from under the mouse. */
+#rows article:has(.card){position:relative}#rows article:has(.card) .reacts{position:absolute;top:4px;right:6px;background:var(--card)}

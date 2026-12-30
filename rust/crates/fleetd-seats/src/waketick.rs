@@ -5,7 +5,7 @@ use crate::wake::live_set::{HOLD_MARKER, LIVE_DIR, RECORD};
 use crate::SeatsDuty;
 use fleetd_bones::clock::{hold, Body, Ctx, Mount, Outcome};
 use fleetd_bones::Bones;
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,13 @@ pub const BOOT_BY: &str = "boot";
 /// by: never `hand`, so the restart cap (fleet_wake.resume_tries_per_boot) bounds it with the boot pass.
 pub const MASS_CRASH_EVENT: &str = "seat.mass_crash";
 pub const MASS_CRASH_BY: &str = "mass-crash";
+/// Who the waker's pass over an agent that died alone is by: never `hand`, so the same cap holds.
+pub const ALONE_BY: &str = "alone";
+/// How long an agent is gone before that pass: `fleet seat stop` ends the process first and then writes that it was meant.
+const ALONE_SETTLE_S: f64 = 5.0;
+/// Bounded retries for uncounted failures (`Reserve::Unwritten`) and `Action::Unknown` in [`Tick::alone`].
+const ALONE_UNCOUNTED_MAX_TRIES: usize = 3;
+const ALONE_UNCOUNTED_MAX_BACKOFF_S: f64 = 300.0;
 const DUTY: u8 = 2;
 const DOC: &str = "the seat waker: live set, post-reboot resume and the headless supervisor";
 /// The floor under `seats.panewake.watch_poll_s`: a watch that polls faster than this spins the pane read.
@@ -33,12 +40,10 @@ pub struct Settings {
     pub reattach_orphans: bool,
     /// `seats.live_set_every_s`.
     pub live_set_every_s: f64,
-    /// `seats.live_set_refresh_s`.
-    pub live_set_refresh_s: f64,
-    /// `seats.live_set_carry_s`.
-    pub live_set_carry_s: f64,
     /// `fleet_wake.boot_settle_s`.
     pub boot_settle_s: f64,
+    /// `seats.supervise_hosts`: where an agent that died alone comes back ([`Tick::alone`]).
+    pub supervise_hosts: Vec<String>,
     pub proxy_wait_s: f64,
     pub width_report_s: f64,
     pub rerender_follow: bool,
@@ -52,6 +57,8 @@ pub struct Settings {
     pub panewake_watch_poll_s: f64,
 }
 
+/// Seconds the waker waits for a non-transient proxy port to answer before refusing to resume the seat.
+const PROXY_WAIT_S: f64 = 20.0;
 /// Seconds between mass-crash passes (a second wave inside the window is held for its end).
 const MASS_CRASH_WINDOW_S: f64 = 300.0;
 /// Seconds after this boot's pass before the waker reports one width line per resumed seat.
@@ -74,13 +81,12 @@ impl Settings {
         Self {
             enabled: s.raw("seats.seat_wake").and_then(Value::as_bool).unwrap_or(true),
             look_s: s.raw("bones.seat_wake.look_s").and_then(Value::as_f64).unwrap_or(30.0),
-            resume_tries_per_boot: s.raw("fleet_wake.resume_tries_per_boot").and_then(Value::as_u64).unwrap_or(2) as usize,
+            resume_tries_per_boot: crate::wake::boot::RESUME_TRIES_PER_BOOT,
             reattach_orphans: s.raw("seats.reattach_orphans").and_then(Value::as_bool).unwrap_or(true),
             live_set_every_s: num("seats.live_set_every_s", 300.0),
-            live_set_refresh_s: LIVE_SET_REFRESH_S,
-            live_set_carry_s: crate::wake::live_set::CARRY_DEFAULT_S,
             boot_settle_s: num("fleet_wake.boot_settle_s", 90.0),
-            proxy_wait_s: num("fleet_wake.proxy_wait_s", 20.0),
+            supervise_hosts: s.raw("seats.supervise_hosts").and_then(Value::as_array).into_iter().flatten().filter_map(|h| h.as_str().map(str::to_owned)).collect(),
+            proxy_wait_s: PROXY_WAIT_S,
             width_report_s: WIDTH_REPORT_S,
             rerender_follow: s.raw("proxy.rerender_follow").and_then(Value::as_bool)
                 .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool("proxy.rerender_follow")),
@@ -117,7 +123,7 @@ pub(crate) struct LiveHooks<'a> {
     records: BTreeMap<String, Option<Map<String, Value>>>,
     members: Vec<String>,
     reattach: bool,
-    /// `fleet_wake.proxy_wait_s` for proxied seat resumes in this boot pass.
+    /// `PROXY_WAIT_S` for proxied seat resumes in this boot pass.
     proxy_wait_s: f64,
     /// The pane host does not answer: only a seat that has no pane ([`paneless`]) can start.
     no_panes: bool,
@@ -211,7 +217,7 @@ impl<'a> PassHooks for LiveHooks<'a> {
         {
             if !wait_for_proxy_port(port, self.proxy_wait_s) {
                 return Err(format!(
-                    "{seat}'s proxy port {port} did not answer within fleet_wake.proxy_wait_s ({}s)",
+                    "{seat}'s proxy port {port} did not answer within proxy wait ({}s)",
                     self.proxy_wait_s
                 ));
             }
@@ -230,11 +236,40 @@ impl<'a> PassHooks for LiveHooks<'a> {
 }
 
 pub(crate) fn host_boot_id() -> Option<String> {
-    fleetd_infra::proc::host_boot_id()
+    fleetd_infra::proc::host_boot_id().map(|id| of_this_start(id, Path::new("/proc")))
+}
+
+/// A process 1 that began this long after the machine is a container's, not the machine's own: the kernel makes its own
+/// within the first seconds (tick 41 on the hub), and a re-exec, an initramfs or a sleep does not move that start.
+const LATE_START_S: u64 = 120;
+
+/// The boot `id` as the seats know it: a container keeps the machine's kernel id over its own restarts, so there the start
+/// of its process 1 is added. On a machine, and where that stat does not read, `id` byte for byte.
+pub(crate) fn of_this_start(id: String, proc_root: &Path) -> String {
+    match container_start(proc_root) {
+        Some((start, _)) => format!("{id}-{start}"),
+        None => id,
+    }
+}
+
+/// The clock time of the same start: the machine's boot `epoch`, in a container the start of its process 1. An agent that
+/// began before it is gone, which the machine's own boot never says of one that died with its container.
+pub(crate) fn epoch_of_this_start(epoch: f64, proc_root: &Path) -> f64 {
+    container_start(proc_root).map_or(epoch, |(start, hz)| epoch + start as f64 / hz as f64)
+}
+
+/// A container's process 1: its start in ticks after the machine's boot, and the ticks of a second.
+fn container_start(proc_root: &Path) -> Option<(u64, u64)> {
+    use crate::census::ProcFs;
+    // Linux only: another system's process table names a start as a clock time, not as ticks after its boot.
+    if !cfg!(target_os = "linux") { return None; }
+    let start = crate::census::RealProc { root: proc_root.to_path_buf() }.stat(1).ok().flatten()?.starttime;
+    let hz = fleetd_infra::proc::clock_ticks()?;
+    (start > LATE_START_S.saturating_mul(hz)).then_some((start, hz))
 }
 
 pub(crate) fn host_btime() -> Option<f64> {
-    fleetd_infra::proc::host_boot_epoch()
+    fleetd_infra::proc::host_boot_epoch().map(|epoch| epoch_of_this_start(epoch, Path::new("/proc")))
 }
 
 pub const ORCA_UNIT: &str = "fleet-seat-rebind-orca.service";
@@ -350,15 +385,17 @@ pub fn live_of(census: &crate::census::Census) -> Live {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)] // the fleet dir, the boot, its btime, the reading, its completeness, the clock and the settings
+#[allow(clippy::too_many_arguments)] // the fleet dir, the boot, its btime, the reading, its completeness, the held seats and the clock
 ///
 /// A seat a pending mass crash names (`held`, the seat waker's crash not yet passed over) is never dropped so: the census
 /// finds it dead because it crashed, and its pass reads it Crashed only while the live set still expects it (neon HOLD
 /// 13-12 #2: the look ran during the settle and the pass skipped the very seats the crash named). Its entry stands as it
 /// was until the pass has acted; the carry bound still ends it.
 // writes: fleet's own
-pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live, complete: bool, held: &BTreeSet<String>, now: f64, s: &Settings) -> String {
-    let path = state_dir(global).join(LIVE_DIR).join(format!("{boot}.json"));
+pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live, complete: bool, held: &BTreeSet<String>, now: f64) -> String {
+    static ONE_WRITER: Mutex<()> = Mutex::new(());
+    let _one = ONE_WRITER.lock().unwrap_or_else(|e| e.into_inner());
+    let path = live_set_path(global, boot);
     let (doc, first): (Map<String, Value>, bool) = match crate::wake::read::read_regular(&path) {
         Ok(None) => (Map::new(), true),
         Ok(Some(bytes)) => match serde_json::from_slice::<Value>(&bytes) {
@@ -375,7 +412,7 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
         // A held member read live is stamped now: its old stamp is what holds it, and it has come back.
         if let Some(prior) = before.get(seat).filter(|_| !held.contains(seat)) {
             // Unchanged but for the clock: the stamp stands until the refresh bound, so the file is not rewritten each look.
-            if prior.get("session") == Some(&entry["session"]) && prior.get("via").and_then(Value::as_str) == Some("live") && last_live(prior).is_some_and(|a| now - a < s.live_set_refresh_s) {
+            if prior.get("session") == Some(&entry["session"]) && prior.get("via").and_then(Value::as_str) == Some("live") && last_live(prior).is_some_and(|a| now - a < LIVE_SET_REFRESH_S) {
                 entry["last_live"] = prior["last_live"].clone();
             }
         }
@@ -388,7 +425,7 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
         if seats.contains_key(&seat) || !entry.is_object() {
             continue;
         }
-        if last_live(&entry).is_some_and(|a| now - a > s.live_set_carry_s) {
+        if last_live(&entry).is_some_and(|a| now - a > crate::wake::live_set::CARRY_DEFAULT_S) {
             continue; // not read live within the carry bound: gone
         }
         let was_live = before.get(&seat).and_then(|e| e.get("via")).and_then(Value::as_str).is_some_and(|v| v == "live" || v == "process");
@@ -421,81 +458,30 @@ pub fn write_live_set(global: &Path, boot: &str, btime: Option<f64>, live: &Live
     }
 }
 
+fn live_set_path(global: &Path, boot: &str) -> std::path::PathBuf {
+    state_dir(global).join(LIVE_DIR).join(format!("{boot}.json"))
+}
+
+/// A start puts its seat into this boot's live set itself. A stop before the waker's next look (`bones.seat_wake.look_s`)
+/// left it in no set, and the next boot brought back nothing. That look then confirms the seat or drops it; every
+/// other member stands as it was.
+pub(crate) fn note_started(global: &Path, seat: &str, session: Option<&str>, now: f64) -> Option<String> {
+    let boot = host_boot_id()?;
+    let others = crate::wake::read::live_set(global, &boot).ok().flatten().map(|set| set.seats.into_keys().filter(|s| s != seat).collect()).unwrap_or_default();
+    let live = Live::from([(seat.to_owned(), vec![session.map(str::to_owned)])]);
+    Some(write_live_set(global, &boot, host_btime(), &live, false, &others, now))
+}
+
 const WAKE_RECORD_CACHE_CAP: usize = 32;
 const WAKE_RECORD_CACHE_MAX_BYTES: usize = 2 << 20;
 
-fn json_value_heap_bytes(v: &Value) -> usize {
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        Value::String(s) => s.capacity(),
-        Value::Array(items) => items
-            .capacity()
-            .saturating_mul(std::mem::size_of::<Value>())
-            .saturating_add(items.iter().map(json_value_heap_bytes).fold(0usize, usize::saturating_add)),
-        Value::Object(map) => json_map_heap_bytes(map),
-    }
-}
+type WakeRecordCache = StatCache<PathBuf, Arc<Map<String, Value>>>;
 
-fn json_map_heap_bytes(map: &Map<String, Value>) -> usize {
-    map.iter().fold(0usize, |acc, (k, v)| {
-        acc.saturating_add(std::mem::size_of::<(String, Value)>() + 32)
-            .saturating_add(k.capacity())
-            .saturating_add(json_value_heap_bytes(v))
+fn wake_record_cache() -> &'static Mutex<WakeRecordCache> {
+    static CACHE: OnceLock<Mutex<WakeRecordCache>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(StatCache::new(WAKE_RECORD_CACHE_CAP).with_max_bytes(WAKE_RECORD_CACHE_MAX_BYTES))
     })
-}
-
-struct WakeRecordEntry {
-    path: PathBuf,
-    stamp: FileStamp,
-    doc: Arc<Map<String, Value>>,
-    bytes: usize,
-}
-
-#[derive(Default)]
-struct WakeRecordCache {
-    /// Most-recently-used at the back; bounded by `WAKE_RECORD_CACHE_CAP` and `WAKE_RECORD_CACHE_MAX_BYTES`.
-    entries: Vec<WakeRecordEntry>,
-    total_bytes: usize,
-}
-
-impl WakeRecordCache {
-    fn get(&mut self, path: &Path, stamp: FileStamp) -> Option<Arc<Map<String, Value>>> {
-        let pos = self.entries.iter().position(|e| e.path == path && e.stamp == stamp)?;
-        let doc = Arc::clone(&self.entries[pos].doc);
-        fleetd_infra::filecache::touch(&mut self.entries, pos);
-        Some(doc)
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some(pos) = self.entries.iter().position(|e| e.path == path) {
-            let old = self.entries.remove(pos);
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
-    }
-
-    fn put(&mut self, path: PathBuf, stamp: FileStamp, doc: Arc<Map<String, Value>>) {
-        self.remove(&path);
-        let bytes = std::mem::size_of::<WakeRecordEntry>()
-            .saturating_add(path.as_os_str().len())
-            .saturating_add(std::mem::size_of::<Map<String, Value>>())
-            .saturating_add(json_map_heap_bytes(&doc));
-        if bytes > WAKE_RECORD_CACHE_MAX_BYTES {
-            return;
-        }
-        while self.entries.len() >= WAKE_RECORD_CACHE_CAP
-            || self.total_bytes.saturating_add(bytes) > WAKE_RECORD_CACHE_MAX_BYTES
-        {
-            let evicted = self.entries.remove(0);
-            self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
-        }
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.push(WakeRecordEntry { path, stamp, doc, bytes });
-    }
-}
-
-fn wake_record_cache() -> &'static Arc<Mutex<WakeRecordCache>> {
-    static CACHE: OnceLock<Arc<Mutex<WakeRecordCache>>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
 }
 
 fn invalidate_record_cache(global: &Path) {
@@ -507,7 +493,7 @@ fn read_record(global: &Path) -> Result<Arc<Map<String, Value>>, String> {
     let path = state_dir(global).join(RECORD);
     let pre = FileStamp::of_file(&path);
     if let Some(stamp) = pre.filter(FileStamp::settled) {
-        if let Some(doc) = wake_record_cache().lock().unwrap_or_else(|e| e.into_inner()).get(&path, stamp) {
+        if let Some(doc) = wake_record_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(&path, &stamp).cloned() {
             return Ok(doc);
         }
     }
@@ -521,10 +507,14 @@ fn read_record(global: &Path) -> Result<Arc<Map<String, Value>>, String> {
                 let doc = Arc::new(m);
                 if let (Some(pre_stamp), Some(post_stamp)) = (pre, FileStamp::of_file(&path)) {
                     if pre_stamp == post_stamp && post_stamp.settled() {
+                        let cost = std::mem::size_of::<PathBuf>()
+                            .saturating_add(path.as_os_str().len())
+                            .saturating_add(std::mem::size_of::<Map<String, Value>>())
+                            .saturating_add(fleetd_infra::filecache::json_map_heap_bytes(&doc));
                         wake_record_cache()
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .put(path, post_stamp, Arc::clone(&doc));
+                            .put(path, post_stamp, Arc::clone(&doc), cost);
                     }
                 }
                 Ok(doc)
@@ -876,7 +866,7 @@ pub fn boot_acts(duty: &SeatsDuty, boot: &str, orca: Option<&str>, cfg: &PassCon
                     unplaced.push((row.seat.clone(), index));
                     row.why.push_str("; waiting for the pane host, no try spent");
                 } else {
-                    row.why.push_str(&format!("; it goes back in line while its tries last ({})", crate::wake::boot::TRIES_KEY));
+                    row.why.push_str("; it goes back in line while its tries last");
                 }
                 progress.rows.remove(&row.seat);
                 progress.pending.insert(row.seat.clone());
@@ -932,6 +922,26 @@ pub(crate) fn mass_crash_acts(duty: &SeatsDuty, boot: &str, cfg: &PassConfig, me
     (rows, hooks.rebound)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum AloneState {
+    /// Waiting to judge/retry `seat` at or after `next_at`, having seen `uncounted` uncounted failures or unknowns.
+    Waiting { next_at: f64, uncounted: usize },
+    /// Judged for good (stopped, resting, capped, or exhausted uncounted retries); cleared if the seat comes back live.
+    Done,
+}
+
+impl AloneState {
+    fn is_waiting(self) -> bool { matches!(self, Self::Waiting { .. }) }
+    fn is_due(self, now: f64) -> bool { matches!(self, Self::Waiting { next_at, .. } if now >= next_at) }
+    fn backoff(self, now: f64) -> Self {
+        let Self::Waiting { uncounted, .. } = self else { return Self::Done };
+        let next = uncounted + 1;
+        if next >= ALONE_UNCOUNTED_MAX_TRIES { return Self::Done; }
+        let delay = (ALONE_SETTLE_S * (1u32 << next.min(16)) as f64).min(ALONE_UNCOUNTED_MAX_BACKOFF_S);
+        Self::Waiting { next_at: now + delay, uncounted: next }
+    }
+}
+
 struct Tick {
     duty: Arc<SeatsDuty>,
     state: Arc<Mutex<State>>,
@@ -947,6 +957,8 @@ struct Tick {
     /// When the last mass-crash pass ran (`MASS_CRASH_WINDOW_S` bounds it to once a window).
     crash_acted: Option<f64>,
     mass_crash_window_override: Option<f64>,
+    /// The agents on `seats.supervise_hosts` read dead now: next check time and uncounted failure count, or Done once judged for good.
+    alone: BTreeMap<String, AloneState>,
 }
 
 impl Drop for Tick {
@@ -998,7 +1010,7 @@ impl Tick {
     }
 
     fn observe_action(&self, row: &PassRow, boot: &str, now: f64) {
-        use crate::duty::{seat_type_as, TypeAs};
+        use crate::duty::{seat_type_as, seat_type_first, TypeAs};
         use crate::panewake_watches::boot_watch;
         match row.action {
             Action::Resumed => {
@@ -1014,7 +1026,7 @@ impl Tick {
                     fleetd_infra::time::safe_duration_secs(self.settings.panewake_watch_poll_s),
                     || true,
                     move || boot_ready(&ready_duty, &ready_seat),
-                    move |line, _rid| match seat_type_as(&duty, &seat, "panewake", line) {
+                    move |line, _rid| match seat_type_first(&duty, &seat, "panewake", line) {
                         TypeAs::Sent(_) => Ok(()),
                         TypeAs::Held(w) | TypeAs::Refused(w) => Err(w),
                         TypeAs::Usage => Err("empty boot line".into()),
@@ -1077,18 +1089,116 @@ impl Tick {
             self.crash_ready = None;
             (format!("{n} seat(s) crashed together; none resumed: this boot's id does not read, so no start can be counted"), Vec::new())
         };
-        for row in &rows {
+        self.say_rows(ctx, MASS_CRASH_BY, &rows, boot, now);
+        hold(&self.state).mass_crash = Some(reading);
+        true
+    }
+
+    /// What a pass between two starts did, seat by seat: watched on, and told in the journal.
+    fn say_rows(&self, ctx: &mut Ctx, by: &str, rows: &[PassRow], boot: Option<&str>, now: f64) {
+        for row in rows {
             if matches!(row.action, Action::Skip | Action::Unknown) { continue; }
             if let Some(b) = boot { self.observe_action(row, b, now); }
             let act = format!("{:?}", row.action).to_lowercase();
             let key = format!("{}@{}", row.seat, (now * 1e6).round() as i64);
-            ctx.emit("seat.woken", &key, json!({"by": MASS_CRASH_BY, "seat": row.seat, "action": act, "why": row.why}));
-            hold(&self.state).events.push((MASS_CRASH_BY.into(), row.seat.clone(), act));
+            ctx.emit("seat.woken", &key, json!({"by": by, "seat": row.seat, "action": act, "why": row.why}));
+            hold(&self.state).events.push((by.into(), row.seat.clone(), act));
         }
         let mut st = hold(&self.state);
-        st.mass_crash = Some(reading);
         if st.events.len() > 50 { let drop = st.events.len() - 50; st.events.drain(0..drop); }
-        true
+    }
+
+    /// The members of this boot's live set that run on `seats.supervise_hosts` and are dead in the census of this look, each
+    /// with when that was first seen. Elsewhere a person may have closed the window: those count only together
+    /// ([`Self::mass_crash`]). True: one is new, and its settle begins.
+    fn see_alone(&mut self, global: &Path, boot: &str, now: f64) -> bool {
+        if self.settings.supervise_hosts.is_empty() { self.alone.clear(); return false; }
+        let Ok(Some(set)) = crate::wake::read::live_set(global, boot) else { return false };
+        let census = self.duty.walk_census_cached();
+        if !census.complete() { return false; }
+        let (live, reg) = (live_of(&census), self.duty.register());
+        let gone: BTreeSet<String> = set.seats.into_iter()
+            .filter(|(seat, e)| !live.contains_key(seat) && matches!(e.get("via").and_then(Value::as_str), Some("live" | "process")))
+            .filter(|(seat, _)| self.duty.cached_seat_record(&reg, seat).ok().flatten()
+                .is_some_and(|r| r.get("pane_host").and_then(Value::as_str).is_some_and(|h| self.settings.supervise_hosts.iter().any(|s| s == h))))
+            .map(|(seat, _)| seat)
+            .collect();
+        self.alone.retain(|seat, _| gone.contains(seat));
+        let known = self.alone.len();
+        for seat in gone { self.alone.entry(seat).or_insert(AloneState::Waiting { next_at: now + ALONE_SETTLE_S, uncounted: 0 }); }
+        self.alone.len() > known
+    }
+
+    /// AN AGENT THAT DIED ALONE. The boot pass over it, under the rest gate, a stop, desired-down, a fleet hold and the
+    /// restart cap. It is judged again only while its start did not hold; at the cap its lead is told, once a boot, and
+    /// it stays down for a hand.
+    fn alone(&mut self, ctx: &mut Ctx, now: f64, boot: &str, btime: Option<f64>, global: &Path) -> bool {
+        let mut due: Vec<String> = self.alone.iter()
+            .filter(|(seat, state)| {
+                state.is_due(now)
+                    && !self.duty.start_held(seat)
+                    && self.crash.as_ref().is_none_or(|(_, seats)| !seats.contains(*seat))
+            })
+            .map(|(seat, _)| seat.clone())
+            .collect();
+        if due.is_empty() { return false; }
+        let reg = self.duty.register();
+        let is_paneless = |seat: &str| matches!(self.duty.cached_seat_record(&reg, seat), Ok(Some(r)) if paneless(&r));
+        if due.iter().any(|s| !is_paneless(s)) && self.duty.read_panes().is_err() {
+            due.retain(|s| is_paneless(s));
+            if due.is_empty() { return false; }
+        }
+        let _wave = match boot_lock(global) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return false,
+            Err(_) => {
+                for seat in &due {
+                    if let Some(state) = self.alone.get_mut(seat) { *state = state.backoff(now); }
+                }
+                return false;
+            }
+        };
+        let before_record = read_record(global).ok();
+        if let Some(record) = &before_record {
+            if record.get(BOOT_PROGRESS).and_then(|p| p.get("boot")).and_then(Value::as_str) == Some(boot) {
+                if let Ok(progress) = BootProgress::read(record, boot) {
+                    due.retain(|s| !progress.pending.contains(s) && !progress.checking.contains_key(s));
+                }
+            }
+        }
+        if due.is_empty() { return false; }
+        let before_tries: BTreeMap<String, Option<usize>> = due.iter()
+            .map(|s| (s.clone(), before_record.as_deref().and_then(|r| crate::wake::boot::attempt_count(r, boot, s))))
+            .collect();
+        let cfg = PassConfig { btime, now, resume_tries_per_boot: self.settings.resume_tries_per_boot, reattach_orphans: false, held: held(global, btime), has_drain_manifest: false };
+        let rows = self.duty.run_boot_pass(boot, ALONE_BY, &cfg, &due, &mut tick_hooks(&self.duty, &due).with_proxy_wait(self.settings.proxy_wait_s));
+        invalidate_record_cache(global);
+        let after_record = read_record(global).ok();
+        for row in &rows {
+            let prev = self.alone.get(&row.seat).copied().unwrap_or(AloneState::Done);
+            let next = match row.action {
+                Action::Resumed | Action::Unproven => AloneState::Waiting { next_at: now + ALONE_SETTLE_S, uncounted: 0 },
+                Action::Failed => {
+                    let before = before_tries.get(&row.seat).copied().flatten();
+                    let after = after_record.as_deref().and_then(|r| crate::wake::boot::attempt_count(r, boot, &row.seat));
+                    if before.zip(after).is_some_and(|(b, a)| a > b) {
+                        AloneState::Waiting { next_at: now + ALONE_SETTLE_S, uncounted: 0 }
+                    } else {
+                        prev.backoff(now)
+                    }
+                }
+                Action::Unknown => prev.backoff(now),
+                Action::Skip if row.why.starts_with(crate::state::RESTARTING) => match prev {
+                    AloneState::Waiting { uncounted, .. } => AloneState::Waiting { next_at: now + ALONE_SETTLE_S, uncounted },
+                    AloneState::Done => AloneState::Done,
+                },
+                _ => AloneState::Done,
+            };
+            self.alone.insert(row.seat.clone(), next);
+            if row.action == Action::Capped { self.duty.tell_stays_down(&row.seat, boot, &row.why); }
+        }
+        self.say_rows(ctx, ALONE_BY, &rows, Some(boot), now);
+        rows.iter().any(|r| !matches!(r.action, Action::Skip | Action::Unknown))
     }
 
     // writes: fleet's own
@@ -1179,6 +1289,16 @@ impl Tick {
             return Outcome::Unchanged;
         }
         let now = ctx.now.duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
+        if crate::fleetdrain::stop_unfinished(self.duty.global(), crate::record::now_epoch()).is_some() {
+            let duty = Arc::clone(&self.duty);
+            if let Err(why) = std::thread::Builder::new().name("fleet-stop-finish".into()).spawn(move || {
+                fleetd_infra::dutyio::fold("fleet-stop-finish", || { let _ = crate::fleet::stop_unfinished_look(&duty); });
+            }) {
+                hold(&self.state).relaunch = Some(format!("a stop was not finished: {why}"));
+            }
+        }
+        // A SOFT DRAIN WHOSE TIME HAS COME (`fleet fleet drain --soft-until`): the drain waits on turns and exits, so it
+        // runs beside this look; its own transition lock and manifest make it run once.
         let duty = Arc::clone(&self.duty);
         if ctx.time_part("soft_drain", || crate::fleet::soft_drain_due(&duty).is_some()) {
             let (duty, state) = (Arc::clone(&self.duty), Arc::clone(&self.state));
@@ -1210,8 +1330,13 @@ impl Tick {
         // live-set cadence tick are held immediately rather than dropped and pid-cleared on the same tick.
         self.drain_mass_crashes(now);
         let session = boot.as_deref().and_then(|b| session_began(self.duty.proc_root(), &global, b));
+        // Before the live set, which drops a member it finds dead and with it the proof that it was meant to be up.
+        if boot.as_deref().is_some_and(|b| self.see_alone(&global, b, now)) {
+            ctx.wake_in(fleetd_infra::time::safe_duration_secs(ALONE_SETTLE_S.min(look_s)));
+        }
         let every = self.settings.live_set_every_s.max(1.0);
-        if now >= *self.next_live.get_or_insert(now + every) {
+        let started = self.duty.live_set_due.swap(false, std::sync::atomic::Ordering::AcqRel);
+        if now >= *self.next_live.get_or_insert(now + every) || started {
             self.next_live = Some(now + every);
             let live_mark = fleetd_bones::clock::Spent::start();
             let said = match &boot {
@@ -1222,6 +1347,7 @@ impl Tick {
                     // record's dead pid until it does: both are what its pass reads them Crashed by (neon HOLD 13-12 #2).
                     let mut held = self.crash.as_ref().map(|(_, seats)| seats.clone()).unwrap_or_default();
                     held.extend(stopped_with_session(&global, b, session.map(|m| m.epoch)));
+                    held.extend(self.alone.iter().filter(|(_, state)| state.is_waiting()).map(|(seat, _)| seat.clone()));
                     if let Ok(record) = read_record(&global) {
                         if done_this_boot(&record, b, None).is_none() {
                             if let Ok(progress) = BootProgress::read(&record, b) {
@@ -1237,7 +1363,7 @@ impl Tick {
                     }
                     // Don't clear the process evidence a pending boot wave will use to judge or prove its seats.
                     let refreshed = self.duty.refresh_processes(&census, &held);
-                    format!("{}; {refreshed}", write_live_set(&global, b, btime, &live_of(&census), census.complete(), &held, now, &self.settings))
+                    format!("{}; {refreshed}", write_live_set(&global, b, btime, &live_of(&census), census.complete(), &held, now))
                 }
             };
             ctx.note_part("live_set", &fleetd_bones::clock::Spent::finish(live_mark));
@@ -1248,8 +1374,9 @@ impl Tick {
         // THE MASS CRASH seat-health raised, on this look (it runs whatever the once-a-boot gate says).
         let crash_mark = fleetd_bones::clock::Spent::start();
         let crashed = self.mass_crash(ctx, now, boot.as_deref(), btime, &global);
+        let alone = marked.is_ok() && boot.as_deref().is_some_and(|b| self.alone(ctx, now, b, btime, &global));
         ctx.note_part("mass_crash", &fleetd_bones::clock::Spent::finish(crash_mark));
-        let quiet = lost.is_empty() && !crashed;
+        let quiet = lost.is_empty() && !crashed && !alone;
         // THE BOOT PASS, once per boot id: the gate reads the record first, so a pass that ran this boot costs one read.
         let Some(boot) = boot else {
             hold(&self.state).boot = Some("this boot's id does not read; nothing proves a reboot".into());
@@ -1354,7 +1481,7 @@ fn mount_inner(bones: &Bones, duty: Arc<SeatsDuty>, mass_crash_window_override: 
         due_in: None,
         at_start: true,
         doc: "the seat waker's look, each `bones.seat_wake.look_s`: lost relaunches, the live set, the once-a-boot pass".to_owned(),
-        body: Box::new(Tick { watches: duty.watches(), duty, state, settings, next_live: None, ready_at: None, crash: None, crash_ready: None, crash_acted: None, mass_crash_window_override }),
+        body: Box::new(Tick { watches: duty.watches(), duty, state, settings, next_live: None, ready_at: None, crash: None, crash_ready: None, crash_acted: None, mass_crash_window_override, alone: BTreeMap::new() }),
     })
 }
 
@@ -1421,7 +1548,7 @@ mod carry_bound_tests {
         assert!(done["boot"].as_array().unwrap().iter().all(|row| row["action"] == "resumed"));
         assert_eq!(done["booted"]["boot_id"], boot);
         let read = done["booted"]["settings"].as_object().unwrap();
-        for key in ["seats.seat_wake", "fleet_wake.resume_tries_per_boot", BOOT_MODE] {
+        for key in ["seats.seat_wake", BOOT_MODE] {
             assert!(read.get(key).and_then(Value::as_str).is_some_and(|d| d.len() == 16), "the pass read {key}: {read:?}");
         }
         boot_acts(&duty, boot, None, &cfg, &members, &mut harness).unwrap();
@@ -1662,15 +1789,12 @@ mod carry_bound_tests {
         let root = std::env::temp_dir().join(format!("g5-carry-bound-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state").join(LIVE_DIR)).unwrap();
-        std::fs::write(root.join("settings.json"), "{}").unwrap();
-        let s = Settings::read(&Bones::start(&root).unwrap());
-        assert_eq!(s.live_set_carry_s, crate::wake::live_set::CARRY_DEFAULT_S, "the shipped default is one day");
         let now = 2_000_000_000.0;
         std::fs::write(root.join(".state").join(LIVE_DIR).join("boot-a.json"), json!({"seats": {
             "stale": {"session": null, "via": "carried", "last_live": stamp(now - 2.0 * 86_400.0)},
             "fresh": {"session": null, "via": "live", "last_live": stamp(now - 3_600.0)},
         }}).to_string()).unwrap();
-        let said = write_live_set(&root, "boot-b", None, &Live::new(), false, &BTreeSet::new(), now, &s);
+        let said = write_live_set(&root, "boot-b", None, &Live::new(), false, &BTreeSet::new(), now);
         let doc: Value = serde_json::from_slice(&std::fs::read(root.join(".state").join(LIVE_DIR).join("boot-b.json")).unwrap()).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         let kept: Vec<&String> = doc["seats"].as_object().unwrap().keys().collect();
@@ -1683,8 +1807,6 @@ mod carry_bound_tests {
         let root = std::env::temp_dir().join(format!("g5-carry-seed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join(".state").join(LIVE_DIR)).unwrap();
-        std::fs::write(root.join("settings.json"), "{}").unwrap();
-        let s = Settings::read(&Bones::start(&root).unwrap());
         let now = 2_000_000_000.0;
         let earlier = stamp(now - 6.0 * 3_600.0);
         std::fs::write(root.join(".state").join(LIVE_DIR).join("boot-a.json"), json!({"seats": {
@@ -1693,16 +1815,16 @@ mod carry_bound_tests {
         }}).to_string()).unwrap();
         let read = |root: &Path| -> Value { serde_json::from_slice(&std::fs::read(root.join(".state").join(LIVE_DIR).join("boot-b.json")).unwrap()).unwrap() };
         let live: Live = [("stopped".to_owned(), vec![Some("s-2".to_owned())])].into_iter().collect();
-        let first = write_live_set(&root, "boot-b", None, &live, true, &BTreeSet::new(), now, &s);
+        let first = write_live_set(&root, "boot-b", None, &live, true, &BTreeSet::new(), now);
         let seeded = read(&root);
         assert_eq!(seeded["seats"]["stopped"]["via"], "live", "{first}: {seeded}");
         assert_eq!(seeded["seats"]["away"]["via"], "carried", "the seed carries the earlier boot's member: {seeded}");
         // Stopped this boot: a complete census finds it dead, so it is dropped.
-        let dropped = write_live_set(&root, "boot-b", None, &Live::new(), true, &BTreeSet::new(), now + 300.0, &s);
+        let dropped = write_live_set(&root, "boot-b", None, &Live::new(), true, &BTreeSet::new(), now + 300.0);
         let after_drop = read(&root);
         assert!(after_drop["seats"].get("stopped").is_none(), "{dropped}: {after_drop}");
         // The next write must not carry it again from boot-a's set with boot-a's stamp.
-        let again = write_live_set(&root, "boot-b", None, &Live::new(), true, &BTreeSet::new(), now + 600.0, &s);
+        let again = write_live_set(&root, "boot-b", None, &Live::new(), true, &BTreeSet::new(), now + 600.0);
         let doc = read(&root);
         let _ = std::fs::remove_dir_all(&root);
         let kept: Vec<&String> = doc["seats"].as_object().unwrap().keys().collect();
@@ -1869,7 +1991,7 @@ mod mass_crash_second_wave_tests {
 
     #[test]
     fn a_crash_raised_just_before_a_live_set_look_is_held_on_that_same_look() {
-        let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim().to_owned();
+        let boot = crate::waketick::host_boot_id().unwrap();
         let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64();
         let root = std::env::temp_dir().join(format!("g5-mass-crash-same-tick-{}-{}", std::process::id(),
             std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()));
@@ -2044,6 +2166,45 @@ mod hardening_w2_tests {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
+mod boot_id_tests {
+    use crate::bootproof::Booted;
+    use crate::gather::Boot;
+
+    /// What the reboot receipt and the seats' walk read under a planted proc folder whose process 1 began `start_s` after
+    /// the machine did.
+    fn ids(name: &str, start_s: u64) -> (String, Option<String>, u64) {
+        let root = std::env::temp_dir().join(format!("g5-boot-id-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let proc = root.join("proc");
+        std::fs::create_dir_all(proc.join("sys/kernel/random")).unwrap();
+        std::fs::create_dir_all(proc.join("1")).unwrap();
+        std::fs::write(proc.join("sys/kernel/random/boot_id"), "boot-1\n").unwrap();
+        let ticks = start_s * fleetd_infra::proc::clock_ticks().unwrap();
+        std::fs::write(proc.join("1/stat"), format!("1 (init) S 0 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {ticks} 0 0\n")).unwrap();
+        std::fs::write(proc.join("stat"), "cpu 0 0 0\nbtime 1000\n").unwrap();
+        let boot = Boot::read(&proc);
+        assert_eq!(boot.epoch, Ok(1000.0 + start_s as f64), "its clock time is the same start's");
+        let ids = (Booted::here(&root, &proc, None).boot_id, boot.id, ticks);
+        let _ = std::fs::remove_dir_all(&root);
+        ids
+    }
+
+    #[test]
+    fn a_container_started_again_reads_as_a_new_boot() {
+        let (receipt, walk, ticks) = ids("container", 90_000);
+        assert_eq!(receipt, format!("boot-1-{ticks}"));
+        assert_eq!(walk, Some(receipt.clone()));
+        assert_ne!(ids("container-again", 90_600).0, receipt);
+    }
+
+    #[test]
+    fn a_machine_keeps_the_kernels_boot_id_byte_for_byte() {
+        let (receipt, walk, _) = ids("machine", 0);
+        assert_eq!((receipt.as_str(), walk.as_deref()), ("boot-1", Some("boot-1")));
+    }
+}
+
 #[cfg(test)]
 mod proxy_follow_tests {
     use super::*;
@@ -2076,7 +2237,7 @@ mod proxy_follow_tests {
         let duty = Arc::new(SeatsDuty::new(root, root, None));
         Tick { duty, state: Arc::new(Mutex::new(State::default())),
                settings: Settings::read(&Bones::start(root).unwrap()),
-               watches: crate::panewake_watches::WatchQueue::new(), next_live: None, ready_at: None, crash: None, crash_ready: None, crash_acted: None, mass_crash_window_override: None }
+               watches: crate::panewake_watches::WatchQueue::new(), next_live: None, ready_at: None, crash: None, crash_ready: None, crash_acted: None, mass_crash_window_override: None, alone: BTreeMap::new() }
     }
 
     #[test]
@@ -2092,17 +2253,17 @@ mod proxy_follow_tests {
     }
 
     #[test]
-    fn proxy_wait_s_reads_from_settings_and_bounds_dead_port() {
-        let root = estate("s-proxy-wait", r#"{"fleet_wake.proxy_wait_s": 0.05}"#);
+    fn proxy_wait_s_bounds_dead_port() {
+        let root = estate("s-proxy-wait", r#"{}"#);
         let s = Settings::read(&Bones::start(&root).unwrap());
         let _ = std::fs::remove_dir_all(&root);
-        assert!((s.proxy_wait_s - 0.05).abs() < 1e-9);
+        assert!((s.proxy_wait_s - PROXY_WAIT_S).abs() < 1e-9);
         // Port 1 is privileged: nothing listens there and no test can take it, as one could a freed port.
-        assert!(!wait_for_proxy_port(1, s.proxy_wait_s));
+        assert!(!wait_for_proxy_port(1, 0.05));
         // Live listener answers immediately.
         let live = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let open_port = live.local_addr().unwrap().port();
-        assert!(wait_for_proxy_port(open_port, s.proxy_wait_s));
+        assert!(wait_for_proxy_port(open_port, 0.05));
     }
 
     /// THE PASS: with the gate on, one look walks a proxied seat and says how many it followed.
@@ -2193,7 +2354,7 @@ mod proxy_follow_tests {
             settings: Settings::read(&Bones::start(&root).unwrap()),
             watches: crate::panewake_watches::WatchQueue::new(),
             next_live: None, ready_at: None, crash: None, crash_ready: None, crash_acted: None,
-            mass_crash_window_override: None,
+            mass_crash_window_override: None, alone: BTreeMap::new(),
         };
         let said = t.follow_proxies(1_700_000_100.0);
         assert!(said.starts_with("followed 2 proxied seat(s)"), "archived + external proxy seats still followed: {said:?}");

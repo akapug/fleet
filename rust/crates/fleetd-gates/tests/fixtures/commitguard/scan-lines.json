@@ -1,7 +1,7 @@
 {
   "about": "{at} is the at sign, so this file holds no address. needle, address: what both scans say of the line. The push refuses either; the commit refuses a needle and warns of an address.",
   "needles": [
-    "{at}quuxmail.invalid",
+    "{at}quuxmail.com",
     "zorblesk-box",
     "vex{at}example.invalid"
   ],
@@ -11,7 +11,7 @@
       {
         "code": "EMAIL",
         "path": "notes/",
-        "token": "desk{at}zorbl.invalid",
+        "token": "desk{at}zorblcorp.com",
         "why": "a public desk"
       }
     ]
@@ -19,19 +19,19 @@
   "lines": [
     {
       "what": "a needle that is an address's ending, alone",
-      "line": "ask anyone {at}quuxmail.invalid",
+      "line": "ask anyone {at}quuxmail.com",
       "needle": true,
       "address": false
     },
     {
       "what": "the same in capitals",
-      "line": "ask anyone {at}QuuxMail.INVALID",
+      "line": "ask anyone {at}QuuxMail.COM",
       "needle": true,
       "address": false
     },
     {
       "what": "an address with that ending",
-      "line": "ask frob{at}quuxmail.invalid",
+      "line": "ask frob{at}quuxmail.com",
       "needle": true,
       "address": true
     },
@@ -62,25 +62,25 @@
     },
     {
       "what": "an address on no list",
-      "line": "ask frob{at}zorbl.invalid",
+      "line": "ask frob{at}zorblcorp.com",
       "needle": false,
       "address": true
     },
     {
       "what": "two addresses",
-      "line": "frob{at}zorbl.invalid, wug+x{at}mail.zorbl.invalid",
+      "line": "frob{at}zorblcorp.com, wug+x{at}mail.zorblcorp.com",
       "needle": false,
       "address": true
     },
     {
       "what": "a no-reply address",
-      "line": "From: <noreply{at}zorbl.invalid>",
+      "line": "From: <noreply{at}zorblcorp.com>",
       "needle": false,
       "address": false
     },
     {
       "what": "a git remote",
-      "line": "git{at}zorbl.invalid:a/b.git",
+      "line": "git{at}zorblcorp.com:a/b.git",
       "needle": false,
       "address": true
     },
@@ -98,14 +98,14 @@
     },
     {
       "what": "an address the allow file admits",
-      "line": "ask Desk{at}zorbl.invalid",
+      "line": "ask Desk{at}zorblcorp.com",
       "needle": false,
       "address": false
     },
     {
       "what": "the same address in another folder",
       "path": "docs/a.md",
-      "line": "ask desk{at}zorbl.invalid",
+      "line": "ask desk{at}zorblcorp.com",
       "needle": false,
       "address": true
     },
@@ -129,13 +129,13 @@
     },
     {
       "what": "no address",
-      "line": "frob at zorbl.invalid",
+      "line": "frob at zorblcorp.com",
       "needle": false,
       "address": false
     },
     {
       "what": "an address in the file's name",
-      "path": "notes/frob{at}zorbl.invalid.txt",
+      "path": "notes/frob{at}zorblcorp.com.txt",
       "line": "text",
       "needle": false,
       "address": true

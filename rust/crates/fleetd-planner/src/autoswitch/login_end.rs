@@ -38,7 +38,7 @@ impl Pass<'_> {
     }
 
     /// The fleet home's login inside its leave window, or None; `lines` says what will happen, when and why from
-    /// `autoswitch.chain_warn_s` before the window opens.
+    /// 3 days before the window opens.
     pub(super) fn leaving(&self, home: &Path, account: &str, lines: &mut Vec<String>) -> Option<Leaving> {
         let bar = self.leave_s();
         if bar <= 0.0 { return None; }

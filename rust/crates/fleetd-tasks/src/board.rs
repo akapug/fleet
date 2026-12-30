@@ -150,6 +150,7 @@ impl Env {
     }
 
     /// `Tasks::with_record`, over the same fold.
+    #[track_caller]
     fn with_record<T>(&self, f: impl FnOnce(&mut crate::record::Record) -> Result<T, String>) -> Result<T, String> {
         let settings = Settings::load(&self.root)?;
         self.folds.with_record(&self.root, settings, f)
@@ -1388,8 +1389,8 @@ fn overlaps(ctx: &Ctx, root: &Path, common: &Path, registered: &[Worktree]) -> V
     let mut files: HashMap<(String, String), BTreeSet<String>> = HashMap::new();
     let mut own: HashMap<String, Option<BTreeSet<String>>> = HashMap::new();
     // One walk names every lane's base, so a land beside the lanes costs the section one call and not one per lane.
-    let revs: BTreeSet<String> = order.iter().map(|(_, _, rev)| rev.clone()).filter(|r| crate::vcs::full_sha(r)).collect();
-    let stands = if crate::vcs::full_sha(&trunk_sha) { ctx.with_repo(root, common, |repo| repo.stands(&revs, &trunk_sha)) } else { HashMap::new() };
+    let revs: BTreeSet<String> = order.iter().map(|(_, _, rev)| rev.clone()).filter(|r| crate::gitread::oid(r)).collect();
+    let stands = if crate::gitread::oid(&trunk_sha) { ctx.with_repo(root, common, |repo| repo.stands(&revs, &trunk_sha)) } else { HashMap::new() };
     // Each branch's own files are asked once, before the pairs, and settle every pair but one of lanes stacked on the same
     // unlanded commits, or of a lane git could not read: a merge base per pair was 1,075 runs in nine minutes, at 26
     // lanes, because one commit in one lane asked again about each lane beside it. A landed lane has nothing the trunk has
@@ -1680,11 +1681,12 @@ pub(crate) struct Census {
     pub cwd: HashMap<String, Vec<String>>,
     pub files: HashMap<String, Vec<String>>,
     pub read: bool,
+    pub own_only: bool,
 }
 
 impl Census {
     fn unknown(paths: &[&str]) -> Self {
-        Census { cwd: seeds(paths), files: seeds(paths), read: false }
+        Census { cwd: seeds(paths), files: seeds(paths), read: false, own_only: false }
     }
 }
 
@@ -1751,12 +1753,14 @@ fn occupants_from(caller: Option<u32>, paths: &[&str], proc_root: &Path, limit: 
         .iter()
         .map(|p| (p.to_string(), std::fs::canonicalize(p).map(|r| r.display().to_string()).unwrap_or_else(|_| p.to_string())))
         .collect();
-    let mut out = Census { cwd: seeds(paths), files: seeds(paths), read: false };
+    let mut out = Census { cwd: seeds(paths), files: seeds(paths), read: false, own_only: false };
     let Ok(names) = std::fs::read_dir(proc_root) else {
         return Census::unknown(paths);
     };
     let me = caller.map_or_else(|| std::process::id().to_string(), |pid| pid.to_string());
     let own = own_tree(&me, proc_root);
+    let agent = caller.and_then(|pid| agent_of(&pid.to_string(), proc_root));
+    let call = caller.and_then(|pid| call_unit(pid, proc_root));
     let (mut read, mut attempted) = (0, 0);
     for entry in names.flatten() {
         let pid = entry.file_name().to_string_lossy().into_owned();
@@ -1803,14 +1807,18 @@ fn occupants_from(caller: Option<u32>, paths: &[&str], proc_root: &Path, limit: 
         return Census::unknown(paths);
     }
     out.read = true;
+    let mut own_only = agent.is_some();
     for pids in out.cwd.values_mut().chain(out.files.values_mut()) {
         pids.retain(|p| pid_still_there(p, proc_root));
         pids.retain(|p| !git_housekeeping(p));
         pids.retain(|p| !git_read(p, proc_root));
         pids.retain(|p| !in_own_tree(p, &own));
+        pids.retain(|p| !in_call_unit(p, call.as_deref(), proc_root));
+        own_only &= pids.iter().all(|p| in_agent(p, agent.as_deref(), proc_root));
         pids.sort_by_key(|p| p.parse::<i64>().unwrap_or(-1));
         pids.dedup();
     }
+    out.own_only = own_only;
     out
 }
 
@@ -1872,6 +1880,61 @@ fn own_tree(me: &str, proc_root: &Path) -> BTreeSet<String> {
 
 fn in_own_tree(pid: &str, own: &BTreeSet<String>) -> bool {
     own.contains(pid)
+}
+
+/// The unit a fleet call runs its whole command in, `fleet-call-<pid>-<nonce>.scope`: the same test the seat's own
+/// reading makes of a seat's children (`stack_pass::hub::sample_calls`), and the unit `systemd-run` makes one call in.
+const CALL_UNIT: &str = "fleet-call-";
+
+fn call_unit(caller: u32, proc_root: &Path) -> Option<String> {
+    let unit = units_of(&[caller.to_string()], proc_root).into_iter().next()?;
+    unit.starts_with(CALL_UNIT).then_some(unit)
+}
+
+fn in_call_unit(pid: &str, call: Option<&str>, proc_root: &Path) -> bool {
+    call.is_some_and(|call| units_of(&[pid.to_owned()], proc_root).iter().any(|unit| unit == call))
+}
+
+/// How far a chain is climbed looking for the agent program a pid stands in. A command runs a few pids under its agent
+/// (the shell that ran it, the shell above that, the agent program itself), and the climb stops at the first pid the
+/// kernel does not place in an agent cgroup, so it never reaches the fork the whole box hangs under.
+const AGENT_CLIMB_HOPS: usize = 24;
+
+/// The cgroup component that says a process runs in an agent's own cgroup, and not in the terminal host's or the box's
+/// own roots: `.../user@1000.service/agents.slice/agents-<seat>.slice/run-p<pid>-<id>.scope`. A read that does not
+/// read, and any cgroup with no such component, is NOT an agent's (the refusal side).
+const AGENT_CGROUP: &str = "agents-";
+
+fn agent_cgroup(pid: &str, proc_root: &Path) -> Option<String> {
+    // The same read [`units_of`] makes of the same file: the kernel's own record, one line per cgroup v2 controller.
+    // fail-open-allow: an unreadable cgroup reads as no agent, which never widens what counts as the caller's own.
+    let text = std::fs::read_to_string(proc_root.join(pid).join("cgroup")).ok()?;
+    text.lines()
+        .filter_map(|line| line.strip_prefix("0::"))
+        .find_map(|group| group.split('/').find(|part| part.starts_with(AGENT_CGROUP)).map(str::to_owned))
+}
+
+fn in_agent_cgroup(pid: &str, proc_root: &Path) -> bool {
+    agent_cgroup(pid, proc_root).is_some()
+}
+
+fn agent_of(pid: &str, proc_root: &Path) -> Option<String> {
+    if !in_agent_cgroup(pid, proc_root) {
+        return None;
+    }
+    let mut agent = pid.to_owned();
+    for _ in 0..AGENT_CLIMB_HOPS {
+        let parent = parent_of(&agent, proc_root)?;
+        if !in_agent_cgroup(&parent, proc_root) {
+            return Some(agent);
+        }
+        agent = parent;
+    }
+    None
+}
+
+fn in_agent(pid: &str, agent: Option<&str>, proc_root: &Path) -> bool {
+    agent.is_some_and(|agent| agent_of(pid, proc_root).as_deref() == Some(agent) && agent_cgroup(pid, proc_root) == agent_cgroup(agent, proc_root))
 }
 
 /// Whether `pid` is git answering a READ (status, log, rev-list, diff,...), the question fleet itself asks of a room: a reader's own child, still alive when the census walks /proc.
@@ -2129,22 +2192,54 @@ mod tests {
         let room = dir.join("room");
         std::fs::create_dir_all(&room).unwrap();
         // pid state ppid ...: the census reads field 4, the kernel's own word for who started a pid.
-        let pids: Vec<(String, &str)> = vec![("400".into(), "500"), ("500".into(), "501"), ("501".into(), "999999"), ("900".into(), "400"), ("700".into(), "600"), ("600".into(), "999999"), ("650".into(), "1")];
-        for (pid, parent) in &pids {
+        let pids: Vec<(String, &str)> = vec![("5000400".into(), "5000500"), ("5000500".into(), "5000501"), ("5000501".into(), "9999999"), ("5000900".into(), "5000400"), ("5000700".into(), "5000500"), ("5000600".into(), "5000500"), ("5000650".into(), "5000700")];
+        // The fixture is built twice: once as it stands, and once with the kernel's own cgroup record beside it.
+        let fixture = |pid: &str, parent: &str| {
             let at = dir.join(pid);
-            std::fs::create_dir(&at).unwrap();
+            std::fs::create_dir_all(&at).unwrap();
             std::fs::write(at.join("stat"), format!("{pid} (bash) S {parent} {pid} {pid} 0 -1\n")).unwrap();
-            // 501 and 600 are only ancestry nodes: they stand outside the room.
-            let stands_in = if *pid == "501" || *pid == "600" { dir.join("elsewhere") } else { room.clone() };
+            // 5000501 and 5000600 are only ancestry nodes: they stand outside the room.
+            let stands_in = if pid == "5000501" || pid == "5000600" { dir.join("elsewhere") } else { room.clone() };
             std::os::unix::fs::symlink(&stands_in, at.join("cwd")).unwrap();
+        };
+        for (pid, parent) in &pids {
+            fixture(pid, parent);
         }
         let paths = [room.to_str().unwrap()];
-        let held = occupants_from(Some(400), &paths, &dir, usize::MAX, false);
+        let held = occupants_from(Some(5000400), &paths, &dir, usize::MAX, false);
         let by_this_program = occupants_from(None, &paths, &dir, usize::MAX, false);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(held.cwd[paths[0]], vec!["650".to_owned(), "700".to_owned(), "900".to_owned()], "the caller's own chain is dropped; everything below or beside it holds the room");
-        assert_eq!(by_this_program.cwd[paths[0]], vec!["400".to_owned(), "500".to_owned(), "650".to_owned(), "700".to_owned(), "900".to_owned()], "with no caller named, another seat's processes hold the room");
+        assert_eq!(held.cwd[paths[0]], vec!["5000650".to_owned(), "5000700".to_owned(), "5000900".to_owned()], "the caller's own chain is dropped; everything below or beside it holds the room");
+        assert_eq!(by_this_program.cwd[paths[0]], vec!["5000400".to_owned(), "5000500".to_owned(), "5000650".to_owned(), "5000700".to_owned(), "5000900".to_owned()], "with no caller named, another seat's processes hold the room");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (pid, parent) in &pids {
+            fixture(pid, parent);
+        }
+        let agents = |slice: &str, name: &str| format!("0::/user.slice/user-1000.slice/user@1000.service/agents.slice/{slice}/{name}\n");
+        let cgroup = |pid: &str, group: &str| std::fs::write(dir.join(pid).join("cgroup"), group).unwrap();
+        cgroup("5000400", &agents("agents-mine.slice", "fleet-call-5000400-1.scope"));
+        cgroup("5000500", &agents("agents-mine.slice", "run-p5000500-2.scope"));
+        cgroup("5000650", &agents("agents-mine.slice", "run-p5000650-5.scope"));
+        cgroup("5000700", &agents("agents-mine.slice", "fleet-call-5000700-3.scope"));
+        cgroup("5000900", &agents("agents-theirs.slice", "run-p5000900-4.scope"));
+        std::fs::create_dir_all(dir.join("5000800")).unwrap();
+        std::fs::write(dir.join("5000800/stat"), "5000800 (cat) S 5000500 5000800 5000800 0 -1\n").unwrap();
+        std::os::unix::fs::symlink(&room, dir.join("5000800/cwd")).unwrap();
+        cgroup("5000800", &agents("agents-mine.slice", "fleet-call-5000400-1.scope"));
+        let mixed = occupants_from(Some(5000400), &paths, &dir, usize::MAX, false);
+        std::fs::remove_dir_all(dir.join("5000900")).unwrap();
+        let all_own = occupants_from(Some(5000400), &paths, &dir, usize::MAX, false);
+        assert_eq!(all_own.cwd[paths[0]], vec!["5000650".to_owned(), "5000700".to_owned()], "the caller's own chain is dropped; 5000650 and 5000700 of its agent hold the room");
+        let no_caller = occupants_from(None, &paths, &dir, usize::MAX, false);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(mixed.cwd[paths[0]].contains(&"5000900".to_owned()), "a pid of another agent holds the room");
+        assert!(mixed.cwd[paths[0]].contains(&"5000700".to_owned()), "a pid of ANOTHER unit of the caller's agent still holds the room");
+        assert!(!mixed.cwd[paths[0]].contains(&"5000800".to_owned()), "a pid of the caller's own call unit is not an occupant, piped or not");
+        assert!(!mixed.own_only, "a pid of another agent holds the room, so the room is not the caller's own agent's");
+        assert!(all_own.own_only, "every pid left in the room runs in the caller's agent program");
+        assert!(!no_caller.own_only, "a pass with no caller names no agent, so it never reads as the caller's own");
     }
+
 
     /// pid 800 is git answering a read from the room, pid 900 is a program working in it: only 900 holds the room.
     #[test]
@@ -2154,9 +2249,9 @@ mod tests {
         std::fs::create_dir_all(&room).unwrap();
         let me = std::process::id().to_string();
         let pids: Vec<(String, String, String)> = vec![
-            (me.clone(), "501".into(), "git -C room --no-optional-locks status --porcelain".into()),
+            (me.clone(), "5000501".into(), "git -C room --no-optional-locks status --porcelain".into()),
             ("800".into(), me.clone(), "git -C room log --oneline".into()),
-            ("900".into(), "600".into(), "claude --brief task/24902".into()),
+            ("5000900".into(), "5000600".into(), "claude --brief task/24902".into()),
         ];
         for (pid, parent, argv) in &pids {
             let at = dir.join(pid);
@@ -2168,11 +2263,11 @@ mod tests {
         // git's own auto-maintenance is out of the census by another filter, which reads the real /proc, so a toy pid
         // is no candidate for it. Every pid here must read as itself, or the census would drop a real holder with the
         // read.
-        for pid in ["1", "500", "600", "999999"] {
+        for pid in ["1", "5000500", "5000600", "9999999"] {
             let at = dir.join(pid);
             if !at.exists() {
                 std::fs::create_dir(&at).unwrap();
-                std::fs::write(at.join("stat"), format!("{pid} (bash) S 600 {pid} {pid} 0 -1\n")).unwrap();
+                std::fs::write(at.join("stat"), format!("{pid} (bash) S 5000600 {pid} {pid} 0 -1\n")).unwrap();
                 std::fs::write(at.join("cmdline"), "bash\0-c\0true\0").unwrap();
                 std::os::unix::fs::symlink(&room, at.join("cwd")).unwrap();
             }
@@ -2181,7 +2276,7 @@ mod tests {
         let census = occupants_in(&paths, &dir, usize::MAX, false);
         let held = census.cwd[paths[0]].clone();
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(held, vec!["1".to_owned(), "500".to_owned(), "600".to_owned(), "900".to_owned(), "999999".to_owned()], "a read fleet itself asks is not an occupant, git's own maintenance is not either, and a program working in the room is");
+        assert_eq!(held, vec!["1".to_owned(), "5000500".to_owned(), "5000600".to_owned(), "5000900".to_owned(), "9999999".to_owned()], "a read fleet itself asks is not an occupant, git's own maintenance is not either, and a program working in the room is");
     }
 
     /// The second look (item 59) asks the proc root it was given, not the real box: a folder plainly gone is dead and

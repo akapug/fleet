@@ -652,8 +652,8 @@ fn push_key(host: &dyn Host, service: &str) -> Option<PathBuf> {
     key.is_file().then_some(key)
 }
 
-/// Parse the literal before the source label. Both can contain ` (`; an expired override
-/// renders as `value (default (until … expired))`, so the last opening parenthesis is not the boundary.
+/// Parse the literal before the source label. Both can contain ` (` (`default (override refused: …)`),
+/// so neither the first nor the last opening parenthesis is the boundary.
 fn setting_literal(text: &str) -> Option<Value> {
     fn parse(c: &[char], i: &mut usize) -> Option<Value> {
         while c.get(*i).is_some_and(|x| x.is_whitespace()) {
@@ -1436,6 +1436,22 @@ fn held_until_later(q: &Value, nodes: &[Value], now: f64) -> bool {
     (truthy(get(node, "held")) || booked) && !holds.is_empty() && holds.iter().all(|h| ends_later(h) || sleep(h))
 }
 
+/// How long a land gate must wait before paging: `gate_blocked_page_s`, or the soft floor's own patience when the
+/// gate's reason says fabd is still holding for a faster node (`node.floor_patience_s N` / `placement.land.floor_patience_s N`).
+fn gate_page_s(q: &Value, s: &Settings) -> f64 {
+    let base = s.num("gate_blocked_page_s");
+    let Some(reason) = s_of(get(q, "reason")) else { return base };
+    let patience = ["node.floor_patience_s ", "placement.land.floor_patience_s "]
+        .into_iter()
+        .flat_map(|tag| reason.split(tag).skip(1))
+        .filter_map(|rest| {
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            digits.parse::<u64>().ok()
+        })
+        .max();
+    patience.map_or(base, |n| base.max(n as f64))
+}
+
 /// A pin wait: (host, "held"|"excluded"|..., owner).
 type PinWait = (String, String, String);
 
@@ -1975,7 +1991,7 @@ fn queue_alarms(capacity: &Value, jobs: &[Value], s: &Settings, now: f64, get_jo
             return Err(unk("queue: missing identity or wait age"));
         }
     }
-    for q in queued.iter().filter(|q| gate_job(q) && waited(q) >= s.num("gate_blocked_page_s") && !held_until_later(q, &nodes, now)) {
+    for q in queued.iter().filter(|q| gate_job(q) && waited(q) >= gate_page_s(q, s) && !held_until_later(q, &nodes, now)) {
         put(&mut alarms, format!("{GATE_PREFIX}{}:{}", py_opt(get(q, "project_id")), py_opt(get(q, "job_id"))), gate_line(q, &nodes, s));
     }
     let uncleaned: Vec<String> = nodes.iter().filter_map(|n| s_of(n.get("gc").and_then(|g| g.get("error"))).map(|e| format!("{}: {e}", host_of(n)))).collect();
@@ -2128,6 +2144,24 @@ fn strings(v: impl IntoIterator<Item = String>) -> Value {
     Value::Array(v.into_iter().map(Value::String).collect())
 }
 
+/// A pause on dispatch that has stood this long is paged: "older than 2 minutes", less the 2 min timer's slack.
+const PAUSE_PAGE_S: f64 = 110.0;
+const PAUSE_KEY: &str = "dispatch-paused";
+
+/// No job is placed anywhere while dispatch is paused, and fabd's reason on each queued job names who paused it.
+fn dispatch_pause_alarm(state: &mut Map<String, Value>, capacity: &Value, now: f64) -> Option<(String, String)> {
+    let reason = get(capacity, "queued").and_then(Value::as_array).into_iter().flatten()
+        .filter_map(|q| s_of(get(q, "reason"))).find(|r| r.contains("dispatch paused by "));
+    let Some(reason) = reason else {
+        state.remove("dispatch_paused_since");
+        return None;
+    };
+    let since = number(state.get("dispatch_paused_since")).unwrap_or(now);
+    set(state, "dispatch_paused_since", json!(since));
+    (now - since >= PAUSE_PAGE_S).then(|| (PAUSE_KEY.to_owned(),
+        format!("dispatch has been paused for {} min or more, and no job is placed: {}", f0((now - since) / 60.0), cut(reason, 500))))
+}
+
 /// pass_once (the queue kind): -> (the kind's new state, the alarms, UNKNOWN, that UNKNOWN is the pass's answer: only
 /// some nodes' probes, or a read not made held under unknown_passes).
 /// One pass -> (state, alarms, unknown, answered, judged): `judged` is that the alarms were judged, so those not
@@ -2156,7 +2190,7 @@ fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Val
         set(&mut state, "churn", strings(churn.iter().filter(|(_, on)| *on).map(|(k, _)| (*k).to_owned())));
         let posted: Vec<String> = state.get("posted").and_then(Value::as_object).map(|m| m.keys().cloned().collect()).unwrap_or_default();
         let held_on = |k: &str| (c.churn_running && k.starts_with("long-run:"))
-            || (c.churn_queue && (["old-queue", "pinned-wait", UNPARSED_KEY].contains(&k)
+            || (c.churn_queue && (["old-queue", "pinned-wait", PAUSE_KEY, UNPARSED_KEY].contains(&k)
                 || k.starts_with("idle-capacity:") || k.starts_with(GATE_PREFIX) || k.starts_with(FAST_IDLE_PREFIX)
                 || k.starts_with(DISK_WARM_PREFIX)));
         let mut retained: BTreeSet<String> = posted.iter().filter(|k| held_on(k)).cloned().collect();
@@ -2167,12 +2201,14 @@ fn pass_once(s: &Settings, old: &Value, host: &mut dyn Host) -> (Map<String, Val
         retained.extend(posted.iter().filter(|k| about(k, nodes_unread)).cloned());
         let cap = without_readings(&with_queued(&cap, kept), nodes_unread);
         unread = c.unread.clone();
+        let paused = dispatch_pause_alarm(&mut state, &cap, now);
         let mut uncertain = BTreeSet::new();
         let mut get_job = |j: &Value| fab.read(s, host, &["job", "get", &py_opt(get(j, "job_id")), "--project", &py_opt(get(j, "project_id"))]);
         let alarms = queue_alarms(&cap, &c.jobs, s, now, &mut get_job, &mut uncertain, &mut pin_waiting);
         // pin_waiting is the Python's state list, filled as found: an UNKNOWN after it keeps what was found.
         let mut alarms = alarms?;
         alarms.extend(silent_node_alarms(&c.silent));
+        alarms.extend(paused);
         retained.extend(posted.iter().filter(|k| uncertain.contains(*k)).cloned());
         set(&mut state, "retained", strings(retained));
         Ok(alarms)
@@ -2880,7 +2916,7 @@ mod tests {
                     "placement": {"host": "small", "strict": "its room"}, "reason": "NO_NODE_NOW: placement: small is held"}]});
             let nodes = cap["nodes"].as_array().unwrap();
             let q = &cap["queued"][0];
-            gate_job(q) && waited(q) >= s.num("gate_blocked_page_s") && !held_until_later(q, nodes, now)
+            gate_job(q) && waited(q) >= gate_page_s(q, &s) && !held_until_later(q, nodes, now)
         };
         let maint = json!({"source": "maint", "reason": "card test", "expires_at": 1000});
         let book = json!({"source": "book", "reason": "book: climb", "cores": 100, "expires_at": 1000});
@@ -2895,6 +2931,38 @@ mod tests {
         assert!(pages(json!({"source": "book", "reason": "book: climb", "cores": 100, "expires_at": null}), 900.0, false),
             "a booking with no end");
         assert!(pages(json!(null), 900.0, false), "the node is free and the gate still waits");
+    }
+
+    #[test]
+    fn a_gate_waiting_on_its_floor_patience_is_not_paged_before_patience_expires() {
+        let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();
+        let pages = |waited_s: f64, reason: &str| {
+            let cap = json!({
+                "nodes": [{"host": "small", "state": "UP", "held": false, "holds": []}],
+                "queued": [{
+                    "job_id": "job_cd12fa5907c9",
+                    "project_id": "p",
+                    "priority": "p0",
+                    "waited_s": waited_s,
+                    "cpu_millicores": 2000,
+                    "reason": reason
+                }]
+            });
+            let mut get_job = |_: &Value| -> Res<Value> { Err(unk("no job is read")) };
+            let alarms = queue_alarms(&cap, &[], &s, 1000.0, &mut get_job, &mut BTreeSet::new(), &mut Vec::new()).unwrap();
+            alarms.iter().any(|(k, _)| k.starts_with(GATE_PREFIX))
+        };
+        let patience = "NO_NODE_NOW: placement: small core speed 0.3 is under the floor 0.5, which holds until 06:22Z (node.floor_patience_s 300)";
+        let land_patience = "NO_NODE_NOW: placement: small core speed 0.3 is under the floor 0.5, which holds until 06:22Z (placement.land.floor_patience_s 300)";
+        let short_patience = "NO_NODE_NOW: placement: small core speed 0.3 is under the floor 0.5, which holds until 06:22Z (node.floor_patience_s 60)";
+        let other = "CORE_BLOCKED: placement: needs 8 cores, 0 free on the 1 nodes it may use";
+        assert!(!pages(206.0, patience), "206s inside node.floor_patience_s 300 must stay silent");
+        assert!(pages(301.0, patience), "301s past node.floor_patience_s 300 must page");
+        assert!(pages(206.0, other), "206s with another reason must still page at gate_blocked_page_s 180");
+        assert!(!pages(206.0, land_patience), "206s inside placement.land.floor_patience_s 300 must stay silent");
+        assert!(pages(301.0, land_patience), "301s past placement.land.floor_patience_s 300 must page");
+        assert!(!pages(100.0, short_patience), "short patience never lowers threshold below gate_blocked_page_s");
+        assert!(pages(180.0, short_patience), "short patience still pages at gate_blocked_page_s");
     }
 
     #[test]
@@ -2936,7 +3004,7 @@ mod tests {
         assert_eq!(utc_minute(1_796_990_519.4), "2026-12-11T12:01Z");
         assert_eq!(setting_literal("['ssh', '-o', \"BatchMode=yes\"] (default)"), Some(json!(["ssh", "-o", "BatchMode=yes"])));
         assert_eq!(setting_literal("None (override)"), Some(Value::Null));
-        assert_eq!(setting_literal("'/a (b)' (default (until 2026-12-27T00:00:00Z expired))"), Some(json!("/a (b)")));
+        assert_eq!(setting_literal("'/a (b)' (default; its timed words ended 2026-12-27T00:00:00Z, these stand)"), Some(json!("/a (b)")));
         assert_eq!(setting_literal("'host' trailing (default)"), None);
     }
 
@@ -3048,6 +3116,17 @@ mod tests {
         host.1.insert(FAB_CLIENT_ENV, "/opt/bin/fab");
         assert_eq!(fabd_admin_argv(&mut host, "").unwrap().last().unwrap(), "/opt/bin/fab");
     }
+    #[test]
+    fn a_dispatch_pause_is_paged_once_it_has_stood_two_minutes() {
+        let paused = json!({"queued": [{"reason": "floor 0.25; dispatch paused by fabd-node-fence-x (the boot fence)"}]});
+        let mut state = Map::new();
+        assert_eq!(dispatch_pause_alarm(&mut state, &paused, 1000.0), None);
+        let (key, text) = dispatch_pause_alarm(&mut state, &paused, 1120.0).expect("two minutes on");
+        assert!(key == PAUSE_KEY && text.contains("2 min") && text.contains("fabd-node-fence-x"), "{text}");
+        assert_eq!(dispatch_pause_alarm(&mut state, &json!({"queued": [{"reason": "waiting for cores"}]}), 1240.0), None);
+        assert_eq!(dispatch_pause_alarm(&mut state, &paused, 1360.0), None, "a new pause is counted from its own start");
+    }
+
     #[test]
     fn claims_idle_pages_the_gap_and_keeps_unsampled_claims_apart() {
         let s = settings(Some(&json!({"room": "r", "owner": "own"}))).unwrap();

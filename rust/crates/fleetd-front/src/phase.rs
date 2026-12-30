@@ -382,16 +382,21 @@ pub(crate) fn own_release_root() -> Option<std::path::PathBuf> {
 
 /// What the landing engine's log of the project checked out at `repo` says of its main, for the score board.
 pub(crate) fn main_read(global: &Path, repo: &Path) -> Result<fleetd_actuators::superfan::MainRead, String> {
-    /// Every part of the engine writes once a minute: a log older than this says nothing of main now.
-    const STILL_S: f64 = 600.0;
     let url = fleetd_infra::routeread::project_identity(repo);
     let log = fleetd_land::lands::log_of(&global.join("land"), &url).ok_or_else(|| format!("no landing system stands for {url}"))?;
-    let snap = fleetd_land::heads::main_snapshot(&log).map_err(|e| e.0)?;
+    log_read(&log)
+}
+
+/// What one landing log says of its main.
+pub(crate) fn log_read(log: &Path) -> Result<fleetd_actuators::superfan::MainRead, String> {
+    /// Every part of the engine writes once a minute: a log older than this says nothing of main now.
+    const STILL_S: f64 = 600.0;
+    let snap = fleetd_land::heads::main_snapshot(log).map_err(|e| e.0)?;
     let at = |ms: u64| ms as f64 / 1000.0;
     let written = snap.last_at_ms.map_or(0.0, at);
     let age_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()) - written;
     if age_s > STILL_S {
-        return Err(fleetd_infra::reading::Unread::Stale { path: log, written, age_s, limit_s: STILL_S }.into());
+        return Err(fleetd_infra::reading::Unread::Stale { path: log.to_path_buf(), written, age_s, limit_s: STILL_S }.into());
     }
     let verdicts = snap.verdicts.into_iter().map(|v| serde_json::json!({"at": at(v.at_ms), "sha": v.commit, "red": v.red})).collect();
     let lands = snap.landed.into_iter().map(|l| serde_json::json!({"sha": l.commit, "ts": at(l.at_ms), "by": l.author})).collect();

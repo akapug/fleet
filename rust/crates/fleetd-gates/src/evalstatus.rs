@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 pub const USAGE: &str = "usage: lab eval status --campaign NAME [--json]\n       lab eval reviewer-month status --campaign NAME [--json]\nRead an existing campaign seal; never run, score or unseal an eval.";
 const NOT_YET: [&str; 8] = ["arms", "register", "seed", "run", "board", "ax", "ax-panel", "smoothness"];
@@ -18,8 +18,6 @@ const RUNS_DIR: &str = "fleet/evals/runs";
 const MAX_BYTES: i64 = 262_144;
 const CACHE_ENTRIES: i64 = 32;
 pub const ARGS_DETAIL: &str = "lab eval args must be a list of strings";
-
-pub type Lookup = Arc<dyn Fn(&str) -> Option<Value> + Send + Sync>;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Sig {
@@ -52,32 +50,23 @@ struct Cache {
 /// One campaign shelf: one-file reads, never a directory scan; cache invalidation is file identity.
 pub struct Campaigns {
     home: PathBuf,
-    lookup: Lookup,
     cache: Mutex<Cache>,
 }
 
 impl Campaigns {
-    pub fn new(home: &Path, lookup: Lookup) -> Result<Campaigns, String> {
+    pub fn new(home: &Path) -> Result<Campaigns, String> {
         if !home.is_absolute() {
             return Err(format!("eval.cmd: the fleet home {} is not an absolute path", home.display()));
         }
-        Ok(Campaigns { home: home.to_path_buf(), lookup, cache: Mutex::new(Cache::default()) })
-    }
-
-    fn setting(&self, key: &str, default: Value) -> Value {
-        (self.lookup)(key).unwrap_or(default)
+        Ok(Campaigns { home: home.to_path_buf(), cache: Mutex::new(Cache::default()) })
     }
 
     fn record(&self, campaign: &str) -> Result<Record, Fail> {
         if !plain_name(campaign) {
             return Err(Fail::Exc("ValueError"));
         }
-        let Value::String(relative) = self.setting("eval.runs_dir", Value::from(RUNS_DIR)) else { return Err(Fail::Exc("ValueError")) };
-        if relative.starts_with('/') || relative.split('/').any(|p| matches!(p, "" | "." | "..")) {
-            return Err(Fail::Exc("ValueError"));
-        }
         let (bound, entries) = (MAX_BYTES, CACHE_ENTRIES);
-        let path = self.home.join(&relative).join(campaign).join("seal.json");
+        let path = self.home.join(RUNS_DIR).join(campaign).join("seal.json");
         let mut cache = self.cache.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let file = open_regular(&path)?;
         let signature = sig(&file, bound)?;
@@ -301,8 +290,8 @@ pub struct EvalDuty {
 }
 
 impl EvalDuty {
-    pub fn new(global: &Path, lookup: Lookup) -> Result<EvalDuty, String> {
-        Campaigns::new(&crate::land::duty::homes(global).0, lookup).map(|campaigns| EvalDuty { campaigns })
+    pub fn new(global: &Path) -> Result<EvalDuty, String> {
+        Campaigns::new(&crate::land::duty::homes(global).0).map(|campaigns| EvalDuty { campaigns })
     }
 }
 

@@ -8,7 +8,7 @@ use super::git;
 use fleetd_infra::child::bounded;
 use fleetd_infra::guardmodes;
 use fleetd_infra::time::UtcTimestamp;
-use fleetd_land::kinds::{Fault, Place};
+use fleetd_land::kinds::{Fault, Place, TestId};
 use fleetd_land::{desk, heads, project};
 use fleetd_store::settings::catalog::Catalog;
 use fleetd_store::settings::products::{guard_modes, Product};
@@ -30,7 +30,7 @@ const PLANTS: [&str; 11] = [
 ];
 
 /// A red test: `[crate, suite, test]`, or `["go", package, test]`, as the refusal and the row name it.
-type Test = [String; 3];
+pub(crate) type Test = [String; 3];
 
 /// Match the repository as `project::goes_where` does. A local rename must not silence the question.
 fn own_remote() -> Option<String> {
@@ -148,12 +148,24 @@ fn main_reds(fleet_home: &Path, project: &str) -> BTreeSet<Test> {
     let Ok(open) = heads::open_reds_of(&desk::log_of(fleet_home, project)) else {
         return BTreeSet::new(); // fail-open-allow: unreadable log treats no test as red on main
     };
-    open.into_iter()
-        .map(|r| [r.test.part().to_owned(), r.test.program()[1].clone(), r.test.name().to_owned()])
-        .collect()
+    open.iter().map(|r| of_main(&r.test)).collect()
 }
 
-fn red_on_main([krate, suite, test]: &Test, main: &BTreeSet<Test>) -> bool {
+/// A red test of main in the words a job's row is compared with.
+pub(crate) fn of_main(test: &TestId) -> Test {
+    [test.part().to_owned(), test.program()[1].clone(), test.name().to_owned()]
+}
+
+/// One row of a job's `red_tests` as fab recorded it; a word it lacks is empty.
+pub(crate) fn named(red: &Value) -> Test {
+    let text = |key: &str| red[key].as_str().unwrap_or("").to_owned();
+    match text("runner").as_str() {
+        "go" => ["go".to_owned(), text("package"), text("test")],
+        _ => [text("crate"), text("suite"), text("test")],
+    }
+}
+
+pub(crate) fn red_on_main([krate, suite, test]: &Test, main: &BTreeSet<Test>) -> bool {
     if krate != "go" {
         return main.contains(&[krate.clone(), suite.clone(), test.clone()]);
     }
@@ -183,10 +195,7 @@ fn unanswered(jobs: &[Value], tree: &str, main: &BTreeSet<Test>) -> Option<(Stri
                 continue;
             }
             for red in job["red_tests"].as_array().into_iter().flatten() {
-                let test = match text(red, "runner").as_str() {
-                    "go" => ["go".to_owned(), text(red, "package"), text(red, "test")],
-                    _ => [text(red, "crate"), text(red, "suite"), text(red, "test")],
-                };
+                let test = named(red);
                 if test.iter().all(|word| !word.is_empty()) {
                     open.insert(test, job);
                 }
@@ -285,7 +294,7 @@ mod tests {
         let fab = fake_fab(home, &format!("#!/bin/sh\nprintf '%s\\n' '{reply}'\n"));
         let fleet = Product::fleet(&home.join("_global"), None, Catalog::shipped_fleet_arc());
         let place = Place { commit: oid("a"), tree: Oid::try_from(TREE.to_owned()).unwrap(), parent: oid("b") };
-        check(&fab, home, &fleet, home, project, "lane/demo~2", "fleet-demokc", &place, because).map(drop)
+        check(&fab, home, &fleet, home, project, "lane/demo~2", "fleet-demomc", &place, because).map(drop)
     }
 
     // danger: refusal: a lane's own red on the tree handed in refuses without --because; a green job there, main's own red, another tree, a planted red, another project and a silent or slow fab do not.
@@ -305,7 +314,7 @@ mod tests {
         assert_eq!(rows.len(), 2, "asked once per lane and tree, then the reason: {rows:?}");
         assert_eq!(
             ["event", "lane", "seat", "tree", "job", "job_tree", "test"].map(|k| rows[0][k].as_str().unwrap().to_owned()),
-            ["asked", LANE, "fleet-demokc", TREE, "job_red", TREE, &format!("fleetd-fab suite {TEST}")].map(str::to_owned),
+            ["asked", LANE, "fleet-demomc", TREE, "job_red", TREE, &format!("fleetd-fab suite {TEST}")].map(str::to_owned),
         );
         assert_eq!((&rows[1]["event"], &rows[1]["because"]), (&json!("checked"), &json!("flaky on node-a")));
         // Another red of the same lane and tree has no reason yet, and its own rows.
@@ -357,7 +366,7 @@ mod tests {
         }
         let rows: Vec<Value> = std::fs::read_to_string(home.join("_global/.state/friction.jsonl")).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let counted: Vec<_> = rows.iter().map(|r| ["guard", "seat", "reason"].map(|k| r[k].as_str().unwrap_or_default().to_owned())).collect();
-        assert_eq!(counted, ["note", "off"].map(|mode| [GUARD.to_owned(), "fleet-demokc".into(), format!("bypass:{mode}.{GUARD}")]));
+        assert_eq!(counted, ["note", "off"].map(|mode| [GUARD.to_owned(), "fleet-demomc".into(), format!("bypass:{mode}.{GUARD}")]));
         let _ = std::fs::remove_dir_all(&home);
 
         // A mode that was still refuses; a fab that is slow or not there lets the change in.
@@ -371,9 +380,9 @@ mod tests {
         let place = Place { commit: oid("a"), tree: Oid::try_from(TREE.to_owned()).unwrap(), parent: oid("b") };
         let after = home.join("after-sleep");
         let slow = fake_fab(&home, &format!("#!/bin/sh\nsleep 5\ntouch '{}'\n", after.display()));
-        check_within(Duration::from_millis(100), &slow, &home, &fleet, &home, ours, LANE, "fleet-demokc", &place, None).unwrap();
+        check_within(Duration::from_millis(100), &slow, &home, &fleet, &home, ours, LANE, "fleet-demomc", &place, None).unwrap();
         assert!(!after.exists(), "timeout must terminate slow fab before completion");
-        check(&home.join("no-such-fab"), &home, &fleet, &home, ours, LANE, "fleet-demokc", &place, None).unwrap();
+        check(&home.join("no-such-fab"), &home, &fleet, &home, ours, LANE, "fleet-demomc", &place, None).unwrap();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

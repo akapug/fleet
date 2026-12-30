@@ -27,7 +27,7 @@ const LOCK_POLL_MS: u64 = 10;
 const MAX_WITNESS_RECORD_BYTES: usize = 64 * 1024;
 
 /// The ops this duty answers; each is a handler row of duty 11 in the route table.
-pub const OPS: [&str; 2] = ["events.append", "events.tail"];
+pub const OPS: &[&str] = &["events.append", "events.tail"];
 
 fn refusal(code: &'static str, detail: impl Into<String>) -> Refusal {
     Refusal::with(code, detail)
@@ -107,7 +107,6 @@ impl Default for Ledger {
 /// Duty 11's event journal: `events.append` and `events.tail` over one state root.
 pub struct EventsDuty {
     state_root: PathBuf,
-    settings_root: PathBuf,
     ledger: Mutex<Ledger>,
 }
 
@@ -115,14 +114,9 @@ impl EventsDuty {
     pub fn new(state_root: &Path) -> Self {
         Self {
             state_root: state_root.to_path_buf(),
-            settings_root: state_root.to_path_buf(),
             ledger: Mutex::new(Ledger::default()),
         }
     }
-
-    /// Override the directory `settings.json` is read from (the estate's `_global` directory when
-    /// `state_root` is `<global>/fleetd-front`).
-    pub fn with_settings_root(mut self, settings_root: &Path) -> Self { self.settings_root = settings_root.to_path_buf(); self }
 
     fn dir(&self) -> PathBuf {
         self.state_root.join(DIRNAME)
@@ -152,13 +146,11 @@ impl EventsDuty {
                 "the events directory is unusable",
             ));
         }
-        let root = fleetd_infra::fs::effective_settings_root(&self.settings_root);
-        let wait = crate::settings::products::host_setting(root, "fleetd.events_writer_lock_wait_ms")
-            .and_then(|v| v.as_u64())
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("fleetd.events_writer_lock_wait_ms"));
+        /// Bounded wait (ms) for `events/writer.lock` before returning `storage_io`.
+        const WRITER_LOCK_WAIT_MS: u64 = 2000;
         LockGuard::exclusive_until(
             &dir.join("writer.lock"),
-            Instant::now() + fleetd_infra::time::safe_duration_secs(wait as f64 / 1000.0),
+            Instant::now() + fleetd_infra::time::safe_duration_secs(WRITER_LOCK_WAIT_MS as f64 / 1000.0),
             Duration::from_millis(LOCK_POLL_MS),
         )
         .map_err(|_| refusal("storage_io", "events/writer.lock held past its wait"))
@@ -744,7 +736,7 @@ impl Duty for EventsDuty {
     }
 
     fn ops(&self) -> &[&'static str] {
-        &OPS
+        OPS
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {

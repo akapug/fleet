@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::backing::{PageData, SourceReport};
 use crate::pages_b2::{now_epoch as now_s, qenc, sv as s};
-use crate::render::{ago_words, esc};
+use crate::render::{ago_words, esc, pill};
 
 /// Where the page's source report says it read from: the front's resident index, not a file.
 const SOURCE_PATH: &str = "<in-process map index>";
@@ -135,10 +135,6 @@ fn num(v: &Value) -> Option<String> {
 /// ago_words draws a negative age (a clock stepped back) as `0s`.
 fn ago(secs: f64) -> String {
     ago_words(secs.round() as i64)
-}
-
-fn pill(cls: &str, t: &str) -> String {
-    format!(r#"<span class="pill {cls}">{}</span>"#, esc(t))
 }
 
 fn home_href(row: &Value) -> String {

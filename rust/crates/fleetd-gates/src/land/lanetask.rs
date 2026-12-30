@@ -83,6 +83,45 @@ pub fn lane_task(repo: &Path, lane: &str) -> LaneTask {
     }
 }
 
+/// The single task row (`task/N`) uniquely bound to `branch` in `repo` (from `branch.<branch>.fabTask` and/or
+/// `lane_task_ids(branch)`). Returns `None` when zero or multiple conflicting rows are named (fail-closed).
+pub(super) fn unique_task_for_branch(repo: &Path, branch: &str) -> Option<String> {
+    let mut ids = fleetd_tasks::custody::lane_task_ids(branch);
+    if let Some(rec) = lane_task(repo, branch).recorded {
+        if !ids.contains(&rec) {
+            ids.push(rec);
+        }
+    }
+    (ids.len() == 1).then(|| ids.remove(0))
+}
+
+pub(super) fn handed_land_row(
+    global: &Path,
+    tasks: Option<&dyn super::ports::TaskDoor>,
+    seat: &str,
+    project: &str,
+    lane_top: &Path,
+) -> Option<String> {
+    let ran = super::git::run(lane_top, &["symbolic-ref", "--quiet", "--short", "HEAD"], Duration::from_secs(5), &[]);
+    if !ran.ok() {
+        return None;
+    }
+    let branch = ran.out.trim();
+    if branch.is_empty() {
+        return None;
+    }
+    let id = unique_task_for_branch(lane_top, branch)?;
+    let grants = match tasks.and_then(|t| t.row_grants_land(global, &id, project, seat)) {
+        Some(v) => v,
+        None => fleetd_tasks::Tasks::open(global)
+            .row_strict(&id)
+            .ok()
+            .flatten()
+            .is_some_and(|row| fleetd_tasks::handoff::row_grants_land(global, &row, project, seat)),
+    };
+    grants.then_some(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

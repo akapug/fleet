@@ -2,6 +2,8 @@ package fabd
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync/atomic"
@@ -246,6 +248,7 @@ func TestASlowNodeGcPassAnswersOnceWithItsInventory(t *testing.T) {
 		t.Fatalf("gc answer = %#v; want its inventory", got)
 	}
 	// A pass slower than the bound: the ask that started it may still be running there, and asking again meets it.
+	var arrivals atomic.Int32 // this test's own: a package var carries the first run's arrival into the next -count run
 	busy := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
 		if arrivals.Add(1) == 2 { // the ask meeting the pass the first one started
 			return map[string]any{"ok": false, "error": "gc: busy: another gc pass is running"}, nil
@@ -259,9 +262,39 @@ func TestASlowNodeGcPassAnswersOnceWithItsInventory(t *testing.T) {
 	if n := arrivals.Load(); n != 1 {
 		t.Fatalf("node.gc arrived %d times; want once", n)
 	}
+	var dropped atomic.Int32
+	cut := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
+		if dropped.Add(1) == 2 { // the ask sent again, meeting the pass the first one started
+			return map[string]any{"ok": false, "error": "gc: busy: another gc pass is running"}, nil
+		}
+		return nil, nil // the connection drops after the request went out: no answer goes back
+	})
+	if _, err := NodeGC(cut, "node-a", true, &days, "gc-key-4"); err == nil {
+		t.Fatal("a gc pass whose connection dropped answered; want no answer")
+	}
+	if n := dropped.Load(); n != 1 {
+		t.Fatalf("node.gc arrived %d times after a dropped connection; want once", n)
+	}
+	named := fakeFabd(t, func(req map[string]any) (map[string]any, []byte) {
+		time.Sleep(3 * time.Second) // past the 2 s the compiled bound was shortened to, inside the 6 s the settings name
+		return map[string]any{"ok": true, "report": "== fab gc ==\n3 thing(s) to take\n", "exit_code": json.Number("0")}, nil
+	})
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "run"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wider := *inventory
+	wider.Socket = filepath.Join(root, "run", "fabd.sock")
+	if err := os.Symlink(named.Socket, wider.Socket); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "settings.json"), []byte(`{"node.gc_timeout_s": 6}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NodeGC(&wider, "node-a", true, &days, "gc-key-5"); err != nil {
+		t.Fatalf("a gc pass inside the bound its settings name: %v (%T); want its inventory", err, err)
+	}
 }
-
-var arrivals atomic.Int32
 
 func TestNodeGCWireShape(t *testing.T) {
 	var got map[string]any

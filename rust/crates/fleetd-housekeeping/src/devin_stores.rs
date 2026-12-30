@@ -1,5 +1,4 @@
 //! 1. Past the bar (10 GB or 8 dead conversations) ONE line goes to the store's seat lead once per episode.
-//!    `devin.stores.notify` off keeps the count and drops the lead line.
 //! 2. **Monthly clean with verified copy** (`devin.stores.clean_every_days`, default 30; `0` = off): once a month
 //!    per store, list conversations that are BOTH unnamed by any live or archived seat record AND untouched for at
 //!    least 30 days; if any exist, copy the store to a non-overwriting dated folder under
@@ -14,7 +13,7 @@
 //!    sessions); anything else stays shut and alerts both seats loudly. - A dry look (`apply` off) names every
 //!    conversation the next real clean would take, store by store. - After an unfinished run that made a backup
 //!    copy, retries back off 24h and cap at 3 unfinished copies in 30d. - On any failed check, alerts
-//!    `demobc` and `fleet-demobd-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
+//!    `demodc` and `fleet-demogd-expert` truthfully (distinguishing pre-COMMIT from post-COMMIT and
 //!    whether the store remains shut). No backup copy is ever removed.
 
 use crate::devin_clean::{self, CleanFailure, CleanOutcome};
@@ -34,15 +33,13 @@ const COUNT_EVERY_S: f64 = 86_400.0;
 const ALARM_GB: f64 = 10.0;
 /// The dead-conversation bar that makes a store "time to clean".
 const DEAD_ALARM: i64 = 8;
-/// Off, the count runs and reports but no lead line is posted.
-pub const NOTIFY: &str = "devin.stores.notify";
 /// Days untouched (and unnamed by any live or archived seat record) before the monthly clean deletes a conversation.
 const CLEAN_IDLE_DAYS: f64 = 30.0;
 /// Days between monthly cleans of each Devin store (`0` turns monthly clean off while keeping the daily count).
 pub const CLEAN_EVERY_DAYS: &str = "devin.stores.clean_every_days";
 
 /// Seats paged when any check fails during the monthly clean.
-const FAIL_TELL_SEATS: [&str; 2] = ["demobc", "fleet-demobd-expert"];
+const FAIL_TELL_SEATS: [&str; 2] = ["demodc", "fleet-demogd-expert"];
 /// Decimal bytes in the GB the bar and the lines read.
 const GB: f64 = 1_000_000_000.0;
 /// Seconds in a day.
@@ -240,7 +237,7 @@ pub fn run(
     let every_s = COUNT_EVERY_S;
     let alarm_gb = ALARM_GB;
     let dead_alarm = DEAD_ALARM;
-    let notify = settings.bool(NOTIFY);
+    let notify = true;
     let clean_every_days = settings.int(CLEAN_EVERY_DAYS);
     let clean_every_s = if clean_every_days > 0 { clean_every_days as f64 * DAY_S } else { 0.0 };
     let clean_idle_days = CLEAN_IDLE_DAYS;
@@ -658,7 +655,7 @@ fn fail_mentions() -> String {
     FAIL_TELL_SEATS.iter().map(|s| format!("@{s}")).collect::<Vec<_>>().join(" ")
 }
 
-/// Tell both `demobc` and `fleet-demobd-expert` truthfully on any failed monthly-clean check
+/// Tell both `demodc` and `fleet-demogd-expert` truthfully on any failed monthly-clean check
 /// (distinguishing pre-COMMIT vs post-COMMIT and whether the store remains shut).
 #[allow(clippy::too_many_arguments)]
 fn tell_clean_failure(

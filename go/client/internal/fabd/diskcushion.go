@@ -14,13 +14,13 @@ import (
 )
 
 const (
-	cushionWarnKey    = "disk.cushion.warn_pct"
-	cushionRefuseKey  = "disk.cushion.refuse_pct"
-	cushionWarnFree   = "disk.cushion.warn_min_free_gb"
-	cushionRefuseFree = "disk.cushion.refuse_min_free_gb"
-	cushionOverride   = "FAB_DISK_CUSHION"
-	cushionLogTag     = "fab-disk-cushion"
-	cushionFloorUnit  = 1 << 30
+	cushionWarnPct       = int64(90)
+	cushionWarnMinFreeGB = int64(60)
+	cushionRefuseKey     = "disk.cushion.refuse_pct"
+	cushionRefuseFree    = "disk.cushion.refuse_min_free_gb"
+	cushionOverride      = "FAB_DISK_CUSHION"
+	cushionLogTag        = "fab-disk-cushion"
+	cushionFloorUnit     = 1 << 30
 )
 
 type diskCushionPolicy struct {
@@ -34,11 +34,11 @@ func readDiskCushion() (diskCushionPolicy, error) {
 		return diskCushionPolicy{}, err
 	}
 	reader := newRouteSettings("", home)
-	var p diskCushionPolicy
+	p := diskCushionPolicy{warn: cushionWarnPct, warnFree: cushionWarnMinFreeGB}
 	for _, setting := range []struct {
 		key string
 		out *int64
-	}{{cushionWarnKey, &p.warn}, {cushionRefuseKey, &p.refuse}, {cushionWarnFree, &p.warnFree}, {cushionRefuseFree, &p.refuseFree}} {
+	}{{cushionRefuseKey, &p.refuse}, {cushionRefuseFree, &p.refuseFree}} {
 		val, err := reader.Setting(setting.key, "")
 		if err != nil {
 			return p, err
@@ -106,6 +106,16 @@ var statCushionVolume = func(path string) (cushionVolume, error) {
 	return cushionVolume{mount, size, free, uint64(st.Dev)}, nil
 }
 
+// SetCushionVolumeForTest replaces the volume probe for a test and returns a restore function.
+func SetCushionVolumeForTest(fn func(string) (mount string, size, free int64, device uint64, err error)) func() {
+	prev := statCushionVolume
+	statCushionVolume = func(path string) (cushionVolume, error) {
+		m, sz, fr, dev, err := fn(path)
+		return cushionVolume{m, sz, fr, dev}, err
+	}
+	return func() { statCushionVolume = prev }
+}
+
 var logDiskOverride = func(line string) {
 	if w, err := syslog.New(syslog.LOG_WARNING|syslog.LOG_USER, cushionLogTag); err == nil {
 		defer w.Close()
@@ -125,7 +135,7 @@ func CheckSubmitDisk(clientRoot string) int {
 	}
 	paths := []string{os.TempDir()}
 	if root := firstNonEmpty(clientRoot, os.Getenv("FABD_CLIENT_ROOT")); root != "" {
-		paths = append(paths, ExpandUser(root))
+		paths = append(paths, envhome.ExpandUser(root))
 	}
 	type reading struct {
 		cushionVolume
@@ -168,8 +178,8 @@ func CheckSubmitDisk(clientRoot string) int {
 				errLine("%s", line)
 			}
 		case at(p.warn, p.warnFree):
-			line = fmt.Sprintf("disk cushion: %s, at or over %s %d and under %s %d; new jobs are refused at %s %d and under %s %d",
-				head, cushionWarnKey, p.warn, cushionWarnFree, p.warnFree, cushionRefuseKey, p.refuse, cushionRefuseFree, p.refuseFree)
+			line = fmt.Sprintf("disk cushion: %s, at or over %d%% used and under %d GiB free; new jobs are refused at %s %d and under %s %d",
+				head, p.warn, p.warnFree, cushionRefuseKey, p.refuse, cushionRefuseFree, p.refuseFree)
 			errLine("%s", line)
 		default:
 			line = "disk cushion: " + head

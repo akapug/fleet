@@ -5,6 +5,7 @@ use super::Limits;
 use fleetd_infra::mask::{mask_output, mask_text};
 use fleetd_infra::pyjson::{self, PyJson};
 use fleetd_infra::regex::Regex;
+use fleetd_infra::shell::is_py_space as space;
 use serde::{Deserialize, Serialize};
 use std::io::{self, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -48,11 +49,6 @@ fn rules() -> &'static Rules {
             job: re(r"\bjob_[0-9a-f]{24}\b"),
         }
     })
-}
-
-/// Python's `\s` in a text pattern.
-fn space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
 }
 
 /// WRITES' redirect alternative, `(^|[^2&])>>?\s*(?!/dev/null)\S` under re.I, read as Python's engine reads it: a `>` not

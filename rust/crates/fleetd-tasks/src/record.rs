@@ -108,8 +108,21 @@ fn has_friction_cause_ref(row: &Row) -> bool {
         .is_some_and(|refs| refs.iter().filter_map(Value::as_str).any(|r| r.starts_with("friction-cause:")))
 }
 
+pub(crate) fn has_owner_word_ref(row: &Row) -> bool {
+    const PREFIXES: &[&str] = &[
+        "owner:", "owner-words:", "owner_words:", "owner-record:", "owner_record:",
+        "owner-directive:", "owner_directive:",
+    ];
+    row.get("refs").and_then(Value::as_array).is_some_and(|refs| {
+        refs.iter().filter_map(Value::as_str).any(|r| {
+            let low = r.to_ascii_lowercase();
+            PREFIXES.iter().any(|p| low.starts_with(p))
+        })
+    })
+}
+
 /// Slim a closed native row down to its hot header fields. Nested `closed` is kept whole only for the small
-/// set of friction-cause rows (`fleetd-hooks` autopilot scans `refs` + `closed.why`), else only its numeric
+/// set of friction-cause and owner-word rows (`fleetd-hooks` scans `refs` + `closed.why`), else only its numeric
 /// `at` when it differs from the flat `at` fallback; `landed` keeps only `{ts, due_truth}` when stamped.
 fn slim_closed_row(row: &Row) -> Row {
     let mut out = Row::new();
@@ -118,12 +131,15 @@ fn slim_closed_row(row: &Row) -> Row {
             out.insert(key.to_owned(), val.clone());
         }
     }
-    if has_friction_cause_ref(row) {
+    if has_friction_cause_ref(row) || has_owner_word_ref(row) {
         if let Some(refs) = row.get("refs") {
             out.insert("refs".into(), refs.clone());
         }
         if let Some(closed_val) = row.get("closed").filter(|v| !v.is_null()) {
             out.insert("closed".into(), closed_val.clone());
+        }
+        if let Some(commit) = row.get("closed_commit").filter(|v| !v.is_null()) {
+            out.insert("closed_commit".into(), commit.clone());
         }
     } else {
         if row.get("second_time").is_some_and(|v| !v.is_null()) {
@@ -480,8 +496,9 @@ pub struct Record {
     pub(crate) stood: Result<f64, String>,
     /// How long that took.
     pub(crate) opened_s: f64,
-    /// What the writes since the last drain lifted ([`crate::resident::after::lifted_by`]), for `Folds` to post.
-    pub(crate) lifted: std::collections::BTreeSet<String>,
+    /// What the writes since the last drain lifted ([`crate::resident::after::lifted_by`]) or made ready
+    /// ([`crate::resident::after::ready_for`]), event and seat, for `Folds` to post.
+    pub(crate) lifted: std::collections::BTreeSet<(&'static str, String)>,
 }
 
 impl Record {
@@ -490,13 +507,37 @@ impl Record {
     pub fn open(root: &Path, settings: Settings) -> Result<Record, String> {
         let began = std::time::Instant::now();
         let mut record = Self::opened(root, settings)?;
+        // The witness serves a later start: one that cannot be written now (a full disk) closes no record that reads.
+        if let Err(why) = record.remember_volume() { eprintln!("fleetd: task record: its volume was not noted ({why})"); }
         record.opened_s = began.elapsed().as_secs_f64();
         Ok(record)
     }
 
-    /// native-only: the record itself
+    /// Upgrade an old committed fence only after the ordinary open has verified both the fold and
+    /// custody. A competing writer owns its own next fence; never wait on a lock held by a caller.
+    fn remember_volume(&mut self) -> Result<(), String> {
+        let path = self.ledger.path();
+        let Some(proved) = self.proved_id else { return Ok(()) };
+        let Some(doc) = self.fence.read()? else { return Ok(()) };
+        if doc.pending.is_some() || doc.raw.get("volume").is_some() || doc.raw.get("chain_head").is_some()
+            || doc.after.identity != proved || doc.after.offset != self.ledger.offset() || doc.after.sha256 != self.ledger.digest_hex() {
+            return Ok(());
+        }
+        let Ok(_guard) = fleetd_infra::fs::chain::lock(path, std::time::Instant::now(), self.settings.ledger.lock_poll) else { return Ok(()) };
+        let file = open_no_follow(path, OpenOptions::new().read(true), true).map_err(|e| e.to_string())?;
+        let meta = file.metadata().map_err(|e| e.to_string())?;
+        let Some(volume) = fleetd_infra::fs::chain::volume_id(&file) else { return Ok(()) };
+        let Some(head) = self.ledger.chain_head(&meta) else { return Ok(()) };
+        let mut next = doc.raw.clone();
+        next["volume"] = Value::from(volume);
+        next["chain_head"] = Value::from(head);
+        self.fence.publish(&doc, path, proved, &next)
+    }
+
+    /// native-only: the custody fence and append chain bind the native ledger, not the routed union.
     fn opened(root: &Path, settings: Settings) -> Result<Record, String> {
         let path = root.join(&settings.ledger_file);
+        Fence::remount(&path, settings.ledger.lock_wait, settings.ledger.lock_poll)?;
         let why = match Self::standing(root, &path, &settings) {
             Ok(record) => return Ok(record),
             Err(why) => why,
@@ -639,7 +680,7 @@ impl Record {
 
     fn covered(&self, doc: &Doc) -> Result<(u64, u64, u64), String> {
         if doc.pending.is_some() {
-            return Err(format!("native custody pending; an admitted seats.manage operator must run fab goal reconcile --cursor {}", doc.token()));
+            return Err(reconcile_err("native custody pending", doc));
         }
         let Some(key) = meta_key(self.ledger.path()).filter(|k| k.2 == doc.after.offset) else {
             return Err(reconcile_err("native task source lost retained events or has an unfenced suffix", doc));
@@ -822,7 +863,11 @@ impl Record {
         // Some writers (producer reports, placement, stamps, goals and the helper pool) only take the ledger
         // lock. Never acquire custody in reverse order here. An atomic read suffices: installing a prepared
         // receipt requires this ledger lock, held from the pre-row read through the custody replacement.
-        let lifted = current.as_ref().and_then(|prev| crate::resident::after::lifted_by(prev, &row));
+        let lifted = {
+            use crate::resident::after::{lifted_by, ready_for, LIFTED, READY};
+            let lifted = current.as_ref().and_then(|prev| lifted_by(prev, &row)).map(|seat| (LIFTED, seat));
+            lifted.or_else(|| ready_for(current.as_ref(), &row).map(|seat| (READY, seat)))
+        };
         let mut fitted = false;
         if let Some(prev) = current.as_ref() {
             let doc = crate::custody::Store::open(self.root(), &self.settings).doc_summary()?;
@@ -874,14 +919,22 @@ impl Record {
             Some(actual) if actual[..2] == before.identity[..2] && actual[2] as u64 == after.offset => after.identity = actual,
             _ => return Err("native task changed during append; custody remains pending".into()),
         }
-        self.fence.save(&fence::committed(&after))?;
+        let mut committed = fence::committed(&after);
+        let current = file.metadata().map_err(|e| format!("native task ledger stat: {e}"))?;
+        if fence::identity(&current) != after.identity { return Err("native task changed during append; custody remains pending".into()); }
+        if let (fleetd_infra::pyjson::PyJson::Object(fields), Some(volume), Some(head)) =
+            (&mut committed, fleetd_infra::fs::chain::volume_id(&file), self.ledger.chain_head(&current)) {
+            fields.push(("volume".into(), fleetd_infra::pyjson::PyJson::Int(volume.to_string())));
+            fields.push(("chain_head".into(), fleetd_infra::pyjson::PyJson::str(&head)));
+        }
+        self.fence.save(&committed)?;
         Ok(())
     }
 }
 
 fn meta_key(path: &Path) -> Option<(u64, u64, u64)> { std::fs::symlink_metadata(path).ok().map(|m| (m.dev(), m.ino(), m.size())) }
 fn meta_id(path: &Path) -> Option<[i64; 5]> { std::fs::symlink_metadata(path).map(|m| fence::identity(&m)).ok() }
-fn reconcile_err(msg: &str, doc: &Doc) -> String { format!("{msg}; restore exact retained bytes, then reconcile --cursor {}", doc.token()) }
+fn reconcile_err(msg: &str, doc: &Doc) -> String { format!("{msg}; preserve the ledger and append chain for operator review; cursor {}", doc.token()) }
 
 fn history_row(row: &Row) -> Row {
     let mut entry: Row = ["at", "ev", "state", "by", "note"].into_iter()
@@ -942,6 +995,8 @@ pub fn owner_of(row: &Row) -> &str {
     let owner = s(row, "owner").trim();
     if owner.eq_ignore_ascii_case("unowned") || owner == "-" { "" } else { owner }
 }
+
+pub use fleetd_seats::record::row_belongs_to;
 
 pub const OPEN_STATUSES: [&str; 2] = ["open", "in_progress"];
 

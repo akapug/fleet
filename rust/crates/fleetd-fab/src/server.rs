@@ -133,14 +133,14 @@ const READ_LIVE: &[&str] = &[
     "job.disk_full_requeue", crate::engine::LEARNED_CLAIMS, crate::engine::MEASURED_CLAIM,
     crate::engine::CLAIM_SETTLE, crate::engine::CLAIM_GROWTH, crate::engine::CREDITS_WRITTEN, crate::engine::REQUIRE_REPO_TOOLCHAIN, crate::engine::FLOOR_READS_MEASURED,
     crate::engine::REQUIRE_TEST_NEEDS,
-    crate::engine::DISK_OVERFLOW, crate::engine::DISK_OVERFLOW_KEEP_GB, crate::engine::SPILL_WARM_WAIT_S,
+    crate::engine::DISK_OVERFLOW, crate::engine::DISK_OVERFLOW_KEEP_GB, crate::engine::SPILL_WARM_WAIT_S, crate::engine::WARM_KIND_EXTRA_MAX_S,
     "fab.shares", "fab.share_alarm_min",
     "artifact.error_exit", "ci.shell_compiler_use", "ci.compiler_use_default",
     crate::engine::RUSTC_RAM_TEMPS, "job.checkout_mount", "job.sccache_mount",
     "job.sandbox", "job.sandbox_network", "job.sandbox_hide", "job.sandbox_home_keep", "job.silence_s", "job.silence_busy_cpu_s", "job.silence_declared_max_s", "job.service_idle_held_s", "job.silent_snapshot_bytes",
     "node.pin_patience_s", "node.pinned_drain_enabled", "node.pinned_drain_max_hold_s", crate::engine::idle_claims::PIN_BACKFILL_S, "node.link_jobs", "node.link_slot_wait_max_s", "node.link_slot_poll_ms",
     "placement.admit_by_measured", "placement.finish_runs_min", "placement.finish_wait_max_s", "placement.gate_min_cores", "placement.rank_by_finish_all", "placement.rank_tie_margin",
-    "placement.learned_claim_runs", crate::engine::LEARN_BY_TESTS, crate::engine::LEARNED_CLAIM_MARGIN_CORES, crate::engine::LEARNED_CLAIM_PRIOR_RUNS, crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S,
+    "placement.learned_claim_runs", crate::engine::LEARN_BY_TESTS, crate::engine::LEARNED_CLAIM_PRIOR_RUNS,
     "placement.leased_slot_fresh_s", "placement.meter_queue_max_s", crate::resource_meter::METER_FILE,
     crate::compiler_use::BASH_COLD_KINDS, crate::compiler_use::BASH_COLD_SCOPE, crate::pass_overs::ROWS_MAX, crate::pass_overs::KEEP_S, crate::pass_overs::GAP_S, crate::pass_overs::NOTE_S,
     "node.reboot_check_s", "node.reboot_retry_s", "node.reboot_command", "node.reboot_modules",
@@ -609,16 +609,49 @@ impl RpcDispatcher {
         }
         let guard = ctx.lock_store()?;
         if let Some(key) = params.get("key").and_then(Value::as_str) {
-            // A value set live, else the one fabd's policy file holds (what a restart reads, crate::policy_file).
+            // Single resolver for both `fab config get` and `fab settings get`: live value (`site_settings` or
+            // `config.set`), else `fabd.json` (plus any `--settings` overlay) with the exact file path. An unreadable
+            // policy file fails loudly whenever no live override is in force — never printing the shipped default.
+            let file_res = crate::policy_file::read_value_with_file(ctx.config, key);
+            let site_res = crate::site_settings::takes(key).then(|| crate::site_settings::read(ctx.config));
             let live = guard.snapshot().settings.get(key).filter(|v| !v.is_null()).cloned();
-            let site = crate::site_settings::takes(key) && crate::site_settings::read(ctx.config).is_ok_and(|held| held.get(key).is_some_and(|v| v.as_ref().ok() == live.as_ref()));
-            let source = if site { "fab settings" } else if live.is_some() { "live" } else { "policy file" };
-            let file = crate::policy_file::value(ctx.config, key);
-            // At fabd's default with nothing setting it: a key put back to its default (put_back), so fabd holds none.
-            let value = live.filter(|v| site || file.is_some() || crate::daemon::built_in(key).as_ref() != Some(v)).or(file);
-            let mut got = json!({ "key": key, "value": value, "source": value.as_ref().map(|_| source), "counts": Self::counts(key) });
+            let site_val = site_res
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|held| held.get(key))
+                .and_then(|v| v.as_ref().ok())
+                .cloned();
+            let site = site_val.is_some() && (live.is_none() || site_val.as_ref() == live.as_ref());
+            let effective_live = if site { site_val } else { live };
+            let (value, source, file) = if site {
+                (effective_live, Some("fab settings"), ctx.config.site_settings.as_ref().map(|p| p.display().to_string()))
+            } else if let Some(v) = effective_live.filter(|v| {
+                ctx.config.policy_read.get(key) != Some(v)
+                    && (matches!(file_res, Ok(Some(_))) || crate::daemon::built_in(key).as_ref() != Some(v))
+            }) {
+                let path = match &file_res {
+                    Ok(Some((_, p))) => Some(p.display().to_string()),
+                    _ => None,
+                };
+                (Some(v), Some("live"), path)
+            } else {
+                match file_res {
+                    Err(e) => return Err(FabError::internal(format!("unreadable policy file {e}"))),
+                    Ok(Some((v, p))) => (Some(v), Some("policy file"), Some(p.display().to_string())),
+                    Ok(None) => {
+                        if let Some(Err(e)) = site_res {
+                            return Err(FabError::internal(format!("unreadable fab settings file {e}")));
+                        }
+                        (None, None, None)
+                    }
+                }
+            };
+            let mut got = json!({ "key": key, "value": value, "source": source, "counts": Self::counts(key) });
+            if let Some(f) = file { got["file"] = json!(f); }
             // What fabd goes by until then (null: its default).
             if got["counts"] != "now" && value.as_ref() != ctx.config.policy_read.get(key) { got["in_force"] = json!(ctx.config.policy_read.get(key)); }
+            // Nothing sets it and fabd reads it live: the value in force is fabd's own default, the table `config set` checks.
+            else if value.is_none() { if let Some(def) = crate::daemon::built_in(key) { got["in_force"] = def; } }
             // The value names only the rows an admin changed: what jobs are read by is the whole table.
             if key == crate::job_kinds::TABLE_KEY { got["effective"] = crate::job_kinds::Table::read(value.as_ref()).map_err(FabError::bad_request)?.doc_rows(); }
             return Ok(got);
@@ -646,6 +679,16 @@ impl RpcDispatcher {
         Ok(answer)
     }
 
+    fn config_until_zone(cfg: &FabConfig) -> fleetd_infra::time::Zone {
+        let view = (|| {
+            let path = cfg.fleet_settings.as_deref()?;
+            let raw = fleetd_infra::fs::read_regular(path).ok()?;
+            let doc: Value = fleetd_infra::json::decode(&raw).ok()?;
+            Some(fleetd_infra::settings_until::until_view(doc.as_object()?, crate::project_config::now_s()))
+        })();
+        fleetd_infra::settings_until::owner_zone(&|key| view.as_ref()?.get(key)?.as_str().map(str::to_owned))
+    }
+
     fn op_project_config_set(ctx: &RpcContext<'_>, actor: &str, project: &str, params: &Value) -> Result<Value, FabError> {
         const ADMIN_SECTIONS: &[&str] = &["land", "staging", "forge"];
         req_str(params, "key")?;
@@ -659,7 +702,7 @@ impl RpcDispatcher {
             Some(_) if whole.is_some() => return Err(FabError::bad_request("until ends one setting: write it by path, not in a whole doc")),
             Some(raw) => {
                 let raw = raw.as_str().ok_or_else(|| FabError::bad_request("until must be 30m, 2h, 1d or an ISO instant"))?;
-                Some(fleetd_infra::settings_until::parse_until(raw, crate::project_config::now_s()).map_err(FabError::bad_request)?)
+                Some(fleetd_infra::settings_until::parse_until(raw, crate::project_config::now_s(), &Self::config_until_zone(ctx.config)).map_err(FabError::bad_request)?)
             }
         };
         let base = match params.get("base_revision") {
@@ -795,6 +838,7 @@ impl RpcDispatcher {
         let mut memory_own: Option<(&str, u64)> = None;
         Self::refuse_the_doors(key)?;
         match key {
+            crate::claim_pool::MEMORY_CLAIM_SHARE => crate::claim_pool::validate_memory_claim_share(&value).map_err(FabError::bad_request)?,
             "placement.memory_claims_used" => {
                 toggle_update = Some((key, crate::node_runner::validate_memory_claims_used(&value)?));
             }
@@ -814,8 +858,7 @@ impl RpcDispatcher {
             crate::engine::OVERCOMMIT_MAX | crate::engine::IDLE_FLOOR_PCT | crate::engine::PIN_HOLD_OVERCOMMIT | crate::CLIENT_KEEP_KINDS => {
                 crate::daemon::apply_site_setting(&mut ctx.config.clone(), key, value.clone()).map_err(FabError::bad_request)?;
             }
-            crate::engine::LEARNED_CLAIMS | crate::engine::LEARN_BY_TESTS | crate::engine::LEARNED_CLAIM_MARGIN_CORES
-            | crate::engine::LEARNED_CLAIM_PRIOR_RUNS | crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S => {
+            crate::engine::LEARNED_CLAIMS | crate::engine::LEARN_BY_TESTS | crate::engine::LEARNED_CLAIM_PRIOR_RUNS => {
                 crate::engine::validate_learned_claim_setting(key, &value).map_err(FabError::bad_request)?;
             }
             crate::job_view::MODE_KEY | crate::job_view::PATHS_KEY => crate::job_view::validate(key, &value).unwrap_or(Ok(())).map_err(FabError::bad_request)?,
@@ -831,7 +874,7 @@ impl RpcDispatcher {
             crate::engine::DISK_OVERFLOW_KEEP_GB if !value.is_u64() => {
                 return Err(FabError::bad_request(format!("policy.{key} must be a whole number of GiB")));
             }
-            crate::engine::SPILL_WARM_WAIT_S if !value.is_u64() => {
+            crate::engine::SPILL_WARM_WAIT_S | crate::engine::WARM_KIND_EXTRA_MAX_S if !value.is_u64() => {
                 return Err(FabError::bad_request(format!("policy.{key} must be a whole number of seconds")));
             }
             crate::engine::OVERFLOW_MAX_FSYNC_MS if !value.as_f64().is_some_and(|f| f.is_finite() && f >= 0.0) => {
@@ -2046,8 +2089,9 @@ impl RpcDispatcher {
     fn p0_withheld(ctx: &RpcContext<'_>, store: &dyn FabStore, project: &str, land_priority: bool, extra: &BTreeMap<String, Value>, key: Option<&str>) -> Result<Option<String>, FabError> {
         let doc = crate::project_config::in_force(store.snapshot().projects.get(project));
         let seats = crate::project_config::p0_seats(doc.as_ref())?;
+        let g = ctx.config.fleet_global_dir();
         let seat = extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str);
-        if seats.is_empty() || seat.is_some_and(|s| seats.contains(&s)) { return Ok(None); }
+        if seats.is_empty() || seat.is_some_and(|s| seats.iter().any(|allowed| crate::seat_lineage::same_seat(g, s, allowed))) { return Ok(None); }
         let proven = !extra.contains_key(crate::engine::LAND_KEY_UNPROVEN);
         let own = crate::engine::land_gate_class(land_priority, extra).is_some()
             || key.is_some_and(|k| (proven && ctx.engine.key_names_land(k)) || k.starts_with(crate::engine::RELEASE_BUILD_KEY_PREFIX));
@@ -2081,6 +2125,9 @@ impl RpcDispatcher {
             return Err(FabError::bad_request(GONE_LAND_MESSAGE));
         }
         let mut req = Self::parse_submit_request(params)?;
+        if let Some(serves) = req.extra.remove("serves") {
+            req.extra.insert("serves".to_owned(), crate::seat_lineage::normalize_from(ctx.config.fleet_global_dir(), serves));
+        }
         req.keyed = keyed;
         crate::visit::route(ctx.config, &mut req)?;
         let is_land;
@@ -2230,7 +2277,7 @@ impl RpcDispatcher {
                 req.verified_tree = Some(tree.to_owned());
                 // A symbolic or abbreviated revision cannot be persisted as a checkout pin.
                 // Keep full tips; otherwise pin the exact tree the server just verified.
-                if fleetd_judge::GitOid::from_hex(tip).is_none() {
+                if !fleetd_infra::crypto::is_full_oid(tip) {
                     req.tip = Some(tree.to_owned());
                 }
                 req.source_bare_dir = Some(bare);
@@ -2450,6 +2497,16 @@ impl RpcDispatcher {
                 Some(raw.to_owned())
             }
         };
+        let seat_filter = match params.get("seat") {
+            Some(Value::Null) | None => None,
+            Some(v) => {
+                let raw = v
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| FabError::bad_request("seat must be a non-empty string"))?;
+                Some(raw.to_owned())
+            }
+        };
         let compact = match params.get("compact") {
             Some(Value::Null) | None => false,
             Some(v) => v
@@ -2583,6 +2640,12 @@ impl RpcDispatcher {
                     continue;
                 }
             }
+            if let Some(ref want_seat) = seat_filter {
+                let served_seat = j.extra.get("serves").and_then(|s| s.get("seat")).and_then(Value::as_str);
+                if !served_seat.is_some_and(|s| crate::seat_lineage::same_seat(ctx.config.fleet_global_dir(), s, want_seat)) {
+                    continue;
+                }
+            }
             let formatted_submitter = job_list_submitted_by(snap, default_fleet, &j.submitted_by);
             // The caller's own jobs by default; `submitted_by` still asks for a named submitter within them.
             if let Some(me) = default_scope.as_deref() {
@@ -2654,6 +2717,9 @@ impl RpcDispatcher {
         if let Some(ref l) = lane_filter {
             filters.insert("lane".to_owned(), json!(l));
         }
+        if let Some(ref s) = seat_filter {
+            filters.insert("seat".to_owned(), json!(s));
+        }
         if compact {
             filters.insert("compact".to_owned(), json!(true));
         }
@@ -2700,7 +2766,7 @@ impl RpcDispatcher {
         });
         if let Some(held) = held_since.filter(|_| next_before.is_none() && !live_only) {
             reply[crate::queue_waits::HELD_SINCE_KEY] = json!(held as f64 / 1000.0);
-            reply[crate::queue_waits::HELD_WHERE_KEY] = json!(crate::retention::DIR);
+            reply[crate::queue_waits::HELD_WHERE_KEY] = json!(crate::sqlite_store::FABD_DB_FILE_NAME);
         }
         Ok(reply)
     }
@@ -2718,10 +2784,9 @@ impl RpcDispatcher {
             Some(asked) => (Some(asked.to_owned()), Some(crate::job_log::of_attempt(ctx.config, &job, asked)?)),
             None => crate::job_log::source(ctx.config, &job),
         };
-        let (existing_path, bytes) = match path.filter(|p| p.exists()) {
-            Some(path) => { let data = fleetd_infra::fs::read_regular(&path)?; (Some(path.to_string_lossy().into_owned()), data) }
-            None => (None, Vec::new()),
-        };
+        // Plain or packed; the path answered is the file that holds it.
+        let mut held_log = path.map(|p| fleetd_infra::joblog::open(&p)).transpose()?.flatten();
+        let existing_path = held_log.as_ref().map(|log| log.path.to_string_lossy().into_owned());
         if existing_path.is_none() && want_node {
             if let Some(host) = job
                 .assigned_host
@@ -2812,8 +2877,14 @@ impl RpcDispatcher {
                 return Err(FabError::not_found(format!("no log of job {job_id} is kept: a finished job's result goes after {keep} min (job.result_retention_min)")));
             }
         }
-        let total = bytes.len();
+        // A page by offset reads its page alone; the last `lines` of a log are found in the whole of it.
+        let mut whole = Vec::new();
+        if params.get("lines").and_then(Value::as_u64).is_some() {
+            if let Some(log) = &mut held_log { std::io::Read::read_to_end(log, &mut whole)?; }
+        }
+        let total = if whole.is_empty() { held_log.as_ref().map_or(0, |log| log.len() as usize) } else { whole.len() };
         let (start, end) = if let Some(want) = params.get("lines").and_then(Value::as_u64).map(|n| n as usize) {
+            let bytes = &whole;
             let mut seen = 0usize;
             let s = if want == 0 || bytes.is_empty() { total } else {
                 bytes.iter().enumerate().rev().find_map(|(i, &b)| (b == b'\n' && i + 1 < total && { seen += 1; seen == want }).then_some(i + 1)).unwrap_or(0)
@@ -2824,8 +2895,16 @@ impl RpcDispatcher {
             let lim = params.get("limit").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(ctx.config.log_page_bytes).min(ctx.config.log_page_bytes);
             (s, s.saturating_add(lim).min(total))
         };
+        let bytes = if params.get("lines").and_then(Value::as_u64).is_some() { whole[start..end].to_vec() } else {
+            let mut page = Vec::new();
+            if let Some(log) = &mut held_log {
+                std::io::Seek::seek(log, std::io::SeekFrom::Start(start as u64))?;
+                std::io::Read::read_to_end(&mut std::io::Read::take(log, (end - start) as u64), &mut page)?;
+            }
+            page
+        };
         let mut resp = json!({
-            "job_id": job_id, "log": String::from_utf8_lossy(&bytes[start..end]), "text": base64_encode(&bytes[start..end]),
+            "job_id": job_id, "log": String::from_utf8_lossy(&bytes), "text": base64_encode(&bytes),
             "offset": start, "next": end, "eof": end >= total, "total": total, "stored": total, "log_path": existing_path,
             "earlier_attempts": crate::job_log::earlier(ctx.config, &job, attempt.as_deref()), "attempt": attempt,
         });
@@ -2850,6 +2929,28 @@ impl RpcDispatcher {
         Ok(())
     }
 
+    /// Whose job `seat` is about to cancel or resize, as words that name it; None where it is the seat's own. A seat's
+    /// own job carries its name. One that names no seat came from a script, a timer or another project's run, and is
+    /// not this seat's either. The release follower's build names no seat too, so its key says what it is.
+    fn whose_job(store: &dyn FabStore, config: &crate::FabConfig, target: &JobRecord, by: &Value, seat: &str) -> Option<String> {
+        let serves = |k: &str| target.extra.get("serves").and_then(|s| s[k].as_str());
+        let owner = serves("seat");
+        if owner.is_some_and(|o| crate::seat_lineage::same_seat(config.fleet_global_dir(), o, seat))
+            || owner.is_none() && serves("session").is_some_and(|s| by["session"].as_str() == Some(s))
+        { return None; }
+        let sent = || job_list_submitted_by(store.snapshot(), &config.domain_id, &target.submitted_by);
+        let built = target.extra.get("idempotency_key").and_then(Value::as_str)
+            .and_then(|key| key.strip_prefix(crate::engine::RELEASE_BUILD_KEY_PREFIX))
+            .and_then(|rest| rest.get(..12));
+        let whose = match (built, owner) {
+            (Some(sha), _) => format!("is the release build: it builds the version that goes live, {sha} (sent by {})", sent()),
+            (None, Some(owner)) => format!("serves seat {owner}"),
+            (None, None) => format!("names no seat (sent by {})", sent()),
+        };
+        let project = store.snapshot().projects.get(&target.project).map_or(target.project.as_str(), |p| p.name.as_str());
+        Some(format!("job {} of project {project} {whose}", target.job_id))
+    }
+
     fn op_job_cancel(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let job_id = req_str_any(params, &["job", "job_id"])?;
         let by = &params["by"];
@@ -2860,21 +2961,10 @@ impl RpcDispatcher {
         let beyond = ctx.policy.authorize_job(guard.as_ref(), actor, "job.cancel", job_id, request_project(params))?;
         let target = beyond.as_ref().unwrap_or(guard.snapshot()).jobs.get(job_id)
             .ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
-        // A seat's own job carries its name. One that names no seat came from a script, a timer or another project's run,
-        // and is not this seat's either.
-        let serves = |k: &str| target.extra.get("serves").and_then(|s| s[k].as_str());
-        if let (Some(seat), true, None) = (by["seat"].as_str(), require_reason, reason) {
-            let whose = match serves("seat") {
-                Some(owner) if owner == seat => None,
-                Some(owner) => Some(format!("serves seat {owner}")),
-                None if serves("session").is_some_and(|s| by["session"].as_str() == Some(s)) => None,
-                None => Some(format!("names no seat (sent by {})", job_list_submitted_by(guard.snapshot(), &ctx.config.domain_id, &target.submitted_by))),
-            };
-            if let Some(whose) = whose {
-                let project = guard.snapshot().projects.get(&target.project).map_or(target.project.as_str(), |p| p.name.as_str());
-                return Err(FabError::new(crate::ErrorCode::CancelReasonRequired, format!(
-                    "job {job_id} of project {project} {whose}, not {seat}: a cancel of another's job says why (`fab job cancel {job_id} --reason TEXT`)")));
-            }
+        let whose = by["seat"].as_str().and_then(|seat| Some((seat, Self::whose_job(guard.as_ref(), ctx.config, target, by, seat)?)));
+        if let (Some((seat, whose)), true, None) = (&whose, require_reason, reason) {
+            return Err(FabError::new(crate::ErrorCode::CancelReasonRequired, format!(
+                "{whose}, not {seat}: a cancel of another's job says why (`fab job cancel {job_id} --reason TEXT`)")));
         }
         let retry = target.state == JobState::CancelRequested;
         let ended = target.state.is_terminal().then(|| {
@@ -2882,6 +2972,7 @@ impl RpcDispatcher {
             format!("job {job_id} had already ended: {}{exit}; nothing was cancelled", json!(target.state).as_str().unwrap_or("ended"))
         });
         let who = job_list_submitted_by(guard.snapshot(), &ctx.config.domain_id, actor);
+        let whose = whose.map(|(_, whose)| whose);
         drop(guard);
         let record = |target: &JobRecord| {
             if target.state == JobState::CancelRequested { return (None, None); }
@@ -2901,8 +2992,13 @@ impl RpcDispatcher {
         // A remote stop can need another try. Retry the stop, never replace its first sender.
         let job = if retry { ctx.engine.cancel_job(job_id)? } else { ctx.engine.cancel_job_recording(job_id, record)? };
         let mut reply = json!({"job": job_doc(&job), "state": job.state, "replayed": false});
+        if job.state == JobState::CancelRequested {
+            if let Some(note) = job.extra.get("cancel_pending") { reply["cancel_pending"] = note.clone(); }
+        }
         // The client prints this line for its bare state: `FAILED` alone read as a cancel that failed.
         if let Some(said) = ended { reply["unchanged"] = json!(said); }
+        // A cancel that gave its reason at once was never refused: it is told whose job it was all the same.
+        if let Some(whose) = whose { reply["whose"] = json!(whose); }
         if let Some(c) = job.extra.get("cancel_request").filter(|c| c["actor"] == actor && c["key"].as_str() == key) {
             reply["receipt"] = c["receipt"].clone();
         }
@@ -2918,18 +3014,10 @@ impl RpcDispatcher {
         let beyond = ctx.policy.authorize_job(guard.as_ref(), actor, "job.cancel", job_id, request_project(params))?;
         let target = beyond.as_ref().unwrap_or(guard.snapshot()).jobs.get(job_id)
             .ok_or_else(|| FabError::not_found(format!("job '{job_id}' not found")))?;
-        let serves = |k: &str| target.extra.get("serves").and_then(|s| s[k].as_str());
         if let (Some(seat), true, None) = (by["seat"].as_str(), require_reason, reason) {
-            let whose = match serves("seat") {
-                Some(owner) if owner == seat => None,
-                Some(owner) => Some(format!("serves seat {owner}")),
-                None if serves("session").is_some_and(|s| by["session"].as_str() == Some(s)) => None,
-                None => Some(format!("names no seat (sent by {})", job_list_submitted_by(guard.snapshot(), &ctx.config.domain_id, &target.submitted_by))),
-            };
-            if let Some(whose) = whose {
-                let project = guard.snapshot().projects.get(&target.project).map_or(target.project.as_str(), |p| p.name.as_str());
+            if let Some(whose) = Self::whose_job(guard.as_ref(), ctx.config, target, by, seat) {
                 return Err(FabError::new(crate::ErrorCode::CancelReasonRequired, format!(
-                    "job {job_id} of project {project} {whose}, not {seat}: a resize of another's job says why (`fab job resize {job_id} --reason TEXT`)")));
+                    "{whose}, not {seat}: a resize of another's job says why (`fab job resize {job_id} --reason TEXT`)")));
             }
         }
         drop(guard);
@@ -3079,6 +3167,9 @@ impl RpcDispatcher {
 
     fn op_job_preview(ctx: &RpcContext<'_>, actor: &str, params: &Value) -> Result<Value, FabError> {
         let mut req = Self::parse_submit_request(params)?;
+        if let Some(serves) = req.extra.remove("serves") {
+            req.extra.insert("serves".to_owned(), crate::seat_lineage::normalize_from(ctx.config.fleet_global_dir(), serves));
+        }
         let place_wait_s = {
             let guard = ctx.store.lock().map_err(|_| FabError::internal("store lock poisoned"))?;
             ctx.policy.authorize(guard.as_ref(), actor, "job.submit", Some(&req.project), Some(&req.repo))?;
@@ -3591,7 +3682,8 @@ impl RpcDispatcher {
                 json!({
                     "compute_cpu": compute_cpu,
                     "load": load,
-                    "mem_mb": (node.memory_available_bytes > 0).then_some(node.memory_available_bytes / (1024 * 1024)),
+                    "measured_idle_pct": node.measured_idle_pct,
+                    "memory_available_bytes": (node.memory_available_bytes > 0).then_some(node.memory_available_bytes),
                     "disk_mb": (node.disk_total_bytes > 0).then_some(node.disk_total_bytes.saturating_sub(node.disk_used_bytes) / (1024 * 1024)),
                     "cpu_pressure_pct": node.cpu_pressure_some_pct, "io_pressure_pct": node.io_pressure_full_pct,
                     "memory_pressure_pct": node.memory_pressure_full_pct, "stall_source": node.stall_source,
@@ -3709,9 +3801,10 @@ impl RpcDispatcher {
             // stack_pass::queue_hold over this job's row): a pin blocker, else a strict pin to a named host. A
             // hard pin whose booked host refused it for another reason (a disk blocker) is still the caller's
             // hold; a meter that called it fab contradicted the visible row and made the site queue unreadable.
+            let kept_by_exclusions = ctx.engine.kept_by_its_exclusions(snap, job, now);
             if ctx.engine.its_box_is_kept(snap, job, now) {
                 meter.wait_box_kept(wait_s);
-            } else if is_pin_blocker || Self::row_hard_pinned(ctx.engine, job) {
+            } else if is_pin_blocker || Self::row_hard_pinned(ctx.engine, job) || kept_by_exclusions {
                 meter.wait_caller_held(wait_s);
             } else {
                 meter.wait_fab(wait_s);
@@ -3729,7 +3822,7 @@ impl RpcDispatcher {
                 hard_pinned_total += 1;
                 let e = hards_map.entry(job.pin_host.clone().unwrap_or_default()).or_insert((0, 0));
                 e.0 += 1; e.1 = e.1.max(wait_s);
-            } else {
+            } else if !kept_by_exclusions {
                 unplaced_jobs += 1;
                 queued_oldest_s = Some(queued_oldest_s.map_or(wait_s, |cur| cur.max(wait_s)));
             }
@@ -3971,7 +4064,8 @@ impl RpcDispatcher {
             "resources": { "cpu_millicores": cpu_millicores, "cpu_min_millicores": cpu_min_millicores, "slots": res_slots },
             // floor_kept_off (JobEngine::floor_kept_off): the nodes a hard speed floor keeps this job off whatever their load,
             // by placement's own rule, so a reader (fleetd fab-alarm's claims legs) need not re-derive the floor from its knobs.
-            "placement": { "host": job.pin_host, "strict": strict_val, "executor": exec, "floor_kept_off": engine.floor_kept_off(snap, job) },
+            "placement": { "host": job.pin_host, "strict": strict_val, "executor": exec, "floor_kept_off": engine.floor_kept_off(snap, job),
+                "kept_by_exclusions": engine.kept_by_its_exclusions(snap, job, now) },
             "queue": { "blocker": blocker, "waited_s": wait_s, "waiting_on": Self::job_waiting_on(engine, job, now, snap) },
         })
     }
@@ -4204,9 +4298,7 @@ impl RpcDispatcher {
                 let free_mb = node.disk_total_bytes.saturating_sub(node.disk_used_bytes) / (1024 * 1024);
                 obj.insert("disk_free_mb".to_owned(), json!(free_mb));
             }
-            if obj.get("mem_free_mb").is_none_or(Value::is_null) && node.memory_available_bytes > 0 {
-                obj.insert("mem_free_mb".to_owned(), json!(node.memory_available_bytes / (1024 * 1024)));
-            }
+            obj.remove("mem_free_mb");
             if !obj.get("roles").is_some_and(Value::is_array) {
                 let roles = node
                     .extra
@@ -4359,14 +4451,16 @@ impl RpcDispatcher {
                 Ok(row)
             })
             .collect::<Result<Vec<_>, FabError>>()?;
+        let g = ctx.config.fleet_global_dir();
         for b in snap.bookings.values().filter(|b| b.is_live_at(now)) {
+            let holder = crate::seat_lineage::current_name(g, &b.owner);
             holds.push(json!({
                 "host": b.host,
                 "node": b.host,
                 "until": b.expires_ms / 1000,
                 "reason": b.reason,
-                "holder": b.owner,
-                "book": named_book(b, &snap.principals),
+                "holder": holder,
+                "book": named_book(g, b, &snap.principals),
             }));
         }
         let displaced: Vec<Value> = snap.displaced_bookings.values()
@@ -4380,7 +4474,7 @@ impl RpcDispatcher {
             .collect();
         // Rounds booked for a later hour hold nothing yet: apart, so no reader of `holds` takes one for a booking in force.
         let planned: Vec<Value> = snap.bookings.values().filter(|b| b.is_planned_at(now))
-            .map(|b| json!({ "host": b.host, "until": b.expires_ms / 1000, "book": named_book(b, &snap.principals) }))
+            .map(|b| json!({ "host": b.host, "until": b.expires_ms / 1000, "book": named_book(g, b, &snap.principals) }))
             .collect();
         let mut reply = json!({ "ok": true, "holds": holds, "displaced": displaced, "planned": planned, "read_at": now_s });
         if params.get("ended").and_then(Value::as_bool).unwrap_or(false) {
@@ -4584,6 +4678,7 @@ impl RpcDispatcher {
         let mut reply = ctx.engine.book_node_action(host, actor, params)?;
         if let Some(who) = reply.get("book").and_then(|book| book["holder"].as_str()) {
             let name = crate::sqlite_store::holder_name(who, &ctx.lock_store()?.snapshot().principals);
+            let name = crate::seat_lineage::current_name(ctx.config.fleet_global_dir(), &name);
             reply["book"]["holder"] = json!(name);
         }
         Ok(reply)
@@ -5213,7 +5308,9 @@ impl RpcDispatcher {
         let needs_delivery = job.is_some();
         // Before the local directory is read: until the job ends it holds an earlier attempt's files, or a part of this one's.
         if needs_delivery && !terminal {
-            return Err(FabError::new(crate::ErrorCode::NotFinished, "artifacts are read after a job ends"));
+            return Err(FabError::new(crate::ErrorCode::NotFinished, format!(
+                "artifacts are read after a job ends, and {job_id} has not ended. What it printed so far: fab job log {job_id} --offset 0. Its files: fab job wait {job_id}, then this call again"
+            )));
         }
         let art_dir = ctx.config.data_dir.join("artifacts").join(&job_id);
         let has_local_dir = match std::fs::symlink_metadata(&art_dir) {
@@ -5939,10 +6036,11 @@ impl RpcDispatcher {
             let snap = guard.snapshot_mut();
             crate::node_drain::rise(snap, host, now);
             // With no prefix the clearer's own hold ends first: else its clear of a hold under a drain would end the drain.
-            let own = |h: &NodeHold| named(h) && (prefix.is_some() || h.holder == actor);
+            let g = ctx.config.fleet_global_dir();
+            let own = |h: &NodeHold| named(h) && (prefix.is_some() || crate::seat_lineage::same_seat(g, &h.holder, actor));
             let protected = |h: &NodeHold| {
                 crate::node_drain::live(h, now) && crate::node_drain::owner_tagged(h)
-                    && !crate::node_drain::asked_by_setter(h, &from)
+                    && !crate::node_drain::asked_by_setter(g, h, &from)
                     && (prefix.is_none() || !crate::node_drain::person(&from))
             };
             let own_pick = |h: &NodeHold| own(h) && !protected(h);
@@ -6023,12 +6121,13 @@ impl RpcDispatcher {
             expires_ms,
             extra,
         };
-        crate::node_drain::record_from(&mut hold, &from);
+        let g = ctx.config.fleet_global_dir();
+        crate::node_drain::record_from(g, &mut hold, &from);
         let snapshot = guard.snapshot_mut();
         let policy = crate::reserves::Policy::read(&snapshot.settings, &ctx.config.extra);
         let kind = |h: &NodeHold| crate::node_drain::strictness(h, policy.is_game_hold(h));
         let own = |h: &NodeHold| named(h) && kind(h) == kind(&hold)
-            && (prefix.is_some() || (h.holder == actor && crate::node_lifecycle::display_maint_reason(&h.reason) == hold.reason));
+            && (prefix.is_some() || (crate::seat_lineage::same_seat(g, &h.holder, actor) && crate::node_lifecycle::display_maint_reason(&h.reason) == hold.reason));
         let replaced = crate::node_drain::stand(snapshot, ctx.config, hold.clone(), own, now);
         guard.commit()?;
         crate::node_drain::journal(ctx.config, "set", host, actor, &from, replaced.as_slice(), Some(hold.reason.as_str()), now);
@@ -6061,9 +6160,10 @@ impl RpcDispatcher {
                 if action == "red-hold" && !reason.starts_with(crate::node_drain::RED_PREFIX) {
                     return Err(FabError::bad_request("red-hold requires a node-red: reason"));
                 }
+                let g = ctx.config.fleet_global_dir();
                 let from = crate::node_drain::caller_from(params);
                 let mut hold = crate::node_drain::drain_hold(guard.snapshot(), ctx.config, node, actor, reason, action == "maintain", action == "red-hold", now)?;
-                crate::node_drain::record_from(&mut hold, &from);
+                crate::node_drain::record_from(g, &mut hold, &from);
                 let snapshot = guard.snapshot_mut();
                 // A RED hold stands beside a plain hold; a drain takes it over, and the place of a drain or of the setter's own
                 // maintenance. Every other plain hold waits under it, as do the node's bookings.
@@ -6074,8 +6174,8 @@ impl RpcDispatcher {
                     let policy = crate::reserves::Policy::read(&snapshot.settings, &ctx.config.extra);
                     let own = |h: &NodeHold| {
                         let kind = crate::node_drain::strictness(h, policy.is_game_hold(h));
-                        let foreign_owner = crate::node_drain::owner_tagged(h) && !crate::node_drain::asked_by_setter(h, &from);
-                        !foreign_owner && (crate::node_drain::gen_of(h).is_some() && kind < 3 || h.holder == actor && kind == 1)
+                        let foreign_owner = crate::node_drain::owner_tagged(h) && !crate::node_drain::asked_by_setter(g, h, &from);
+                        !foreign_owner && (crate::node_drain::gen_of(h).is_some() && kind < 3 || crate::seat_lineage::same_seat(g, &h.holder, actor) && kind == 1)
                     };
                     let displaced = crate::node_drain::stand(snapshot, ctx.config, hold.clone(), own, now);
                     let taken = displaced.clone().filter(|h| crate::node_drain::gen_of(h).is_some()).or(red.clone());
@@ -6120,7 +6220,7 @@ impl RpcDispatcher {
                 };
                 if let Some(h) = target.as_ref().filter(|h| {
                     crate::node_drain::owner_tagged(h)
-                        && !crate::node_drain::asked_by_setter(h, &from)
+                        && !crate::node_drain::asked_by_setter(ctx.config.fleet_global_dir(), h, &from)
                         && !crate::node_drain::person(&from)
                 }) {
                     let reason = crate::node_lifecycle::display_maint_reason(&h.reason);
@@ -6453,9 +6553,10 @@ impl RpcDispatcher {
 
 /// A booking's book as `node.holds` answers it, for a person to read: its holder by name, as `fab book list --ended`
 /// names one. The row's own `holder` beside it stays the id.
-fn named_book(b: &crate::store::NodeBooking, principals: &BTreeMap<String, crate::store::Principal>) -> Value {
+fn named_book(global: Option<&std::path::Path>, b: &crate::store::NodeBooking, principals: &BTreeMap<String, crate::store::Principal>) -> Value {
     let mut book = crate::engine::JobEngine::booking_doc(b);
-    book["holder"] = json!(crate::sqlite_store::holder_name(&b.owner, principals));
+    let resolved = crate::seat_lineage::current_name(global, &crate::sqlite_store::holder_name(&b.owner, principals));
+    book["holder"] = json!(resolved);
     book
 }
 
@@ -6661,21 +6762,18 @@ fn job_matches_submitted_by(
 
 pub(crate) const WRITTEN_BYTES_KEY: &str = "written_bytes";
 
-/// What one attempt had written at its last reading: `write_io.bytes`, the node's own scope counter as the watchdog
-/// sweep read it. Not the whole of what it wrote: a sweep is one look, and a short job can end before any of them.
-/// None when no reading was taken — null, never a zero nobody measured.
+/// What one attempt is known to have written: its end reading's busiest drive, or the watchdog sweep's last look
+/// (`write_io.bytes`) where that says more. The busiest and not the sum, since a drive stacked on another counts the
+/// same bytes again: a lower bound. A sweep alone missed what came after it (job_c39b623164e970f760aa2a3b: 3.3 GB, said 0).
+/// None when no reading was taken: null, never a zero nobody measured.
 fn attempt_written_bytes(att: &crate::store::AttemptRecord) -> Value {
-    let bytes = att
-        .extra
-        .get(crate::write_rate::ATTEMPT_IO_KEY)
-        .and_then(|v| v.get("bytes"))
-        .and_then(Value::as_u64);
-    match bytes { Some(b) => json!(b), None => Value::Null }
+    let swept = att.extra.get(crate::write_rate::ATTEMPT_IO_KEY).and_then(|v| v.get("bytes")).and_then(Value::as_u64);
+    let drives = att.extra.get("terminal_resources").and_then(|r| r.get("drives")).and_then(Value::as_array);
+    let ended = drives.into_iter().flatten().filter_map(|d| d.get("written_bytes")?.as_u64()).max();
+    json!(swept.max(ended))
 }
 
-/// What the attempts of one job had written between them at their last readings: the sum of the readings it holds,
-/// None where it holds none. A lower bound, not the whole: each reading is one sweep's look at the node's own counter,
-/// so what an attempt wrote after its last sweep is not in it, and a job that ended before any sweep says null.
+/// What the attempts of one job are known to have written between them: the sum of what each says, None where none does.
 fn job_written_bytes(snap: &crate::store::StoreSnapshot, job: &JobRecord) -> Value {
     let mut total: Option<u64> = None;
     for att in snap
@@ -6951,7 +7049,6 @@ fn site_wait_reason(job: &JobRecord) -> String {
         "finish_hold" => "waiting for an earlier expected finish", "kept_to_sleep" => "an overflow node kept free to sleep", "node_requirement_unmet" => "node requirement unmet",
         "disk_blocked" | "disk" => "disk space", "memory_admission" | "memory_blocked" => "memory",
         "stall" | "node_loaded" => "node load", "io_settle" => "I/O settling",
-        "dispatch.max_inflight" | "dispatch.max_inflight_per_caller" => "dispatch limit",
         "reserve_threads" | "owed_least" => "reserved cores", "shadow_withdrawal" => "shadow withdrawal",
         "speed_floor" => "speed floor", _ if reason.is_empty() => "placement not yet reported",
         _ => crate::engine::classify_block_kind(first).unwrap_or("placement refused"),
@@ -6963,10 +7060,11 @@ fn site_wait_reason(job: &JobRecord) -> String {
 }
 
 fn queued_reason(job: &JobRecord) -> Option<Value> {
-    let reason = job.extra.get("last_reason")?.as_str().filter(|s| !s.is_empty())?;
-    Some(if refused_speed(reason).is_some() {
-        json!(format!("{reason}; speed floor set by {}", floor_source(job)))
-    } else { json!(reason) })
+    let reason = job.extra.get("last_reason").and_then(Value::as_str).filter(|s| !s.is_empty()).map(|reason| {
+        if refused_speed(reason).is_some() { format!("{reason}; speed floor set by {}", floor_source(job)) } else { reason.to_owned() }
+    });
+    let raised = job.extra.get(crate::engine::PRIORITY_RAISED_KEY).filter(|_| job.priority == "p0").and_then(Value::as_str).map(str::to_owned);
+    [reason, raised].into_iter().flatten().reduce(|a, b| format!("{a}; {b}")).map(Value::String)
 }
 
 pub(crate) fn job_doc(job: &JobRecord) -> Value {
@@ -6975,6 +7073,20 @@ pub(crate) fn job_doc(job: &JobRecord) -> Value {
         obj.insert("id".to_owned(), json!(job.job_id));
         obj.insert("node".to_owned(), job.assigned_host.as_ref().map(|h| Value::String(h.clone())).unwrap_or(Value::Null));
         obj.insert("terminal".to_owned(), Value::Bool(job.state.is_terminal()));
+        // Dispatch can take a refunded run before the woken waiter reads its queued revision.
+        // Carry that revision's reason out of attempt history, not over the next run's own news.
+        if matches!(job.state, JobState::Dispatched | JobState::Running) && job.requeue_count > 0 {
+            let last = job.extra.get(crate::engine::ATTEMPT_HISTORY_KEY).and_then(Value::as_array).and_then(|a| a.last());
+            if last.is_some_and(|a| a["reason"] == crate::engine::RESTART_REQUEUED_REASON) {
+                obj.entry("reason").or_insert_with(|| json!(crate::engine::RESTART_REQUEUED_REASON));
+            }
+        }
+        // Follow prints the state line once per change. Keep its timestamp stable across polls.
+        if job.state == JobState::Running {
+            if let Some(note) = job.extra.get("node_unread").filter(|n| n["attempt"].as_str() == job.current_attempt_id.as_deref()) {
+                obj.insert("reason".into(), note["reason"].clone());
+            }
+        }
         match job.effective_failure_class() {
             Some(fc) => { obj.insert(FAILURE_CLASS_KEY.to_owned(), json!(fc.as_str())); }
             None => { obj.remove(FAILURE_CLASS_KEY); }
@@ -7792,7 +7904,8 @@ mod effective_policy_tests {
     #[test]
     fn every_live_setting_can_be_put_back_to_the_default() {
         let mut keys = BTreeSet::new();
-        for src in [include_str!("server.rs"), include_str!("engine.rs")] {
+        for src in [include_str!("server.rs"), include_str!("engine.rs"),
+                    include_str!("engine/placement.rs"), include_str!("engine/placement/finish.rs")] {
             for part in src.split("settings.get(\"").skip(1) {
                 let (key, rest) = part.split_once('"').unwrap();
                 let reader = rest.split(';').next().unwrap().split("\n    }").next().unwrap().replace("config.extra", "").replace("config.data_dir", "");
@@ -7871,14 +7984,14 @@ mod effective_policy_tests {
         svc.dispatch("root", "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["*"], "repos": ["r"]})).unwrap();
         let sub = svc.dispatch("seat-a", "job.submit", json!({
             "project": "p", "repo": "r", "command": ["true"], "key": "key-ended-1",
-            "serves": {"seat": "fleet-demoqc-qwen-2", "lane": "lane/demo"}
+            "serves": {"seat": "fleet-demotc-qwen-2", "lane": "lane/demo"}
         })).unwrap();
         let ended_id = sub["job"].as_str().unwrap().to_owned();
         svc.dispatch("seat-a", "job.cancel", json!({"project": "p", "job": &ended_id, "key": "key-cancel-1"})).unwrap();
         let sub_q = svc.dispatch("seat-a", "job.submit", json!({
             "project": "p", "repo": "r", "command": ["true"], "key": "key-queued-1",
             "placement": {"exclude_hosts": ["local"]},
-            "serves": {"seat": "fleet-demoqc-qwen-2", "lane": "lane/wait"}
+            "serves": {"seat": "fleet-demotc-qwen-2", "lane": "lane/wait"}
         })).unwrap();
         let queued_id = sub_q["job"].as_str().unwrap().to_owned();
 
@@ -8006,6 +8119,26 @@ mod effective_policy_tests {
         let listed = svc.dispatch("seat-a", "job.list", json!({"project": "p"})).unwrap();
         let row = listed["jobs"].as_array().unwrap().iter().find(|r| r["job_id"] == job_id).expect("job in list");
         assert_eq!(row[WRITTEN_BYTES_KEY], json!(5000), "{row}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn job_list_of_one_seat_lists_the_jobs_that_serve_it() {
+        let dir = std::env::temp_dir().join(format!("fabd-list-seat-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::sqlite_store::SqliteStore::initialize(&dir, "fab").unwrap();
+        let svc = crate::FabService::open(FabConfig::for_dir(&dir)).unwrap();
+        svc.dispatch("root", "admin.project.add", json!({"name": "p"})).unwrap();
+        svc.dispatch("root", "admin.repo.add", json!({"project": "p", "name": "r"})).unwrap();
+        svc.dispatch("root", "admin.principal.add", json!({"fleet": "staging", "name": "seat-a"})).unwrap();
+        svc.dispatch("root", "admin.grant.add", json!({"principal": "seat-a", "project": "p", "capabilities": ["*"], "repos": ["r"]})).unwrap();
+        for (key, seat) in [("key-seat-one", "seat-one"), ("key-seat-two", "seat-two")] {
+            svc.dispatch("seat-a", "job.submit", json!({"project": "p", "repo": "r", "command": ["true"], "key": key, "serves": {"seat": seat}})).unwrap();
+        }
+        let listed = svc.dispatch("seat-a", "job.list", json!({"project": "p", "seat": "seat-one"})).unwrap();
+        let rows = listed["jobs"].as_array().unwrap();
+        assert!(rows.len() == 1 && rows[0]["serves"]["seat"] == json!("seat-one"), "only the jobs that serve seat-one: {listed}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

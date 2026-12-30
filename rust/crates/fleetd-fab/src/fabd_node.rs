@@ -56,7 +56,7 @@ pub const DOOR_POLICY: &[(&str, &str)] = &[
     ("node.reboot_seats_argv", "fabd_node.reboot_seats_argv"),
     ("node.reboot_window_tz", "fabd_node.reboot_window_tz"), ("node.reboot_windows", "fabd_node.reboot_windows"),
     ("node.scheduler_host", "fabd_node.host"), ("onboard.fleets", "fabd_node.onboard_fleets"),
-    (crate::reserves::TABLE_KEY, "fabd_node.reserves"),
+    ("placement.grant_within_load", "fabd_node.grant_within_load"), (crate::reserves::TABLE_KEY, "fabd_node.reserves"),
     ("witness.core", "fabd_node.witness_core"),
 ];
 
@@ -65,7 +65,7 @@ pub const DOOR_POLICY: &[(&str, &str)] = &[
 pub fn door_setting(key: &str) -> Option<&'static str> { DOOR_POLICY.iter().find(|(k, _)| *k == key).map(|(_, s)| *s) }
 
 const INHERIT: &[&str] = &[
-    "fabd_node.busy_window_s", "fabd_node.gc_docker_bind_roots", "fabd_node.reserves",
+    "fabd_node.busy_window_s", "fabd_node.gc_docker_bind_roots", "fabd_node.grant_within_load", "fabd_node.reserves",
     "fabd_node.reboot_auto", "fabd_node.reboot_boxes", "fabd_node.reboot_check_repo", "fabd_node.reboot_report", "fabd_node.reboot_seats_argv", "fabd_node.reboot_windows",
     "fabd_node.reboot_window_tz",
     "fabd_node.reboot_back_waits", "fabd_node.reboot_defer_paths", "fabd_node.reboot_defer_procs",
@@ -73,14 +73,20 @@ const INHERIT: &[&str] = &[
 ];
 
 const NON_INHERIT: &[&str] = &[
-    "fabd_node.host", "fabd_node.root", "fabd_node.unit", "fabd_node.ssh", "fabd_node.ready_s",
+    "fabd_node.host", "fabd_node.root", "fabd_node.ssh",
     "fabd_node.onboard_fleets", "fabd_node.box_fleet", "fabd_node.grants", "fabd_node.admin_token",
-    "fabd_node.hotfix_hold", "fabd_node.witness_core", "fabd_node.front_host",
-    "fabd_node.front_unit",
-    "fabd_node.data_host", ESTATE_ROOT_KEY,
-    DEFER_RUNNING_KEY, DEFER_MAX_KEY, FENCE_REQUIRED_KEY, FENCE_ROOM_KEY,
+    "fabd_node.witness_core", "fabd_node.front_host",
+    "fabd_node.data_host", "fabd_node.node_logins", ESTATE_ROOT_KEY,
+    DEFER_RUNNING_KEY, FENCE_REQUIRED_KEY, FENCE_ROOM_KEY,
     RESTART_INTERVAL_KEY,
 ];
+
+/// Managed systemd user unit fabd runs as beside the front (`fabd_node.front_host`).
+pub(crate) const FRONT_UNIT: &str = "fleet-fabd";
+/// Node systemd user unit restarted when a remote node follows a release.
+const NODE_UNIT: &str = "fabd-fabd-rb";
+/// Seconds a pass waits after a restart for the unit to be active and its socket to answer.
+pub(crate) const READY_S: u64 = 60;
 
 /// The value fabd.json must state for placement.disk_claims_written, and the restarted fabd must run, before a pass lifts the boot fence (lift_dispatch_fence).
 const FENCE_REQUIRED_KEY: &str = "fabd_node.required_disk_claims_written";
@@ -98,7 +104,7 @@ pub(crate) const ROOT_DEFAULT: &str = "{global}/fabd";
 
 const DEFER_RUNNING_KEY: &str = "fabd_node.defer_restart_running_s";
 /// The longest a pass holds a restart it owes: past it the restart goes at once, dispatch never paused, so a busy fab never pins a release.
-const DEFER_MAX_KEY: &str = "fabd_node.defer_restart_max_s";
+const DEFER_MAX_S: u64 = 1800;
 /// The least time, in seconds, between two restarts of fabd beside the front: a restart owed sooner after the last
 /// one (follow.jsonl's newest restart row) is held in the owed-restart mark and goes on the first pass past it, so
 /// a burst of releases that change fabd costs one restart, not one each. 0 never holds.
@@ -116,14 +122,13 @@ fn default_value(key: &str) -> Option<Value> {
     Some(match key {
         "fabd_node.host" | "fabd_node.box_fleet" | "fabd_node.witness_core"
         | "fabd_node.front_host" | "fabd_node.data_host" => json!(""),
-        "fabd_node.root" => json!(ROOT_DEFAULT), "fabd_node.unit" => json!("fabd-fabd-rb"),
+        "fabd_node.root" => json!(ROOT_DEFAULT),
         "fabd_node.ssh" => json!(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10"]),
-        "fabd_node.ready_s" => json!(60), "fabd_node.onboard_fleets" | "fabd_node.grants" => json!([]),
+        "fabd_node.onboard_fleets" | "fabd_node.grants" => json!([]),
         "fabd_node.admin_token" => json!("state/credentials/domain-admin.token"),
-        "fabd_node.hotfix_hold" => json!(true),
-        "fabd_node.front_unit" => json!("fleet-fabd"),
+        "fabd_node.node_logins" => json!(true),
         ESTATE_ROOT_KEY => json!(ESTATE_ROOT_DEFAULT),
-        DEFER_RUNNING_KEY => json!(300), DEFER_MAX_KEY => json!(1800),
+        DEFER_RUNNING_KEY => json!(300),
         RESTART_INTERVAL_KEY => json!(RESTART_INTERVAL_DEFAULT_S),
         FENCE_REQUIRED_KEY => json!(false), FENCE_ROOM_KEY => json!(crate::node_defaults::FENCE_ALARM_ROOM),
         _ => return None,
@@ -231,14 +236,10 @@ fn remote_err_text(e: RemoteErr) -> String {
     match e { RemoteErr::Timeout => "timed out".into(), RemoteErr::Os(c) => format!("OS error (errno {c:?})") }
 }
 fn valid_ssh_host(host: &str) -> bool { !host.is_empty() && !host.starts_with('-') && !host.bytes().any(|b| b <= 0x20 || b == 0x7f) }
-fn valid_unit_filename(name: &str) -> bool {
-    valid_ssh_host(name) && !name.contains(['/', '\\', '\0']) && name != "." && !name.contains("..")
-}
-fn check_node_target<'a>(conf: &'a Conf, prefix: &str) -> Result<(&'a str, &'a str, &'a str), String> {
-    let (host, root, unit) = (conf_str(conf, "fabd_node.host"), conf_str(conf, "fabd_node.root"), conf_str(conf, "fabd_node.unit"));
+fn check_node_target<'a>(conf: &'a Conf, prefix: &str) -> Result<(&'a str, &'a str, &'static str), String> {
+    let (host, root) = (conf_str(conf, "fabd_node.host"), conf_str(conf, "fabd_node.root"));
     if !valid_ssh_host(host) { return Err(format!("{prefix}: invalid fabd_node.host {host:?}")); }
-    if !valid_unit_filename(unit) { return Err(format!("{prefix}: invalid fabd_node.unit {unit:?}")); }
-    Ok((host, root, unit))
+    Ok((host, root, NODE_UNIT))
 }
 
 /// Explicit per-call environment overrides for [`tick_main_with_env`], allowing callers and tests to inject
@@ -480,7 +481,7 @@ fn door_policy(conf: &Conf, release: &Path) -> DoorPolicyDoc {
         }
     }
     const SSH_INCLUDES: [&str; 2] = ["~/.ssh/config", "/etc/ssh/ssh_config"];
-    let logins = Some(SSH_INCLUDES.iter().map(|s| (*s).to_owned()).collect());
+    let logins = conf_bool(conf, "fabd_node.node_logins", true).then(|| SSH_INCLUDES.iter().map(|s| (*s).to_owned()).collect());
     DoorPolicyDoc { set, drop, logins, float_keys }
 }
 
@@ -1311,7 +1312,7 @@ fn serve_argv(bin: String, root: &str, python: Option<&str>) -> Vec<String> {
 
 fn unit_state(conf: &Conf) -> Option<BTreeMap<String, String>> {
     let props = UNIT_READ.iter().map(|p| format!("-p {p}")).collect::<Vec<_>>().join(" ");
-    let (rc, said) = remote(conf, &format!("systemctl --user show {props} {}", sh_quote(conf_str(conf, "fabd_node.unit"))), None, REMOTE_TIMEOUT_S);
+    let (rc, said) = remote(conf, &format!("systemctl --user show {props} {}", sh_quote(NODE_UNIT)), None, REMOTE_TIMEOUT_S);
     (rc == 0).then(|| said.lines().filter_map(|l| l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))).collect())
 }
 
@@ -1337,7 +1338,7 @@ fn node_python(conf: &Conf, release: &Path) -> (Option<String>, Option<String>) 
     }
     let warn = format!(
         "the release's bytecode is {tag} and {} has no {name} on {PYTHON_PATH} (the node suite's toolchain row provisions it), so {} keeps {UNIT_PYTHON} and compiles what it imports at each start",
-        conf_str(conf, "fabd_node.host"), conf_str(conf, "fabd_node.unit")
+        conf_str(conf, "fabd_node.host"), NODE_UNIT
     );
     (Some(UNIT_PYTHON.into()), Some(warn))
 }
@@ -1415,7 +1416,7 @@ fn unit_plan(state: Option<&BTreeMap<String, String>>, budget_s: i64, conf: &Con
 fn unit_properties(budget_s: i64) -> [String; 2] { [format!("KillMode={UNIT_KILL_MODE}"), format!("TimeoutStopSec={}", budget_s.max(0).saturating_add(STOP_MARGIN_S))] }
 
 fn unit_start_sh(conf: &Conf, action: UnitAction, budget_s: i64, python: Option<&str>) -> String {
-    let unit = sh_quote(conf_str(conf, "fabd_node.unit"));
+    let unit = sh_quote(NODE_UNIT);
     if action == UnitAction::Restart { return format!("systemctl --user restart {unit}"); }
     let root = sh_quote(conf_str(conf, "fabd_node.root"));
     let argv = unit_words(conf, python).iter().map(|w| sh_quote(w)).collect::<Vec<_>>().join(" ");
@@ -1435,8 +1436,8 @@ fn remote_answers_sh(conf: &Conf) -> String {
 }
 
 fn switch_node(conf: &Conf, name: &str, action: UnitAction, budget: i64, python: Option<&str>) -> (i32, String) {
-    let ready = conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64;
-    let (qr, qn, qu) = (sh_quote(conf_str(conf, "fabd_node.root")), sh_quote(name), sh_quote(conf_str(conf, "fabd_node.unit")));
+    let ready = READY_S;
+    let (qr, qn, qu) = (sh_quote(conf_str(conf, "fabd_node.root")), sh_quote(name), sh_quote(NODE_UNIT));
     let script = format!(
         "set -e; cd {qr}; exec 9>.follow.lock; {REMOTE_LOCK_CMD} 9; was=$(readlink tree || true); \
          ln -sfn releases/{qn} tree.new && mv -T tree.new tree; {}; \
@@ -1461,7 +1462,7 @@ fn switch_node(conf: &Conf, name: &str, action: UnitAction, budget: i64, python:
 // Hotfix marker & lineage hold
 // ---------------------------------------------------------------------------
 
-fn is_commit_hex(s: &str) -> bool { (7..=40).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
+fn is_commit_hex(s: &str) -> bool { fleetd_infra::crypto::is_lower_hex_range(s, 7, 40) }
 fn is_hotfix_label(s: &str) -> bool { s.len() <= 40 && is_safe_ascii(s, b"._-") }
 
 fn read_marker(text: &str) -> BTreeMap<String, String> {
@@ -1530,7 +1531,6 @@ fn git_run(repo: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
 }
 
 fn hotfix_hold(conf: &Conf, release: &Path, commit: &str) -> (Option<String>, Option<String>) {
-    if !conf_bool(conf, "fabd_node.hotfix_hold", true) { return (None, None); }
     let Some((tree, marker)) = live_hotfix(conf) else { return (None, None); };
     if tree == format!("releases/{commit}") { return (None, None); }
     let source = prop_str(&marker, "source");
@@ -1547,16 +1547,15 @@ fn hotfix_hold(conf: &Conf, release: &Path, commit: &str) -> (Option<String>, Op
         if rc == Some(1) { format!("release {commit} does not descend from {source} (git merge-base --is-ancestor in {})", repo.as_deref().unwrap_or("none named")) }
         else { format!("the lineage of {source} against {commit} did not read (repo {}, git rc {rc:?})", repo.as_deref().unwrap_or("none named")) }
     };
-    (Some(format!("fabd-node: REFUSED: {where_s}; {why}, so the node stays on the hotfix. Land the fix on main and the next release that carries it replaces the hotfix; fabd_node.hotfix_hold false replaces it anyway")), None)
+    (Some(format!("fabd-node: REFUSED: {where_s}; {why}, so the node stays on the hotfix. Land the fix on main and the next release that carries it replaces the hotfix")), None)
 }
 
 // ---------------------------------------------------------------------------
 // Front-host managed unit & follow / plan / hotfix verbs
 // ---------------------------------------------------------------------------
 
-pub(crate) fn front_unit_path(conf: &Conf) -> Result<PathBuf, String> {
-    let unit = conf_str(conf, "fabd_node.front_unit");
-    if !valid_unit_filename(unit) { return Err(format!("fabd-node: invalid fabd_node.front_unit {unit:?}")); }
+pub(crate) fn front_unit_path(_conf: &Conf) -> Result<PathBuf, String> {
+    let unit = FRONT_UNIT;
     let override_dir = TICK_ENV.with(|cell| cell.borrow().as_ref().and_then(|e| e.unit_dir.clone()));
     let dir = if let Some(dir) = override_dir {
         dir
@@ -1599,7 +1598,7 @@ fn resolve_python(conf: &Conf, release: &Path, say: &mut dyn FnMut(&str)) -> Opt
 }
 
 fn switch_and_report(conf: &Conf, target: (&str, &str, &str), action: UnitAction, budget: i64, python: Option<&str>, say: &mut dyn FnMut(&str)) -> Result<(), String> {
-    let ((name, shown, prefix), host, unit) = (target, conf_str(conf, "fabd_node.host"), conf_str(conf, "fabd_node.unit"));
+    let ((name, shown, prefix), host, unit) = (target, conf_str(conf, "fabd_node.host"), NODE_UNIT);
     let (rc, said) = switch_node(conf, name, action, budget, python);
     if rc != 0 { return Err(format!("{prefix}: {unit} on {host} did not come back on {shown} (rc {rc}): {}", tail_chars(&said, 300))); }
     say(&format!("{prefix}: {unit} on {host} restarted on {shown}: {}", said.lines().next_back().unwrap_or("")));
@@ -1667,7 +1666,7 @@ enum FrontFabd { Up, Starting, Down, Unread(String) }
 fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &mut dyn FnMut(&str)) -> Result<i32, String> {
     let commit = release_name(release);
     let c12 = head_chars(&commit, 12);
-    let (unit, root, fh) = (conf_str(conf, "fabd_node.front_unit"), conf_str(conf, "fabd_node.root"), conf_str(conf, "fabd_node.front_host"));
+    let (unit, root, fh) = (FRONT_UNIT, conf_str(conf, "fabd_node.root"), conf_str(conf, "fabd_node.front_host"));
     let state = Path::new(root).join("state");
     let database = fs::symlink_metadata(state.join(crate::sqlite_store::FABD_DB_FILE_NAME));
     let checked = require_schema_check || !matches!(database, Err(e) if e.kind() == io::ErrorKind::NotFound);
@@ -1700,8 +1699,8 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
         (3 | 4, _) => FrontFabd::Down,
         (rc, said) => FrontFabd::Unread(format!("rc {rc}: {}", tail_chars(&said, 200))),
     };
-    let ready = conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64;
-    // A fabd that is starting re-adopts its jobs before it binds its socket: it gets fabd_node.ready_s, as after a restart.
+    let ready = READY_S;
+    // A fabd that is starting re-adopts its jobs before it binds its socket: it gets READY_S, as after a restart.
     let come_up = |timeout_s| {
         let until = Instant::now() + Duration::from_secs(ready);
         loop {
@@ -1729,6 +1728,7 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
         Ok(())
     };
     let fence = state.join(crate::engine::DISPATCH_FENCE_REL);
+    let fence_id = format!("fabd-node-fence-{c12}");
     // A release that changes nothing fabd runs leaves it up on the release its unit names. Decided before the unit is
     // written, so the unit, the process and fabd's own release_commit agree.
     if unit_changed && !policy_changed && !owes {
@@ -1753,6 +1753,16 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
             if fence.exists() { lift_fence_here(conf, &state, &fence, say)?; }
             settle(say)?;
             say(&format!("fabd-node: {unit} already runs {c12} on {fh}")); return Ok(0);
+        }
+        if let Some(held) = fence_held(conf, &fence, say) {
+            match lift_fence_here(conf, &state, &fence, say) {
+                Err(why) => say(&why),
+                // It booted after this release's unit and fence were written, so the restart owed is made.
+                Ok(()) if held == fence_id && !unit_changed && !policy_changed && !owed.as_ref().is_some_and(|o| o.policy) => {
+                    return record_restart(conf, &commit, &mark, owed_since, say);
+                }
+                Ok(()) => {}
+            }
         }
         // A held restart leaves the unit on the release fabd runs (it is written below, just before the restart), so the
         // unit, the process and fabd's release_commit agree, and the mark says what is owed and since when.
@@ -1785,7 +1795,6 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
     }
     // The restarted fabd boots with dispatch fenced (engine DispatchLease::at_boot) and admits nothing until this pass has
     // read its effective disk policy (lift_dispatch_fence). The fence stays on any failure below: fail closed.
-    let fence_id = format!("fabd-node-fence-{c12}");
     write_private_local(&fence, &format!("{fence_id}\n"), 0o600)
         .map_err(|e| format!("fabd-node: writing the dispatch fence {}: {e}", fence.display()))?;
     let (rc, said) = remote(conf, &format!("systemctl --user restart {qu}"), None, switch_timeout_s(ready, budget));
@@ -1796,13 +1805,22 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
         return Err(format!("fabd-node: {unit} on {fh} did not come back on {c12} (rc 3): not ready after {ready}s"));
     }
     lift_fence_here(conf, &state, &fence, say)?;
-    let pid = parse_pid_val(&remote(conf, &format!("systemctl --user show -p MainPID --value {qu}"), None, 15).1);
+    record_restart(conf, &commit, &mark, owed_since, say)
+}
+
+/// The restart onto `commit` is made: its follow.jsonl row, and the owed-restart mark cleared.
+/// native-only: the node's release follow, another file of that name
+// writes: fleet's own
+fn record_restart(conf: &Conf, commit: &str, mark: &Path, owed_since: Option<u64>, say: &mut dyn FnMut(&str)) -> Result<i32, String> {
+    let (unit, root, fh) = (FRONT_UNIT, conf_str(conf, "fabd_node.root"), conf_str(conf, "fabd_node.front_host"));
+    let c12 = head_chars(commit, 12);
+    let pid = parse_pid_val(&remote(conf, &format!("systemctl --user show -p MainPID --value {}", sh_quote(unit)), None, 15).1);
     let mut row = json!({ "at": now_utc_iso(), "now": commit, "unit": unit, "pid": pid });
     // A restart the pass held says how long (the owed-restart mark's since).
     if let Some(since) = owed_since { row["deferred_s"] = json!(now_epoch_s().saturating_sub(since)); }
     let row = row.to_string();
     append_line(&Path::new(root).join("follow.jsonl"), &row).map_err(|e| format!("fabd-node: appending {root}/follow.jsonl: {e}"))?;
-    match fs::remove_file(&mark) {
+    match fs::remove_file(mark) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(format!("fabd-node: {unit} restarted on {c12}, and its owed-restart mark {} did not clear: {e}", mark.display())),
@@ -1813,12 +1831,26 @@ fn follow_front(release: &Path, conf: &Conf, require_schema_check: bool, say: &m
 
 fn now_epoch_s() -> u64 { std::time::SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()) }
 
+/// The id a fence file names, as fabd reads it at boot (DispatchLease::at_boot).
+fn fence_file_id(text: &str) -> String {
+    text.lines().next().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(crate::engine::BOOT_FENCE_ID).to_owned()
+}
+
+/// The id of the fence file the running fabd holds dispatch under: it booted under it. None: no fence file, or a fabd
+/// that does not hold it (one from before the file was written, which only a restart serves) or does not say.
+fn fence_held(conf: &Conf, fence: &Path, say: &mut dyn FnMut(&str)) -> Option<String> {
+    let id = fence_file_id(&read_text_opt(fence).ok()??);
+    match admin_dispatch(conf, "status", &id, None, crate::now_ms().saturating_add(600_000)) {
+        Ok(s) => (s.get("dispatch_paused") == Some(&Value::Bool(true)) && s.get("pause_id").and_then(Value::as_str) == Some(&id)).then_some(id),
+        Err(e) => { say(&format!("fabd-node: WARNING: whether fabd holds dispatch under {id} did not read ({})", e.said)); None }
+    }
+}
+
 /// Lift the dispatch fence the fabd beside the front booted under, or keep it and page (lift_dispatch_fence).
 // writes: fleet's own
 fn lift_fence_here(conf: &Conf, state: &Path, fence: &Path, say: &mut dyn FnMut(&str)) -> Result<(), String> {
     let text = read_text(fence).unwrap_or_default();
-    let id = text.lines().next().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-        .unwrap_or_else(|| crate::engine::BOOT_FENCE_ID.to_owned());
+    let id = fence_file_id(&text);
     // A pass that resumed and then could not clear the fence left this mark (FENCE_LIFTING): its retry has nothing to lift.
     let lifting = text.lines().nth(1).map(str::trim) == Some(FENCE_LIFTING);
     let required = conf.get(FENCE_REQUIRED_KEY).and_then(Value::as_bool).unwrap_or(false);
@@ -2002,10 +2034,10 @@ enum Owed {
 
 /// The restart a pass owes: held inside fabd_node.restart_min_interval_s of the last restart, then while fabd runs a land
 /// gate or a job the restart would end (`running_past`, `kept`) past fabd_node.defer_restart_running_s: Hold(the line),
-/// Go when nothing holds it, and Go, said, once a gate or job hold has lasted fabd_node.defer_restart_max_s. The caller wrote `mark` first, so the restart stays owed whatever this pass decides;
+/// Go when nothing holds it, and Go, said, once a gate or job hold has lasted `DEFER_MAX_S` (1800 s). The caller wrote `mark` first, so the restart stays owed whatever this pass decides;
 /// jobs that do not read hold the restart (fail closed) and fail the pass.
 fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, last_restart: Option<u64>) -> Result<Owed, String> {
-    let (c12, unit, root) = (head_chars(commit, 12), conf_str(conf, "fabd_node.front_unit"), conf_str(conf, "fabd_node.root"));
+    let (c12, unit, root) = (head_chars(commit, 12), FRONT_UNIT, conf_str(conf, "fabd_node.root"));
     let now = now_epoch_s();
     let owed = format!("owed since {} ({}s)", UtcTimestamp::from_unix_parts(i64::try_from(since).unwrap_or(0), 0).map_or_else(|| since.to_string(), UtcTimestamp::format_utc_seconds), now.saturating_sub(since));
     let gap = u64::try_from(conf_i64(conf, RESTART_INTERVAL_KEY, RESTART_INTERVAL_DEFAULT_S)).unwrap_or(0);
@@ -2028,7 +2060,7 @@ fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, 
             mark.display(),
         )),
     };
-    let (held, max_s) = (now.saturating_sub(since), u64::try_from(conf_i64(conf, DEFER_MAX_KEY, 1800)).unwrap_or(0));
+    let (held, max_s) = (now.saturating_sub(since), DEFER_MAX_S);
     let gates = land_gates(&jobs, crate::now_ms());
     let old = if min_s == 0 { Vec::new() } else { running_past(&jobs, min_s, crate::now_ms(), kept) };
     // A land gate holds whatever fabd_node.defer_restart_running_s says, and like a long job only up to the max hold.
@@ -2038,11 +2070,11 @@ fn restart_hold(conf: &Conf, commit: &str, mark: &Path, since: u64, kept: bool, 
         (None, Some((job, age))) => format!("{} running jobs past {min_s}s that a restart ends (oldest {job} {age}s)", old.len()),
     };
     if held < max_s {
-        return Ok(Owed::Hold(format!("fabd-node: defer restart onto {c12}, {owed}: {what}; held {held}s of {DEFER_MAX_KEY} {max_s}s")));
+        return Ok(Owed::Hold(format!("fabd-node: defer restart onto {c12}, {owed}: {what}; held {held}s of max defer {max_s}s")));
     }
     // At once, dispatch never paused: a pause here held every start on the fab for up to 300 s to wait for a job the
     // restart then ended anyway.
-    Ok(Owed::Go(Some(format!("fabd-node: restart onto {c12} anyway: held {held}s, past {DEFER_MAX_KEY} {max_s}s; {what} end and requeue"))))
+    Ok(Owed::Go(Some(format!("fabd-node: restart onto {c12} anyway: held {held}s, past max defer {max_s}s; {what} end and requeue"))))
 }
 
 /// Where the fabd beside the front takes a domain admin's call, and the token of one (fabd_node.admin_token, under
@@ -2089,7 +2121,7 @@ pub fn take_back_member_project(fleet_home: &Path, box_root: &Path, project: &st
 
 /// One admin.dispatch call to the fabd this pass restarted (lift_dispatch_fence): `status`, and `pause` or `resume` of the
 /// lease its boot fence holds. The token is fabd_node.admin_token, under fabd_node.root unless absolute. Each action is
-/// safe to repeat, so a call the socket lost (exit 94, no answer of fabd's) is asked again for up to fabd_node.ready_s.
+/// safe to repeat, so a call the socket lost (exit 94, no answer of fabd's) is asked again for up to READY_S.
 fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not_after_ms: u64) -> Result<Value, crate::client_cli::AdminRefusal> {
     let (sock, token) = admin_door(conf)?;
     let mut body = Map::new();
@@ -2097,7 +2129,7 @@ fn admin_dispatch(conf: &Conf, action: &str, id: &str, reason: Option<&str>, not
     body.insert("pause_id".into(), json!(id));
     body.insert("not_after_ms".into(), json!(not_after_ms));
     if let Some(r) = reason { body.insert("reason".into(), json!(r)); }
-    let until = Instant::now() + Duration::from_secs(conf_i64(conf, "fabd_node.ready_s", 60).max(0) as u64);
+    let until = Instant::now() + Duration::from_secs(READY_S);
     loop {
         match crate::client_cli::admin_rpc(&sock, token.clone(), "admin.dispatch", body.clone()) {
             Err(lost) if lost.exit == 94 && Instant::now() < until => thread::sleep(Duration::from_millis(500)),
@@ -2120,7 +2152,7 @@ fn plan(release_arg: Option<&Path>, fleet_home: &Path, say: &mut dyn FnMut(&str)
         let owed = read_defer_mark(&mark)?.map(|DeferMark { since, .. }| format!(
             "a restart is owed since {} ({})", UtcTimestamp::from_unix_parts(i64::try_from(since).unwrap_or(0), 0).map_or_else(|| since.to_string(), UtcTimestamp::format_utc_seconds), mark.display(),
         ));
-        say(&format!("fabd-node: plan: {} runs {}; {}", conf_str(&conf, "fabd_node.front_unit"), runs.as_deref().unwrap_or("a release its unit does not name"), owed.as_deref().unwrap_or("no restart is owed")));
+        say(&format!("fabd-node: plan: {} runs {}; {}", FRONT_UNIT, runs.as_deref().unwrap_or("a release its unit does not name"), owed.as_deref().unwrap_or("no restart is owed")));
         say("fabd-node: plan: nothing was changed");
         return Ok(0);
     }
@@ -2207,7 +2239,7 @@ fn kept_over_a_setback(release_arg: Option<&Path>, live: &Path, conf: &Conf, fle
     let (was, now) = (release_name(&runs), release_name(live));
     let Some(back) = state.get("taken_back").filter(|b| val_str(b, "sha") == Some(was.as_str()) && val_str(b, "relief") == Some(now.as_str())) else { return Ok(None) };
     let Some(units) = back.get("units").and_then(Value::as_array) else { return Ok(None) };
-    let (units, unit) = (json_words(Some(&Value::Array(units.clone()))), conf_str(conf, "fabd_node.front_unit"));
+    let (units, unit) = (json_words(Some(&Value::Array(units.clone()))), FRONT_UNIT);
     if units.iter().any(|u| *u == format!("{unit}.service")) { return Ok(None); }
     let root = Path::new(conf_str(conf, "fabd_node.root"));
     if let Err(e) = check_front_schema(&runs, &root.join("state"), unit) {
@@ -2567,7 +2599,6 @@ mod tests {
     fn unit_plan_handles_refuse_recreate_and_warn_cases() {
         let mut conf = Conf::new();
         conf.insert("fabd_node.root".into(), json!("/node"));
-        conf.insert("fabd_node.unit".into(), json!("fabd-fabd-rb"));
         assert_eq!(unit_plan(None, 47, &conf, None).0, UnitAction::Refuse);
         let mut st = BTreeMap::from([("LoadState".into(), "not-found".into())]);
         assert_eq!(unit_plan(Some(&st), 47, &conf, None).0, UnitAction::Recreate);
@@ -2597,7 +2628,7 @@ mod tests {
         fs::write(&path, json!({"policy":{"placement.reserves":[{"owner":"game"}]},"other":42}).to_string()).unwrap();
         let pass = |raw: &str| {
             fs::write(global.join("settings.json"), json!({
-                "fabd_node.root": home, "fabd_node.front_host":"fixture",
+                "fabd_node.root": home, "fabd_node.front_host":"fixture", "fabd_node.node_logins":false,
                 "fabd_node.reserves":raw
             }).to_string()).unwrap();
             apply_policy(&load_settings(&home)?, &release, &mut |s| assert!(!s.contains("outside door ownership"), "{s}"))
@@ -2639,7 +2670,7 @@ mod tests {
         fs::write(&fabd_json, r#"{"policy":{"custom.by_hand":7,"node.scheduler_host":"old-hub"}}"#).unwrap();
         // One pass of the door over these settings, then what the fabd it restarts starts with.
         let pass = |over: Value| {
-            let mut doc = json!({ "fabd_node.front_host": "hubbox", "fabd_node.root": dir.join("node") });
+            let mut doc = json!({ "fabd_node.front_host": "hubbox", "fabd_node.node_logins": false, "fabd_node.root": dir.join("node") });
             doc.as_object_mut().unwrap().extend(over.as_object().unwrap().clone());
             fs::write(home.join("_global/settings.json"), doc.to_string()).unwrap();
             let changed = apply_policy(&load_settings(&home).unwrap(), &release, &mut |_| {}).unwrap();
@@ -2647,19 +2678,20 @@ mod tests {
             (changed, policy, crate::daemon::load_fab_config(&state, Some(Path::new("fixture.sock")), None).unwrap())
         };
         let bare = json!({ "custom.by_hand": 7, "node.scheduler_host": "hubbox" });
-        let set = json!({ "fabd_node.busy_window_s": 60, "fabd_node.reboot_auto": ["node-a"] });
+        let set = json!({ "fabd_node.busy_window_s": 60, "fabd_node.reboot_auto": ["node-a"], "fabd_node.grant_within_load": false });
         let dosed = |until: u64| {
             let mut doc = set.clone();
             doc["_settings_until"] = json!({ "fabd_node.busy_window_s": { "value": 60, "until": until, "prior": null, "prior_present": false },
-                "fabd_node.reboot_auto": { "value": ["node-a"], "until": until, "prior": null, "prior_present": false } });
+                "fabd_node.reboot_auto": { "value": ["node-a"], "until": until, "prior": null, "prior_present": false },
+                "fabd_node.grant_within_load": { "value": false, "until": until, "prior": null, "prior_present": false } });
             doc
         };
         for (how, back) in [("reverted", json!({})), ("its end passed", dosed(1)),
-            ("null", json!({ "fabd_node.busy_window_s": null, "fabd_node.reboot_auto": null }))] {
+            ("null", json!({ "fabd_node.busy_window_s": null, "fabd_node.reboot_auto": null, "fabd_node.grant_within_load": null }))] {
             let (changed, policy, cfg) = pass(dosed(32_503_680_000));
             assert!(changed && cfg.grant_policy.busy_window_s == 60, "{how}: {policy}");
             assert_eq!(policy, json!({ "custom.by_hand": 7, "job.busy_window_s": 60, "node.reboot_auto": ["node-a"],
-                "node.scheduler_host": "hubbox" }));
+                "node.scheduler_host": "hubbox", "placement.grant_within_load": false }));
             let (changed, policy, cfg) = pass(back.clone());
             assert!(changed, "{how}: the pass owes fabd a restart");
             assert_eq!(policy, bare, "{how}");
@@ -2996,8 +3028,7 @@ mod fabd_node_hardening_tests {
             home.join("_global/settings.json"),
             json!({
                 "fabd_node.host": "a-node",
-                "fabd_node.root": s.path().join("node").to_string_lossy(),
-                "fabd_node.ready_s": 1
+                "fabd_node.root": s.path().join("node").to_string_lossy()
             })
             .to_string(),
         )
@@ -3185,7 +3216,6 @@ mod fabd_node_hardening_tests {
 
         let mut conf = Conf::new();
         conf.insert("fabd_node.root".into(), json!("/node"));
-        conf.insert("fabd_node.unit".into(), json!("fabd-fabd-rb"));
         let st = BTreeMap::from([
             ("LoadState".into(), "loaded".into()),
             ("Transient".into(), "yes".into()),

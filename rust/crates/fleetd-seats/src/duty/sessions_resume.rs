@@ -3,7 +3,15 @@
 use super::*;
 use crate::sessions_catalog::{self, Res};
 
-const USAGE: &str = "usage: fleet sessions resume <id-prefix> [--model M] [--json] [--go]";
+/// The page `fleet sessions resume --help` prints, and the tail of every refusal that ends in code 2 (an unknown flag,
+/// a second word, no id): the first line is the usage alone, as other tests and scenarios read it. Each sentence below
+/// is what [`resume`] does: with `--go` the session is opened in a new pane through the machine's pane host, and a
+/// session already running is refused (two processes on one id write the same transcript); a session that belongs to a
+/// seat is refused, naming `fleet seat resume <seat>`, the seat lifecycle's own door; without `--go` the line is only
+/// printed for you to paste.
+const USAGE: &str = "usage: fleet sessions resume <id-prefix> [--model M] [--json] [--go]
+Prints the line that goes on with this session. --go opens it in a new window; it is refused where the session already runs.
+example: fleet sessions resume 082bca18";
 
 /// The pane host a resume opens in: the test seam when bound, else the machine's detected host (`seats.pane_host`).
 fn host_for(duty: &SeatsDuty) -> Result<Box<dyn crate::host::PaneHost>, String> {
@@ -118,5 +126,22 @@ pub(super) fn resume(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
             ])
         }
         Err(err) => CliAnswer::refuse(1, format!("fleet sessions resume: cannot open a pane: {err}; paste instead: {line}")),
+    }
+}
+
+#[cfg(test)]
+mod sessions_resume_help {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_sessions_resume_says_what_go_does() {
+        for (page, first, example) in [
+            (USAGE, "usage: fleet sessions resume <id-prefix> [--model M] [--json] [--go]", "example: fleet sessions resume "),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

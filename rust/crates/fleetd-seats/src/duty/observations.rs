@@ -1,7 +1,6 @@
 use super::*;
 
-/// `seats.pane_list_max_age_s` and its shipped default: the wall turns' 5 s look, so the two passes share one list.
-pub const PANE_LIST_MAX_AGE_KEY: &str = "seats.pane_list_max_age_s";
+/// Default seconds one host pane list answers which panes wrote: the wall turns' 5 s look, so the two passes share one list.
 const PANE_LIST_MAX_AGE_S: f64 = 5.0;
 
 pub(super) struct SeatView { pub(super) seat: String, pub(super) record: Map<String, Value>, pub(super) state: &'static str, pub(super) reason: String }
@@ -87,16 +86,7 @@ pub(super) struct Sources<'a> {
     fact_settings: Option<&'a (dyn crate::host::Settings + Send + Sync)>,
     live: Option<&'a crate::gather::LiveCache>,
     pane_tails: &'a std::sync::Mutex<crate::panetail::PaneTails>,
-}
-
-/// `seats.pane_list_max_age_s` under `global`: how long one host pane list answers which panes wrote (crate::panetail). A
-/// value that is not a finite number at or above 0 reads the shipped 5.
-fn pane_list_max_age_s(global: &Path) -> f64 {
-    use crate::recipe::{Lookup, Settings};
-    match (DutyRecipeSettings { global }).setting(PANE_LIST_MAX_AGE_KEY) {
-        Lookup::Value(Value::Number(n)) => n.as_f64().filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(PANE_LIST_MAX_AGE_S),
-        _ => PANE_LIST_MAX_AGE_S,
-    }
+    pane_list_max_age_s: f64,
 }
 
 /// The seat tree's directory under the fleet global dir where seat launch scripts live.
@@ -116,6 +106,11 @@ fn program_fact(seat: &str, bound: &str, record: &Map<String, Value>, census: &c
     if !census.complete() { return (crate::Fact::Unknown, Some(census_gap(census))); }
     if let Some(why) = census.unproven(bound) { return (crate::Fact::Unknown, Some(why)); }
     let ended = ended_process(proc_root, record);
+    // A seat with no window beats in chat from inside its turn, so after every turn a beat stands that says nothing of
+    // the next: its own process proven gone is the end of the turn.
+    if crate::recipe::headless(record) && matches!(crate::wake::relaunch::process_gone(bound, record, census, proc_root), crate::wake::relaunch::ProcessGone::Gone) {
+        return (prog, ended.map(|e| e.why).or(why));
+    }
     match seen_live(seat, bound, census, chat_dir, proc_root, ended.as_ref(), pass, now) {
         None => (prog, ended.map(|e| e.why).or(why)),
         Some(evidence) => (crate::Fact::Unknown, Some(format!("no process runs under its name, but {evidence}, so it is not called dead"))),
@@ -303,7 +298,7 @@ fn recorded_gone(proc_root: &Path, rec: &Map<String, Value>) -> Option<String> {
         .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.lines().find_map(|l| l.strip_prefix("btime ").and_then(|t| t.trim().parse::<f64>().ok())));
     if let (Some(started), Some(boot)) = (rec.get("started_at").and_then(Value::as_f64), boot) {
-        if started < boot { return Some("its record's start is before this boot".to_owned()); }
+        if started < crate::waketick::epoch_of_this_start(boot, proc_root) { return Some("its record's start is before this boot".to_owned()); }
     }
     crate::wake::rebind::pid_gone(proc_root, rec)
 }
@@ -402,7 +397,7 @@ fn hookless_pane_program(panes: &DutyPanes<'_>, cache: &crate::gather::LiveCache
 }
 
 /// The pane host as the seat facts, the seat-health Tick and the trust-dialog check read it (crate::gather::Panes), through
-/// the duty's pane-tail memory (crate::panetail): one host list per `seats.pane_list_max_age_s`, and a pane that did not
+/// the duty's pane-tail memory (crate::panetail): one host list per 5 s (`PANE_LIST_MAX_AGE_S`), and a pane that did not
 /// write since its tail was read is answered from that read, with no host call. `covered`: why a wall read is not needed
 /// (its hooks saw a call), so a working seat's pane costs no host call.
 struct DutyPanes<'a> {
@@ -416,7 +411,7 @@ struct DutyPanes<'a> {
 
 impl<'a> DutyPanes<'a> {
     fn new(src: Sources<'a>, now: f64, covered: Option<String>) -> DutyPanes<'a> {
-        Self::with_max_age(src, now, covered, pane_list_max_age_s(src.global_dir))
+        Self::with_max_age(src, now, covered, src.pane_list_max_age_s)
     }
     fn with_max_age(src: Sources<'a>, now: f64, covered: Option<String>, max_age_s: f64) -> DutyPanes<'a> {
         let settings = DutyHostSettings { global: src.global_dir, state_root: src.state_root };
@@ -452,7 +447,6 @@ pub(crate) struct FactPass<'a> {
     hosts: BTreeMap<String, Option<Box<dyn crate::host::PaneHost>>>,
     settings_map: Option<Result<std::sync::Arc<Map<String, Value>>, String>>,
     rest_dir: Option<PathBuf>,
-    pane_list_max_age_s: Option<f64>,
     fresh_panes: bool,
     roster_quiet_s: Option<f64>,
     beacons: Option<crate::gather::BeaconIndex>,
@@ -473,7 +467,6 @@ impl<'a> FactPass<'a> {
             hosts: BTreeMap::new(),
             settings_map: None,
             rest_dir: None,
-            pane_list_max_age_s: None,
             fresh_panes: false,
             roster_quiet_s: None,
             beacons: None,
@@ -500,27 +493,9 @@ impl<'a> FactPass<'a> {
         if let Some(dir) = &self.rest_dir {
             return dir.clone();
         }
-        let setting = self
-            .settings_map()
-            .ok()
-            .and_then(|map| map.get("seats.rest_dir").and_then(Value::as_str).map(str::to_owned));
-        let dir = crate::lifecycle::rest_dir_at(self.global_dir, setting.as_deref());
+        let dir = crate::lifecycle::rest_dir(self.global_dir);
         self.rest_dir = Some(dir.clone());
         dir
-    }
-
-    fn pane_list_max_age_s(&mut self) -> f64 {
-        if let Some(v) = self.pane_list_max_age_s {
-            return v;
-        }
-        let v = self
-            .settings_map()
-            .ok()
-            .and_then(|map| map.get(PANE_LIST_MAX_AGE_KEY).and_then(Value::as_f64))
-            .filter(|s| s.is_finite() && *s >= 0.0)
-            .unwrap_or(PANE_LIST_MAX_AGE_S);
-        self.pane_list_max_age_s = Some(v);
-        v
     }
 
     fn roster_quiet_s(&mut self) -> f64 {
@@ -603,14 +578,13 @@ fn restart_fact(seat: &str, record: &Map<String, Value>, pass: &mut FactPass<'_>
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     // A start that is made: it explains a program nobody answered from yet, or one the process census had no time to find.
     let made = crate::wake::relaunch::restarted_of(record).filter(|_| intent.is_none() && !queued).filter(|(_, _, started)| {
-        let number = |key: &str, or: f64| read_setting(pass.global_dir, key).and_then(|v| v.as_f64()).unwrap_or(or);
-        let settling = now - started <= super::start::START_CONFIRM_DEFAULT_S + number("seats.census_ttl_s", crate::census_cache::CENSUS_CACHE_TTL.as_secs_f64());
+        let settling = now - started <= super::start::START_CONFIRM_DEFAULT_S + crate::census_cache::CENSUS_CACHE_TTL.as_secs_f64();
         settling || (unresolved && crate::served::answered_since(record, *started).is_none())
     });
     if intent.is_none() && !queued && made.is_none() { return false; }
     let from_start = made.is_some();
     let intent = intent.or_else(|| made.map(|(since, by, _)| (since, by)));
-    let bound_s = read_setting(pass.global_dir, crate::relaunchqueue::PROMISE_S).and_then(|v| v.as_f64()).unwrap_or(600.0);
+    let bound_s = crate::relaunchqueue::PROMISE_DEFAULT_S;
     let Some((under_way, words)) = crate::relaunchqueue::owed_restart(&records_dir, seat, intent, bound_s, now) else { return false };
     // Past the restart's time, an unresolved program is no proof that nothing came back, and a process that ended after
     // the start was made is its own news.
@@ -840,21 +814,17 @@ impl Look<'_> {
     }
 }
 
-fn apply_beaconless_detail(seat: &str, record: &Map<String, Value>, facts: &mut crate::state::Facts, pass: &mut FactPass<'_>, now: f64) {
+fn apply_beaconless_detail(seat: &str, record: &Map<String, Value>, facts: &mut crate::state::Facts, _pass: &mut FactPass<'_>, now: f64) {
     use crate::state::{LISTENER_NONE, RUNNING, TURN_BETWEEN};
     if facts.program == crate::Fact::word(RUNNING) && facts.listener == crate::Fact::word(LISTENER_NONE)
         && facts.turn == crate::Fact::word(TURN_BETWEEN) {
-        if let Ok(map) = pass.settings_map() {
-            let grace = map.get("seats.beaconless_grace_s").and_then(Value::as_f64).unwrap_or(BEACONLESS_GRACE_DEFAULT_S);
-            let started = record.get("started_at").and_then(Value::as_f64)
-                .or_else(|| record.get("ts").and_then(Value::as_str).and_then(crate::fold::parse_iso8601));
-            if grace > 0.0 {
-                if let Some(st) = started.filter(|&st| now - st >= grace) {
-                    facts.details.insert("beaconless".into(), format!(
-                        "BROKEN: no live waiter {} s after its launch (seats.beaconless_grace_s {}), so a DM wakes nothing. Type its first turn into its pane: fleet seat type {seat} --text \"<fleet_wake.spawn_first_turn_line>\"",
-                        (now - st) as i64, grace as i64));
-                }
-            }
+        let grace = BEACONLESS_GRACE_DEFAULT_S;
+        let started = record.get("started_at").and_then(Value::as_f64)
+            .or_else(|| record.get("ts").and_then(Value::as_str).and_then(crate::fold::parse_iso8601));
+        if let Some(st) = started.filter(|&st| now - st >= grace) {
+            facts.details.insert("beaconless".into(), format!(
+                "BROKEN: no live waiter {} s after its launch (grace {} s), so a DM wakes nothing. Type its first turn into its pane: fleet seat type {seat} --text \"<spawn first turn>\"",
+                (now - st) as i64, grace as i64));
         }
     }
 }
@@ -871,7 +841,7 @@ fn facts_and_pane(seat: &str, bound: &str, record: &Map<String, Value>, census: 
     let live_sess = census.rows.iter().find(|r| r.seat.as_deref() == Some(bound) && !r.child).and_then(|r| r.session.as_deref());
     let own_cache = crate::gather::LiveCache::default();
     let cache = live.unwrap_or(&own_cache);
-    let mut quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
+    let mut quiet = DutyPanes::new(src, now, None);
     if pass.fresh_panes {
         quiet.max_age_s = 0.0;
         quiet.fresh = true;
@@ -1065,7 +1035,7 @@ pub(super) fn holder_liveness_facts_with_proc(
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let own_cache = crate::gather::LiveCache::default();
     let cache = src.live.unwrap_or(&own_cache);
-    let mut quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
+    let mut quiet = DutyPanes::new(src, now, None);
     if pass.fresh_panes {
         quiet.max_age_s = 0.0;
         quiet.fresh = true;
@@ -1082,12 +1052,12 @@ fn verdict_facts_with_proc(
     pass: &mut FactPass<'_>,
     skip_unreported_saved: bool,
 ) -> (crate::state::Verdict, crate::state::Facts) {
-    let Sources { global_dir, live, .. } = src;
+    let Sources { global_dir, live, proc_root, .. } = src;
     use crate::state::NOT_RUNNING;
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or(0.0);
     let own_cache = crate::gather::LiveCache::default();
     let cache = live.unwrap_or(&own_cache);
-    let mut quiet = DutyPanes::with_max_age(src, now, None, pass.pane_list_max_age_s());
+    let mut quiet = DutyPanes::new(src, now, None);
     if pass.fresh_panes {
         quiet.max_age_s = 0.0;
         quiet.fresh = true;
@@ -1104,6 +1074,7 @@ fn verdict_facts_with_proc(
     // 4b. NOT_RUNNING: only expected, stopped (when expected), saved, and settings are consulted.
     if facts.program == crate::Fact::word(NOT_RUNNING) {
         fill_not_running_facts(seat, bound, record, live_sess, global_dir, pass, now, skip_unreported_saved, &mut facts);
+        crate::facts::between_turns(Some(record), crate::recipe::headless(record).then(|| crate::gather::Boot::read(proc_root).epoch.ok()).flatten(), &mut facts);
         return (facts.classify(), facts);
     }
 
@@ -1180,7 +1151,7 @@ impl SeatsDuty {
     }
 
     pub(super) fn sources(&self) -> Sources<'_> {
-        Sources { global_dir: &self.global_dir, chat_dir: self.chat_dir.as_deref(), state_root: &self.state_root, proc_root: &self.proc_root, fact_settings: self.fact_settings.as_deref(), live: None, pane_tails: &self.pane_tails }
+        Sources { global_dir: &self.global_dir, chat_dir: self.chat_dir.as_deref(), state_root: &self.state_root, proc_root: &self.proc_root, fact_settings: self.fact_settings.as_deref(), live: None, pane_tails: &self.pane_tails, pane_list_max_age_s: self.pane_list_max_age_s() }
     }
 
     pub(crate) fn pane_tail(&self, record: &Map<String, Value>, lines: usize, now: f64, fresh: bool) -> (Option<String>, Option<String>) {
@@ -1202,10 +1173,10 @@ impl SeatsDuty {
         crate::gather::Panes::panes(&panes, record.get("pane_host").and_then(Value::as_str)).is_ok_and(|list| list.iter().all(|p| p.handle != handle))
     }
 
-    /// `seats.pane_list_max_age_s`: how long one host pane list answers which panes wrote (crate::panetail). A value
-    /// that is not a finite number at or above 0 reads the shipped 5.
+    /// How long one host pane list answers which panes wrote (crate::panetail): 5 s by default, overridable by
+    /// [`DutyTimings::pane_list_max_age_s`] in tests.
     pub fn pane_list_max_age_s(&self) -> f64 {
-        pane_list_max_age_s(&self.global_dir)
+        self.timings.pane_list_max_age_s.filter(|s| s.is_finite() && *s >= 0.0).unwrap_or(PANE_LIST_MAX_AGE_S)
     }
 
     /// The account each named seat's running process is proven to spend, and how; `Err` says why it is UNKNOWN
@@ -1591,8 +1562,7 @@ impl SeatsDuty {
                     if facts.program != crate::Fact::word(crate::state::RUNNING)
                         && record.get("harness").and_then(Value::as_str).is_some_and(|h| crate::recipe::hookless(h, Some(&record)))
                     {
-                        let max_age = pass.pane_list_max_age_s();
-                        hookless_pane_program(quiet.get_or_init(|| DutyPanes::with_max_age(src, now, None, max_age)), &pane_cache, &record, &bound, census, src.proc_root, &mut facts);
+                        hookless_pane_program(quiet.get_or_init(|| DutyPanes::new(src, now, None)), &pane_cache, &record, &bound, census, src.proc_root, &mut facts);
                     }
                     match facts.program {
                         crate::Fact::Word(word) => Ok(word),
@@ -1824,7 +1794,7 @@ impl SeatsDuty {
     pub fn beacon_facts_pass(&self) -> BeaconFactsPass {
         BeaconFactsPass {
             settings_map: read_settings_cached(&self.global_dir),
-            max_age_s: pane_list_max_age_s(&self.global_dir),
+            max_age_s: self.pane_list_max_age_s(),
             cache: crate::gather::LiveCache::default(),
             roster_view: None,
             lineage: None,
@@ -1899,6 +1869,7 @@ impl SeatsDuty {
             program_detail: facts.details.remove("program"),
             turn,
             turn_detail: turn_why.filter(|w| !w.is_empty()),
+            pane_quiet_s: pane.and_then(|p| p.last_output_s),
         })
     }
 
@@ -1991,7 +1962,7 @@ impl SeatsDuty {
     pub(crate) fn session_turn(&self, session: &str, now: f64, record: &Map<String, Value>) -> (Option<&'static str>, String) {
         let settings = read_settings_cached(&self.global_dir).ok();
         let setting = |key: &str| settings.as_ref().and_then(|map| map.get(key).cloned());
-        let hook_recent_s = setting("seats.hook_recent_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.hook_recent_s"));
+        let hook_recent_s = crate::gather::HOOK_RECENT_DEFAULT_S;
         let working_write_s = crate::working::WORKING_WRITE_DEFAULT_S;
         let turn_stall_s = setting("seats.turn_stall_s").and_then(|v| v.as_f64()).filter(|s| s.is_finite()).unwrap_or_else(|| super::settings::shipped_num("seats.turn_stall_s"));
         crate::gather::session_hook_turn(&self.global_dir, session, now, record, hook_recent_s, turn_stall_s, working_write_s)
@@ -2127,6 +2098,8 @@ pub struct BeaconFacts {
     pub program_detail: Option<String>,
     pub turn: crate::Fact,
     pub turn_detail: Option<String>,
+    /// How long the pane the turn was read from has written nothing.
+    pub pane_quiet_s: Option<f64>,
 }
 
 /// Pass-scoped scratch state shared across every seat of one lazy verdict sweep (`gc_loop::seat_archive`, `chat seats`).
@@ -2194,7 +2167,7 @@ mod acting_reads_walk_now_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// danger: stuck: repeat verdicts() calls inside seats.census_ttl_s re-read rest/record/hook files for every seat
+    /// danger: reached-people: repeat verdicts() calls inside `CENSUS_CACHE_TTL` (30 s) re-read rest/record/hook files for every seat
     #[cfg(target_os = "linux")]
     #[test]
     fn verdicts_caches_per_seat_results_within_census_ttl_and_invalidates() {

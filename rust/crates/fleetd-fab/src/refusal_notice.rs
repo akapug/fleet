@@ -25,9 +25,6 @@ fn front_socket_path(cfg: &FabConfig) -> Option<PathBuf> {
     if let Some(env_sock) = std::env::var_os("FLEETD_SOCK").filter(|s| !s.is_empty()) {
         return Some(PathBuf::from(env_sock));
     }
-    if let Ok(Some(dir)) = fleetd_infra::os_user::socket_dir_for_settings_file(settings_path) {
-        return Some(dir.join(FRONT_SOCKET_NAME));
-    }
     settings_path
         .parent()
         .map(|global| global.join("fleetd-front").join("run").join(FRONT_SOCKET_NAME))

@@ -328,7 +328,8 @@ pub fn row_line(row: &ChatRow, room: &str) -> Result<String> {
     };
 
     let mut body_lines: Vec<String> = head.split('\n').map(String::from).collect();
-    if !row.has_signed_material() {
+    // Whose words from outside it bears has to stand in the journal too, signed or not.
+    if !row.has_signed_material() && row.foreign.is_none() && ![fleetd_infra::outside::LABEL, fleetd_infra::outside::MEMBER_LABEL].iter().any(|field| row.extra.contains_key(*field)) {
         if let (Some(id), Some(last)) = (row.id.as_deref().filter(|id| fleetd_infra::crypto::is_lower_hex(id, 12)), body_lines.last_mut()) {
             last.push_str(&format!(" {{event-id:{id}}}"));
         }
@@ -1692,7 +1693,7 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
     let since = crate::rotate::reach_since(store, now_s);
     let kept = crate::positionkeep::kept_at(store).unwrap_or_else(|| {
         let newest = by_room.values().flatten().filter_map(|r| crate::readop::parse_ts_epoch(&r.ts)).filter(|at| *at <= now_s as i64).max().unwrap_or(0);
-        crate::store::format_unix_ts((newest - store.settings().int("chat.positions_keep_every_s")).max(0) as u64)
+        crate::store::format_unix_ts((newest - crate::store::ChatStore::POSITIONS_KEEP_EVERY_S).max(0) as u64)
     });
     // fail-open-allow: marks nobody can read keep no room from coming back; the positions go by their `ct`, the load below says it
     let last_marks = load_flush_marks(store).unwrap_or_default();
@@ -1778,7 +1779,7 @@ pub fn restore_journal(store: &ChatStore) -> Result<RestoreReport> {
         rooms_restored += 1;
     }
 
-    // A lane its seat held no place in: rows younger than `chat.reach_max_age_s` are told once, older history is nobody's
+    // A lane its seat held no place in: rows younger than `reach_max_age_s` (72 h) are told once, older history is nobody's
     // news. Outside the loop's locks, which the cursor commit takes itself.
     for seat in crate::roster::roster_checked_shared(store).0.keys() {
         let lane = dm_room(seat);
@@ -2155,7 +2156,7 @@ fn window_retention_with(
 /// byte-for-byte verbatim, remapping cursors via per-line [`crate::rotate::Offsets`], moving
 /// delivery receipts if present, and rebasing `.chat-flush.json` + seeding `FLUSH_CLEAN`.
 ///
-/// Used by `flushwatch::Pass` so rooms that are never window-cut (under `chat.room_size_cap_bytes`,
+/// Used by `flushwatch::Pass` so rooms that are never window-cut (under the 2 MiB size cap,
 /// standing rooms, `chat.room_window_s <= 0`, or rooms whose tear sits in the kept/in-window
 /// region) clear their tear on the pass instead of staying degraded and re-reading whole every 180 s.
 pub fn quarantine_room_torn_lines(store: &ChatStore, room: &str) -> Result<RetentionReport> {

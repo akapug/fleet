@@ -51,12 +51,6 @@ fn setters_cache() -> &'static Mutex<Vec<CachedSetters>> {
 /// The settings ledger every settings write appends to, beside the override (fleetd-store's `settings-changes.jsonl`).
 const LEDGER: &str = "settings-changes.jsonl";
 const OVERRIDES: &str = "settings.json";
-/// The owner zone, the planner's own clock keys and shipped defaults (fleetd-planner clock.rs; settings
-/// clock.zone / clock.zoneinfo_dir): a date-only `valid_until=YYYY-MM-DD` ends at that zone's next midnight.
-const ZONE_KEY: &str = "clock.zone";
-const ZONEINFO_KEY: &str = "clock.zoneinfo_dir";
-const DEFAULT_ZONE: &str = "America/Los_Angeles";
-const DEFAULT_ZONEINFO: &str = "/usr/share/zoneinfo";
 const DAY_S: f64 = 86_400.0;
 /// A `--because` longer than this is cut in a line (the JSON keeps it whole).
 const WHY_CHARS: usize = 140;
@@ -79,11 +73,9 @@ impl Review {
     /// reads the shipped default.
     pub fn read(get: &dyn Fn(&str) -> Value) -> Review {
         let mechanisms = DEFAULT_MECHANISMS.iter().map(|w| (*w).to_owned()).collect();
-        let text = |key: &str, default: &str| -> String {
-            get(key).as_str().map(str::trim).filter(|v| !v.is_empty()).unwrap_or(default).to_owned()
-        };
-        let zone = Zone::load(Path::new(&text(ZONEINFO_KEY, DEFAULT_ZONEINFO)), &text(ZONE_KEY, DEFAULT_ZONE))
-            .unwrap_or_else(|_| Zone::utc());
+        let zone = fleetd_infra::settings_until::owner_zone(&|key| {
+            get(key).as_str().map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+        });
         Review {
             days: DEFAULT_REVIEW_DAYS,
             mechanisms,
@@ -253,8 +245,9 @@ pub struct TimedWord {
 
 /// [`owner_hour`] on the zone `settings` name.
 pub(crate) fn hour_on_owners_clock(settings: &Map<String, Value>, at: f64) -> String {
-    let text = |key: &str, shipped: &str| settings.get(key).and_then(Value::as_str).filter(|v| !v.is_empty()).unwrap_or(shipped).to_owned();
-    let zone = Zone::load(Path::new(&text(ZONEINFO_KEY, DEFAULT_ZONEINFO)), &text(ZONE_KEY, DEFAULT_ZONE)).unwrap_or_else(|_| Zone::utc());
+    let zone = fleetd_infra::settings_until::owner_zone(&|key| {
+        settings.get(key).and_then(Value::as_str).map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned)
+    });
     owner_hour(&zone, at)
 }
 

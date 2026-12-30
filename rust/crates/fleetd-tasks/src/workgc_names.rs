@@ -9,11 +9,15 @@
 //! floor are somebody's to go through.
 //! Remote names go only from a remote whose URL `work.gc_names_remotes` lists, so a shared or public repository's never do.
 //!
-//! WHAT MUST HOLD, EACH TIME: the name is `lane/*`; no worktree has it checked out; no live lease
-//! names it; and one of three proofs: this pass took its room, or its holder filed it superseded (then the name goes
-//! whatever the trunk holds — a room that is gone holds nothing, and a superseded lane's tip is by definition not on the
-//! trunk, so waiting for that keeps the name for ever), or the trunk holds its tip, here and on the remote (one side
-//! ahead is a lane still at work, and both stay). A roomless name takes no remote name with it: the rescue pin is local.
+//! WHAT MUST HOLD, EACH TIME: the name is one this pass reads — `lane/*` or `cure-a-red/*`, the two of `LOCAL_PREFIXES`,
+//! and no other prefix outside `lane/`; no worktree has it checked out; no live lease names it; and one of the proofs
+//! below. A lane has three: this pass took its room, or its holder filed it superseded (then the name goes whatever the
+//! trunk holds — a room that is gone holds nothing, and a superseded lane's tip is by definition not on the trunk, so
+//! waiting for that keeps the name for ever), or the trunk holds its tip, here and on the remote (one side ahead is a
+//! lane still at work, and both stay). A `cure-a-red/` branch has no room and no receipt, so it has only two: made at or
+//! after `work.gc_names_since` and unmoved past `work.gc_landed_idle_s`, and the trunk holding its tip.
+//! `work.gc_names_any_age` is a lane's setting and does not count for one. A roomless name takes no remote name with it:
+//! the rescue pin is local.
 //! Commits only its reflog names (an amend, a reset) are pinned under `work.gc_rescue_namespace` first, as a room's are,
 //! since the reflog goes with the name. Each deletion names the tip it was judged at, so a name that moved in between
 //! stays: `update-ref` compares it here, `--force-with-lease` on the remote. An answer that does not read keeps all.
@@ -24,8 +28,9 @@
 //! `<common>/fleet-work-gc-orphan-said.json`, the rotation cursor's own file (preview reads, never writes; applying
 //! writes). Every other lane is pushed as today, and nothing is deleted.
 
-use super::{admin_branch, batch_unreached, cache, check_reflog_backend, idle_seconds_fast, is_oid, made_here, read_head_reflog, resolve_room_gitdirs, GcGit, Room, Verdict, STANDING_S};
+use super::{admin_branch, batch_unreached, cache, check_reflog_backend, idle_seconds_fast, made_here, read_head_reflog, resolve_room_gitdirs, GcGit, Room, Verdict, STANDING_S};
 use crate::custody::{Book, Grants};
+use crate::gitread::oid;
 use crate::settings::Settings;
 use fleetd_infra::fs::{open_no_follow, replace_atomic, ReplaceOptions};
 use serde_json::{json, Value};
@@ -36,6 +41,13 @@ use std::path::{Path, PathBuf};
 
 /// Most names one pass takes, here and on the remote each: one bounded transaction and one bounded push.
 const PER_PASS: usize = 200;
+
+/// The branch a landing cure makes beside the landing it cured (`rust/crates/fleetd-actuators/src/cure_land.rs`, whose
+/// `LANES` is the maker). Nothing here makes it, so it has its own constant; what reads it is the list below.
+const CURE_BRANCH: &str = "cure-a-red/";
+
+/// The local names this pass reads: the lanes, and the branch a landing cure makes (`CURE_BRANCH`).
+const LOCAL_PREFIXES: [&str; 2] = ["refs/heads/lane/", "refs/heads/cure-a-red/"];
 
 /// Most lanes one pass pushes, each by its own `git push` so one the push hook refuses holds back no other.
 const PUSHES_PER_PASS: usize = 16;
@@ -136,7 +148,8 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
     }).collect();
     let all: BTreeSet<String> = tips.iter().map(|t| t.2.clone()).collect();
     if all.is_empty() { return out; }
-    let (Some(off), Some(far)) = (batch_unreached(gc, root, &all, &[trunk, "--remotes"]), refs(gc, root, &format!("refs/remotes/{remote}/lane/"))) else {
+    let lane_over_there = format!("refs/remotes/{remote}/lane/");
+    let (Some(off), Some(far)) = (batch_unreached(gc, root, &all, &[trunk, "--remotes"]), refs(gc, root, &[lane_over_there.as_str()])) else {
         out.failed.push("no lane pushed: which commits a remote holds is UNKNOWN".into());
         return out;
     };
@@ -182,7 +195,7 @@ pub(super) fn push_unpushed(root: &Path, common: Option<&Path>, trunk: Option<&s
             Some(trunk_sha) => match fleetd_infra::revlist_cache::merge_base_oid(common, tip, trunk_sha, || -> Result<Option<String>, ()> {
                 let ran = gc.call(common, &["merge-base", "--end-of-options", tip, trunk_sha], None);
                 if ran.ok() {
-                    Ok(ran.out.lines().find(|l| is_oid(l.trim())).map(str::trim).map(str::to_owned))
+                    Ok(ran.out.lines().find(|l| oid(l.trim())).map(str::trim).map(str::to_owned))
                 } else if ran.code == 1 && ran.err.trim().is_empty() {
                     Ok(None) // git's own answer for two histories that share no commit
                 } else {
@@ -300,12 +313,10 @@ fn parse_reflog(bytes: &[u8]) -> Option<(i64, i64, BTreeSet<String>)> {
     let (mut made, mut moved) = (None, 0);
     let mut tips = BTreeSet::new();
     for line in text.lines() {
-        let len = line.split(' ').next()?.len();
-        let (old, new) = crate::retire::reflog_line(line, len)?;
-        let at = super::parse_reflog_header(line.split('\t').next()?)?.0;
+        let (at, old, new) = crate::gitread::reflog_header(line.split('\t').next()?)?;
         made.get_or_insert(at);
         moved = moved.max(at);
-        tips.extend([old, new].into_iter().filter(|o| o.bytes().any(|b| b != b'0')));
+        tips.extend([old, new].into_iter().filter(|o| o.bytes().any(|b| b != b'0')).map(str::to_owned));
     }
     Some((made?, moved, tips))
 }
@@ -321,11 +332,13 @@ fn own_commits(common: &Path, lane: &str, cap: u64) -> Result<BTreeSet<String>, 
     }
 }
 
-/// `{name: tip}` of every ref under `prefix`; None when git did not answer.
-fn refs(gc: &GcGit, root: &Path, prefix: &str) -> Option<BTreeMap<String, String>> {
-    let ran = gc.call(root, &["for-each-ref", "--format=%(objectname) %(refname)", prefix], None);
+/// `{name: tip}` of every ref under any of `prefixes`; None when git did not answer.
+fn refs(gc: &GcGit, root: &Path, prefixes: &[&str]) -> Option<BTreeMap<String, String>> {
+    let mut asked = vec!["for-each-ref", "--format=%(objectname) %(refname)"];
+    asked.extend(prefixes);
+    let ran = gc.call(root, &asked, None);
     if !ran.ok() || !ran.err.is_empty() { return None; }
-    ran.out.lines().map(|l| l.split_once(' ').filter(|(o, _)| is_oid(o)).map(|(o, n)| (n.to_owned(), o.to_owned()))).collect()
+    ran.out.lines().map(|l| l.split_once(' ').filter(|(o, _)| oid(o)).map(|(o, n)| (n.to_owned(), o.to_owned()))).collect()
 }
 
 /// The roomless lanes this host filed as SUPERSEDED (`fab work release <lane> --superseded REASON`, whose receipt
@@ -357,9 +370,12 @@ fn superseded_here(state_root: &Path, root: &Path, common: &Path, gc: &GcGit, no
     }).collect()
 }
 
-/// Every branch a worktree has checked out, or is rebasing or bisecting; None when git did not answer.
+/// Every branch a worktree has checked out, or is rebasing or bisecting; None when git did not answer. It asks for every
+/// prefix the pass reads ([`LOCAL_PREFIXES`]), so a branch a worktree holds is RUNNING whatever its name.
 fn in_use(gc: &GcGit, root: &Path) -> Option<BTreeSet<String>> {
-    let ran = gc.call(root, &["for-each-ref", "--format=%(worktreepath)%09%(refname)", "refs/heads/lane/"], None);
+    let mut asked = vec!["for-each-ref", "--format=%(worktreepath)%09%(refname)"];
+    asked.extend(LOCAL_PREFIXES);
+    let ran = gc.call(root, &asked, None);
     if !ran.ok() || !ran.err.is_empty() { return None; }
     Some(ran.out.lines().filter_map(|l| l.split_once('\t')).filter(|(at, _)| !at.is_empty()).map(|(_, n)| n.to_owned()).collect())
 }
@@ -428,8 +444,9 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
     // A trunk that is a local branch has no remote: its lanes have only their local names.
     let remote = trunk.strip_prefix("refs/remotes/").and_then(|t| t.split('/').next()).unwrap_or_default();
     let tracked = format!("refs/remotes/{remote}/");
-    let far = if remote.is_empty() { Some(BTreeMap::new()) } else { refs(gc, root, &format!("{tracked}lane/")) };
-    let (Some(local), Some(far)) = (refs(gc, root, "refs/heads/lane/"), far) else {
+    let lanes_over_there = format!("{tracked}lane/");
+    let far = if remote.is_empty() { Some(BTreeMap::new()) } else { refs(gc, root, &[lanes_over_there.as_str()]) };
+    let (Some(local), Some(far)) = (refs(gc, root, &LOCAL_PREFIXES), far) else {
         keep(&mut out, "the lane names did not read");
         return out;
     };
@@ -444,8 +461,12 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
         .map(|(n, tip)| (n.clone(), tip.clone()))
         .collect();
     let superseded = if lanes.is_empty() { BTreeSet::new() } else { superseded_here(state_root, root, common, gc, now_s, &lanes) };
+    let proof = |lane: &str| {
+        if lane.starts_with(CURE_BRANCH) { return aged(&format!("refs/heads/{lane}")); }
+        ended.contains(lane) || superseded.contains(lane) || any_age || aged(&format!("refs/heads/{lane}"))
+    };
     let here: Vec<(String, String)> = local.iter().filter_map(|(n, tip)| Some((n.strip_prefix("refs/heads/")?.to_owned(), tip.clone())))
-        .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || superseded.contains(lane) || any_age || aged(&format!("refs/heads/{lane}")))).collect();
+        .filter(|(lane, _)| busy.free(lane) && proof(lane)).collect();
     let listed = listed(gc, root, remote, settings);
     let there: Vec<(String, String)> = far.iter().filter(|_| listed).filter_map(|(n, tip)| Some((n.strip_prefix(&tracked)?.to_owned(), tip.clone())))
         .filter(|(lane, _)| busy.free(lane) && (ended.contains(lane) || here.iter().any(|(l, _)| l == lane) || any_age || aged(&format!("{tracked}{lane}")))).collect();
@@ -533,6 +554,8 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
                 }
             }
         }
+        // The remote's own refusal, kept for the line that says a name stays: a protected branch is not a lost right.
+        let mut refused: Option<String> = None;
         if !held_at_tip.is_empty() {
             let mut args = vec!["push".to_owned(), "--porcelain".to_owned()];
             args.extend(held_at_tip.iter().map(|(l, tip)| format!("--force-with-lease=refs/heads/{l}:{tip}")));
@@ -540,6 +563,18 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
             args.extend(held_at_tip.iter().map(|(l, _)| format!(":refs/heads/{l}")));
             let words: Vec<&str> = args.iter().map(String::as_str).collect();
             let ran = gc.git.run_remote(root, &words);
+            if !ran.ok() {
+                // One `!<tab>:refs/heads/<name><tab>[remote rejected] (REASON)` line per refusal; when nothing was
+                // answered, the first line of ran.err that is not empty. An address with a login in it is never
+                // printed, so a reason holding "://" is dropped whole.
+                refused = ran.out.lines()
+                    .find(|l| l.starts_with('!'))
+                    .and_then(|l| l.split('\t').nth(2))
+                    .map(str::to_owned)
+                    .or_else(|| ran.err.lines().find(|l| !l.trim().is_empty()).map(str::to_owned))
+                    .filter(|r| !r.contains("://"))
+                    .map(|r| r.chars().take(200).collect::<String>());
+            }
             for (lane, _) in &held_at_tip {
                 // One `-\t:refs/heads/<lane>\t[deleted]` line for each name the remote took away.
                 if ran.out.lines().any(|l| l.starts_with('-') && l.split('\t').nth(1) == Some(&format!(":refs/heads/{lane}"))) {
@@ -550,7 +585,11 @@ pub(super) fn retire(state_root: &Path, root: &Path, common: Option<&Path>, trun
             }
         }
         if !stay.is_empty() {
-            let why = format!("{} landed name(s) stay on {remote}", stay.len());
+            // A name that moved, or a remote that did not read, is not a refusal: the sentence stays as it is.
+            let why = match &refused {
+                Some(r) => format!("{} landed name(s) stay on {remote}: {r}", stay.len()),
+                None => format!("{} landed name(s) stay on {remote}", stay.len()),
+            };
             out.lines.push(format!("fab work gc: {why}"));
             out.failed.push(why);
         }

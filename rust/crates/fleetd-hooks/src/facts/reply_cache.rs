@@ -63,7 +63,7 @@ pub(crate) fn cached_stop_reply_file(global_dir: &Path, now_epoch: f64) -> Optio
         })
     });
     let wall = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(now_epoch);
-    let racy = fleetd_store::store_jit::racy_s(global_dir);
+    let racy = fleetd_store::store_jit::RACY_S;
     if wall - (stamp.mtime_ns() as f64 * 1e-9) >= racy && path_stamp(&path) == Some(stamp) {
         cache.lock().unwrap_or_else(|e| e.into_inner()).put(path, stamp, parsed.as_ref().map(Arc::clone), 0);
     }
@@ -95,7 +95,7 @@ pub(crate) fn cached_prompt_census(global_dir: &Path, now_epoch: f64) -> Arc<Par
         _ => ParsedCensus::Raw(empty_census_value()),
     });
     let wall = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(now_epoch);
-    let racy = fleetd_store::store_jit::racy_s(global_dir);
+    let racy = fleetd_store::store_jit::RACY_S;
     if wall - (stamp.mtime_ns() as f64 * 1e-9) >= racy && path_stamp(&path) == Some(stamp) {
         cache.lock().unwrap_or_else(|e| e.into_inner()).put(path, stamp, Arc::clone(&val), 0);
     }

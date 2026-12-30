@@ -72,7 +72,7 @@ impl ProductionRuleHost {
         Some(notice.block)
     }
 
-    /// The passive ending's own room (2400 B by default), beside `inject.posture_budget`'s notice.
+    /// The passive ending's own room (2400 B by default), beside the posture notice's 640 B room.
     pub(super) fn ending_budget(&self) -> usize {
         const DEFAULT_ENDING_BUDGET: usize = 2400;
         self.config.ending_budget.unwrap_or(DEFAULT_ENDING_BUDGET)
@@ -153,6 +153,83 @@ impl ProductionRuleHost {
         call.bound().map(|b| b.seat.clone()).filter(|s| !s.is_empty()).or_else(|| self.call_seat(call))
     }
 
+    /// The helper this call is: a headless one by its environment, a native one by its payload.
+    fn helper_of(&self, call: &Call) -> Option<String> {
+        let environ = call.peer_environ().unwrap_or(&self.config.environ);
+        environ.get(fleetd_chat::delivery::HELPER_AGENT_ENV).map(String::as_str)
+            .or_else(|| call.payload().get("agent_id").and_then(Value::as_str))
+            .map(str::trim).filter(|h| !h.is_empty()).map(str::to_owned)
+    }
+
+    /// Before a tool call: whose words from outside its turn stands under, and what such a turn may do (crate::outside_turn). None
+    /// where nobody outside can reach an agent, and on every other event.
+    pub(super) fn outside_marks(&self, call: &Call, settings: &BTreeMap<String, Value>) -> Option<(String, crate::outside_turn::Marks, BTreeSet<String>)> {
+        if call.event() != Event::PreToolUse { return None; }
+        let kinds = crate::outside_turn::kinds(&self.config.global_dir, settings)?;
+        let seat = self.judged_seat(call)?;
+        let marks = crate::outside_turn::marks(&self.config.global_dir, &seat, self.helper_of(call).as_deref(), call.payload(), call.adapter());
+        Some((seat, marks, kinds))
+    }
+
+    pub(super) fn outside_refusal(&self, call: &Call, settings: &BTreeMap<String, Value>, seat: &str, marks: &crate::outside_turn::Marks, kinds: &BTreeSet<String>) -> Option<String> {
+        let payload = call.payload();
+        let input = payload.get("tool_input").and_then(Value::as_object);
+        let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
+        // A member's mark holds no call of his own turn, but it goes along with his words (below).
+        if tool != "SendMessage" && matches!(marks, Ok(rows) if rows.is_empty()) { return None; }
+        let mut facts = self.call_facts(call);
+        let mut look = crate::outside_turn::Look {
+            seat, settings, kinds, cwd: payload.get("cwd").and_then(Value::as_str).filter(|c| c.starts_with('/')),
+            environ: call.peer_environ().unwrap_or(&self.config.environ), facts: facts.as_deref_mut(),
+        };
+        let refusal = crate::outside_turn::refusal(marks, &mut look, tool, input.unwrap_or(&Map::new()));
+        if refusal.is_some() || tool != "SendMessage" { return refusal; }
+        let to = input.and_then(|i| i.get("to").or_else(|| i.get("recipient"))).and_then(Value::as_str)?;
+        let from = self.helper_of(call).filter(|_| !crate::outside_turn::helpers_untold(call.adapter()));
+        crate::outside_turn::words_go(&self.config.global_dir, seat, from.as_deref(), to)
+    }
+
+    /// The seat whose own turn this event is of; none for a helper's, and where nobody outside can reach an agent.
+    fn outside_seat(&self, call: &Call) -> Option<String> {
+        if self.helper_of(call).is_some() { return None; }
+        crate::outside_turn::kinds(&self.config.global_dir, &self.live_settings())?;
+        self.judged_seat(call)
+    }
+
+    pub(super) fn outside_turn_begins(&self, call: &Call) {
+        let Some(seat) = self.outside_seat(call) else { return };
+        let (untold, text) = (crate::outside_turn::helpers_untold(call.adapter()), |key: &str| call.payload().get(key).and_then(Value::as_str));
+        if let Err(why) = if untold { fleetd_infra::outside::began_untold(&self.config.global_dir, &seat, text("session_id"), text("prompt").unwrap_or("")) } else { crate::outside_turn::begins(&self.config.global_dir, &seat, call.payload()) } {
+            eprintln!("fleetd: a turn of {seat} began and the marks of the last one could not be read or ended: {why}");
+        }
+    }
+
+    pub(super) fn outside_turn_ends(&self, call: &Call) {
+        let Some(seat) = self.outside_seat(call) else { return };
+        let untold = crate::outside_turn::helpers_untold(call.adapter());
+        if let Err(why) = if untold { fleetd_infra::outside::ended_untold(&self.config.global_dir, &seat, call.payload().get("session_id").and_then(Value::as_str)) } else { fleetd_infra::outside::ended(&self.config.global_dir, &seat) } {
+            eprintln!("fleetd: a turn of {seat} ended and its marks could not be: {why}");
+        }
+    }
+
+    /// A command of a marked turn goes on in the background: the turn that its end opens stands under the same marks.
+    pub(super) fn outside_left_running(&self, call: &Call) {
+        let Some(answer) = call.payload().get("tool_response").and_then(Value::as_object) else { return };
+        let ids: Vec<&str> = crate::settle::workingset::BG_KEYS.iter().filter_map(|key| answer.get(*key)?.as_str()).filter(|id| !id.trim().is_empty()).collect();
+        if ids.is_empty() { return; }
+        let Some(seat) = self.outside_seat(call) else { return };
+        for id in ids { crate::outside_turn::hand_on(&self.config.global_dir, &seat, id.trim(), false); }
+    }
+
+    /// A helper of a marked turn starts: the marks are its own for its life. Or it is over.
+    pub(super) fn outside_helper(&self, call: &Call, starts: bool) {
+        let Some(helper) = call.payload().get("agent_id").and_then(Value::as_str).map(str::trim).filter(|h| !h.is_empty()) else { return };
+        if crate::outside_turn::kinds(&self.config.global_dir, &self.live_settings()).is_none() { return; }
+        let Some(seat) = self.judged_seat(call) else { return };
+        if starts { crate::outside_turn::hand_on(&self.config.global_dir, &seat, helper, true); }
+        else if let Err(why) = fleetd_infra::outside::helper_over(&self.config.global_dir, &seat, helper) { eprintln!("fleetd: a helper of {seat} ended, and its mark still says it works ({why})"); }
+    }
+
     /// A `compaction.*_chars` setting as this call's seat has it.
     pub(super) fn carry_chars(&self, call: &Call, key: &str) -> usize {
         carry_chars(&self.live_settings.current(), &self.config.global_dir, self.call_seat(call).as_deref(), key)
@@ -164,6 +241,18 @@ impl ProductionRuleHost {
         payload.get("agent_id").and_then(Value::as_str).filter(|a| !a.trim().is_empty())?;
         crate::answer_limit::brief_owed(Some(self.config.front_state_root()), event, payload, |since, at| crate::history::brief_arrived(payload, since, at))
             .then(|| crate::history::told_again(payload, 0, self.carry_chars(call, crate::history::BRIEF_CHARS)).brief)?
+    }
+
+    /// The line a headless helper with no edit hears with a tool result (crate::wander).
+    pub(super) fn no_edit_yet(&self, call: &Call) -> Option<String> {
+        let (payload, settings) = (call.payload(), self.live_settings.current());
+        let limits = [("hooks.first_edit_calls", 80), ("hooks.same_call_times", 5)].map(|(key, shipped)| settings.get(key).and_then(Value::as_u64).unwrap_or(shipped));
+        crate::wander::note(payload, limits, &|| {
+            let row = fleetd_seats::duty::helper_row(payload.get("agent_id")?.as_str()?, &self.call_seat(call)?)?;
+            let row = self.config.tasks.get()?.row_nonblocking(&row).ok().flatten()?;
+            let comments = row.get("comments").and_then(Value::as_array).into_iter().flatten().filter_map(|c| c.get("text"));
+            Some(row.get("next").into_iter().chain(comments).filter_map(Value::as_str).collect::<Vec<_>>().join("\n"))
+        })
     }
 
     /// Resolve the seat a call speaks for: caller env `FLEET_CHAT_NAME`/`MELD_CHAT_NAME`, else the seat its key proves
@@ -422,7 +511,11 @@ pub(super) fn load_rules_dir(
         lane: Some(Arc::clone(lane)),
         fallback_root: Arc::clone(&config.fallback_root),
         tasks: Arc::clone(&config.tasks),
+        lands: Arc::clone(&config.lands),
         git_bin: config.git_bin.clone(),
+        door_quiet_s: config.door_quiet_s,
+        owed_cache_s: config.owed_cache_s,
+        refocus_every_turns: config.refocus_every_turns,
     };
     let provider = Arc::new(move |call: &Call| -> Box<dyn FactHost> { Box::new(base.host_for(call)) });
 
@@ -527,7 +620,7 @@ pub(super) fn unsaid_on_background(call: &Call, answers: &mut [RuleAnswer], ask_
         return;
     }
     for answer in answers.iter_mut().filter(|a| matches!(a.verdict, RuleVerdict::Note { .. })) {
-        answer.effects.retain(|e| ask_said && e.op == "mood_ask_mark");
+        answer.effects.retain(|e| ask_said && matches!(e.op.as_str(), "mood_ask_mark" | "lead_sentence_mark"));
     }
 }
 
@@ -705,20 +798,27 @@ impl ProductionRuleHost {
                     angle_wait_drop_job(&mut answer.effects, jid);
                     continue;
                 }
-                // Read the front's own process environment (never peer_environ).
-                match angle_wait_fabd_state(&self.config.global_dir, live, &self.config.environ, jid) {
-                    Some(true) => {
+                let project = self.lane.project_of(call.payload());
+                match angle_wait_fabd_state(&self.config.global_dir, live, &self.config.environ, jid, project.as_deref()) {
+                    Some(Some(true)) => {
                         angle_wait_stamp_red(&mut answer.effects, now);
                         answer.verdict = RuleVerdict::Abstain;
                         angle_wait_drop_job(&mut answer.effects, jid);
                         continue;
                     }
-                    Some(false) => {
+                    Some(Some(false)) => {
                         answer.verdict = RuleVerdict::Abstain;
                         angle_wait_drop_job(&mut answer.effects, jid);
                         continue;
                     }
-                    None => {}
+                    Some(None) => {}
+                    None => {
+                        answer.verdict = RuleVerdict::Abstain;
+                        if let Some(ref tgt) = target {
+                            angle_wait_unsay_job(&mut answer.effects, tgt);
+                        }
+                        continue;
+                    }
                 }
             }
             let red_at = angle_wait_red_at(&answer.effects);
@@ -775,25 +875,19 @@ fn angle_wait_drop_job(effects: &mut [crate::Effect], job_id: &str) {
         if let Some(jobs) = val.get_mut("jobs").and_then(Value::as_object_mut) {
             jobs.remove(job_id);
         }
-        if val.get("current").and_then(Value::as_str) == Some(job_id) {
-            val.insert("current".to_owned(), Value::Null);
-        }
         if let Some(said) = val.get_mut("said").and_then(Value::as_array_mut) {
             said.retain(|v| v.as_str() != Some(job_id));
         }
     }
 }
 
-/// The job ids angle-wait state holds: its `jobs` keys and `current`.
+/// The job ids angle-wait state holds: its `jobs` keys.
 fn angle_wait_tracked_jobs(effects: &[crate::Effect]) -> Vec<String> {
     let mut out = Vec::new();
     for e in effects.iter().filter(|e| e.op == "set_state") {
         let Some(val) = e.args.get("value").and_then(Value::as_object) else { continue };
         if let Some(jobs) = val.get("jobs").and_then(Value::as_object) {
             out.extend(jobs.keys().filter(|k| is_fab_job_id(k)).cloned());
-        }
-        if let Some(cur) = val.get("current").and_then(Value::as_str).filter(|c| is_fab_job_id(c)) {
-            out.push(cur.to_owned());
         }
     }
     out.sort();
@@ -875,13 +969,13 @@ fn angle_wait_response_ended(payload: &crate::payload::Payload, jid: &str) -> bo
     mentions_jid && texts.into_iter().any(text_indicates_job_ended)
 }
 
-/// `Some(true)` = FAILED, `Some(false)` = ended other, `None` = still active or unreadable (fail-open).
 fn angle_wait_fabd_state(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
     environ: &BTreeMap<String, String>,
     job_id: &str,
-) -> Option<bool> {
+    project: Option<&str>,
+) -> Option<Option<bool>> {
     let home = environ.get("HOME").filter(|s| !s.is_empty()).map(String::as_str);
     let root = crate::settle::expand_dir(global_dir, settings, home, "fabd_node.root", Some("{global}/fabd"));
     let sock = environ
@@ -906,13 +1000,18 @@ fn angle_wait_fabd_state(
     let _ = s.set_write_timeout(Some(std::time::Duration::from_millis(200)));
     fleetd_infra::frame::write_frame(&mut s, &json!({"op": "hello", "proto": 1u32, "client": "angle-wait-check", "token": token}), 1 << 20).ok()?;
     if fleetd_infra::frame::read_frame::<_, Value>(&mut s, 1 << 20).ok()?.get("ok").and_then(Value::as_bool) != Some(true) { return None; }
-    fleetd_infra::frame::write_frame(&mut s, &json!({"op": "job.get", "job": job_id}), 1 << 20).ok()?;
+    let mut job_get = json!({"op": "job.get", "job": job_id});
+    if let Some(p) = project {
+        job_get["project"] = json!(p);
+    }
+    fleetd_infra::frame::write_frame(&mut s, &job_get, 1 << 20).ok()?;
     let resp: Value = fleetd_infra::frame::read_frame(&mut s, 1 << 20).ok()?;
     let job = (resp.get("ok").and_then(Value::as_bool) == Some(true)).then(|| resp.get("job"))??;
     match job.get("state").and_then(Value::as_str) {
-        Some("FAILED") => Some(true),
-        Some("SUCCEEDED" | "CANCELLED" | "CANCEL_REQUESTED") => Some(false),
-        _ if job.get("terminal").and_then(Value::as_bool) == Some(true) => Some(false),
+        Some("FAILED") => Some(Some(true)),
+        Some("SUCCEEDED" | "CANCELLED" | "CANCEL_REQUESTED") => Some(Some(false)),
+        _ if job.get("terminal").and_then(Value::as_bool) == Some(true) => Some(Some(false)),
+        Some("RUNNING" | "ACCEPTED" | "DISPATCHED" | "UNKNOWN") => Some(None),
         _ => None,
     }
 }

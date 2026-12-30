@@ -10,6 +10,9 @@ use std::collections::BTreeMap;
 pub struct Ksig {
     pub v: u32, pub pk: String, pub sig: String,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub at: Option<u64>,
+    /// Shared-room decision metadata (`ksig.rc`). The signature covers the words and the sender,
+    /// not the running number and the rule, which are the home's word.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub rc: Option<serde_json::Value>,
     #[serde(default, flatten)] pub extra: BTreeMap<String, serde_json::Value>,
 }
 

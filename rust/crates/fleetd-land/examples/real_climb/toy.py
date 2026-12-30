@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The landing process itself at a speed no real project of ours has: toy.py FLEET_LAND_BINARY RUNGS_JSON
 
-RUNGS_JSON: a list of {"rate": an hour, "minutes": 15, "rooms": 8, "push_ms": 0, "compact_log": false, "door": {..}, "follow": {"lowest", "highest", "cores"}}. The clock, Git, the log on the disk, the orders,
+RUNGS_JSON: a list of {"rate": an hour, "minutes": 15, "rooms": 8, "push_ms": 0, "compact_log": false, "door": {..}}. The clock, Git, the log on the disk, the orders,
 the checks and the tests are real, the project is not: AREAS folders of one Python module and one test each. The type check
 compiles every module, which takes a second or two. Each change writes one line that no other writes, and no neighbour of
 one, so all of them join; CLASH of them write the very line of one before them, and only these may be refused for a clash. BAD
@@ -182,8 +182,8 @@ class Project:
     """One landing engine with a home, a copy, rooms and authors of its own. It shares with its neighbours what the job has: cores, memory and disk."""
 
     def __init__(self, number, i, r, rate, neighbours):
-        self.i, self.r, self.rate, minutes, follow = i, r, rate, r.get("minutes", 15), r.get("follow")
-        rooms = follow["highest"] if follow else r.get("rooms", 8)
+        self.i, self.r, self.rate, minutes = i, r, rate, r.get("minutes", 15)
+        rooms = r.get("rooms", 8)
         came = r.get("asked_at") or [n * 3600 / rate for n in range(round(rate * minutes / 60))]
         # Neighbours at one pace do not ask in the same instant; project 0 asks at the same seconds with or without them.
         self.came = [at + i * 3600 / rate / neighbours for at in came]
@@ -211,7 +211,7 @@ class Project:
         self.log, self.orders = os.path.join(land, "toy.jsonl"), os.path.join(land, "toy.orders")
         self.settings = os.path.join(land, "toy.json")
         json.dump({"project": project, "log": self.log, "fab": os.path.join(HERE, "fab_here.py"), "door": {**engine["door"], "checks_at_once": rooms, **r.get("door", {})}, "engine": engine["engine"], "compact_log": r.get("compact_log", False), "list_wall_ms": 60000, "tests_a_job": 400, "tests_jobs": [],
-                   "rooms": {"start": start, "dir": os.path.join(self.folder, "said"), "runner": "rooms", "follow": follow, "again_ms": 5000, "free_ms": 600000, "silent_ms": 600000}}, open(self.settings, "w"), indent=1)
+                   "rooms": {"start": start, "dir": os.path.join(self.folder, "said"), "runner": "rooms", "again_ms": 5000, "free_ms": 600000, "silent_ms": 600000}}, open(self.settings, "w"), indent=1)
         os.makedirs(self.orders)
         self.rooms, self.asked, self.ends, self.line, self.size, self.peak, self.wrote, self.n = rooms, {}, {}, [], [], 0, {}, 0
 
@@ -338,7 +338,7 @@ def rung(number, r):
     for p in projects:
         say(f"RUNG {number} project {p.i}: {p.rate} an hour for {minutes} minutes, {len(p.changes)} changes, {sum(k in ('types', 'test') for _, k in p.changes)} planted bad, {sum(k == 'clash' for _, k in p.changes)} planted clashes, {p.rooms} rooms of 1 core, push acted {r.get('push_ms', 0)} ms")
     ran = json.load(open(projects[0].settings))
-    print("SETTINGS", json.dumps({"rung": number, "rates": rates, "door": ran["door"], "engine": ran["engine"], "compact_log": ran["compact_log"], "follow": ran["rooms"]["follow"], "cores_of_job": len(os.sched_getaffinity(0))}), flush=True)
+    print("SETTINGS", json.dumps({"rung": number, "rates": rates, "door": ran["door"], "engine": ran["engine"], "compact_log": ran["compact_log"], "cores_of_job": len(os.sched_getaffinity(0))}), flush=True)
     for p in projects:
         p.start()
     zero, next_look, next_mark = time.time() + 20, 0, 60  # the rooms come up

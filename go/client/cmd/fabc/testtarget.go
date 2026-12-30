@@ -263,13 +263,13 @@ func readManifest(text string) (name string, declared []string, auto, ok bool) {
 	return name, declared, auto, named
 }
 
-// testTargets is the test targets of the one package named crate in tree; ok is false when there is no such one package
-// or its manifest cannot be read.
-func testTargets(repo, tree, crate string) (targets []string, ok bool) {
+// testTargets is the test targets of the one package named crate in tree, and tests is that package's tests folder;
+// ok is false when there is no such one package or its manifest cannot be read.
+func testTargets(repo, tree, crate string) (targets []string, tests string, ok bool) {
 	found, err := fabd.Git(repo, "grep", "--full-name", "-l", "-E", `^[[:space:]]*name[[:space:]]*=[[:space:]]*["']`+crate+`["']`,
 		tree, "--", ":(top,glob)**/Cargo.toml")
 	if err != nil {
-		return nil, false
+		return nil, "", false
 	}
 	matches := 0
 	for _, line := range strings.Split(found, "\n") {
@@ -279,24 +279,25 @@ func testTargets(repo, tree, crate string) (targets []string, ok bool) {
 		}
 		text, err := fabd.Git(repo, "show", tree+":"+manifest)
 		if err != nil {
-			return nil, false
+			return nil, "", false
 		}
 		name, declared, auto, readable := readManifest(text)
 		if !readable {
-			return nil, false
+			return nil, "", false
 		}
 		if name != crate {
 			continue
 		}
 		matches++
 		targets = declared
+		tests = path.Join(path.Dir(manifest), "tests")
 		if !auto {
 			continue
 		}
-		dir := path.Join(path.Dir(manifest), "tests") + "/"
+		dir := tests + "/"
 		files, err := fabd.Git(repo, "ls-tree", "--full-tree", "-r", "--name-only", tree, "--", dir)
 		if err != nil {
-			return nil, false
+			return nil, "", false
 		}
 		for _, file := range strings.Split(files, "\n") {
 			rel := strings.TrimPrefix(strings.TrimSpace(file), dir)
@@ -308,21 +309,68 @@ func testTargets(repo, tree, crate string) (targets []string, ok bool) {
 		}
 	}
 	slices.Sort(targets)
-	return slices.Compact(targets), matches == 1 && len(targets) > 0
+	return slices.Compact(targets), tests, matches == 1 && len(targets) > 0
+}
+
+func holdsTarget(repo, tree, tests, module string) []string {
+	found, err := fabd.Git(repo, "grep", "--full-name", "-l", "-E",
+		`^[[:space:]]*((pub|pub\([a-z_]+\))[[:space:]]+)?mod[[:space:]]+`+regexp.QuoteMeta(module)+`[[:space:]]*;`,
+		tree, "--", tests)
+	if err != nil {
+		return nil
+	}
+	var holders []string
+	for _, line := range strings.Split(found, "\n") {
+		_, file, cut := strings.Cut(strings.TrimSpace(line), ":")
+		if !cut {
+			continue
+		}
+		rel := strings.TrimPrefix(file, tests+"/")
+		if stem, main := strings.CutSuffix(rel, "/main.rs"); main && !strings.Contains(stem, "/") {
+			holders = append(holders, stem)
+		} else if stem, source := strings.CutSuffix(rel, ".rs"); source && !strings.Contains(stem, "/") {
+			holders = append(holders, stem)
+		}
+	}
+	return slices.Compact(holders)
 }
 
 // missingTestTarget is the refusal for a command that names a test target tree does not have, or "".
 func missingTestTarget(repo, tree string, command []string) string {
 	for _, ask := range testAsks(command) {
-		targets, ok := testTargets(repo, tree, ask.crate)
+		targets, tests, ok := testTargets(repo, tree, ask.crate)
 		if !ok {
 			continue
 		}
 		for _, name := range ask.names {
-			if !slices.Contains(targets, name) {
-				return fmt.Sprintf("fab: REFUSED, nothing sent: %s has no test target named %s (its targets are %s). Run one of them, --test %s -- %s::<test>, and give the filter as the test's own name, with no target in front of it",
-					ask.crate, name, strings.Join(targets, ", "), targets[0], name)
+			if slices.Contains(targets, name) {
+				continue
 			}
+			list := strings.Join(targets, ", ")
+			var holds []string
+			for _, target := range holdsTarget(repo, tree, tests, name) {
+				if slices.Contains(targets, target) {
+					holds = append(holds, target)
+				}
+			}
+			if len(holds) > 0 {
+				// Two targets may hold the same module: both are named, and neither is asked about.
+				flags, joined, word := "", strings.Join(holds, " and "), "target"
+				if len(holds) > 1 {
+					word = "targets"
+				}
+				for _, target := range holds {
+					flags += " --test " + target
+				}
+				return fmt.Sprintf("fab: REFUSED, nothing sent: %s has no test target named %s (its targets are %s). "+
+					"%s is part of the %s %s: cargo test -p %s%s %s::<test>, and give the filter as the test's own "+
+					"name, with no target in front of it",
+					ask.crate, name, list, name, word, joined, ask.crate, flags, name)
+			}
+			// Nothing holds the module, or git did not answer: today's words, and no proposal.
+			return fmt.Sprintf("fab: REFUSED, nothing sent: %s has no test target named %s (its targets are %s). Run one "+
+				"of them, and give the filter as the test's own name, with no target in front of it",
+				ask.crate, name, list)
 		}
 	}
 	return ""
@@ -469,8 +517,9 @@ func runnerFor(name string) string {
 	return ""
 }
 
-// scriptWrites is the text a script gives to a program that MAKES a file: what a redirect names, what tee or
-// --output, --out or -o names, and what cp, mv, ln, touch or install is given.
+// scriptWrites is the text ONE command gives to a program that makes a file: what a redirect names, what tee or
+// --output, --out or -o names, and what cp, mv, ln, touch or install makes. The caller hands in one command at a time
+// ([`commandsOf`]) and joins what every command writes: a file the script makes anywhere is the job's own.
 func scriptWrites(words []shellWord) []string {
 	var written []string
 	for i, word := range words {
@@ -485,27 +534,76 @@ func scriptWrites(words []shellWord) []string {
 				written = append(written, words[i+1].text)
 			}
 		}
+		if strings.HasPrefix(text, "-") {
+			flag, value, joined := strings.Cut(text, "=")
+			if flag == "--output" || flag == "--out" || flag == "-o" {
+				if joined {
+					written = append(written, value)
+				} else if i+1 < len(words) {
+					written = append(written, words[i+1].text)
+				}
+			}
+			continue
+		}
+		if !isProgramWord(words, i) {
+			// `pip install -r FILE` reads its file: install is a word of pip there, not a program that makes one.
+			continue
+		}
 		switch path.Base(text) {
-		case "tee", "cp", "mv", "ln", "touch", "install":
+		case "tee", "touch":
 			for _, next := range words[i+1:] {
 				if !strings.HasPrefix(next.text, "-") {
 					written = append(written, next.text)
 				}
 			}
-		default:
-			if strings.HasPrefix(text, "-") {
-				flag, value, joined := strings.Cut(text, "=")
-				if flag == "--output" || flag == "--out" || flag == "-o" {
-					if joined {
-						written = append(written, value)
-					} else if i+1 < len(words) {
-						written = append(written, words[i+1].text)
-					}
+		case "cp", "mv", "ln", "install":
+			target := slices.ContainsFunc(words[i+1:], func(w shellWord) bool {
+				return w.text == "-t" || w.text == "--target-directory" || strings.HasPrefix(w.text, "--target-directory=")
+			})
+			var last string
+			for _, next := range words[i+1:] {
+				if !strings.HasPrefix(next.text, "-") {
+					last = next.text
 				}
+			}
+			if last != "" && !target {
+				written = append(written, last)
 			}
 		}
 	}
 	return written
+}
+
+// wrappers are the words a command may open with before the name of its program.
+var wrappers = []string{"sudo", "env", "command", "nohup", "nice", "time", "exec", "builtin"}
+
+// isProgramWord says whether words[i] names the program of its command: it is the first word, or every word before it is
+// a wrapper or an assignment (`FOO=1 cp a b`). A word that is an operand of another program is none (`pip install -r f`).
+func isProgramWord(words []shellWord, i int) bool {
+	for _, before := range words[:i] {
+		if !slices.Contains(wrappers, path.Base(before.text)) && !strings.Contains(before.text, "=") {
+			return false
+		}
+	}
+	return true
+}
+
+func commandsOf(words []shellWord) [][]shellWord {
+	out := [][]shellWord{words}
+	for i, word := range words {
+		if i+2 >= len(words) || word.redirect || words[i+1].redirect || words[i+2].redirect {
+			continue
+		}
+		if !shellNames.MatchString(path.Base(word.text)) || !shellFlag.MatchString(words[i+1].text) {
+			continue
+		}
+		if inner, ok := shellSegments(words[i+2].text); ok {
+			for _, segment := range inner {
+				out = append(out, commandsOf(segment)...)
+			}
+		}
+	}
+	return out
 }
 
 // shellNames the shells a script may hand a nested script to.
@@ -542,7 +640,12 @@ func everyCommandWord(command []string) []string {
 		for _, segment := range segments {
 			flat = append(flat, nestedScript(segment)...)
 		}
-		written := scriptWrites(flat)
+		var written []string
+		for _, segment := range segments {
+			for _, one := range commandsOf(segment) {
+				written = append(written, scriptWrites(one)...)
+			}
+		}
 		for _, word := range flat {
 			if !slices.Contains(written, word.text) {
 				words = append(words, word.text)

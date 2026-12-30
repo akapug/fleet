@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const TERMINAL: [&str; 3] = ["SUCCEEDED", "FAILED", "CANCELLED"];
 /// The attempt extra the engine stamps when it first sees the attempt running (`JobEngine::register_launch`).
 pub const RUNNING_MS_KEY: &str = "running_ms";
-/// In an answer cut by the store's load bound: the epoch second since which every job is in it
-/// (`StoreSnapshot::finished_held_since_ms`). Absent when the answer holds all it was asked for.
+/// In an answer cut by the store's load bound: the epoch second since which every FINISHED job is in it, every
+/// unfinished one whatever its age (`StoreSnapshot::finished_held_since_ms`). Absent when the answer holds all it was
+/// asked for.
 pub const HELD_SINCE_KEY: &str = "held_since";
 pub const HELD_WHERE_KEY: &str = "held_where";
 const MS_PER_S: f64 = 1000.0;

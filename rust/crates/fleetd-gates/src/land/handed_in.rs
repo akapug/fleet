@@ -6,7 +6,7 @@
 use super::{git, lanetask, never_ship};
 use crate::commitguard::{git::Repo as WorkTree, rail_push};
 use fleetd_infra::time::UtcTimestamp;
-use fleetd_land::enter_merge::{Merge, Merger, Repo, Take};
+use fleetd_land::enter_merge::{only_blind, Merge, Merger, Repo, Take};
 use fleetd_land::kinds::{Commits, Fault, Place, Project};
 use fleetd_land::right::Entry;
 use serde_json::{Map, Value};
@@ -255,6 +255,8 @@ fn hooks(entry: &Entry, project: &Project, place: &Place) -> Result<Vec<String>,
     };
     match asked() {
         Ok(None) => Ok(Vec::new()),
+        // It judged nothing for want of a sign-in. The push asks it anew, and there the change waits, or gets the no it earns.
+        Ok(Some(words)) if only_blind(&words) => Ok(Vec::new()),
         Ok(Some(words)) => Err(Fault(format!("the project's pre-push hook refuses it, in its own words:\n{words}"))),
         // Not an answer of the hooks: they are asked again at the push.
         Err(why) => Ok(vec![format!("the pre-push hook was not asked now: {why}")]),

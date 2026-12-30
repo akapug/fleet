@@ -9,6 +9,7 @@ pub const DUTY: &str = "store + settings";
 
 pub mod dispatchaudience;
 mod configs_cli;
+pub use configs_cli::config_kind;
 mod cultureverb;
 pub mod events;
 pub mod grants;

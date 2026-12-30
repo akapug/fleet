@@ -143,13 +143,6 @@ impl Guard {
         (self.settings)(key).and_then(|v| val::as_i64(&v)).unwrap_or(0)
     }
 
-    fn words(&self, key: &str) -> Vec<String> {
-        match (self.settings)(key) {
-            Some(v) => val::as_list(&v).map(|a| a.iter().filter_map(|x| x.as_str()).map(str::to_owned).collect()).unwrap_or_default(),
-            None => Vec::new(),
-        }
-    }
-
     /// Why the slice-limits piece is off, or None when it is installed.
     /// A missing document is installed. An unreadable one moves nothing.
     fn piece_off(&self) -> Option<String> {
@@ -250,7 +243,9 @@ impl Guard {
             let n = self.rounds.get(name).copied().unwrap_or(0);
             self.rounds.insert(name.to_owned(), n + 1);
             let unit = if n == 0 { format!("{stem}.scope") } else { format!("{stem}-{}.scope", n + 1) };
-            let line = if is_tool_scope(&self.words("box_weight.tool_scopes"), &unit) {
+            /// Globs of systemd scope names that carry the tool-call cgroup line.
+            const TOOL_SCOPES: [&str; 2] = ["fleet-call-*.scope", "fleet-escape-run-*.scope"];
+            let line = if is_tool_scope(&TOOL_SCOPES, &unit) {
                 tool_props(self.int("box_weight.tool_memory_high_mb"), self.int("box_weight.tool_io_weight"))
             } else {
                 Vec::new()
@@ -459,7 +454,7 @@ fn adopt_argv(
     argv
 }
 
-fn is_tool_scope(globs: &[String], name: &str) -> bool {
+fn is_tool_scope(globs: &[&str], name: &str) -> bool {
     globs.iter().any(|g| glob_one(g, name))
 }
 

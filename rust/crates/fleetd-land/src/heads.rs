@@ -6,7 +6,7 @@ use crate::bad::Bad;
 use crate::behind;
 use crate::clocks::{Clocks, Mark};
 use crate::joined::Builds;
-use crate::kinds::{TestsBehind, Answer, Change, ChangeId, Check, Fault, Landed, Oid, Proof, Refusal, TestId};
+use crate::kinds::{TestsBehind, Answer, Change, ChangeId, Check, Fault, Landed, Oid, Project, Proof, Refusal, TestId};
 use crate::log::{self, Catalog, Ended, Ending, Entry, Event, IncrementalCache, Strange};
 use crate::names::Names;
 use crate::project::Kept;
@@ -254,14 +254,16 @@ impl WatchHeads {
                 } else if !did.starts_with("begins") {
                     self.behind_own = false;
                 }
-                if let Some(ended) = ended {
+                // Every test of the head stands on a carried answer: nothing was asked, and the head is tested all the same.
+                let carried = || tally.as_ref().filter(|t| t.whole() && t.carried > 0).map(|_| Ended { asked: 0, answered: 0 });
+                if let Some(ended) = ended.or_else(carried) {
                     if let Some(t) = tally.clone().or_else(|| behind::tally(did)) {
                         // A round that was cut continues the streak: it answered fewer tests than it asked.
                         // `due` is not that: a round that answered all it asked can still hold `due` tests (reds
                         // waiting for their green, what became due meanwhile), and saying "time limit" there is false.
                         self.behind_due_streak = if ended.answered < ended.asked { self.behind_due_streak.saturating_add(1) } else { 0 };
                         let whole = t.whole();
-                        self.behind_round = Some((entry.at_ms, t, *ended));
+                        self.behind_round = Some((entry.at_ms, t, ended));
                         if whole && self.behind_parts_incomplete.as_ref().is_none_or(|held| *round != held.round) {
                             self.behind_parts_incomplete = None;
                         }
@@ -285,7 +287,7 @@ impl WatchHeads {
             }
         }
         if let Event::Listed { place, .. } = &entry.event {
-            self.behind_parts_incomplete = self.behind_parts_incomplete.take().filter(|held| !same_commit(&held.words, place.commit.as_str()));
+            self.behind_parts_incomplete = self.behind_parts_incomplete.take().filter(|held| same_commit(&held.words, place.commit.as_str()));
         }
         self.lints.read(one);
         self.now.take(&entry);
@@ -773,15 +775,24 @@ pub fn at(from: &Path, commit: Option<&Oid>, now_ms: u64) -> One {
         return not(State::UnknownProject, format!("no settings of the landing system at {}", from.display()));
     }
     match kept_log(from) {
-        Ok((log, Some(kept))) => crate::answered::one(&log, &kept.project, commit, now_ms),
+        Ok((log, Some(kept))) => at_project(&log, &from.with_extension(""), &kept.project, commit, now_ms),
         Ok((_, None)) => not(State::UnknownProject, format!("no settings in {}", from.display())),
         Err(why) => not(State::LogUnreadable, why.0),
     }
 }
 
-/// Number of landing log paths currently held in the shared incremental cache.
-pub fn cache_entries() -> usize {
-    heads_cache().entries_len()
+/// Like [`at`] when the engine's project is already known, including engines without a settings file.
+pub fn at_project(log: &Path, store: &Path, project: &Project, commit: Option<&Oid>, now_ms: u64) -> One {
+    let files_at = |at: &Oid| {
+        let names = crate::watch::git(&store.join(".git"), &["ls-tree", "-r", "-z", "--name-only", at.as_str()], b"")?;
+        Some(String::from_utf8(names).ok()?.split_terminator('\0').map(str::to_owned).collect())
+    };
+    crate::answered::one(log, project, commit, &files_at, now_ms)
+}
+
+/// Like [`whole_green`] with the engine's effective checks and whole-suite paths.
+pub fn whole_green_project(log: &Path, project: &Project) -> Result<Option<Oid>, Fault> {
+    crate::answered::newest_green(log, Some(project))
 }
 
 /// Reads compact lifecycle entries (`Asked`, `Landed`, `Refused`, `TakenOut`, rewritten `Through`) from `log`
@@ -840,6 +851,8 @@ pub struct Shown {
     pub open: Vec<OpenRed>,
     /// Every red that is over: from when to when.
     pub mended: Vec<(u64, u64)>,
+    /// [`Reds::over`].
+    pub over: Vec<Arc<OverRed>>,
     /// [`Reds::judged`]: the commits a test gave its answer on.
     pub judged: BTreeSet<Oid>,
     /// [`Reds::shaky`].
@@ -859,7 +872,7 @@ pub struct RoundLag {
 }
 
 /// Full watch state of one landing log, as land-watch holds it between looks.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct WatchShown {
     pub beats: crate::engine::Still,
     pub reds: Shown,
@@ -882,9 +895,39 @@ pub struct WatchShown {
     pub speed: crate::speed::SpeedSamples,
     generation: u64,
     next_seq: u64,
+    reads: log::IncrementalCache<WatchHeads>,
 }
 
-/// Brings `shown` up to date from [`watch_cache`], reading only delta bytes
+impl Default for WatchShown {
+    fn default() -> Self {
+        Self {
+            beats: Default::default(),
+            reds: Default::default(),
+            red_lint: None,
+            landed: Vec::new(),
+            waits: Vec::new(),
+            past: Vec::new(),
+            from: None,
+            to: 0,
+            quiet: Vec::new(),
+            head_commit: None,
+            head_stand: None,
+            round: None,
+            round_due_streak: 0,
+            round_parts_incomplete: None,
+            round_lag: Default::default(),
+            behind_wait: None,
+            strange: None,
+            left: Vec::new(),
+            speed: Default::default(),
+            generation: 0,
+            next_seq: 0,
+            reads: log::IncrementalCache::owned(1),
+        }
+    }
+}
+
+/// Brings `shown` up to date from the reading `shown` holds of its own, reading only delta bytes
 /// (0 bytes when another pass already scanned the log) and skipping snapshot clones when neither
 /// generation nor `next_seq` moved. When `owes_due` is true or the log was newly loaded/replaced,
 /// returns `(late, silent)` for `now_ms` and `red_lies_ms` inside the same cache read.
@@ -897,7 +940,8 @@ pub fn show_watch(
     red_lies_ms: u64,
     left_after_ms: Option<u64>,
 ) -> Result<Option<(Vec<String>, Vec<watch::Silent>)>, Fault> {
-    watch_cache().read(
+    let reads = shown.reads.clone();
+    reads.read(
         log,
         |file, read_to, state| scan_watch(log, file, read_to, state),
         |state| {
@@ -908,6 +952,7 @@ pub fn show_watch(
                 shown.reds = Shown {
                     open: state.reds.open(),
                     mended: state.reds.mended.clone(),
+                    over: state.reds.over.clone(),
                     judged: state.reds.judged.clone(),
                     shaky,
                 };
@@ -983,8 +1028,8 @@ struct CachedUnread {
 const UNREAD_CKPT_MIN: u64 = 4 << 20;
 
 /// The kinds no reader of [`unread_entries`] looks at. A kind that is not here is decoded, so a new one still fails closed.
-const UNREAD_PASSES: [&str; 15] = [
-    "answered", "asked", "found", "hunted", "judged", "line", "listed", "live_may_follow", "passed_batch", "refused", "reread", "shaky",
+const UNREAD_PASSES: [&str; 14] = [
+    "answered", "asked", "found", "hunted", "judged", "line", "listed", "live_may_follow", "passed_batch", "refused", "shaky",
     "stays", "taken_out", "through",
 ];
 
@@ -1049,25 +1094,128 @@ fn landed_of(line: &[u8]) -> Result<(u64, Option<Entry>), String> {
     Ok((seq, Some(Entry::new(seq, at_ms, Event::Landed(landed)))))
 }
 
-/// What was handed in, landed and went out, oldest first, for one who asks where a change stands. A day's log is
-/// mostly the answers of tests: a line is decoded only where its kind is one of these.
-pub fn landings(path: &Path) -> Result<Vec<Entry>, Fault> {
+/// The rows `fleet land where` (`heads::landings`) reads: what was handed in (`Asked`), landed
+/// (`Landed`, stripped of `chosen`/`waited`), and taken out (`TakenOut`). Kept behind an `Arc` so
+/// concurrent readers borrow without cloning the whole history or holding the cache lock across git calls.
+#[derive(Default)]
+struct CachedLandings {
+    rows: Arc<Vec<Entry>>,
+    /// The log offset a landings checkpoint beside it was last written or loaded through; 0 while none stands.
+    ckpt_to: u64,
+}
+
+const LANDINGS_CKPT_MIN: u64 = 4 << 20;
+
+fn landings_cache() -> &'static IncrementalCache<CachedLandings> {
+    static CACHE: OnceLock<IncrementalCache<CachedLandings>> = OnceLock::new();
+    CACHE.get_or_init(|| IncrementalCache::new(HEADS_CACHE_CAP))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LandingsCkptHead {
+    v: u32,
+    head: Vec<u8>,
+    tail: Vec<u8>,
+}
+
+fn load_landings_ckpt(path: &Path, file: &mut File) -> Option<(u64, Vec<Entry>)> {
+    let (offset, payload) = log::scan_ckpt_at(&log::landings_checkpoint(path), path, file, &log::fold_stamp("heads::landings"))?;
+    let (eol, rest) = payload.iter().position(|b| *b == b'\n').map(|i| (i, &payload[i + 1..]))?;
+    let head: LandingsCkptHead = serde_json::from_slice(&payload[..eol]).ok()?;
+    if head.v != 1 {
+        return None;
+    }
+    let (probes_head, probes_tail) = log::read_probes(file, offset).ok()?;
+    if head.head != probes_head || head.tail != probes_tail {
+        return None;
+    }
+    let mut rows = Vec::new();
+    let mut last = 0;
+    for line in rest.split(|b| *b == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        let stamped: log::Stamped = serde_json::from_slice(line).ok()?;
+        if stamped.seq <= last {
+            return None;
+        }
+        last = stamped.seq;
+        rows.push(Entry::new(stamped.seq, stamped.at_ms, stamped.event));
+    }
+    Some((offset, rows))
+}
+
+fn save_landings_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut CachedLandings) {
+    if read_to < LANDINGS_CKPT_MIN || read_to.saturating_sub(state.ckpt_to) < LANDINGS_CKPT_MIN {
+        return;
+    }
+    state.ckpt_to = read_to;
+    let written = (|| -> Result<(), String> {
+        let (probes_head, probes_tail) = log::read_probes(file, read_to).map_err(|e| e.to_string())?;
+        let head = LandingsCkptHead { v: 1, head: probes_head, tail: probes_tail };
+        let payload = log::scan_ckpt_payload(&head, &state.rows)?;
+        log::save_scan_ckpt_at(&log::landings_checkpoint(path), path, file, read_to, &log::fold_stamp("heads::landings"), &payload)
+    })();
+    if let Err(why) = written {
+        eprintln!("{}: its landings checkpoint is not written: {why}", path.display());
+    }
+}
+
+fn decode_landings_line(line: &[u8], none: &log::Catalog, passed: &mut Strange) -> Result<Option<Entry>, String> {
+    let decoded = match head_of(line) {
+        Some((_, "landed")) => landed_of(line),
+        Some((_, "asked" | "taken_out")) => log::whole(line, none, &mut |kind| log::pass(passed, kind)),
+        _ => return Ok(None),
+    };
+    Ok(decoded?.1)
+}
+
+fn scan_landings(path: &Path, file: &mut File, read_to: &mut u64, state: &mut CachedLandings) -> Result<(), Fault> {
     let fault = |e: String| Fault(format!("{}: {e}", path.display()));
-    let mut from = BufReader::with_capacity(log::SCAN_BUF_BYTES, File::open(path).map_err(|e| fault(e.to_string()))?); // fail-open-allow: the error goes out with the path
-    let (mut line, mut rows, mut passed, none) = (Vec::new(), Vec::new(), Strange::new(), log::Catalog::default());
+    if *read_to == 0 && state.rows.is_empty() {
+        if let Some((offset, rows)) = load_landings_ckpt(path, &mut *file) {
+            *read_to = offset;
+            state.rows = Arc::new(rows);
+            state.ckpt_to = offset;
+        }
+    }
+    file.seek(SeekFrom::Start(*read_to)).map_err(|e| fault(e.to_string()))?;
+    let mut from = BufReader::with_capacity(log::SCAN_BUF_BYTES, &mut *file);
+    let (mut line, mut passed, none) = (Vec::new(), Strange::new(), log::Catalog::default());
+    let mut added = Vec::new();
     loop {
         line.clear();
-        from.read_until(b'\n', &mut line).map_err(|e| fault(e.to_string()))?;
+        let read = from.read_until(b'\n', &mut line).map_err(|e| fault(e.to_string()))?;
         if line.last() != Some(&b'\n') {
-            return Ok(rows);
+            break;
         }
-        let decoded = match head_of(&line) {
-            Some((_, "landed")) => landed_of(&line),
-            Some((_, "asked" | "taken_out")) => log::whole(&line, &none, &mut |kind| log::pass(&mut passed, kind)),
-            _ => continue,
-        };
-        rows.extend(decoded.map_err(fault)?.1);
+        if line.contains(&0) && log::in_one_write(&mut from) {
+            break;
+        }
+        if let Some(entry) = decode_landings_line(&line, &none, &mut passed).map_err(fault)? {
+            added.push(entry);
+        }
+        *read_to += read as u64;
     }
+    if !added.is_empty() {
+        Arc::make_mut(&mut state.rows).extend(added);
+    }
+    save_landings_ckpt(path, file, *read_to, state);
+    Ok(())
+}
+
+/// What was handed in, landed and went out, oldest first, for one who asks where a change stands.
+pub fn landings_shared(path: &Path) -> Result<Arc<Vec<Entry>>, Fault> {
+    landings_cache().read(
+        path,
+        |file, read_to, state| scan_landings(path, file, read_to, state),
+        |state| Arc::clone(&state.rows),
+    )
+}
+
+/// Owned copy of [`landings_shared`] for callers that need a `Vec<Entry>`.
+pub fn landings(path: &Path) -> Result<Vec<Entry>, Fault> {
+    Ok((*landings_shared(path)?).clone())
 }
 
 /// The red tests of a log, and whether a test has answered on one of these commits: from the fold that is kept on disk.
@@ -1081,7 +1229,7 @@ pub fn behind(log: &Path, commits: &[Oid]) -> Result<(Vec<OpenRed>, bool), Fault
 
 fn wanted_unread(event: &Event) -> bool {
     match event {
-        Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Landed(_) => true,
+        Event::Reading { .. } | Event::ReadingOver { .. } | Event::ReadAfter { .. } | Event::Read { .. } | Event::Reread { .. } | Event::Landed(_) => true,
         Event::Beat { did, .. } => crate::words::no(did).is_some(),
         _ => false,
     }
@@ -1210,10 +1358,8 @@ fn scan_unread(path: &Path, file: &mut File, read_to: &mut u64, state: &mut Cach
     Ok(())
 }
 
-/// The unread count's entries of `log` (`Reading`, `ReadingOver`, `ReadAfter`, `Read`, `Landed`, a clean word in a beat),
-/// failing closed on unknown event kinds. Its own reading of the log, not [`heads_cache`]: whoever counts holds up nobody
-/// who reads the heads, and decodes only what it counts.
-pub(crate) fn unread_entries(log: &Path) -> Result<Vec<Entry>, Fault> {
+/// The unread count's entries of `log` (`Reading`, `ReadingOver`, `ReadAfter`, `Read`, `Reread`, `Landed`, a clean word in a beat), failing closed on unknown event kinds.
+pub fn unread_entries(log: &Path) -> Result<Vec<Entry>, Fault> {
     if log.extension().is_some_and(|x| x == "zst") {
         return Ok(log::read(log)?.into_iter().filter(|e| wanted_unread(&e.event)).collect());
     }
@@ -1265,6 +1411,22 @@ pub struct OpenRed {
     pub fails: u32,
 }
 
+/// A red of main that is over. A tree has it that holds `red` and lacks `green`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OverRed {
+    pub test: TestId,
+    /// The oldest commit it was seen red on, and the one it was green on again.
+    pub red: Oid,
+    pub green: Oid,
+    pub since_ms: u64,
+    pub until_ms: u64,
+    /// What landed after the green before it, up to `green`: who made it and who cured it are among them.
+    pub lanes: Vec<String>,
+}
+
+/// So long a red that is over is kept whole: a lane cut from it fails on it for days.
+const OVER_KEPT_MS: u64 = 3 * 86_400_000;
+
 #[cfg(test)]
 pub(crate) fn open_reds(rows: &[Entry]) -> Vec<OpenRed> {
     let mut reds = Reds::default();
@@ -1298,6 +1460,11 @@ pub struct Reds {
     last_first_red: BTreeMap<TestId, u64>,
     /// Every red that is over: from when to when.
     mended: Vec<(u64, u64)>,
+    /// Those of the last days, with their test and commits.
+    over: Vec<Arc<OverRed>>,
+    /// Of each open red: the head of the green before it, and the head and commit it was first seen red on.
+    #[serde(serialize_with = "crate::log::ser_pairs", deserialize_with = "crate::log::de_pairs")]
+    began: BTreeMap<TestId, (u64, u64, Oid)>,
     /// Each time a red ended with no cause found: the test passed when it was asked, on a commit it also failed on.
     causeless: Vec<(TestId, u64)>,
     /// The commits a test failed on since a hunt of it last ended green.
@@ -1367,6 +1534,7 @@ impl Reds {
                     if let Some((since, until)) = self.red.get(&test).copied().zip(until) {
                         self.mended.push((since, until));
                         self.red.remove(&test);
+                        self.ended(&test, since, until);
                         self.turned(&[test], e.at_ms);
                     }
                 }
@@ -1410,15 +1578,36 @@ impl Reds {
     /// Keeps when each test went red, and what a red that is over lasted.
     fn turned(&mut self, tests: &[TestId], at_ms: u64) {
         for test in tests {
-            match (self.clocks.of(test).and_then(|c| c.first_red()), self.red.contains_key(test)) {
+            let clock = self.clocks.of(test);
+            if let Some((c, red)) = clock.and_then(|c| Some((c, c.first_red()?))) {
+                self.began.insert(test.clone(), (c.from().map_or(0, |g| g.head), red.head, red.commit.clone()));
+            }
+            match (clock.and_then(|c| c.first_red()), self.red.contains_key(test)) {
                 (Some(red), false) => {
                     self.red.insert(test.clone(), red.at_ms);
                     self.last_first_red.insert(test.clone(), red.at_ms);
                 }
-                (None, true) => self.mended.extend(self.red.remove(test).map(|since| (since, at_ms))),
+                (None, true) => {
+                    let Some(since) = self.red.remove(test) else { continue };
+                    self.mended.push((since, at_ms));
+                    self.ended(test, since, at_ms);
+                }
                 _ => {}
             }
         }
+    }
+
+    /// Keeps a red that is over with its commits. One that ended without a green of its own ends at the newest landing.
+    fn ended(&mut self, test: &TestId, since_ms: u64, until_ms: u64) {
+        let Some((from, head, red)) = self.began.remove(test) else { return };
+        let passed = self.clocks.of(test).and_then(|c| c.green_head()).filter(|g| g.head > head).map(|g| (g.head, g.commit.clone()));
+        let Some((to, green)) = passed.or_else(|| self.landed.last().map(|(seq, c, _)| (*seq, c.clone()))) else { return };
+        let mut lanes: Vec<String> = self.landed.iter().rev().take_while(|(seq, ..)| *seq > from).filter(|(seq, ..)| *seq <= to)
+            .map(|(.., change)| crate::desk::branch_of(change).to_owned()).collect();
+        lanes.sort_unstable();
+        lanes.dedup();
+        self.over.retain(|o| o.until_ms + OVER_KEPT_MS > until_ms);
+        self.over.push(Arc::new(OverRed { test: test.clone(), red, green, since_ms, until_ms, lanes }));
     }
 
     pub(crate) fn first_red_ms(&self, test: &TestId) -> Option<u64> {
@@ -1735,7 +1924,7 @@ fn sample_change(id: &str, tip: u64, base: u64) -> Change {
         message: None,
         because: None,
         request: None,
-        read_first: false,
+        read_first: false, reader: None,
     }
 }
 
@@ -1967,16 +2156,26 @@ fn canonical<T: serde::Serialize>(v: &T) -> String {
     serde_json::to_value(v).ok().and_then(|v| fleetd_infra::json::encode_compact_sorted(&v).ok()).unwrap_or_default()
 }
 
-/// What the checkpointed folds make of [`sample_lines`], as one canonical text: the watch state and the
-/// unread selection, each through [`canonical`], so no `HashMap` or `HashSet` order can move it
-/// ([`crate::log::fold_code`] digests this beside the fold's own files). Two runs of it in one process
-/// already differ if any unordered collection leaks into the serialization.
+/// [`scan_landings`]'s selection over the sample's lines: the same head sniff and decode without a file or cursor.
+fn sample_landings(lines: &[String]) -> Vec<Entry> {
+    let (mut rows, mut passed, none) = (Vec::new(), Strange::new(), Catalog::default());
+    for line in lines {
+        rows.extend(decode_landings_line(line.as_bytes(), &none, &mut passed).expect("a sample line decodes"));
+    }
+    rows
+}
+
+/// What the checkpointed folds make of [`sample_lines`], as one canonical text: the watch state, the
+/// unread selection, and the landings selection, each through [`canonical`], so no `HashMap` or `HashSet`
+/// order can move it ([`crate::log::fold_code`] digests this beside the fold's own files). Two runs of it
+/// in one process already differ if any unordered collection leaks into the serialization.
 pub(crate) fn sample_fold() -> String {
     let lines = sample_lines();
     let watch = canonical(&sample_watch(&lines));
     let (rows, n, decoded, passed) = sample_unread(&lines);
     let unread = canonical(&serde_json::json!({ "rows": rows, "lines": n, "decoded": decoded, "passed": passed }));
-    format!("{watch}\n{unread}")
+    let landings_text = canonical(&sample_landings(&lines));
+    format!("{watch}\n{unread}\n{landings_text}")
 }
 
 #[cfg(test)]
@@ -2028,6 +2227,12 @@ mod tests {
         let (rows, n, decoded, passed) = sample_unread(&lines);
         let sample = serde_json::json!({ "rows": rows, "lines": n, "decoded": decoded, "passed": passed });
         assert_eq!(canonical(&real), canonical(&sample), "sample_unread is not scan_unread over the same rows");
+
+        let mut file = std::fs::File::open(&log_path).unwrap();
+        let mut read_to = 0u64;
+        let mut land_state = CachedLandings::default();
+        scan_landings(&log_path, &mut file, &mut read_to, &mut land_state).unwrap();
+        assert_eq!(canonical(&*land_state.rows), canonical(&sample_landings(&lines)), "sample_landings is not scan_landings over the same rows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2097,6 +2302,12 @@ mod tests {
         assert_eq!(kept.head, sample_oid(9));
         assert_eq!((kept.passed, kept.carried, kept.failed, kept.unanswered, kept.due, kept.late, kept.red, kept.skipped, kept.unread), (7, 2, 1, 0, 1, 0, 0, 0, 9));
         assert!(!kept.whole());
+        // Nothing asked, every answer carried: the head counts as tested. One test due, and it does not.
+        for (seq, due, head) in [(3, 1, 9), (4, 0, 10)] {
+            let tally = behind::Tally { head: sample_oid(10), passed: 0, carried: 5, due, ..typed.clone() };
+            heads.take(Entry::new(seq, 3_000, Event::Beat { part: behind::PART.into(), round: 3, did: "none asked".into(), ended: None, tally: Some(tally) }));
+            assert_eq!(heads.round_lag().since, Some(sample_oid(head)));
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -2371,7 +2582,7 @@ mod tests {
                 message: None,
                 because: None,
                 request: None,
-                read_first: false,
+                read_first: false, reader: None,
             }));
             let landed = Entry::new(2, now_ms + 1000, Event::Landed(Landed::plain(ChangeId("lane/shared-one".into()), "alice".into(), Place { commit: c1, tree: t1, parent: base }, now_ms)));
             writeln!(f, "{}", serde_json::to_string(&ask).unwrap()).unwrap();
@@ -2856,17 +3067,9 @@ mod tests {
             scan_delta(&log_path, file, &mut read_to, &mut fresh).unwrap();
             fp(&fresh)
         };
-        // Evict the path from the shared cache: HEADS_CACHE_CAP other paths pushed through it after it.
-        let evict = |tag: &str| {
-            for i in 0..HEADS_CACHE_CAP {
-                let gone = dir.join(format!("{tag}-{i}.jsonl"));
-                std::fs::write(&gone, "").unwrap();
-                let _ = open_reds_of(&gone);
-            }
-        };
 
         // A restart resumes the checkpoint's fold: the red stays red, and only the delta's bytes are read.
-        evict("gone");
+        // A restart after the cache let this log go: the reading resumes from the checkpoint beside it.
         let mut file = std::fs::File::open(&log_path).unwrap();
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let mut shown2 = WatchShown::default();
@@ -2888,7 +3091,7 @@ mod tests {
             write_land(&mut f, 12001, 12_001_000, "lane/d", c4, c3);
             write_ans(&mut f, 12002, 12_001_100, c4, c3, Answer::Passed);
         }
-        evict("gone2");
+        // A second restart, after the cache let this log go again.
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let mut shown3 = WatchShown::default();
         show_watch(&log_path, &mut shown3, 12_002_000, false, 0, None).unwrap();
@@ -2956,12 +3159,153 @@ mod tests {
         // The round that could not list its parts falls back, lists and ends whole inside itself.
         let did = format!("head {head}: 9 passed, 0 carried, 0 failed, 0 not answered in 10 core s; 0 due, 0 late, 0 red");
         log.append(1, Event::Beat { tally: None, part: behind::PART.into(), round: 5, did: bad, ended: None }).unwrap();
+        let place = Place { commit: Oid::try_from(head.clone()).unwrap(), tree: Oid::try_from("c".repeat(40)).unwrap(), parent: Oid::try_from("d".repeat(40)).unwrap() };
+        log.append(2, Event::Listed { place, reads: vec![], guards: vec![], gone: vec![] }).unwrap();
         log.append(2, Event::Beat { tally: None, part: behind::PART.into(), round: 5, did, ended: Some(crate::log::Ended { asked: 9, answered: 9 }) }).unwrap();
         drop(log);
         let mut shown = WatchShown::default();
         show_watch(&path, &mut shown, 3, false, 1, None).unwrap();
         assert!(shown.round.is_some(), "the whole round was read");
         assert_eq!(shown.round_parts_incomplete, Some((1, 1, format!("parts listing incomplete on {head} (job ended early); falling back"))), "the spell's own round does not end its spell");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn landings_caches_unchanged_and_appended_reads() {
+        use std::io::Write as _;
+        let dir = std::env::temp_dir().join(format!("heads-landings-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log_path = dir.join("proj.jsonl");
+
+        let oid = |n: u64| Oid::try_from(format!("{n:040x}")).unwrap();
+        let landed_row = |seq: u64, n: u64, name: &str| {
+            Entry::new(
+                seq,
+                seq * 1000,
+                Event::Landed(Landed {
+                    touched: Touched::default(),
+                    chosen: Vec::new(),
+                    waited: Vec::new(),
+                    ..Landed::plain(
+                        ChangeId(name.into()),
+                        "ann".into(),
+                        Place { commit: oid(n), tree: oid(n + 1000), parent: oid(n - 1) },
+                        seq * 1000,
+                    )
+                }),
+            )
+        };
+        let asked_row = |seq: u64, n: u64, name: &str| {
+            Entry::new(
+                seq,
+                seq * 1000,
+                Event::Asked(crate::kinds::Change {
+                    id: ChangeId(name.into()),
+                    project: "proj".into(),
+                    author: "ann".into(),
+                    author_family: "f".into(),
+                    tip: oid(n),
+                    base: oid(n - 1),
+                    asked_at_ms: seq * 1000,
+                    read: None,
+                    through: None,
+                    message: None,
+                    because: None,
+                    request: None,
+                    read_first: false, reader: None,
+                }),
+            )
+        };
+
+        {
+            let mut f = std::fs::File::create(&log_path).unwrap();
+            let pad = "p".repeat(1400);
+            for seq in 1..=3200u64 {
+                let e = match seq {
+                    50 => asked_row(seq, 10, "lane/one"),
+                    100 => landed_row(seq, 10, "lane/one"),
+                    2000 => Entry::new(
+                        seq,
+                        seq * 1000,
+                        Event::TakenOut {
+                            change: ChangeId("lane/one".into()),
+                            commit: oid(20),
+                            because: crate::kinds::Because::Word { by: "ann".into(), why: "red".into() },
+                            reds: Vec::new(),
+                        },
+                    ),
+                    _ => Entry::new(seq, seq, Event::Beat { tally: None, part: "behind".into(), round: seq, did: pad.clone(), ended: None }),
+                };
+                writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
+            }
+        }
+        assert!(std::fs::metadata(&log_path).unwrap().len() > LANDINGS_CKPT_MIN);
+
+        let first = landings(&log_path).unwrap();
+        assert_eq!(first.len(), 3, "Asked + Landed + TakenOut");
+        assert!(log::landings_checkpoint(&log_path).is_file(), "the scan wrote no landings checkpoint");
+
+        // Second call on the UNCHANGED >4 MiB log must not re-read the whole file.
+        let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let second = landings(&log_path).unwrap();
+        let spent_unchanged = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r0);
+        assert_eq!(second, first);
+        assert!(
+            spent_unchanged < 64 * 1024,
+            "unchanged landings() re-read {spent_unchanged} B of a >4 MiB log (must be < 64 KiB)"
+        );
+
+        // A torn trailing line without '\n' must not advance the cursor; once '\n' arrives, delta scan picks it up.
+        let line_3201 = serde_json::to_string(&landed_row(3201, 30, "lane/two")).unwrap();
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            write!(f, "{}", &line_3201[..line_3201.len() / 2]).unwrap();
+        }
+        assert_eq!(landings(&log_path).unwrap().len(), 3, "torn trailing line must not emit partial row");
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
+            writeln!(f, "{}", &line_3201[line_3201.len() / 2..]).unwrap();
+        }
+        let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let third = landings(&log_path).unwrap();
+        let spent_append = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
+        assert_eq!(third.len(), 4, "delta scan must pick up the completed Landed row");
+        assert_eq!(third[3].seq, 3201);
+        assert!(
+            spent_append < 64 * 1024,
+            "delta landings() re-read {spent_append} B after a 1-line append (must be < 64 KiB)"
+        );
+
+        // Evict from the in-memory LRU cache to simulate a cold process restart: must resume from .landings.ckpt.
+        for i in 0..HEADS_CACHE_CAP {
+            let _ = landings(&dir.join(format!("gone-{i}.jsonl")));
+        }
+        let r2 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        let warm = landings_shared(&log_path).unwrap();
+        let spent_ckpt = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r2);
+        assert_eq!(*warm, third, "checkpoint + delta must equal in-memory scan");
+        assert!(
+            spent_ckpt < 512 * 1024,
+            "cold-cache landings() with checkpoint read {spent_ckpt} B (must be < 512 KiB)"
+        );
+
+        // A checkpoint stamped by another build is refused by its header without reading its payload.
+        let ckpt = log::landings_checkpoint(&log_path);
+        let mut file = std::fs::File::open(&log_path).unwrap();
+        let (offset, mut payload) = log::scan_ckpt_at(&ckpt, &log_path, &mut file, &log::fold_stamp("heads::landings")).unwrap();
+        payload.resize(payload.len() + (4 << 20), b' ');
+        log::save_scan_ckpt_at(&ckpt, &log_path, &mut file, offset, "fleetd-land::heads::landings 0123456789abcdef", &payload).unwrap();
+        let r3 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
+        assert!(load_landings_ckpt(&log_path, &mut file).is_none(), "checkpoint with foreign stamp must be refused");
+        let spent_refused = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r3);
+        assert!(spent_refused < 64 * 1024, "refused checkpoint read {spent_refused} B");
+
+        // A truncated/rewritten log with a corrupt landed row must rescan from byte 0 and fail closed.
+        std::fs::write(&log_path, "{\"seq\":1,\"at_ms\":1,\"event\":{\"landed\":\"corrupt\"}}\n").unwrap();
+        assert!(landings(&log_path).is_err(), "rewritten corrupt log must fail closed");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

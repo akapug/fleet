@@ -1,6 +1,5 @@
 
 use super::SeatsDuty;
-use serde_json::json;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,10 +52,6 @@ impl Estate {
     fn ends(&self, pid: i32) {
         fs::remove_dir_all(self.proc_root.join(pid.to_string())).unwrap();
     }
-
-    fn settings(&self, doc: serde_json::Value) {
-        fs::write(self.global.join("settings.json"), doc.to_string()).unwrap();
-    }
 }
 
 fn seen(duty: &SeatsDuty, seat: &str) -> bool {
@@ -66,12 +61,12 @@ fn seen(duty: &SeatsDuty, seat: &str) -> bool {
 #[test]
 fn a_census_ttl_of_zero_holds_no_pass() {
     let estate = Estate::new("zero");
-    estate.settings(json!({"seats.census_ttl_s": 0}));
     estate.harness(4100, "alpha");
-    let duty = estate.duty();
+    let mut duty = estate.duty();
+    duty.timings.census_ttl_s = Some(0.0);
     assert!(seen(&duty, "alpha"), "the planted harness is a census row for its seat");
     estate.ends(4100);
-    assert!(!seen(&duty, "alpha"), "with seats.census_ttl_s 0 the next walk sees the ended harness gone, never a held pass");
+    assert!(!seen(&duty, "alpha"), "with census_ttl_s 0 the next walk sees the ended harness gone, never a held pass");
 }
 
 /// A caller that acts on the answer (a cleaner about to remove a file no live session may hold) asks for a walk of its own.

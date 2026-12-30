@@ -3,12 +3,13 @@ use fleetd_chat::ackop::AskStateChange;
 use fleetd_chat::askedbefore::{self, Asker, Found};
 use fleetd_chat::owner_cards::{asker_of, canonical, first_chars, parse_body};
 use fleetd_chat::pasted::{Reader, COMMAND_WORDS, PUNCT, RIGHT_WAY};
-use fleetd_infra::owner_wait::{card_note, card_refusal, judge_card};
+use fleetd_infra::owner_wait::{card_note, card_refusal, judge_card, NOT_READ_BACK_KEY};
+use super::readback::{self, Card, Later, Read};
 use super::{
     new_id, now_ts, pop_valued, py, s, say_line, sorted_rows, tail, truthy, Chat, Halt, Queues,
     OwnerNotifier, ASKS_USAGE, INBOX_POINTER, NO_CHAT,
 };
-use crate::clock::{iso, now, parse_duration, parse_when};
+use crate::clock::{iso, named_in_zone, now, parse_duration, parse_when_zone};
 use crate::ledger::Row;
 use crate::text::repr;
 use crate::verbs::Say;
@@ -24,14 +25,15 @@ const PROSE_LEAD: [&str; 50] = [
     "have", "had",
 ];
 
-pub(crate) fn command(
+pub(crate) fn command<'a>(
     q: &mut Queues,
     chat: &dyn Chat,
     args: &[String],
-    seat: Option<&str>,
+    seat: Option<&'a str>,
     body: Option<&str>,
     asker: &Asker,
-    notifier: Option<&dyn OwnerNotifier>,
+    notifier: Option<&'a dyn OwnerNotifier>,
+    later: &mut Option<Later<'a>>,
 ) -> Say {
     let mut say = Say::default();
     let Some((verb, rest)) = args.split_first() else {
@@ -50,7 +52,8 @@ pub(crate) fn command(
                 None => None,
                 Some(word) => {
                     let at = now();
-                    let read = match parse_when(word, at) {
+                    let zone = fleetd_chat::askdue::zone(&fleetd_chat::settings::Settings::new(&asker.global));
+                    let read = match parse_when_zone(word, at, &zone) {
                         Some(read) => read,
                         None => {
                             return say.fail(
@@ -60,7 +63,7 @@ pub(crate) fn command(
                         }
                     };
                     if read <= at {
-                        return say.fail(2, &format!("fleet asks: --due {word} is already past — a late item is filed late, not paged on arrival"));
+                        return say.fail(2, &format!("fleet asks: --due {word} is already past ({} on the owner's clock) — a late item is filed late, not paged on arrival", named_in_zone(read, &zone)));
                     }
                     Some(if parse_duration(word).is_some() { json!(read) } else { json!(read as i64) })
                 }
@@ -117,34 +120,67 @@ pub(crate) fn command(
             }
             let source = source.filter(|s| !s.is_empty()).or_else(|| seat.map(str::to_owned));
             // A question for yes or no is a card with those buttons, not a to-do. A card that will not file leaves the ask.
-            if [plain[0].1.as_str(), needs.as_str()].iter().any(|t| asks_yes_or_no(t)) {
-                let to = seat.map(str::to_owned).or_else(|| source.clone()).unwrap_or_default();
-                if let Ok(row) = file_yes_or_no(q, &text, &needs, &plain, due.as_ref(), &to, source.clone()) {
-                    say.out(&format!(
-                        "decision {} filed for the owner instead of a to-do, because it asks yes or no: he gets Yes, No and a box, and his answer DMs {to}",
-                        s(&row, "id")
-                    ));
-                    super::cards::say_if_unreachable(notifier, &mut say);
-                    return say;
-                }
+            let yes_or_no = [plain[0].1.as_str(), needs.as_str()].iter().any(|t| asks_yes_or_no(t))
+                .then(|| yes_or_no_words(&text, &needs, &plain, due.as_ref()));
+            let card = match &yes_or_no {
+                Some((title, context)) => Some(readback::view(title, &card_answers(&plain), context, &yes_or_no_options(q).unwrap_or_default())),
+                None => (!plain[0].1.is_empty()).then(|| readback::view(&plain[0].1, &card_answers(&plain), &text, &[])),
             }
-            let said = plain.iter().filter(|(_, words)| !words.is_empty()).map(|(field, words)| (*field, Value::from(words.as_str())));
-            // `seat` is who to tell: `--source` may be a task id or a quote's stamp, which no DM reaches.
-            let by = seat.filter(|seat| source.as_deref() != Some(*seat)).map(|seat| ("seat", Value::from(seat)));
-            let extra: Vec<(&str, Value)> = due.map(|d| ("due", d)).into_iter().chain(said).chain(by).chain(before.map(|b| ("asked_before", b))).collect();
-            match add(q, &text, source, &needs, hold.as_deref(), extra) {
-                Ok(row) => {
-                    say.out(&format!("ask {} open: {}", s(&row, "id"), s(&row, "ask")));
-                    if plain[0].1.is_empty() {
-                        say.err("the owner's page folds this ask away: file it with --do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" --if-not \"<what happens if he does nothing>\" and it is drawn as a card");
+            .map(|view| Card { view, needs: needs.clone() });
+            let seat = seat.map(str::to_owned);
+            let file = move |q: &mut Queues, read: Read| {
+                let unread = match read {
+                    Read::Remark(what) => {
+                        say.err(&format!("fleet asks: {what}"));
+                        None
+                    }
+                    Read::Unread(why) => {
+                        say.err(&format!("fleet asks: the card was not read back ({why}); it is filed all the same, marked {NOT_READ_BACK_KEY}"));
+                        Some(why)
+                    }
+                    Read::Off | Read::Said => None,
+                };
+                if let Some((title, context)) = &yes_or_no {
+                    let to = seat.clone().or_else(|| source.clone()).unwrap_or_default();
+                    let mut answers = card_answers(&plain);
+                    answers.extend(unread.clone().map(|why| (NOT_READ_BACK_KEY.to_owned(), Value::from(why))));
+                    let filed = yes_or_no_options(q)
+                        .and_then(|options| q.cards.file_decision(title, context, options, &to, Vec::new(), source.clone(), &answers));
+                    if let Ok(row) = filed {
+                        say.out(&format!(
+                            "decision {} filed for the owner instead of a to-do, because it asks yes or no: he gets Yes, No and a box, and his answer DMs {to}",
+                            s(&row, "id")
+                        ));
+                        super::cards::say_if_unreachable(notifier, &mut say);
+                        return say;
                     }
                 }
-                Err(Add::Unwritable(why)) => {
-                    return say.fail(1, &format!("fleet asks: ledger unwritable ({}) — ask NOT recorded: {why}", q.asks.path()));
+                let said = plain.iter().filter(|(_, words)| !words.is_empty()).map(|(field, words)| (*field, Value::from(words.as_str())));
+                // `seat` is who to tell: `--source` may be a task id or a quote's stamp, which no DM reaches.
+                let by = seat.as_deref().filter(|seat| source.as_deref() != Some(*seat)).map(|seat| ("seat", Value::from(seat)));
+                let extra: Vec<(&str, Value)> = due.map(|d| ("due", d)).into_iter().chain(said).chain(by)
+                    .chain(before.map(|b| ("asked_before", b))).chain(unread.map(|why| (NOT_READ_BACK_KEY, Value::from(why)))).collect();
+                match add(q, &text, source, &needs, hold.as_deref(), extra) {
+                    Ok(row) => {
+                        say.out(&format!("ask {} open: {}", s(&row, "id"), s(&row, "ask")));
+                        if plain[0].1.is_empty() {
+                            say.err("the owner's page folds this ask away: file it with --do \"<the one thing to do>\" --where \"<place>\" --takes \"<how long>\" --if-not \"<what happens if he does nothing>\" and it is drawn as a card");
+                        }
+                    }
+                    Err(Add::Unwritable(why)) => {
+                        return say.fail(1, &format!("fleet asks: ledger unwritable ({}) — ask NOT recorded: {why}", q.asks.path()));
+                    }
+                    Err(Add::Refused(why)) => return say.fail(2, &format!("fleet asks: REFUSED — {why}")),
                 }
-                Err(Add::Refused(why)) => return say.fail(2, &format!("fleet asks: REFUSED — {why}")),
+                say
+            };
+            match card {
+                Some(card) => {
+                    *later = Some((card, Box::new(file)));
+                    Say::default()
+                }
+                None => file(q, Read::Off),
             }
-            say
         }
         "done" | "report" => {
             if rest.len() < 2 {
@@ -251,16 +287,13 @@ fn card_answers(plain: &[(&str, String)]) -> Map<String, Value> {
     })
 }
 
-/// The ask as a decision card: its question for a title, the whole story under it, Yes and No.
-fn file_yes_or_no(
-    q: &mut Queues,
-    text: &str,
-    needs: &str,
-    plain: &[(&str, String)],
-    due: Option<&Value>,
-    to: &str,
-    source: Option<String>,
-) -> Result<Row, String> {
+/// The buttons of an ask that asks yes or no.
+fn yes_or_no_options(q: &Queues) -> Result<Vec<Value>, String> {
+    parse_body("-\n* Yes :: go ahead\n* No :: do not", q.settings.max_options).map(|(_, options)| options)
+}
+
+/// The title and the body of the ask as a decision card: its question for a title, the whole story under it.
+fn yes_or_no_words(text: &str, needs: &str, plain: &[(&str, String)], due: Option<&Value>) -> (String, String) {
     let title = text.find('?').map_or_else(|| first_chars(text, 160), |at| text[..=at].to_owned());
     // The card shows the question once: the story under it is what follows, or the whole when the title cut it short.
     let story = if text.contains('?') || title == text { text[title.len()..].trim() } else { text };
@@ -272,8 +305,7 @@ fn file_yes_or_no(
     if let Some(due) = due {
         context.push_str(&format!("\nDue: {}", due.as_str().map_or_else(|| due.as_f64().map_or_else(String::new, iso), str::to_owned)));
     }
-    let (_, options) = parse_body("-\n* Yes :: go ahead\n* No :: do not", q.settings.max_options)?;
-    q.cards.file_decision(&title, &context, options, to, Vec::new(), source, &card_answers(plain))
+    (title, context)
 }
 
 enum Add {
@@ -293,6 +325,13 @@ fn add(
     hold: Option<&str>,
     extra: Vec<(&str, Value)>,
 ) -> Result<Row, Add> {
+    let row = new_ask(ask, source, needs, hold, extra)?;
+    q.asks.append_locked(&row).map_err(Add::Unwritable)?;
+    Ok(row)
+}
+
+/// The row `add` appends.
+fn new_ask(ask: &str, source: Option<String>, needs: &str, hold: Option<&str>, extra: Vec<(&str, Value)>) -> Result<Row, Add> {
     let ask = ask.trim();
     if ask.is_empty() {
         return Err(Add::Refused("an ask needs words".into()));
@@ -310,8 +349,60 @@ fn add(
         unreachable!("a json object")
     };
     row.extend(extra.into_iter().map(|(field, value)| (field.to_owned(), value)));
-    q.asks.append_locked(&row).map_err(Add::Unwritable)?;
     Ok(row)
+}
+
+/// The source of the one ask a refused GitHub sign-in files, followed by the episode's start.
+const SIGNIN: &str = "github-signin:";
+
+/// One card and one room row while GitHub refuses the hub's sign-in, one row when it answers again. The asks ledger is
+/// the only memory: the ask's source names the episode, `told` says its row went out, and `reported` takes it back.
+pub(super) fn signin_notice(q: &mut Queues, since: Option<u64>, say: &dyn Fn(&str, &str) -> Result<(), String>) -> Result<(), String> {
+    let Some(since) = since else {
+        q.asks.read()?;
+        let open: Vec<Row> = q.asks.rows.values().filter(|r| s(r, "source").starts_with(SIGNIN) && s(r, "status") != "reported").cloned().collect();
+        for row in &open {
+            let key = format!("restored:{}", s(row, "source"));
+            say("GitHub takes the hub's sign-in again. What it refused may be handed in again.", &key)?;
+            if let Err(Halt::No(why)) = update(q, s(row, "id"), "reported", "report_ref", &key) {
+                return Err(why);
+            }
+        }
+        return Ok(());
+    };
+    let row = signin_card(q, since)?;
+    if row.contains_key("told") || s(&row, "status") == "reported" {
+        return Ok(());
+    }
+    // The card's own episode dates the row and keys it, so a retry says the same words.
+    let source = s(&row, "source");
+    let at = source.strip_prefix(SIGNIN).and_then(|at| at.parse::<u64>().ok()).unwrap_or(since);
+    let text = format!("GitHub does not take the hub's sign-in (HTTP 401, or gh has none) since {}. A push or landing that needs the private-repository check is refused until it is signed in again; commits and local work go on. The owner has the card: file no other. Nothing asks GitHub by itself: the first push tried after the new sign-in shows it, and one row here then says so.", iso(at as f64));
+    say(&text, source)?;
+    // Read again under the lock: the card may have been closed while the row went out.
+    let _held = q.asks.lock()?;
+    q.asks.read()?;
+    let Some(mut now) = q.asks.rows.get(s(&row, "id")).filter(|r| !r.contains_key("told")).cloned() else { return Ok(()) };
+    now.insert("told".into(), Value::from(true));
+    if q.asks.append(&now) { Ok(()) } else { Err("the sign-in ask did not keep that its row went out".into()) }
+}
+
+/// The ask that stands for the episode begun at `since`, filed if none does. Looked for and filed under the ledger's lock.
+fn signin_card(q: &mut Queues, since: u64) -> Result<Row, String> {
+    let _held = q.asks.lock()?;
+    q.asks.read()?;
+    let source = format!("{SIGNIN}{since}");
+    let mine = || q.asks.rows.values().filter(|r| s(r, "source").starts_with(SIGNIN));
+    // An earlier episode's card that still stands is this one's card too.
+    if let Some(row) = mine().find(|r| s(r, "source") == source).or_else(|| mine().find(|r| s(r, "status") != "reported")) {
+        return Ok(row.clone());
+    }
+    let card = [("do", "Sign the hub's gh in to GitHub again"), ("where", "the hub"), ("takes", "2 minutes"),
+        ("if_not", "pushes of agents' commits and landings stay refused")];
+    let row = new_ask("GitHub does not take the hub's sign-in: pushes and landings wait for it.", Some(source.clone()),
+        "your sign-in at GitHub", Some("owner-input"), card.map(|(k, v)| (k, Value::from(v))).to_vec())
+        .map_err(|e| match e { Add::Unwritable(why) | Add::Refused(why) => why })?;
+    if q.asks.append(&row) { Ok(row) } else { Err("the sign-in ask could not be written, or not read back".into()) }
 }
 
 fn update(q: &mut Queues, rid: &str, status: &str, field: &str, value: &str) -> Result<(String, Row), Halt> {

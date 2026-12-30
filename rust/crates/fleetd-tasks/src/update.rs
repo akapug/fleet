@@ -550,7 +550,6 @@ pub(crate) fn standdown(record: &mut Record, id: &str, by: &str, got: &Parsed, s
     record.locked(|r| {
         let current = editable_row(r, id, scope)?;
         let maker = r.maker(id).map(str::to_owned);
-        eprintln!("MAKERS IN DOOR: id={id:?} maker={maker:?} by={by:?} writer_may_hold={} may_move={} his={} row_owner={:?}", writer_may(&current, maker.as_deref(), by, "hold"), crate::handoff::may_move(r.root(), &r.settings, &current, by), crate::owner::owner_names(&r.settings).iter().any(|n| n.eq_ignore_ascii_case(by)), current.get("owner"));
         may_touch_hold_with(r.root(), &r.settings, &current, by, ended.is_some(), maker.as_deref())?;
         if closed(&current) {
             return Err(format!("{id} is {}; nothing to stand down", s(&current, "state")));
@@ -782,10 +781,10 @@ pub(crate) fn update(
                     row.insert("after_repo".into(), Value::from(repo));
                 }
             }
-            if row == current {
-                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
-            }
             let shown = if items.is_empty() { "nothing".to_owned() } else { items.join(", ") };
+            if row == current {
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}, it waits for {shown}"))), None));
+            }
             (row, format!("waits for {shown}"), format!("updated {id}: waits for {shown}"))
         } else if unwait_asked(got) {
             if !may_correct(r.root(), &r.settings, &current, by) {
@@ -799,7 +798,13 @@ pub(crate) fn update(
             row.remove("waits_for");
             row.remove("clock_move");
             if row == current {
-                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}"))), None));
+                let shown = if current.get("after_freed").is_some_and(|v| !v.is_null()) {
+                    "nothing".to_owned()
+                } else {
+                    let held = crate::resident::after::items_of(&current);
+                    if held.is_empty() { "nothing".to_owned() } else { held.join(", ") }
+                };
+                return Ok((Done::Unchanged(said("fab task update", &format!("unchanged {id}, it waits for {shown}"))), None));
             }
             (row, "waits for nothing".to_owned(), format!("updated {id}: waits for nothing"))
         } else if let Some(look) = flag(&got.opts, "look") {
@@ -864,6 +869,7 @@ pub(crate) fn update(
             };
             (row, note, format!("updated {id}"))
         };
+        crate::fromoutside::taken_up(&mut row, r.root(), by);
         stamp(&mut row, "update", by, Value::from(note), now);
         row.insert("rev".into(), Value::from(current.get("rev").and_then(Value::as_u64).unwrap_or(0) + 1));
         // Work begins when the priority is set or the row enters the fleet's own projects; a label or another project name
@@ -1029,9 +1035,12 @@ fn clock_fields(
     let limit = r.settings.due_move_max_h * 3600.0;
     let mut rebased = false;
     let mut named_date: Option<String> = None;
-    // The date ASKED, for the move limit below: `revised` has already brought a far one near, and a move that ran
-    // past task.due_move_max_h must refuse on the date the mover asked for, never on the one the far-date rule left.
-    let asked_due = got.opts.get("due").and_then(Value::as_str).and_then(|w| crate::clock::parse_when(w, now));
+    let zone = fleetd_chat::askdue::zone(&fleetd_chat::settings::Settings::new(r.root()));
+    let asked_due = got
+        .opts
+        .get("due")
+        .and_then(Value::as_str)
+        .and_then(|w| crate::clock::parse_when_zone(w, now, &zone));
     for key in ["due", "recheck_s"] {
         if key == "recheck_s" && !fields.contains_key("recheck") {
             continue;
@@ -1058,7 +1067,11 @@ fn clock_fields(
         };
         if new_at - base > limit {
             let noon = 12.0 * 3600.0;
-            let named = named_day(row, now).filter(|day| (*day as f64) * 86_400.0 + noon >= new_at);
+            let named = named_day(row, now).filter(|day| {
+                let (y, m, d) = fleetd_infra::time::civil_from_days(*day);
+                let day_end = zone.day_end(y, m, d).map(|t| t as f64).unwrap_or((*day as f64) * 86_400.0 + noon);
+                new_at <= ((*day as f64) * 86_400.0 + noon).max(day_end)
+            });
             match named {
                 Some(day) => {
                     let (y, m, d) = fleetd_infra::time::civil_from_days(day);
@@ -1093,6 +1106,7 @@ pub(crate) fn move_fields(row: &Row, target: &str, by: &str, now: f64, why: &str
     let mut new = row.clone();
     new.insert("project".into(), Value::from(target));
     new.insert("project_move".into(), json!({"from": old, "to": target, "by": by, "at": now, "because": why}));
+    new.remove(crate::handoff::HANDED_LAND);
     if tag("about").is_some() {
         new.insert("about".into(), Value::from(target));
     }
@@ -1191,17 +1205,30 @@ pub(crate) fn ref_fields(row: &Row, wanted: &[String]) -> Result<Option<(Row, Ve
     let mut new_paths: Vec<String> = Vec::new();
     let mut new_typed: Vec<String> = Vec::new();
     for item in wanted {
-        match crate::commitproof::classify_ref(item) {
-            Some(crate::commitproof::TaskRef::Path(p)) if !new_paths.contains(&p) => new_paths.push(p),
-            Some(crate::commitproof::TaskRef::Typed(t)) if !new_typed.contains(&t) => new_typed.push(t),
-            _ => {}
+        match crate::commitproof::ref_word(item) {
+            Some(crate::commitproof::TaskRef::Path(p)) => {
+                if !new_paths.contains(&p) {
+                    new_paths.push(p);
+                }
+            }
+            Some(crate::commitproof::TaskRef::Typed(t)) => {
+                if !new_typed.contains(&t) {
+                    new_typed.push(t);
+                }
+            }
+            None => {
+                return Err(format!(
+                    "--ref {} names neither a path nor a well-formed typed ref; name a repo-relative path (a slash, no scheme, no leading `/` or `~`) or a typed ref (`scheme:value` other than `claimed:`, `lane/NAME`, `task/N`, `goal/N`, `stack/...`)",
+                    repr(item)
+                ));
+            }
         }
     }
     let mut held_paths: Vec<String> = Vec::new();
     let mut held_raw_paths: Vec<Value> = Vec::new();
     let mut carried: Vec<Value> = Vec::new();
     for held_ref in row.get("refs").and_then(Value::as_array).into_iter().flatten() {
-        match held_ref.as_str().and_then(crate::commitproof::classify_ref) {
+        match held_ref.as_str().and_then(crate::commitproof::ref_word) {
             Some(crate::commitproof::TaskRef::Path(path)) => {
                 if !held_paths.contains(&path) {
                     held_paths.push(path);
@@ -1433,6 +1460,112 @@ mod criteria_replace_tests {
         let row = record.full("task/1").unwrap().unwrap();
         let held = row.get("criteria").and_then(Value::as_array).cloned().unwrap_or_default();
         assert_eq!(held.len(), 1, "the stranger's call wrote nothing: {held:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ref_fields_tests {
+    use super::ref_fields;
+    use serde_json::{json, Map, Value};
+
+    // danger: refusal: without this a ref the verb passed through is dropped without a word and the row holds no ref.
+    #[test]
+    fn a_ref_without_an_ending_is_held_and_the_same_again_says_unchanged() {
+        let empty: Value = json!({"id": "task/26671"});
+        let held = |row: &Map<String, Value>, words: &[&str]| {
+            let wanted: Vec<String> = words.iter().map(|w| (*w).to_owned()).collect();
+            ref_fields(row, &wanted).unwrap()
+        };
+        let empty_row = empty.as_object().unwrap();
+        // An empty row gets the word and holds it: the correction writes a ref where the row had none.
+        let (new, old) = held(empty_row, &["scripts/public-release"]).expect("the correction writes");
+        assert!(old.is_empty(), "an empty row corrects from nothing: {old:?}");
+        assert_eq!(new["refs"], json!(["scripts/public-release"]), "the held row holds the ref the row asked for");
+        // The same word again says unchanged: the row holds exactly what is asked, so there is nothing to write.
+        assert!(held(&new, &["scripts/public-release"]).is_none(), "the same again is unchanged");
+        // A typed ref is appended idempotently without dropping the path refs the row holds, and a word the reading
+        // cannot read is an error that names it, never silence.
+        let typed = json!({"id": "task/1", "refs": ["rust/crates/fleetd-tasks/src/update.rs"]});
+        let (new, _old) = held(typed.as_object().unwrap(), &["mood:slow-build"]).expect("a typed ref is appended");
+        assert_eq!(new["refs"], json!(["rust/crates/fleetd-tasks/src/update.rs", "mood:slow-build"]), "the typed ref stands beside the path ref");
+        let err = ref_fields(empty_row, &["not a ref".to_owned()]).unwrap_err();
+        assert!(err.contains("not a ref"), "the error names the word: {err}");
+    }
+}
+
+#[cfg(test)]
+mod due_move_zone_tests {
+    use super::{clock_fields, Stop};
+    use crate::argv;
+    use crate::record::{Expect, Record, Row};
+    use crate::settings::Settings;
+    use fleetd_infra::duty::Roster;
+    use serde_json::{json, Value};
+
+    /// The roster answers UNKNOWN for every name, as the criteria legs use: the clock leg asks no roster right.
+    struct NoRoster;
+    impl Roster for NoRoster {
+        fn known(&self, _name: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    /// The row names no date, so the named-day exception does not carry it.
+    ///
+    /// danger: refusal: without this a move to a bare date runs past the hold by the hours between 0:00 UTC and the
+    /// day's end on the owner's clock, and the late row it should hold is moved.
+    #[test]
+    fn a_bare_date_move_is_measured_at_the_end_of_that_day_on_the_owners_clock() {
+        let dir = std::env::temp_dir().join(format!("fleetd-tasks-due-move-zone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The owner's clock is America/Los_Angeles; the move limit is the default 24 h, named here so the reading is
+        // the owner's, not a guess at the default.
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"task.due_move_max_h": 24, "clock.zone": "America/Los_Angeles"}).to_string(),
+        )
+        .unwrap();
+        let now = fleetd_infra::time::parse_ts_epoch("2026-12-29T07:00:00Z").expect("stamp");
+        let filed = json!({
+            "id": "task/1", "kind": "task", "state": "open", "owner": "seat-a", "project": "fleet",
+            "at": now, "created": now, "ev": "add", "by": "seat-a", "title": "the move row",
+            "next": "do it", "due": now, "touched": now, "rev": 1,
+        });
+        let mut record = Record::open(&dir, Settings::load(&dir).unwrap()).unwrap();
+        record.publish(filed.as_object().unwrap().clone(), Expect::Absent).unwrap();
+        let cur: Row = record.full("task/1").unwrap().unwrap();
+
+        let parse = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            argv::parse_with_appends(&args, &super::OPTS, false, &super::UPDATE_APPENDS, &|_, _| None)
+                .expect("the call parses")
+        };
+
+        // THE TOOTH: a move to a bare date whose END of day is past the limit refuses, though its 0:00 UTC is not.
+        let got = parse(&["task/1", "--due", "2026-12-30", "--because", "the owner moved it"]);
+        let err = match clock_fields(&record, &cur, &got, "seat-a", "the owner moved it", now, &NoRoster) {
+            Err(Stop::No(why)) => why,
+            Err(Stop::Same(_)) | Err(Stop::Held { .. }) | Ok(_) => {
+                panic!("the move past the limit must refuse with a Stop::No")
+            }
+        };
+        assert!(
+            err.contains("clock move exceeds task.due_move_max_h"),
+            "the refusal names the limit it measured on: {err}"
+        );
+        // The refused move wrote nothing: the row keeps its due.
+        let after: Row = record.full("task/1").unwrap().unwrap();
+        assert_eq!(after.get("due").and_then(Value::as_f64), Some(now), "the refused move wrote nothing");
+
+        // A move INSIDE the limit still writes: a duration is measured from now, and 23 h is inside 24 h.
+        let inside = parse(&["task/1", "--due", "23h", "--because", "the owner moved it a little"]);
+        let (row, _near) = match clock_fields(&record, &cur, &inside, "seat-a", "the owner moved it a little", now, &NoRoster) {
+            Ok(pair) => pair,
+            Err(_) => panic!("a duration inside the limit writes"),
+        };
+        assert_eq!(row.get("due").and_then(Value::as_f64), Some(now + 23.0 * 3600.0), "the duration move wrote");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

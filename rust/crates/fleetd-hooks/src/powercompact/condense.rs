@@ -4,8 +4,8 @@
 //! dual-licensed under MIT OR Apache-2.0:
 //!   Copyright (c) 2026 Ember Arlynx, Alif Jakir, and Contributors (MIT / Apache-2.0).
 
-use fleetd_infra::filecache::FileStamp;
-use std::collections::{BTreeMap, HashMap};
+use fleetd_infra::filecache::{FileStamp, StatCache};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -494,55 +494,12 @@ enum ParsedWithdrawalOp {
     Restore { id: String, by: String, at: String },
 }
 
-#[derive(Clone)]
-struct SidecarEntry {
-    tick: u64,
-    stamp: FileStamp,
-    events: Vec<ParsedWithdrawalOp>,
-}
-
-#[derive(Default)]
-struct SidecarCache {
-    tick: u64,
-    entries: HashMap<PathBuf, SidecarEntry>,
-}
-
-impl SidecarCache {
-    fn get_matching(&mut self, path: &Path, stamp: FileStamp) -> Option<Vec<ParsedWithdrawalOp>> {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        let entry = self.entries.get_mut(path)?;
-        if entry.stamp != stamp {
-            return None;
-        }
-        entry.tick = tick;
-        Some(entry.events.clone())
-    }
-
-    fn insert(&mut self, path: PathBuf, stamp: FileStamp, events: Vec<ParsedWithdrawalOp>) {
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        if !self.entries.contains_key(&path) && self.entries.len() >= WITHDRAWAL_SIDECAR_CACHE_MAX_ENTRIES {
-            if let Some(oldest) = self
-                .entries
-                .iter()
-                .min_by_key(|(_, v)| v.tick)
-                .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&oldest);
-            }
-        }
-        self.entries.insert(path, SidecarEntry { tick, stamp, events });
-    }
-
-    fn remove(&mut self, path: &Path) {
-        self.entries.remove(path);
-    }
-}
-
-fn sidecar_cache() -> &'static Mutex<SidecarCache> {
-    static CACHE: OnceLock<Mutex<SidecarCache>> = OnceLock::new();
-    CACHE.get_or_init(Default::default)
+/// The withdrawal sidecar's events per settled path, on the shared stat-and-stamp keeper: the oldest goes
+/// past the cap, and one nobody asks for in [`fleetd_infra::filecache::DEFAULT_IDLE_TTL`] goes by StatCache's
+/// own clock. No byte budget was ever charged here, so the put cost stays 0.
+fn sidecar_cache() -> &'static Mutex<StatCache<PathBuf, Vec<ParsedWithdrawalOp>>> {
+    static CACHE: OnceLock<Mutex<StatCache<PathBuf, Vec<ParsedWithdrawalOp>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(StatCache::new(WITHDRAWAL_SIDECAR_CACHE_MAX_ENTRIES)))
 }
 
 fn invalidate_sidecar_cache(path: &Path) {
@@ -602,12 +559,8 @@ fn read_withdrawal_sidecar(path: &Path, out: &mut BTreeMap<String, Withdrawal>) 
         }
     };
     if let Some((stamp, true)) = stat {
-        let hit = sidecar_cache()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_matching(path, stamp);
-        if let Some(ops) = hit {
-            for op in &ops {
+        if let Some(ops) = sidecar_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &stamp) {
+            for op in ops {
                 apply_withdrawal_op(op, out);
             }
             return;
@@ -636,7 +589,7 @@ fn read_withdrawal_sidecar(path: &Path, out: &mut BTreeMap<String, Withdrawal>) 
             sidecar_cache()
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(path.to_path_buf(), stamp, ops);
+                .put(path.to_path_buf(), stamp, ops, 0);
         }
     }
 }

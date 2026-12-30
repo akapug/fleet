@@ -1,6 +1,7 @@
 //! Bounded typed readers over the files neighbouring duties own.
 
 use crate::registry::{Page, SourceKind};
+use crate::roster::epoch_secs;
 use crate::settings::ConsoleSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -10,6 +11,9 @@ use fleetd_infra::json::encode_compact_sorted;
 use fleetd_infra::time::UtcTimestamp;
 use fleetd_seats::identity::{by_name, parse_face_rows};
 use std::collections::BTreeMap;
+
+/// The reason of an agent added and never started. Its own page links to a step instead where one is shown (crate::http).
+pub(crate) fn never_started_reason(seat: &str) -> String { format!("Added and never started. `fleet seat spawn {seat}` starts it.") }
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -251,6 +255,10 @@ impl BackingStore {
         self
     }
 
+    pub(crate) fn settings(&self) -> &ConsoleSettings {
+        &self.settings
+    }
+
     /// Bind the front's map index (duty 1's `fleet map` index) to `/map` and Home's Map tile.
     pub(crate) fn with_map(mut self, reader: Arc<crate::map_page::MapReader>) -> Self {
         self.map = Some(reader);
@@ -412,7 +420,7 @@ impl BackingStore {
                 page.key,
                 &self.root,
                 true,
-                "read through the console's bound duty-8 stamped-row reader (crate::due_truth), never a file of its own",
+                "read through the console's bound stamped-row reader (crate::due_truth), never a file of its own",
             )),
             // The chat page reads duty 9's store through chat::ChatPage, bound by the composition; a console without it
             // says so rather than reading a room file of its own.
@@ -429,7 +437,7 @@ impl BackingStore {
                 "capacity board",
                 Path::new("<in-process>"),
                 true,
-                "duty 10's fleet capacity board is not bound to this console",
+                "the board that shares out helpers is not connected to this console",
             )),
             SourceKind::Burndown => self.read_document_page("burndown", self.global("burndown.json")),
             SourceKind::ProjectRegistry => {
@@ -466,11 +474,11 @@ impl BackingStore {
             SourceKind::Landed => self.read_jsonl_page("land ledger", self.global("lands.jsonl")),
             SourceKind::Signing => self.read_signing_with_query(query),
             // The Rainbow Compact's read: the weekly friction census `fleet friction --days 7 --json`
-            // (console.friction_argv) with the three counts beside it, the console's own settings naming the
+            // with the three counts beside it, the console's own settings naming the
             // owner's day. `settings` is what `read_page` hands every reader that needs one.
             SourceKind::RainbowCompact => crate::estate_readers::read_compact(self, settings, None),
             SourceKind::Climbs => crate::climbs_page::read(self),
-            SourceKind::Guards => crate::estate_readers::read_guards(self, None, None),
+            SourceKind::Guards => crate::estate_readers::read_guards(self, None, None, None),
         }
     }
 
@@ -675,7 +683,6 @@ impl BackingStore {
                 let shared_carry = books.as_ref().map(|(global, _, now)| {
                     crate::seat_card::CarrySnapshot::load(&self.root, global, self.limits.max_json_document_bytes, *now)
                 });
-                let host_isolation = books.as_ref().map(|(global, _, _)| crate::seat_card::HostIsolation::read(global));
                 // Each seat's land share over the window (crate::land_share), read once for every row from the ledger
                 // Landed reads; a seat with no decided ticket carries no field.
                 let lands = crate::land_share::read_shares(self);
@@ -716,7 +723,7 @@ impl BackingStore {
                                 ));
                                 (fleetd_seats::state::NOT_STARTED.to_owned(), match held {
                                     Some(why) => format!("Added and never started. {why}"),
-                                    None => format!("Added and never started. `fleet seat spawn {seat}` starts it."),
+                                    None => never_started_reason(seat),
                                 })
                             } else { (state, reason) };
                             obj.insert("state".into(), Value::String(state));
@@ -726,7 +733,7 @@ impl BackingStore {
                             let global = books.as_ref().map(|(global, _, _)| *global).or(self.global_root.as_deref());
                             obj.insert("behind".into(), fleetd_seats::seathome::home_of(global, seat, map).behind.into());
                         }
-                        if let (Some((global, faces, _)), Some(host_isolation)) = (&books, &host_isolation) {
+                        if let Some((global, faces, _)) = &books {
                             let waiter = match walked.as_ref().and_then(|w| w.waiters.as_ref()) {
                                 Some(map) => match map.get(seat) {
                                     Some(ids) if !ids.is_empty() => crate::seat_culture::WaiterState::Live(ids.clone()),
@@ -756,7 +763,6 @@ impl BackingStore {
                                 hub_snap,
                                 shared_carry.as_ref(),
                                 walked_state.as_deref(),
-                                host_isolation,
                             );
                             if let (Some(project), Some(badges)) = (obj.get("team_project").cloned(), traits.as_object_mut()) {
                                 badges.insert("project".into(), crate::seat_card::badge("green", project.as_str().unwrap_or_default()));
@@ -889,8 +895,6 @@ impl BackingStore {
                 ));
                 data.facts.insert("rows".into(), Value::Null);
                 data.facts.insert("parts".into(), serde_json::json!(["receipts"]));
-                let lands = crate::estate_readers::signing_lands(self);
-                data.facts.insert("lands".into(), lands);
                 let seats = self.read_signing_seats();
                 if self.signing_seats.is_some() {
                     let seats_state = seats.get("state").and_then(Value::as_str).unwrap_or("unknown");
@@ -920,27 +924,6 @@ impl BackingStore {
         let mut facts = Map::new();
         facts.insert("rows".into(), Value::Array(tail_rows));
         facts.insert("parts".into(), serde_json::json!(["receipts"]));
-        // The lands section is the second surface of the trunk-lands facts /landed reads (two-surfaces premise):
-        // estate_readers::signing_lands builds them through the same land_entries machinery and the same
-        // notary reader (/landed uses landed_notary_labels over the same folder).
-        let lands = crate::estate_readers::signing_lands(self);
-        let lands_state = lands.get("state").and_then(Value::as_str).unwrap_or("unknown");
-        reports.push(if lands_state == "ok" {
-            SourceReport::ready(
-                "land receipts",
-                &self.global(".state/trunk-lands"),
-                true,
-                lands.get("bytes_read").and_then(Value::as_u64).unwrap_or(0),
-            )
-        } else {
-            SourceReport::unknown(
-                "land receipts",
-                &self.global(".state/trunk-lands"),
-                true,
-                lands.get("why").and_then(Value::as_str).unwrap_or("the land folder does not read"),
-            )
-        });
-        facts.insert("lands".into(), lands);
         let seats = self.read_signing_seats();
         if self.signing_seats.is_some() {
             let seats_state = seats.get("state").and_then(Value::as_str).unwrap_or("unknown");
@@ -1649,19 +1632,6 @@ const ATTEST_CORE_KEYS: [&str; 11] = [
     "supersedes_record",
 ];
 
-fn parse_stamp_epoch(value: Option<&Value>) -> Option<f64> {
-    match value? {
-        Value::Number(n) => n.as_f64().filter(|f| f.is_finite()),
-        Value::String(s) if !s.trim().is_empty() => s
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .filter(|f| f.is_finite())
-            .or_else(|| UtcTimestamp::parse_iso_utc(s.trim()).map(UtcTimestamp::as_unix_f64)),
-        _ => None,
-    }
-}
-
 fn read_bounded_file(file: File, max_bytes: usize) -> Result<Vec<u8>, ReadError> {
     let meta = file.metadata().map_err(map_io)?;
     if !meta.is_file() {
@@ -1826,8 +1796,8 @@ fn build_signing_chain_doc(path: &Path, raw: &[u8], shown: usize) -> (Vec<Value>
         (Value::Bool(false), detail)
     };
 
-    let oldest = records.first().and_then(|r| parse_stamp_epoch(r.get("ts")));
-    let newest = head.and_then(|r| parse_stamp_epoch(r.get("ts")));
+    let oldest = records.first().and_then(|r| r.get("ts")).and_then(epoch_secs);
+    let newest = head.and_then(|r| r.get("ts")).and_then(epoch_secs);
     let head_index = head
         .and_then(|r| r.get("chain_index").cloned())
         .unwrap_or(Value::Null);

@@ -78,55 +78,12 @@ func TestAppendFailsSoftEverywhere(t *testing.T) {
 	Append("", "Stop", "dial_failed")
 }
 
-func TestAppendReadsBothSettingsLayers(t *testing.T) {
-	root := t.TempDir()
-	// fleetd's envelope wins over fleet's flat file.
-	if err := os.WriteFile(filepath.Join(root, settingsFolded), []byte(
-		`{"version":3,"values":{"hooks.unanswered.generations":1}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, settingsFlat), []byte(
-		`{"hooks.unanswered.generations":5}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	maxBytes, generations := bounds(root)
-	if maxBytes != DefaultMaxBytes || generations != 1 {
-		t.Fatalf("bounds = %d/%d, want %d/1 (envelope generations wins)",
-			maxBytes, generations, DefaultMaxBytes)
-	}
-	// A wrongly-typed envelope value falls through to the flat file.
-	if err := os.WriteFile(filepath.Join(root, settingsFolded), []byte(
-		`{"version":3,"values":{"hooks.unanswered.generations":"many"}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, generations = bounds(root)
-	if generations != 5 {
-		t.Fatalf("generations = %d, want flat's 5 after the envelope's bad type", generations)
-	}
-	// Garbage at both layers answers the named defaults.
-	if err := os.WriteFile(filepath.Join(root, settingsFolded), []byte("{"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, settingsFlat), []byte("[1,2]"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	maxBytes, generations = bounds(root)
-	if maxBytes != DefaultMaxBytes || generations != DefaultGenerations {
-		t.Fatalf("bounds = %d/%d, want defaults %d/%d",
-			maxBytes, generations, DefaultMaxBytes, DefaultGenerations)
-	}
-}
-
 func TestAppendRotatesUnderTheByteBound(t *testing.T) {
 	root := t.TempDir()
 	// A tiny bound forces rotation on every append after the first.
 	prev := maxBytesCap
 	maxBytesCap = 200
 	t.Cleanup(func() { maxBytesCap = prev })
-	if err := os.WriteFile(filepath.Join(root, settingsFlat), []byte(
-		`{"hooks.unanswered.generations":2}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	for i := 0; i < 6; i++ {
 		Append(sockIn(t, root), "UserPromptSubmit", "dial_failed")
 	}
@@ -174,7 +131,7 @@ func TestAppendNeverWritesPastAFailedRotation(t *testing.T) {
 
 func TestAppendNamesTheCallersSeat(t *testing.T) {
 	root := t.TempDir()
-	t.Setenv("FLEET_CHAT_NAME", "gemini-demodd-2")
+	t.Setenv("FLEET_CHAT_NAME", "gemini-demojd-2")
 	AppendDetail(sockIn(t, root), "PostToolUse", "hook_unavailable", "the hook queue is full")
 	for _, bad := range []string{"", ".", "..", "a/b"} {
 		t.Setenv("FLEET_CHAT_NAME", bad)
@@ -184,12 +141,36 @@ func TestAppendNamesTheCallersSeat(t *testing.T) {
 	if len(rows) != 5 {
 		t.Fatalf("want 5 rows, got %d: %v", len(rows), rows)
 	}
-	if rows[0]["seat"] != "gemini-demodd-2" {
+	if rows[0]["seat"] != "gemini-demojd-2" {
 		t.Fatalf("the seat's miss names no seat: %v", rows[0])
 	}
 	for _, row := range rows[1:] {
 		if _, ok := row["seat"]; ok {
 			t.Fatalf("a name the hook command does not route on was written: %v", row)
 		}
+	}
+}
+
+// danger: lost-data: a hook miss recorded while a renamed seat carries old FLEET_CHAT_NAME would be filed under the old seat
+func TestAppendResolvesRenamedSeat(t *testing.T) {
+	home := t.TempDir()
+	global := filepath.Join(home, "_global")
+	root := filepath.Join(global, "fleetd-front")
+	if err := os.MkdirAll(filepath.Join(global, ".state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(global, ".state", "actors.json"),
+		[]byte(`{"by_name":{"old-hook":"a1"},"actors":{"a1":{"canonical_name":"new-hook"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_HOME", home)
+	t.Setenv("FLEET_CHAT_NAME", "old-hook")
+	Append(sockIn(t, root), "PostToolUse", "dial_failed")
+	rows := readLines(t, counterPath(root))
+	if len(rows) != 1 || rows[0]["seat"] != "new-hook" {
+		t.Fatalf("hookcount kept old seat name: %v", rows)
 	}
 }

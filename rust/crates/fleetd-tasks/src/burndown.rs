@@ -263,11 +263,31 @@ impl Native {
         out
     }
 
-    /// The open rows of every project `projects` does not name: what the day's figures leave out.
-    fn left_out(&self, root: &Path, projects: &[String]) -> i64 {
-        let named: HashSet<&String> = projects.iter().flat_map(|p| self.words_of(root, p)).collect();
-        let open = |read: &LedgerRead| read.1.values().filter(|s| s.as_str() == Some("open")).count() as i64;
-        self.by_project.iter().filter(|(word, _)| !named.contains(word)).map(|(_, read)| open(read)).sum()
+    /// The projects a day row counts: those named, each once, though two of its words name it (a named one the record
+    /// holds no row of stays, to be read from its own ledger), then every other project the record holds a row of that is
+    /// open or moved since `since`, so that none drops out of the figures by silence.
+    fn every(&self, root: &Path, projects: &[String], since: f64) -> Vec<String> {
+        let mut covered: HashSet<&String> = HashSet::new();
+        let mut names = Vec::new();
+        for project in projects {
+            let words: Vec<&String> = self.words_of(root, project).collect();
+            if words.is_empty() || words.iter().any(|w| !covered.contains(w)) {
+                names.push(project.clone());
+            }
+            covered.extend(words);
+        }
+        for (word, (events, status, _)) in &self.by_project {
+            let lives = status.values().any(|s| s.as_str() == Some("open")) || events.iter().any(|e| num(&e.ts).is_some_and(|ts| ts > since));
+            if !word.is_empty() && lives && !covered.contains(word) {
+                names.push(word.clone());
+                covered.extend(self.words_of(root, word));
+            }
+        }
+        // Rows that name no project at all: one line of their own.
+        if self.by_project.get("").is_some_and(|(_, status, _)| status.values().any(|s| s.as_str() == Some("open"))) {
+            names.push(String::new());
+        }
+        names
     }
 }
 
@@ -451,12 +471,10 @@ pub fn day_of(zone: &Zone, now: f64) -> String {
 pub fn line(zone: &Zone, row: &Map<String, Value>) -> String {
     let t = row.get("total");
     let i = |k: &str| t.and_then(|v| v.get(k)).and_then(Value::as_i64).unwrap_or(0);
-    let left_out = row.get("left_out").and_then(Value::as_i64).filter(|n| *n > 0)
-        .map(|n| format!("; {n} open in projects burndown.projects does not name")).unwrap_or_default();
     let since = row.get("since").and_then(Value::as_f64).unwrap_or(0.0);
     let (y, m, d, hh, mm, off) = local(zone, since);
     format!(
-        "{} open; opened {}, closed {}, net {:+} since {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} {}{left_out}",
+        "{} open; opened {}, closed {}, net {:+} since {y:04}-{m:02}-{d:02} {hh:02}:{mm:02} {}",
         i("open"),
         i("opened"),
         i("closed"),
@@ -490,7 +508,8 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
         Err(why) => return (3, format!("burndown: the task record is unreadable ({why}); nothing written"), None),
     };
     let mut per = Map::new();
-    for project in projects {
+    let named = record.as_ref().zip(root).map_or_else(|| projects.to_vec(), |(rec, r)| rec.every(r, projects, since));
+    for project in &named {
         let held = record.as_ref().zip(root).and_then(|(rec, r)| Some((rec, rec.of(r, project)?)));
         let ledger = match (&held, root.filter(|r| crate::custodyserve::has_registry(r))) {
             (Some((rec, _)), _) => rec.path.clone(),
@@ -500,7 +519,7 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
         let read = held.map_or_else(|| events_of(&ledger), |(_, read)| Ok(read));
         match read.and_then(|read| figures_of(read, &ledger, since, now)) {
             Ok(f) => {
-                per.insert(project.clone(), Value::Object(f));
+                per.insert(if project.is_empty() { "(none named)".into() } else { project.clone() }, Value::Object(f));
             }
             Err(why) => {
                 return (3, format!("burndown: project {project}'s ledger is unreadable ({why}); nothing written"), None);
@@ -518,7 +537,6 @@ fn tick_with(path: &Path, projects: &[String], fab: &Path, root: Option<&Path>, 
     row.insert("total".into(), Value::Object(total));
     let mut fixed = Vec::new();
     if let (Some(rec), Some(r)) = (&record, root) {
-        row.insert("left_out".into(), json!(rec.left_out(r, projects)));
         fixed = corrected(&before, rec, r);
     }
     for r in fixed.iter().chain([&row]) {
@@ -700,6 +718,7 @@ mod hardening_w2_tests {
         assert_eq!(fleet["opened"].as_i64(), Some(2), "{row:#?}");
         assert_eq!(fleet["closed"].as_i64(), Some(1), "{row:#?}");
         assert_eq!(fleet["problems"].as_i64(), Some(3), "{row:#?}");
-        assert_eq!(row["left_out"].as_i64(), Some(1), "{row:#?}");
+        // A project the setting does not name is counted beside it, and a second word for a named one is not counted twice.
+        assert_eq!((row["projects"]["other"]["open"].as_i64(), row["total"]["open"].as_i64()), (Some(1), Some(3)), "{row:#?}");
     }
 }

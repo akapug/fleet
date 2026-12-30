@@ -8,7 +8,7 @@ Read this when you need to know what the owner's notice does, why a turn counts 
   the prompt is provably the owner's) or the web console's away mode
   card writes his
   fleet notice — the words every seat hears once. `/afk` is the SAME door,
-  not a second mechanism: it is in `away.prompt_verbs` beside `/away`.
+  not a second mechanism: both `/away` and `/afk` (and `/back` to lift) are built-in prompt verbs.
   `fleet away` / `fleet back` and `fleet away status` work from a terminal;
   the flag they move is display state, never your posture. A mark set by
   anything else reports "not from an owner door" in `fleet away status`.
@@ -32,7 +32,7 @@ Read this when you need to know what the owner's notice does, why a turn counts 
 
 ## The passive ending
 
-- No text between a passive turn's tool calls. Past `away.quiet_after_h` with no word of his to the seat, marker (`.` alone) applies.
+- No text between a passive turn's tool calls. Past 12h with no word of his to the seat, marker (`.` alone) applies.
 - Every passive turn ends with the CONFIGURED ending (`away.ending_mode`):
   journal (the shipped default) = ONE line `<N> // <what changed, <=10
   words> / ACL<n>` inside `away.ending_max_chars` (default 170); marker

@@ -7,6 +7,9 @@
 #[path = "../../../testsupport/wait.rs"]
 mod testwait;
 
+#[cfg(test)]
+mod vitals_fold_17472_tests;
+
 pub mod backing;
 pub mod cache;
 pub mod chat;
@@ -28,6 +31,7 @@ pub mod look_seats;
 pub(crate) mod look_home;
 pub(crate) mod look_supply;
 mod capacity_page;
+mod plan_value;
 mod climbs_page;
 mod owner_forms;
 mod choices_page;
@@ -35,6 +39,9 @@ mod spend;
 mod guards_page;
 mod team_style_picker;
 mod outward;
+mod places;
+mod project_lead;
+mod stop_press;
 mod press;
 mod seat_refusal;
 mod veto;
@@ -53,6 +60,7 @@ pub mod listen;
 pub mod land_share;
 pub mod live;
 pub mod navplan;
+pub(crate) mod box_kpis;
 pub(crate) mod node_history;
 pub(crate) mod nodes_page;
 pub(crate) mod owner_reads;
@@ -84,11 +92,7 @@ pub mod settings;
 pub(crate) mod signed;
 pub mod push;
 pub mod tls;
-pub(crate) mod voice_call;
-pub(crate) mod voice_front;
-pub(crate) mod voice_lookups;
-pub(crate) mod voice_stream;
-pub(crate) mod voice_tone;
+pub(crate) mod voice;
 
 pub use engine_lands::seat_lands;
 pub use backing::{
@@ -96,8 +100,29 @@ pub use backing::{
     ReadLimits, SeatRecord, SigningEntry, SigningSeats, SourceReport,
 };
 pub use chat::{ChatPage, UnreadSummary};
-pub use voice_front::LiveBriefing as VoiceBriefing;
-pub use voice_lookups::VoiceLookups;
+pub use voice::briefing::LiveBriefing as VoiceBriefing;
+pub use voice::lookups::VoiceLookups;
+
+/// The names other files call the voice by.
+pub(crate) mod voice_call {
+    pub(crate) use crate::voice::call_record::{note_lane_call, note_sign, now_epoch_ms, open_signs};
+}
+pub(crate) mod voice_front {
+    pub(crate) use crate::voice::briefing::{build_routing_table, extract_lead_headlines, extract_loop_now, summarize_capacity_board, summarize_landings, summarize_open_directives, summarize_p0_tasks, summarize_stack_output, BRIEFING_CACHE_TTL, LiveBriefing, LiveDigest};
+    pub(crate) use crate::voice::front::{CallGates, VoiceFront};
+    pub(crate) use crate::voice::heard::{CallKey, Heard, NO_ANSWERS};
+    pub(crate) use crate::voice::settings::{FrontConfig, NO_MODEL};
+    #[cfg(test)]
+    pub(crate) use crate::voice::settings::asks_at;
+}
+pub(crate) mod voice_lookups {
+    #[cfg(test)]
+    pub(crate) use crate::voice::landed::his_asked;
+    pub(crate) use crate::voice::lookups::{recent_rows, VoiceLookups};
+}
+pub(crate) mod voice_stream {
+    pub(crate) use crate::voice::his_words::is_pure_small_talk;
+}
 pub use home_work::{TaskHealth, TaskRows, TasksById};
 pub use decisions::{ConsoleDoorBackend, DecisionStore, KeeperTell};
 pub use activity_page::{read as activity_read, PAGE as ACTIVITY_PAGE, PATH as ACTIVITY_PATH};
@@ -119,6 +144,8 @@ pub use listen::{
 };
 pub use live::{LiveSources, LocalOp, OwnerVerb, SettingsRead};
 pub use push::PushHub;
+#[cfg(any(test, feature = "test-support"))]
+pub use push::test_transport::{self as push_test_transport, DeliveredPush, TestPushGuard};
 pub use tls::{TlsMaterial, TlsStream, wrap_server};
 pub use registry::{
     default_write_routes, experimental_pages_json, page_by_key, page_groups_json, pages_json, served_pages, Page,
@@ -147,7 +174,7 @@ pub struct ConsoleDuty {
 pub type BoardReader = std::sync::Arc<dyn Fn(&str) -> Result<serde_json::Value, String> + Send + Sync>;
 
 /// The verbs this duty answers.
-pub const VERBS: [&str; 3] = ["q goal", "q board", "q dead-parts"];
+pub const VERBS: &[&str] = &["q goal", "q board", "q dead-parts"];
 
 /// A reader is bound once, from the finished console. A second bind is a fault of the composition: said on a live
 /// server, where the first stays, and a panic in a test build.
@@ -290,7 +317,7 @@ impl fleetd_infra::duty::Duty for ConsoleDuty {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     fn call(&self, call: &fleetd_infra::duty::Call<'_>) -> Result<serde_json::Value, fleetd_infra::duty::Refusal> {

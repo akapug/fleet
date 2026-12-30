@@ -13,7 +13,7 @@ fn lost(c: &Value) -> bool {
 }
 
 /// One look. A climb seen for the first time is only noted. While `hold`, news waits; a push not taken is tried in an hour.
-pub(crate) fn look(global: &Path, push: &dyn Fn(&str, &str) -> bool, hold: bool, now: f64) -> Vec<String> {
+pub(crate) fn look(global: &Path, push: &dyn Fn(&str, &str, &str) -> bool, hold: bool, now: f64) -> Vec<String> {
     let path = global.join(".state").join(RECORD);
     let (climbs, mut kept) = match (read_record(&global.parent().unwrap_or(global).join("climbs/climbs.json")), read_record(&path)) {
         (Ok(Some(Value::Array(climbs))), Ok(kept)) => (climbs, kept.unwrap_or_else(|| json!({}))),
@@ -41,7 +41,7 @@ pub(crate) fn look(global: &Path, push: &dyn Fn(&str, &str) -> bool, hold: bool,
             } else {
                 ("Gain lost", format!("{name}, back at {} from best {}", c["now"]["value"], c["best"]["value"]))
             };
-            if !push(title, &body) {
+            if !push(title, &body, &format!("/climbs#climb-{id}")) {
                 kept["asked"] = json!(now);
                 whys.push(format!("the owner's push about {id} was not taken"));
                 break;
@@ -65,7 +65,7 @@ mod tests {
         std::fs::create_dir_all(root.join("climbs")).unwrap();
         std::fs::create_dir_all(global.join(".state")).unwrap();
         let heard = std::cell::RefCell::new(Vec::new());
-        let push = |title: &str, body: &str| { heard.borrow_mut().push(format!("{title}: {body}")); true };
+        let push = |title: &str, body: &str, page: &str| { heard.borrow_mut().push(format!("{title}: {body} {page}")); true };
         let read = |state: &str, values: &[f64]| {
             let climb = |id: &str, state: &str, values: &[f64]| json!({"id": id, "name": id, "unit": "core-hours", "better": "less", "state": state, "goals": [{"value": 0.5}],
                 "start": {"value": 2.0}, "best": {"value": 0.48}, "now": {"value": values.last()}, "curve": values.iter().map(|v| json!(["", v])).collect::<Vec<_>>()});
@@ -78,6 +78,6 @@ mod tests {
             read(if values.last() == Some(&0.48) { "goal" } else { "climbing" }, values);
         }
         std::fs::remove_dir_all(&root).unwrap();
-        assert_eq!(*heard.borrow(), ["Goal reached: hours, 0.48 core-hours, goal 0.5", "Gain lost: hours, back at 1.7 from best 0.48"]);
+        assert_eq!(*heard.borrow(), ["Goal reached: hours, 0.48 core-hours, goal 0.5 /climbs#climb-hours", "Gain lost: hours, back at 1.7 from best 0.48 /climbs#climb-hours"]);
     }
 }

@@ -123,6 +123,12 @@ impl GuardModes {
         self.0.contains_key(id)
     }
 
+    /// What he said of the guard `id` alone.
+    pub fn only(mut self, id: &str) -> Self {
+        self.0.retain(|name, _| name == id);
+        self
+    }
+
     /// Every guard he turned down.
     pub fn ids(&self) -> Vec<String> {
         self.0.keys().cloned().collect()

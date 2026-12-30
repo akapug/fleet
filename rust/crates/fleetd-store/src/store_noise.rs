@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use crate::settings::products::Product;
 use crate::store_cmd_argv::ParsedArgs;
 use crate::store_model::{self, typed_id, Generic, StoreEntry};
 use crate::store_obs;
 use crate::store_resolve::{self, Census, Lane};
+use crate::store_retag::kw_list;
 use crate::time;
 
 const HEAD: usize = 15;
@@ -28,22 +28,6 @@ const ATTEST_KEYS: [&str; 11] = [
     "attest_supersedes_record", "attest_anchor", "attest_anchor_turn", "attest_turn",
     "attest_receipt", "attest_supersedes_turn",
 ];
-
-/// `write._kw_list`: ordered, case-insensitively de-duplicated keyword cells (original case kept).
-fn kw_list(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-    for cell in raw.split(',') {
-        let c = cell.trim();
-        if c.is_empty() {
-            continue;
-        }
-        if seen.insert(c.to_lowercase()) {
-            out.push(c.to_string());
-        }
-    }
-    out
-}
 
 fn weak_shape(w: &str) -> bool {
     w.chars().count() <= 2 || !w.chars().any(|c| c.is_ascii_lowercase())
@@ -517,7 +501,7 @@ fn keyword_noise(
             }
         }
     }
-    let rank_multi = store_resolve::rank_multi(state_root);
+    let rank_multi = store_resolve::RANK_MULTI;
     let mut flagged: Vec<Flagged> = Vec::new();
     let mut keys: Vec<String> = carriers.keys().cloned().collect();
     keys.sort();
@@ -672,7 +656,6 @@ fn entry_json(e: &StoreEntry) -> Value {
 /// `noise.run(project, every, as_json)` -> (stdout, rc).
 pub fn cmd_noise(
     state_root: &Path,
-    _settings: &Product,
     ns: &ParsedArgs,
     project: Option<&str>,
     now: f64,

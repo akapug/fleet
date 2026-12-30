@@ -440,9 +440,11 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
     for w in own {
         let Some(&c) = asked.get(w.place.commit.as_str()) else { continue };
         let cid = state.oid_idx.get(&w.place.commit).copied();
-        if !landed.contains(c) || cid.is_some_and(|id| state.listed_last.contains_key(&id)) {
+        if !landed.contains(c) {
             continue;
         }
+        // Where a round of main listed it, the log's own list and what it says of equal inputs stand, and these answers fill what is open.
+        let listed = cid.is_some_and(|id| state.listed_last.contains_key(&id));
         let reads = w.tests.iter().map(|(t, inputs, passed)| (t.clone(), inputs.clone().filter(|_| passed.is_some()))).collect();
         own_listed.insert(c, (cid, w.place.clone(), reads));
         for (t, inputs, passed) in &w.tests {
@@ -451,7 +453,7 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
                 .and_then(|id| state.test_idx.get(t).map(|&ti| state.here.get(id, ti)))
                 .unwrap_or_default();
             own_here.entry((c, t.clone())).or_insert(base_here).record_after(passed, w.at_ms);
-            if let Some(inp) = inputs.as_ref().filter(|i| !i.is_empty()) {
+            if let Some(inp) = inputs.as_ref().filter(|i| !listed && !i.is_empty()) {
                 let base_same = state
                     .test_idx
                     .get(t)
@@ -546,7 +548,7 @@ fn render_answered(log: &Path, state: &AnsweredState, commits: &[String], requir
     }
 
     for (c, (cid, place, reads)) in own_listed {
-        if reads.is_empty() {
+        if reads.is_empty() || stands.contains_key(c) {
             continue;
         }
         let mut stand = Stand { tests: reads.len(), ..Stand::default() };

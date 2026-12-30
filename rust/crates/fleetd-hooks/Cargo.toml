@@ -6,6 +6,9 @@ license.workspace = true
 description = "Duty 6: hooks engine + rule host (TS rules kept)."
 autotests = false
 
+[lints]
+workspace = true
+
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
 # The stack's layer table, its LAYER: words and its lowest-broken phrase are duty 5's (stack.layer_index, stack.named_layers, stack.phrase).
@@ -16,10 +19,11 @@ fleetd-store = { path = "../fleetd-store" }
 fleetd-tasks = { path = "../fleetd-tasks" }
 fleetd-land = { path = "../fleetd-land" }
 rquickjs-sys = { version = "=0.14.0", default-features = false }
-serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.154"
+serde.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
+fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
 # A Devin session store for the delivery tooth: the workspace's unified feature set.
-rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+rusqlite.workspace = true
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

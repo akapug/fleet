@@ -112,7 +112,7 @@ func TestInputManifestAndStageFollowOutside(t *testing.T) {
 	if err := os.Symlink(extFile, filepath.Join(src, "ext.txt")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := InputManifest(src); err == nil {
+	if _, _, err := InputManifestFollowing(src, false); err == nil {
 		t.Fatal("expected outside symlink refused without followOutside")
 	}
 	raw, blobs, err := InputManifestFollowing(src, true)
@@ -207,9 +207,9 @@ func TestJobListRefusesMissingSubmittedByFilterEcho(t *testing.T) {
 	}()
 	tok := "tok"
 	b := &Binding{Socket: sock, Token: &tok, Project: "p", Repo: "r"}
-	_, err = JobList(b, "p", false, 10, nil, "test-fleet/agent")
+	_, err = JobListWithState(b, "p", false, "", 10, nil, "test-fleet/agent")
 	if err == nil || !strings.Contains(err.Error(), "predates the submitter filter") {
-		t.Fatalf("JobList(old fabd) err = %v, want predates the submitter filter refusal", err)
+		t.Fatalf("JobListWithState(old fabd) err = %v, want predates the submitter filter refusal", err)
 	}
 	_, err = JobListWithOptions(b, JobListOptions{
 		Project: "p",
@@ -226,6 +226,14 @@ func TestJobListRefusesMissingSubmittedByFilterEcho(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "predates the lane filter") {
 		t.Fatalf("JobListWithOptions(old fabd) err = %v, want predates the lane filter refusal", err)
+	}
+	_, err = JobListWithOptions(b, JobListOptions{
+		Project: "p",
+		Seat:    "seat-one",
+		Compact: true,
+	})
+	if err == nil || !strings.Contains(err.Error(), "predates the seat filter") {
+		t.Fatalf("JobListWithOptions(old fabd) err = %v, want predates the seat filter refusal", err)
 	}
 }
 

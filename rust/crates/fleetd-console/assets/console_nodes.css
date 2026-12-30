@@ -1,7 +1,5 @@
 
-.figs{display:flex;flex-wrap:wrap;gap:2px 26px;margin:0 0 6px;color:var(--mut)}
-.figs b{font-size:var(--t-lg);color:var(--fg);line-height:1.2}
-.hot,.figs b.hot{color:var(--bad)}
+.hot{color:var(--bad)}
 .sheet em{color:var(--mut)}
 .ctl .stretch{margin:0}.ctl .stretch:not([open]) form{display:none}.ctl .stretch summary{font-weight:400;font-size:var(--t-sm)}
 .ctl a.on{color:var(--fg)}.ctl a.off{color:var(--mut);text-decoration:line-through}
@@ -10,45 +8,87 @@
 #readings code{white-space:normal;overflow-wrap:anywhere}
 @media (max-width:1199px){#holds code{white-space:normal;overflow-wrap:anywhere}}
 @media (min-width:1200px){:is(#holds,#land,#queue) td:not([data-l=Why]){white-space:nowrap}}
-table.boxes td{vertical-align:middle;padding:5px 12px 5px 0}
-.boxes th{padding-right:12px;white-space:nowrap}
-.boxes th a{color:var(--mut)}.boxes th a.on{color:var(--fg)}
 
-table.boxes thead .ts{display:block;width:100%}
-.boxes .box{min-width:7rem;max-width:12rem;overflow-wrap:anywhere;line-height:1.3}
-.boxes .box a{color:var(--fg);font-weight:650;font-size:var(--t-base)}
-.boxes .box a::before{content:"\25b8";display:inline-block;width:1em;color:var(--mut)}
-.boxes .on .box a::before{content:"\25be"}
-.boxes .box small{display:block;padding-left:1em}
-.boxes .free{min-width:9rem}.boxes .free b{font-size:var(--t-md)}
-.boxes .meter{margin:3px 0 0;height:4px}
-.boxes .chart{width:24%;min-width:170px}
-.boxes :is(.age,.free){white-space:nowrap}.boxes .age b{white-space:normal}
-.boxes td small,.boxes th b{white-space:nowrap}
-.boxes .note{max-width:13rem;line-height:1.3}
+/* Five top-of-page KPI cards: 5 across on wide desktop, responsive wrap on tablet, clean stack on 390px phone. */
+.kpis{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));align-items:start;gap:8px;margin:0 0 10px}
+@media (max-width:1099px){.kpis{grid-template-columns:repeat(auto-fit,minmax(13.5rem,1fr))}}
+@media (max-width:639px){.kpis{grid-template-columns:minmax(0,1fr);gap:8px}}
+.kpi{display:flex;flex-direction:column;gap:2px;padding:6px 9px;background:var(--bg);border:1px solid var(--line);border-left:4px solid var(--line2);border-radius:8px;min-width:0}
+.kpi.tone-green{border-left-color:var(--ok)}
+.kpi.tone-amber{border-left-color:var(--warn)}
+.kpi.tone-red{border-left-color:var(--bad)}
+.kpi-title{margin:0;font-size:var(--t-xs);font-weight:500;line-height:1.3;color:var(--mut)}
+.kpi-val{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 8px;font-size:var(--t-lg);font-weight:700;line-height:1.15;color:var(--fg)}
+.kpi-val em{font-size:var(--t-base);font-weight:500}
+.kpi-pair{font-size:var(--t-sm);font-weight:500;color:var(--mut)}
+.kpi-meta{display:flex;flex-wrap:wrap;justify-content:space-between;gap:2px 8px;font-size:var(--t-xs);color:var(--mut);line-height:1.3}
+.delta-good{color:var(--ok);font-weight:500}
+.delta-bad{color:var(--bad);font-weight:500}
+.delta-neutral{color:var(--mut);font-weight:500}
+.boxes-headline{margin:0 0 6px;padding:4px 10px;border-left:4px solid var(--ok);background:var(--bg);border-radius:4px;font-size:var(--t-sm);line-height:1.3;color:var(--fg)}
+.boxes-headline.warn{border-left-color:var(--warn)}
+.kpi-spark{display:block;width:100%;height:22px;margin-top:4px;overflow:visible}
+.kpi-spark .kpi-line{fill:none;stroke:var(--fg);stroke-width:1.6;vector-effect:non-scaling-stroke}
+.kpi-spark .kpi-goal-line{stroke:var(--mut);stroke-width:1;stroke-dasharray:3 3;vector-effect:non-scaling-stroke;opacity:.7}
+.kpi-spark .kpi-dot{fill:var(--fg);stroke:none}
+.kpi.tone-green .kpi-spark .kpi-line{stroke:var(--ok);fill:none}
+.kpi.tone-green .kpi-spark .kpi-dot{fill:var(--ok)}
+.kpi.tone-amber .kpi-spark .kpi-line{stroke:var(--warn);fill:none}
+.kpi.tone-amber .kpi-spark .kpi-dot{fill:var(--warn)}
+.kpi.tone-red .kpi-spark .kpi-line{stroke:var(--bad);fill:none}
+.kpi.tone-red .kpi-spark .kpi-dot{fill:var(--bad)}
+.kpi-why{margin:2px 0 0;font-size:var(--t-xs);line-height:1.35;color:var(--bad);font-weight:500}
+.kpi-note{margin:2px 0 0;font-size:var(--t-xs);line-height:1.3;color:var(--mut)}
+
+/* One row a box: Name, full-width thread bar with dark used fill, and plain-word bottleneck. Details only when opened.
+   display:block on table/tbody/tr/td prevents tbody shrink-to-fit at 390px where console.css sets display:block on table/tr/td. */
+table.boxes,table.boxes tbody,table.boxes tr,table.boxes td{display:block;width:100%}
+table.boxes{border-collapse:collapse}
+table.boxes tr{scroll-margin-top:calc(var(--bar) + 8px);padding:0;border:0}
+table.boxes td.box-cell{padding:0;border-bottom:1px solid var(--line)}
+.other-head{margin:14px 0 4px;padding-top:10px;border-top:1px solid var(--line2);font-size:var(--t-sm);font-weight:600;color:var(--mut)}
+.box-row{margin:0;width:100%}
+.box-head{list-style:none;display:grid;grid-template-columns:minmax(6.5rem,9rem) minmax(12rem,1fr) minmax(13.5rem,17rem);align-items:center;gap:12px;width:100%;padding:5px 4px;cursor:pointer;font-weight:400}
+.box-head::-webkit-details-marker{display:none}
+.box-head:hover{background:var(--hover)}
+.box-head .box{display:flex;align-items:baseline;gap:6px;min-width:0;overflow-wrap:anywhere}
+.box-head .box::before{content:"\25b8";color:var(--mut);flex:none;width:.8em}
+.box-row[open]>.box-head .box::before{content:"\25be"}
+.box-name{font-weight:650;font-size:var(--t-base);color:var(--fg)}
+.box-bar-wrap{display:flex;align-items:center;gap:10px;min-width:0;width:100%}
+.tbar{position:relative;flex:1 1 auto;min-width:4rem;height:16px;border-radius:4px;background:var(--elev);border:1px solid var(--line2);overflow:hidden}
+.tbar-fill{display:block;height:100%;background:var(--fg);border-radius:3px 0 0 3px}
+.tbar.unread{background:repeating-linear-gradient(135deg,var(--line) 0 4px,var(--elev) 4px 8px)}
+.tbar.resting{background:var(--bg);border-style:dashed;opacity:.75}
+.tbar-txt{flex:none;width:7.2rem;text-align:right;font-size:var(--t-sm);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--fg)}
+.tbar-txt b{font-weight:650}
+.box-why{justify-self:end;text-align:right;font-size:var(--t-sm);font-weight:500;line-height:1.3;padding:2px 8px;border-radius:99px;border:1px solid transparent;white-space:nowrap}
+.box-why.why-ok{color:var(--ok)}
+.box-why.why-warn{color:var(--warn);border-color:var(--warn);background:var(--elev)}
+.box-why.why-bad{color:var(--bad);border-color:var(--bad);background:var(--elev)}
+.box-why.why-quiet{color:var(--mut)}
+.box-detail{padding:8px 8px 14px 1.4rem;border-top:1px dashed var(--line);background:var(--bg)}
+.box-detail-why{margin:0 0 8px;font-size:var(--t-sm);color:var(--fg);font-weight:500}
+.box-facts{display:grid;grid-template-columns:repeat(auto-fill,minmax(12.5rem,1fr));gap:6px 18px;margin:0 0 8px;font-size:var(--t-sm)}
+.box-facts div{display:flex;justify-content:space-between;gap:8px;border-bottom:1px solid var(--line);padding:2px 0}
+.box-facts dt{color:var(--mut)}
+.box-facts dd{margin:0;text-align:right;color:var(--fg);overflow-wrap:anywhere}
+.box-holds{margin:6px 0;font-size:var(--t-sm)}
+.box-actions{margin:8px 0;display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.trial{display:block;color:var(--mut);font-size:var(--t-sm);line-height:1.35}
 .one{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.boxes tr{scroll-margin-top:calc(var(--bar) + 8px)}
-.boxes .on td{border-bottom:0}
-.boxes .in>td{padding:0 0 14px 1em}
+@media (max-width:760px){
+ .box-head{grid-template-columns:minmax(0,1fr) auto;gap:4px 8px;padding:8px 2px}
+ .box-bar-wrap{grid-column:1/-1;gap:8px}
+ .tbar{min-width:0}
+ .tbar-txt{width:6.2rem;font-size:var(--t-xs)}
+ .box-why{font-size:var(--t-xs);padding:1px 7px;white-space:nowrap;text-align:right}
+ .box-detail{padding:8px 4px 12px}
+ .box-facts{grid-template-columns:minmax(0,1fr)}
+ .ctl a{padding:0 4px}
+}
 /* An open track's plot reads under the pointer and drags to zoom: the crosshair the activity chart's bars wear. */
 .plot[data-from]{cursor:crosshair}
-/* Too narrow for ten columns: each box is a block, its cells named by themselves; four abreast, two on a phone. */
-@media (max-width:1100px){
-.figs{gap:0 18px}.figs b{font-size:var(--t-md)}
-table.boxes,table.boxes tbody,table.boxes thead{display:block}
-table.boxes thead tr{display:flex;flex-wrap:wrap;gap:4px 18px;border:0;padding:0}
-table.boxes th{display:block;border:0;padding:4px 0}table.boxes th.plain{display:none}
-table.boxes tbody tr{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0 14px;padding:7px 0;border-bottom:1px solid var(--line)}
-table.boxes tbody tr.on{border:0}table.boxes tbody tr.in{display:block}
-table.boxes td{display:block;width:auto;border:0;padding:1px 0;min-width:0;max-width:none}
-.boxes td[data-l]::before{content:attr(data-l) ": ";color:var(--mut);font-size:var(--t-sm)}
-.boxes :is(.chart,.note){grid-column:span 2;min-width:0;width:auto;max-width:none}
-.boxes :is(.chart,.free)::before,.boxes .note:empty{display:none}
-.boxes .box small{display:inline;padding:0}
-.boxes .in>td{padding:0}
-}
-@media (max-width:760px){table.boxes tbody tr{grid-template-columns:repeat(2,minmax(0,1fr))}.boxes .box{grid-column:1/-1}}
-@media (max-width:760px){.ctl a{padding:0 4px}}
 /* The tracks: short charts that share one axis, each with its words beside it; a phone puts them above. */
 .track{display:grid;grid-template-columns:15rem minmax(0,1fr);gap:0 14px;margin:0 0 8px}
 .track .says{display:flex;flex-direction:column;font-size:var(--t-xs);color:var(--mut);line-height:1.45}
@@ -63,12 +103,11 @@ table.boxes td{display:block;width:auto;border:0;padding:1px 0;min-width:0;max-w
 .now-line{position:absolute;top:0;bottom:0;width:1px;background:var(--mut);pointer-events:none}
 .drag{position:absolute;top:0;bottom:0;background:var(--soft);pointer-events:none}
 @media (max-width:760px){.track{grid-template-columns:minmax(0,1fr)}.track .says{flex-direction:row;flex-wrap:wrap;gap:0 12px}.plot{height:66px}}
-.legend:has(+table.boxes){margin:4px 0}
 /* Climbs: cards side by side where there is room; the small curve opens the large one and gives it its place. */
 .climbs{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;align-items:start}
 .climbs .tile{gap:1px;padding:7px 12px;line-height:1.35}.climbs .sub{font-size:var(--t-xs)}.climbs .tile .plot.spark{height:22px}
 .climbs details{margin:2px 0}.climbs summary{list-style:none;font-weight:400}.climbs summary::-webkit-details-marker{display:none}
-.climbs .tile details[open] .plot.spark{height:66px}
+.climbs .tile details[open] .plot.spark{height:66px}.climbs .tile:target{border:2px solid var(--accent)}
 .climbs .track{grid-template-columns:minmax(0,1fr)}
 @media (min-width:900px){.climbs{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media (min-width:1400px){.climbs{grid-template-columns:repeat(3,minmax(0,1fr))}}

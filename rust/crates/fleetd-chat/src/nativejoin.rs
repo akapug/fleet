@@ -21,7 +21,11 @@ pub(crate) const ROSTER_LOCK: &str = ".roster.json.lock";
 pub struct Context { pub name: String, pub provenance: Map<String, Value>, pub domain_id: String }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Request { pub runtime: Value, pub room: Option<String>, pub room_source: Option<String>, pub cwd: Option<String> }
+pub struct Request {
+    pub runtime: Value, pub room: Option<String>, pub room_source: Option<String>, pub cwd: Option<String>,
+    /// The launch has proved an identity, not that the agent has read or even opened a turn.
+    pub pane_only: bool,
+}
 
 /// What a join answers: the seat, the session it bound, and the room the banner names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -231,8 +235,10 @@ fn decide(store: &ChatStore, ctx: &Context, req: &Request, rows: &Map<String, Va
         }
     }
     row.entry("joined".to_string()).or_insert_with(|| json!(crate::store::now_ts()));
-    let seen = row.get("last_seen").and_then(Value::as_f64).unwrap_or(0.0);
-    row.insert("last_seen".into(), json!(seen.max(now)));
+    if !req.pane_only {
+        let seen = row.get("last_seen").and_then(Value::as_f64).unwrap_or(0.0);
+        row.insert("last_seen".into(), json!(seen.max(now)));
+    }
     let room = mstr(&row, "home_room").map(str::to_string).or_else(|| req.room.clone()).unwrap_or_else(|| "main".into());
     Ok(Decided { joined: Joined { seat: key.clone(), session: sid, room }, key, row })
 }
@@ -304,7 +310,11 @@ pub fn join(
         err => format!("roster/session fence: {err}"),
     })?;
     let d = decide(store, ctx, req, &write.rows, enrolled, now())?;
-    baseline_rooms(store, &d.joined.seat, new, mstr(&d.row, "home_room"))?;
+    // A pane is not a reader. At first launch, an EOF cursor would suppress
+    // the reach alarm for an ask already waiting in main or the home room.
+    if !req.pane_only {
+        baseline_rooms(store, &d.joined.seat, new, mstr(&d.row, "home_room"))?;
+    }
     bind()?;
     write.rows.insert(d.key, Value::Object(d.row));
     crate::roster::publish(store, &write.rows).map_err(|e| format!("roster publish: {e}"))?;

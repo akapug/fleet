@@ -298,10 +298,10 @@ impl Shared {
     ) -> Result<Option<T>, StoreError> {
         let _lease = {
             let mut g = self.gate.0.lock().unwrap_or_else(|e| e.into_inner());
-            if g.closed && g.handing {
+            if g.closed && g.handing && (g.released || g.active == 0) {
                 return Ok(None);
             }
-            if g.closed {
+            if g.closed && !g.handing && (g.released || g.active == 0) {
                 return Err(StoreError::bare(code::STORE_CLOSED));
             }
             g.active += 1;
@@ -509,6 +509,27 @@ impl Shared {
                 && k.session_id.as_deref() == Some(session_id)
                 && k.incarnation_id.as_deref() == incarnation_id
         }))
+    }
+
+    /// Check whether another live key now stands for `(project_id, principal_id, session_id, incarnation_id)`
+    /// via a read-only SQLite open (`mode=ro`, never acquiring `writer.lock`), used while draining after handover.
+    pub fn has_renewed_key_ro(
+        &self,
+        public_key_hex: &str,
+        project_id: &str,
+        principal_id: &str,
+        session_id: &str,
+        incarnation_id: Option<&str>,
+    ) -> Result<bool, StoreError> {
+        super::sqlite::has_renewed_key_ro(
+            &self.root,
+            &self.limits,
+            public_key_hex,
+            project_id,
+            principal_id,
+            session_id,
+            incarnation_id,
+        )
     }
 
     /// Process-local `seatauth.Gate` counters (`proved`, `would_deny`, `refused`) served by `identity.stats`.
@@ -842,5 +863,40 @@ mod tests {
         drop(foreign_lease);
         foreign.close();
         first.close();
+    }
+
+    // danger: login: stale snapshot during handover/retire while an active lease writes can serve revoked keys
+    #[test]
+    fn try_read_unless_handing_reads_while_lease_holds_store_open_during_handover_and_retire() {
+        use std::time::Duration;
+
+        let root = TempRoot::new("try-read-unreleased-lease");
+        let front = at(root.path()).expect("store opens");
+        let lease = front.hold().expect("lease admitted");
+
+        // Handover starts while `lease` holds the store open (`released == false`, `active == 1`).
+        assert!(!front.hand_over_within(Duration::from_millis(20)));
+        front.write_under(&lease, |_| Ok(())).expect("write under lease");
+        assert!(
+            front.try_read_unless_handing(|s| s.identities()).unwrap().is_some(),
+            "while an active lease keeps SQLite open during handover, try_read_unless_handing must refresh instead of serving stale"
+        );
+        front.take_back().expect("take back");
+
+        // Retire starts while `lease` holds the store open (`closed == true`, `handing == false`, `released == false`).
+        assert!(!front.retire_within(Duration::from_millis(20)));
+        front.write_under(&lease, |_| Ok(())).expect("write under lease during retire");
+        assert!(
+            front.try_read_unless_handing(|s| s.identities()).unwrap().is_some(),
+            "while an active lease keeps SQLite open during retire, try_read_unless_handing must not return STORE_CLOSED"
+        );
+
+        drop(lease);
+        assert!(front.retire_within(Duration::from_secs(1)));
+        assert_eq!(
+            front.try_read_unless_handing(|s| s.identities()).unwrap_err().code,
+            code::STORE_CLOSED
+        );
+        front.close();
     }
 }

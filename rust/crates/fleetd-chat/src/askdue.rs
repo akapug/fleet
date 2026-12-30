@@ -1,6 +1,6 @@
 //! ONE judge for every reader: `pending`'s owed flag, `owedasks`' re-tell gate, and the
-//! comms leg's oldest-unanswered through `inbox::owed_batch` all ask [`owed_from`]; needs.rs's
-//! `unanswered_max_s` judge keeps its own bar on the instant the batch hands it.
+//! comms leg's oldest-unanswered through `inbox::owed_batch` all ask [`owed_from_engaged`];
+//! needs.rs's `unanswered_max_s` judge keeps its own bar on the instant the batch hands it.
 
 use crate::settings::Settings;
 use fleetd_infra::time::{civil_from_days, days_from_civil, Zone};
@@ -205,7 +205,7 @@ fn wall(z: &Zone, y: i64, mo: i64, d: i64, h: i64, mi: i64) -> Option<i64> {
 }
 
 pub fn hour_at(words: &str, now: i64, zone: &Zone) -> Option<i64> {
-    let at = match fleetd_seats::lifecycle::parse_until(words, now as f64) {
+    let at = match fleetd_seats::lifecycle::parse_until(words, now as f64, zone) {
         (Some(t), _) => t as i64,
         _ => {
             let mut c = Cur { b: words.as_bytes(), i: 0 };
@@ -331,12 +331,6 @@ fn soft_day_end(text: &str, ts: i64, zone: &Zone) -> Option<i64> {
     wall(zone, y2, m2, d2, 0, 0)
 }
 
-/// The epoch second the row starts counting as owed with no seat context: its named due when one
-/// reads, else the end of its soft day when it names one, else `ts + after_s`.
-pub fn owed_from(text: &str, ts: i64, after_s: i64, zone: &Zone) -> i64 {
-    owed_from_engaged(text, ts, after_s, after_s, zone, false)
-}
-
 pub fn owed_from_engaged(
     text: &str,
     ts: i64,
@@ -413,6 +407,11 @@ mod tests {
 
     fn la() -> Arc<Zone> {
         named_zone(DEFAULT_ZONE)
+    }
+
+    /// The owed instant with no seat context: owed_from_engaged's seen span collapsed to the plain one.
+    fn owed_from(text: &str, ts: i64, after_s: i64, zone: &Zone) -> i64 {
+        owed_from_engaged(text, ts, after_s, after_s, zone, false)
     }
 
     fn at(text: &str, ts: &str) -> Option<i64> {

@@ -196,7 +196,7 @@ pub const GC_FACTS: &[&str] = &[
 ];
 
 const GC_KEEP_PREFIXES: &[&str] = &[
-    "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "overflow-target-cap:", "class ", "gc:", "out-volume:", "cold:", "held:",
+    "reaped ", "SKIP ", "FAILED", "fill:", "target-cap:", "overflow-target-cap:", "target-ram-cap:", "target-ram-fill:", "class ", "gc:", "out-volume:", "cold:", "held:",
 ];
 
 /// disk.cold_mirrors_pct as fabd ships it (src/diskdefaults.json): 0, so no node moves a mirror to its cold tier until its

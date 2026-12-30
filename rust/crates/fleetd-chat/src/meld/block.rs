@@ -1,5 +1,6 @@
 
 use std::collections::BTreeMap;
+use fleetd_infra::shell::is_py_space;
 use fleetd_infra::text::repr as py_repr;
 
 pub const OUTCOME_HEAD: &str = "MELD OUTCOME";
@@ -12,12 +13,6 @@ const OUTCOME_WORDS: [&str; 3] = ["AGREED", "SPLIT", "RESEARCH"];
 const FINDING_DISPOSITIONS: [&str; 4] = ["cured-in-patch", "inside-bar", "note", "refuted"];
 const NO_FALSIFIER: [&str; 7] = ["none", "n/a", "na", "-", "nil", "tbd", "?"];
 const NO_FINDING: [&str; 6] = ["none", "n/a", "na", "-", "nil", "zero"];
-
-/// Python `str.isspace()` as `re`'s `\s` sees it here: Unicode whitespace plus
-/// the C0 separators U+001C..U+001F (the approximation meld.rs documents).
-pub fn is_py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
 
 /// `str.strip()`.
 pub fn py_trim(s: &str) -> &str {
@@ -53,10 +48,7 @@ fn is_word_c(c: char) -> bool {
 }
 
 /// `_FULL_SHA.fullmatch` — 40 or 64 lowercase hex.
-fn full_sha(tip: &str) -> bool {
-    (tip.len() == 40 || tip.len() == 64)
-        && tip.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-}
+use fleetd_infra::crypto::is_full_sha as full_sha;
 
 fn is_proj_body(b: u8) -> bool {
     b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')

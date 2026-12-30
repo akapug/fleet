@@ -23,6 +23,7 @@ const KNOWN: &[(&[&str], &str)] = &[
     (&["holds no conversation"], "its saved session is gone, so it cannot pick up where it left off. Ask an agent to start it fresh"),
     (&["no transcript for session"], "its saved session is gone, so it cannot pick up where it left off. Ask an agent to start it fresh"),
     (&["has no session on its record"], "it has no saved session to go back to. Ask an agent to start it fresh"),
+    (&["is being stopped, asked by"], "it is being stopped. Start it again in a minute"),
     (&["asked is still running"], "an earlier relaunch of it is still under way. Look at its state again in a minute"),
     (&["its turn has not ended"], "it is in the middle of a turn. Try again when the turn is over"),
     (&["would end that work with its process"], "it has work running that a restart would end. Try again when that is over"),

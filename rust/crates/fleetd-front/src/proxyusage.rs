@@ -86,12 +86,14 @@ struct MeterSettings {
     max_pages: usize,
     secret_file: String,
     timeout_s: f64,
-    meter_every_s: u64,
 }
+
+/// Fixed loopback usage-queue pop cadence in seconds (formerly `proxyusage.meter_every_s`).
+const METER_EVERY_S: u64 = 60;
 
 impl Default for MeterSettings {
     fn default() -> Self {
-        Self { management_path: "/v0/management/usage-queue".into(), pop_count: 500, max_pages: 200, secret_file: "mgmt.token".into(), timeout_s: 2.0, meter_every_s: 60 }
+        Self { management_path: "/v0/management/usage-queue".into(), pop_count: 500, max_pages: 200, secret_file: "mgmt.token".into(), timeout_s: 2.0 }
     }
 }
 
@@ -110,7 +112,6 @@ fn load_settings(global: &Path) -> MeterSettings {
     let Ok((bytes, _)) = read_no_follow(&path, FILE_READ_MAX, false) else { return out };
     let Ok(Value::Object(m)) = fleetd_infra::json::decode::<Value>(&bytes) else { return out };
     if let Some(s) = m.get("proxyusage.secret_file").and_then(Value::as_str).filter(|s| !s.is_empty()) { out.secret_file = s.to_owned(); }
-    if let Some(n) = m.get("proxyusage.meter_every_s").and_then(Value::as_u64) { out.meter_every_s = n.min(86_400); }
     if let Some(st) = stamp {
         if FileStamp::of_file(&path) == Some(st) {
             let mut guard = meter_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -406,7 +407,7 @@ fn sidecars(global: &Path, state_root: &Path) -> Vec<(String, String, PathBuf)> 
     out
 }
 
-pub(crate) struct ProxyUsageMeter {
+pub struct ProxyUsageMeter {
     global: PathBuf,
     state_root: PathBuf,
     /// The last answer each seat gave, so an UNREADABLE row is written only when that answer CHANGES
@@ -472,7 +473,7 @@ fn touch_daily_stamp(global: &Path, ts: f64) {
 }
 
 impl ProxyUsageMeter {
-    pub(crate) fn new(global: PathBuf, state_root: PathBuf) -> Self {
+    pub fn new(global: PathBuf, state_root: PathBuf) -> Self {
         Self {
             global,
             state_root,
@@ -488,7 +489,7 @@ impl ProxyUsageMeter {
         *self.skipped.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub(crate) fn run_pass(&self, now: f64) -> usize {
+    pub fn run_pass(&self, now: f64) -> usize {
         let t0 = Instant::now();
         let s = load_settings(&self.global);
         let (base_ledger, lock_path) = (self.global.join(LEDGER), self.global.join(format!("{LEDGER}.lock")));
@@ -726,14 +727,18 @@ pub(crate) struct ProxyUsageTicker { stop: Arc<(Mutex<bool>, Condvar)>, thread: 
 
 impl ProxyUsageTicker {
     pub(crate) fn start(meter: Arc<ProxyUsageMeter>, global: PathBuf) -> Self {
+        Self::start_every(meter, global, METER_EVERY_S)
+    }
+
+    fn start_every(meter: Arc<ProxyUsageMeter>, global: PathBuf, every_s: u64) -> Self {
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop);
         let handle = thread::Builder::new().name("fleetd-proxy-usage".into()).spawn(move || {
             let witness_every = Duration::from_secs(crate::notary::witness::NOTARY_WITNESS_EVERY_S);
             let mut notary_witness = crate::notary::witness::SeatWitnessLoop::default();
-            let first = load_settings(&global).meter_every_s;
             let now = Instant::now();
-            let mut next_meter = now + Duration::from_secs(if first > 0 { first } else { 60 });
+            let period = Duration::from_secs(every_s.max(1));
+            let mut next_meter = now + period;
             let mut next_witness = now + witness_every;
             loop {
                 let next_due = next_meter.min(next_witness);
@@ -746,13 +751,8 @@ impl ProxyUsageTicker {
                 drop(guard);
                 let wake = Instant::now();
                 if wake >= next_meter {
-                    let s = load_settings(&global);
-                    if s.meter_every_s > 0 {
-                        let _ = fleetd_infra::dutyio::fold("fleetd-proxy-usage", || meter.run_pass(now_epoch_f64()));
-                        next_meter = Instant::now() + Duration::from_secs(s.meter_every_s);
-                    } else {
-                        next_meter = Instant::now() + Duration::from_secs(60);
-                    }
+                    let _ = fleetd_infra::dutyio::fold("fleetd-proxy-usage", || meter.run_pass(now_epoch_f64()));
+                    next_meter = Instant::now() + period;
                 }
                 if wake >= next_witness {
                     let report = fleetd_infra::dutyio::fold("fleetd-proxy-usage", || notary_witness.run_pass(&global));
@@ -921,10 +921,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s": 1}"#).unwrap();
-
         let meter = Arc::new(ProxyUsageMeter::new(root.clone(), root.clone()));
-        let ticker = ProxyUsageTicker::start(meter, root.clone());
+        let ticker = ProxyUsageTicker::start_every(meter, root.clone(), 1);
 
         // Wait until tick 2 has drained into today's UTC day file: proves tick 1 completed its entire loop body.
         let today_ledger = daily_path_for_day(&ledger, utc_day(now_epoch_f64()));
@@ -1176,7 +1174,7 @@ mod tests {
             format!("port: 1\nauth-dir: {}\n# {}\n", auth_dir.display(), pad),
         )
         .unwrap();
-        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s": 60}"#).unwrap();
+        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{}"#).unwrap();
 
         // Cold pass: populates MeterCache across 60 seat files + config.yaml + 20 auth files (~350+ KiB).
         let (c0, cs0) = thread_io();
@@ -1321,7 +1319,7 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("seats")).unwrap();
-        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{"proxyusage.meter_every_s":1}"#).unwrap();
+        fs::write(root.join(crate::settings::SETTINGS_FILE), r#"{}"#).unwrap();
 
         // A seat whose sidecar answers: `config.yaml` + `mgmt.token` + a `claude-proxy` record. When `serve`, a mock
         // management sidecar listens on its port and normally answers one empty page, so the seat answers READ; its
@@ -1609,7 +1607,7 @@ mod live_register_tests {
         let seat = |name: &str, url: &str| {
             let run = root.join("seats").join(name).join("pi");
             fs::create_dir_all(&run).unwrap();
-            fs::write(run.join("models.json"), json!({"providers": {"pi-local": {"baseUrl": url, "api": "anthropic-messages"}}}).to_string()).unwrap();
+            fs::write(run.join("models.json"), json!({"providers": {"pi-local": {"baseUrl": url, "api": "anthropic-messages", "models": [{"id": "claude-opus-5-6", "maxTokens": 32_000}]}}}).to_string()).unwrap();
             fs::write(root.join("seats").join(format!("{name}.json")), json!({"seat": name, "family": "own-key", "harness": "vendor-cli",
                 "agent_cmd": format!("env A=b python3 -I /x/pi_local.py seat --pi /x/pi --config-dir /x/claude /x/recipe.json {}", run.display())}).to_string()).unwrap();
             run.join("pi-local-ledger.jsonl")
@@ -1638,6 +1636,22 @@ mod live_register_tests {
         assert_eq!(ProxyUsageMeter::new(root.clone(), root.clone()).run_pass(now + 120.0), 1);
         assert!((spent(now + 120.0) - 2.0 * one).abs() < 1e-9, "{}", spent(now + 120.0));
 
+        // A summary that hit its cap is billed with no usage of its own; one the vendor refused is not billed.
+        let summary = |at: f64, ev: &str, error: &str| json!({"t": at, "ev": ev, "proc": "p", "error": error, "usage": (ev == "compaction").then(|| json!({"input": 50_000}))});
+        add(&own, &[summary(now + 80.0, "compaction", ""), summary(now + 81.0, "compaction_failed", "Summarization failed: generation hit the token cap and the summary is incomplete"),
+                    summary(now + 82.0, "compaction_failed", "Summarization failed: 400 invalid_request_error"),
+                    // A process whose first call is a summary is priced at the seat's own model.
+                    json!({"t": now + 83.0, "ev": "compaction", "proc": "new", "usage": {"input": 50_000}})]);
+        meter.run_pass(now + 120.0);
+        let summaries = 0.2 + (0.2 + 0.64) + 0.2;
+        assert!((spent(now + 120.0) - 2.0 * one - summaries).abs() < 1e-9, "{}", spent(now + 120.0));
+        // A place an earlier build kept reads the failed summaries again from the start, and each still counts once.
+        let place = root.join(".state/pi-usage/own.json");
+        let mut kept: Value = serde_json::from_str(&fs::read_to_string(&place).unwrap()).unwrap();
+        kept.as_object_mut().unwrap().remove("summed");
+        fs::write(&place, kept.to_string()).unwrap();
+        assert_eq!(meter.run_pass(now + 125.0), 1);
+        assert!((spent(now + 125.0) - 2.0 * one - summaries).abs() < 1e-9, "{}", spent(now + 125.0));
         let gate = |at: f64| fleetd_planner::apicredit::Credit::load(&root, &st, at).gate("own", Some("own-key"));
         assert_eq!(gate(now + 120.0), None);
         add(&own, &[json!({"t": now + 130.0, "ev": "response", "proc": "p", "error": "400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits.\"}}"})]);

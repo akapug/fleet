@@ -256,6 +256,8 @@ func pushedChecks(args []string, w io.Writer) int {
 	unprovenRemote := *remote == "" || listedPublic(*url) != ""
 	mayNoteFiles := !hasOwn && !world
 	mayNoteWords := *remote != "" && (hasOwn || !world)
+	privateCommit := *commit != "" && !hasOwn && audienceErr == nil && audience != "WORLD" && len(remotes) > 0 &&
+		!slices.ContainsFunc(remotes, func(r [2]string) bool { return listedPublic(r[1]) != "" })
 	var ownMap map[string]string
 	var ownDisabledWhy string
 	var ownWhys []string
@@ -279,7 +281,8 @@ func pushedChecks(args []string, w io.Writer) int {
 	unquote(*root, words, undone)
 	files := parseAdded(out)
 	readPictures(*root, files)
-	for _, f := range files {
+	fullBlobs := readBlockStateBlobs(*root, files, s.UnscannedDirs, l, prefilters)
+	for i, f := range files {
 		if inAny(f.path, s.UnscannedDirs) {
 			continue
 		}
@@ -289,12 +292,28 @@ func pushedChecks(args []string, w io.Writer) int {
 		if f.path == l.AllowFile {
 			f.added, f.removed = withoutHeldPaths(at, f.added), withoutHeldPaths(at, f.removed)
 		}
+		body, shown := strings.Join(f.added, "\n"), hide.shown(f.path)
+		var full []byte
+		if fullBlobs != nil {
+			full = fullBlobs[i]
+		}
 		if gone := undone[f.commit]; gone != "" {
 			// What it gets back stood on main before: said, by count and file, and not refused. The landing may have been
 			// the one that took a leaked thing away.
+			leakLines := map[int]bool{}
+			pathHit := false
+			for _, h := range scanLeakContentWithState(f.path, "", "", []byte(body), full, l, prefilters, nil, nil) {
+				if admitted(allow, h) < 0 {
+					if h.line == 0 {
+						pathHit = true
+					} else {
+						leakLines[h.line] = true
+					}
+				}
+			}
 			n := 0
-			for _, line := range f.added {
-				hit := slices.ContainsFunc(scanLeakContent(f.path, "", "", []byte(line), l, prefilters, nil, nil), func(h leakHit) bool { return admitted(allow, h) < 0 }) ||
+			for idx, line := range f.added {
+				hit := pathHit || leakLines[idx+1] ||
 					needleLines(addedFile{added: []string{line}}, needles) > 0 ||
 					named && len(privateAdded(f.path, "", line, policy.names, policy.parts, host)) > 0
 				if hit {
@@ -302,14 +321,13 @@ func pushedChecks(args []string, w io.Writer) int {
 				}
 			}
 			if n > 0 {
-				extraNotes = append(extraNotes, fmt.Sprintf("%.12s: %s: brings back %d line(s) a check names, they were on main before %.12s", f.commit, hide.shown(f.path), n, gone))
+				extraNotes = append(extraNotes, fmt.Sprintf("%.12s: %s: brings back %d line(s) a check names, they were on main before %.12s", f.commit, shown, n, gone))
 			}
 			continue
 		}
-		body, shown := strings.Join(f.added, "\n"), hide.shown(f.path)
 		// The allow file holds the tokens its rows admit, so only the names and needles are looked for in it.
 		if f.path != l.AllowFile {
-			for _, h := range scanLeakContent(f.path, shown, shown, []byte(body), l, prefilters, nil, nil) {
+			for _, h := range scanLeakContentWithState(f.path, shown, shown, []byte(body), full, l, prefilters, nil, nil) {
 				if admitted(allow, h) >= 0 {
 					continue
 				}
@@ -426,7 +444,7 @@ func pushedChecks(args []string, w io.Writer) int {
 			refusedN, notedProjN, localN := 0, 0, 0
 			for name, times := range byName {
 				switch {
-				case mayNoteFiles && isNoted("EXPORT_PRIVATE_NAMES", name, ours):
+				case (mayNoteFiles || privateCommit) && isNoted("EXPORT_PRIVATE_NAMES", name, ours):
 					notedProjN += times
 				case localAllowed:
 					localN += times
@@ -1634,6 +1652,37 @@ func readHostAllow(root, file string) ([]any, string) {
 		return nil, "it is malformed: it is not {\"rows\": [...]}"
 	}
 	return rows, ""
+}
+
+// readBlockStateBlobs reads the post-image blob at commit:path for each addedFile whose diff may depend on whole-file
+// blockState (multiline comments/strings) to classify HOSTNAME matches, all in one git cat-file --batch call.
+func readBlockStateBlobs(root string, files []addedFile, skipDirs []string, l LeakSettings, prefilters []*regexp.Regexp) [][]byte {
+	var at []int
+	var specs []string
+	for i, f := range files {
+		if len(f.added) == 0 || inAny(f.path, skipDirs) || f.path == l.AllowFile || strings.ContainsAny(f.path, "\r\n") {
+			continue
+		}
+		if !needsBlockState(f.path, []byte(strings.Join(f.added, "\n")), l, prefilters) {
+			continue
+		}
+		at = append(at, i)
+		specs = append(specs, f.commit+":"+f.path)
+	}
+	if len(specs) == 0 {
+		return nil
+	}
+	blobs, present, err := readGitBatchObjects(root, specs, true)
+	if err != nil {
+		return nil
+	}
+	full := make([][]byte, len(files))
+	for k, i := range at {
+		if present[k] {
+			full[i] = blobs[k]
+		}
+	}
+	return full
 }
 
 // unquoteDiffPath is a path as git writes it into a diff, quoted and escaped when it holds a special character.

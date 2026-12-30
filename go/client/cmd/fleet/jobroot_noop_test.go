@@ -37,13 +37,13 @@ func TestJobRootSkipsNoOpRewriteAndPromotesOldestHalf(t *testing.T) {
 		t.Fatal(err)
 	}
 	ino0 := jobRootInode(t, path)
-	writeCachedJobRoot(home, "job_a", "/box", map[string]string{"FABD_PROJECT": "p1", "FABD_REPO": "r1"})
+	_ = jobroot.Write(path, "job_a", "/box", map[string]string{"FABD_PROJECT": "p1", "FABD_REPO": "r1"})
 	if got := jobRootInode(t, path); got != ino0 {
 		t.Fatalf("matching recent job rewrote job-roots.json (inode %d -> %d)", ino0, got)
 	}
 
 	// Changed binding must still rewrite.
-	writeCachedJobRoot(home, "job_a", "/box", map[string]string{"FABD_PROJECT": "p2", "FABD_REPO": "r2"})
+	_ = jobroot.Write(path, "job_a", "/box", map[string]string{"FABD_PROJECT": "p2", "FABD_REPO": "r2"})
 	if got := jobRootInode(t, path); got == ino0 {
 		t.Fatalf("changed binding failed to rewrite job-roots.json")
 	}
@@ -63,11 +63,11 @@ func TestJobRootSkipsNoOpRewriteAndPromotesOldestHalf(t *testing.T) {
 	}
 	inoFull := jobRootInode(t, path)
 	newest := fmt.Sprintf("job_%d", jobroot.Max-1)
-	writeCachedJobRoot(home, newest, "/box", nil)
+	_ = jobroot.Write(path, newest, "/box", nil)
 	if got := jobRootInode(t, path); got != inoFull {
 		t.Fatalf("newest entry rewrote full index (inode %d -> %d)", inoFull, got)
 	}
-	writeCachedJobRoot(home, "job_0", "/box", nil)
+	_ = jobroot.Write(path, "job_0", "/box", nil)
 	if got := jobRootInode(t, path); got == inoFull {
 		t.Fatalf("oldest-half entry job_0 was not promoted")
 	}

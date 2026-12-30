@@ -42,9 +42,13 @@ pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<Strin
         "/api/owner/piece" => post_piece(store, payload),
         "/api/owner/projects/state" => post_projects_state(store, payload),
         "/api/owner/projects/team" => post_projects_team(store, payload),
+        "/api/owner/projects/add" => post_projects_add(store, payload),
+        "/api/owner/projects/lead" => post_projects_lead(store, payload),
+        "/api/owner/projects/account" => post_projects_account(store, payload),
         "/api/owner/prune" => post_prune(store, payload),
         "/api/owner/reboot-plan" => post_reboot_plan(store, payload),
         "/api/owner/seat" => post_seat(store, payload),
+        "/api/owner/agents" => crate::stop_press::post(store, payload),
         "/api/owner/seat/rename" => post_seat_rename(store, payload),
         "/api/owner/settings" => post_settings(store, payload),
         "/api/owner/node" => post_node(store, payload),
@@ -59,7 +63,7 @@ pub(crate) fn handle_post(store: &DecisionStore, path: &str, payload: &Map<Strin
     Some(match res { Ok(v) => (200, v), Err(e) => e })
 }
 
-fn valid_name_word(s: &str) -> bool {
+pub(crate) fn valid_name_word(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty() && b.len() <= 200 && b[0].is_ascii_alphanumeric() && !s.contains("..")
         && b.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'/' | b'@' | b':' | b'+' | b'-'))
@@ -323,6 +327,40 @@ fn light_was(store: &DecisionStore, was: Option<&fleetd_infra::pyjson::PyJson>) 
     Some(format!(" It was {colour}{by}{at}."))
 }
 
+/// The Projects page's form: the folder he typed goes to `fleet projects add`'s own code, which answers in its own words.
+fn post_projects_add(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    let Some(add) = store.project_add() else { return Err(verb_refused("Not done: no project can be added at this door".into())) };
+    let added = add("add", payload.clone()).map_err(verb_refused)?;
+    let name = str_f(&added, "name").unwrap_or_default();
+    Ok(json!({"ok": true, "said": format!("{name} is added."), "at": format!("/projects?project={}", crate::pages_b2::qenc(name))}))
+}
+
+fn post_projects_lead(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    let name = trim_str(payload.get("name"));
+    if !valid_name_word(name) { return Err(e400("name is a project's name")); }
+    let said = crate::project_lead::post(store, name, trim_str(payload.get("program"))).map_err(verb_refused)?;
+    Ok(json!({"ok": true, "said": said, "at": format!("/projects?project={}", crate::pages_b2::qenc(name))}))
+}
+
+fn post_projects_account(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    let name = trim_str(payload.get("name"));
+    if !valid_name_word(name) { return Err(e400("name is a project's name")); }
+    let said = crate::project_lead::post_account(store, name, trim_str(payload.get("ask"))).map_err(verb_refused)?;
+    Ok(json!({"ok": true, "said": said, "at": format!("/projects?project={}", crate::pages_b2::qenc(name))}))
+}
+
+/// Put `seat` at the head of the project's team through the team press's own write: an agent joins a team as a builder.
+pub(crate) fn make_lead(store: &DecisionStore, project: &str, seat: &str, family: &str) -> Result<(), String> {
+    let global = store.global_dir();
+    let policy = fleetd_seats::team::home_policy(global)?;
+    let team = fleetd_seats::team::team_of(global, project, &policy)?;
+    let (v, members) = team.map_or_else(|| (0, Vec::new()), |t| (t.v, t.members));
+    let (field, word) = if members.iter().any(|m| m["seat"] == seat) { ("role", format!("{seat}:lead")) } else { ("add", format!("{seat}:lead:{family}")) };
+    let mut press = Map::from_iter([("name".to_owned(), json!(project)), ("expect".to_owned(), json!(v)), ("reason".to_owned(), json!("the first lead, added from the project's page"))]);
+    press.insert(field.to_owned(), json!([word]));
+    post_projects_team(store, &press).map(|_| ()).map_err(|(_, why)| why["error"].as_str().unwrap_or("the team was not written").to_owned())
+}
+
 fn post_projects_state(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     use fleetd_store::registry_write::{set_state, Refusal, StateRequest};
     let (name, colour) = (trim_str(payload.get("name")), trim_str(payload.get("colour")));
@@ -550,7 +588,7 @@ pub(crate) fn run_seat_verb(store: &DecisionStore, words: &[&str], not_done: &st
 /// hand-ender and the verb runs next, in the same press. A closed seat's rest is left to the resume, which ends it
 /// once the seat is up. A start that then fails leaves the rest ended, never written back: the press ended it, a
 /// verb that timed out may still bring the seat up, and Rest is one press away.
-fn press_start(store: &DecisionStore, guard: fleetd_infra::fs::LockGuard, seat: &str, action: &str, now: f64) -> WriteRes {
+fn press_start(store: &DecisionStore, guard: fleetd_infra::fs::LockGuard, seat: &str, action: &str, now: f64, was: Option<f64>) -> WriteRes {
     let cap = if action == "resume" { "Resume" } else { "Relaunch" };
     let (held, owners) = (fleetd_seats::wake::read::rest_record(store.global_dir(), seat), rest::owner_names(store.global_dir()));
     let resting = fleetd_seats::wake::policy::standing_rest(&held, seat, now, false, &owners).is_some();
@@ -572,17 +610,19 @@ fn press_start(store: &DecisionStore, guard: fleetd_infra::fs::LockGuard, seat: 
     }
     // The verb takes the seat's own locks, so this door's is given back first.
     drop(guard);
+    store.note_started(seat, now, was, None);
+    let done = if action == "resume" { "started" } else { "restarted" };
     let took = |said: String| {
         let said = match &ended { Some(was) => format!("Ended the rest on {seat}; it was {was}. {said}"), None => said };
         Ok(json!({"ok": true, "seat": seat, "action": action, "said": said, "notes": notes}))
     };
     match ask_seat_verb(store, &["seat", action, seat], "Not done") {
         Ok((0, words)) if action == "relaunch" && [": queued", ": already queued"].iter().any(|w| words.contains(w)) => {
-            store.note_started(seat); // the open page follows a queued restart too
+            store.note_started(seat, now, was, Some(done)); // the open page follows a queued restart too
             took(queued_said(store, seat))
         }
         Ok((0, words)) => {
-            store.note_started(seat);
+            store.note_started(seat, now, was, Some(done));
             // An expert whose time had ended: his press opened it again, to a new end.
             if let Some((_, end)) = words.split_once(fleetd_seats::duty::OPEN_UNTIL) {
                 let end = store.owner_time(end.lines().next().unwrap_or_default());
@@ -642,7 +682,7 @@ fn rested(seat: &str, at: &Value) -> (String, Option<String>) {
 }
 
 /// A verb's refusal for the page. One it does not know is kept whole in [`crate::seat_refusal::KEPT_IN`], and the page's keeper is told.
-fn said_refused(store: &DecisionStore, words: &[&str], (not_done, own): (&str, bool), said: &str) -> (u16, Value) {
+pub(crate) fn said_refused(store: &DecisionStore, words: &[&str], (not_done, own): (&str, bool), said: &str) -> (u16, Value) {
     let (why, keep) = crate::seat_refusal::plain(said, own);
     let kept = if keep {
         let row = json!({"ts": now_ts(), "verb": words, "said": said});
@@ -658,7 +698,7 @@ fn said_refused(store: &DecisionStore, words: &[&str], (not_done, own): (&str, b
 }
 
 /// The owner's seat verb's exit code and words, or why there are none: a door with no verb ran nothing.
-fn ask_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(i64, String), (u16, Value)> {
+pub(crate) fn ask_seat_verb(store: &DecisionStore, words: &[&str], not_done: &str) -> Result<(i64, String), (u16, Value)> {
     let verb = store.seat_verb().ok_or_else(|| verb_refused(format!("{not_done}: this door has no seat verb bound")))?;
     verb(words).ok_or_else(|| (503, json!({"error": "Outcome UNKNOWN: the command did not answer in time. Look at Seats before pressing again.", "code": "unknown"})))
 }
@@ -671,7 +711,7 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     }
     let seat_path = store.state_root().join("seats").join(format!("{seat}.json"));
     let _guard = lock_path(&store.state_root().join("seats/.seat-ops.lock")).map_err(e503)?;
-    load_seat_doc(store, &seat_path, seat)?;
+    let was = load_seat_doc(store, &seat_path, seat)?.get("started_at").and_then(Value::as_f64);
     let (global, now) = (store.global_dir(), now_epoch() as f64);
     crate::seat_rest::import_legacy(store, now).map_err(e503)?;
     match action {
@@ -683,7 +723,7 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
             let until = match payload.get("until") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(u)) if u.trim().is_empty() => None,
-                Some(Value::String(u)) => match parse_until(u, now) { (Some(t), _) => Some(t), (None, _) => return Err(e400("Write how long, for example 30m, 2h or 1d.")) },
+                Some(Value::String(u)) => match parse_until(u, now, &crate::owner_reads::cap_zone(store)) { (Some(t), _) => Some(t), (None, _) => return Err(e400("Write how long, for example 30m, 2h or 1d.")) },
                 _ => return Err(e400("until is a duration or UTC instant")),
             };
             // The last press wins, so the answer says what it replaced.
@@ -735,7 +775,7 @@ fn post_seat(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
             };
             Ok(json!({"ok": true, "seat": seat, "action": action, "said": format!("{cap} accepted for {seat}. Its session and settings were not touched.")}))
         }
-        "resume" | "relaunch" => press_start(store, _guard, seat, action, now),
+        "resume" | "relaunch" => press_start(store, _guard, seat, action, now, was),
         "model" => {
             // The verb checks the name, the seat's recipe and the window, and takes the seat's own locks.
             let model = trim_str(payload.get("model"));
@@ -1056,12 +1096,40 @@ fn verb_line(answer: &Option<(i64, String)>) -> String {
     }
 }
 
+fn said_detail(said: &str) -> Option<String> {
+    said.lines().map(str::trim).find(|l| !l.is_empty()).map(|l| l.chars().take(200).collect::<String>())
+}
+
+/// The detail one verb's own answer carries.
+fn verb_detail(answer: &Option<(i64, String)>) -> Option<String> {
+    answer.as_ref().and_then(|(_, said)| said_detail(said))
+}
+
+/// The detail the doors a press ran carry together, each under its own name; nothing when none had words.
+fn verbs_detail(doors: &[(&str, &Option<(i64, String)>)]) -> Option<String> {
+    let said: Vec<String> = doors.iter().filter_map(|(door, a)| verb_detail(a).map(|l| format!("{door}: {l}"))).collect();
+    (!said.is_empty()).then(|| said.join("; "))
+}
+
+/// The owner door keeps only the sentence. The console adds its own Details fold when `detail` exists.
+fn verb_refused_detail(why: String, detail: Option<String>) -> (u16, Value) {
+    let (status, mut body) = verb_refused(format!("{why} Check Machines before trying again."));
+    if let Some(detail) = detail {
+        body["detail"] = Value::String(detail);
+    }
+    (status, body)
+}
+
+fn node_unknown() -> (u16, Value) {
+    (503, json!({"error": "It is not known whether this was done: the build service did not answer in time. Look at Machines again before pressing twice.", "code": "unknown"}))
+}
+
 /// `fab down NODE`: the box is powered off and reads down until `up` brings it back.
 fn node_down(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
     match verb(&["down", node]) {
-        None => Err((503, json!({"error": format!("Outcome UNKNOWN: `fab down {node}` did not answer in time. Read the Nodes page again before pressing twice."), "code": "unknown"}))),
+        None => Err(node_unknown()),
         Some((0, _)) => Ok(json!({"ok": true, "said": format!("{node} is down.")})),
-        Some((_, said)) => Err(verb_refused(format!("Not done: {}", first_line(&said)))),
+        Some((_, said)) => Err(verb_refused_detail(format!("Not done: {node} was not switched off."), said_detail(&said))),
     }
 }
 
@@ -1071,8 +1139,8 @@ fn node_up(verb: &crate::live::OwnerVerb, node: &str) -> WriteRes {
     let woken = verb(&["wake", node]);
     match (&woken, verb(&["up", node])) {
         (_, Some((0, _))) => Ok(json!({"ok": true, "said": format!("{node} is on and takes work again.")})),
-        (None, _) | (_, None) => Err((503, json!({"error": format!("Outcome UNKNOWN: fab did not answer in time for {node}. Read the Machines page again before pressing twice."), "code": "unknown"}))),
-        (_, up) => Err(verb_refused(format!("Not done: {node} still takes no work — wake: {}; up: {}", verb_line(&woken), verb_line(&up)))),
+        (None, _) | (_, None) => Err(node_unknown()),
+        (_, Some(up)) => Err(verb_refused_detail(format!("Not done: {node} still takes no work."), verbs_detail(&[("wake", &woken), ("up", &Some(up))]))),
     }
 }
 
@@ -1087,22 +1155,21 @@ fn node_free(verb: &crate::live::OwnerVerb, node: &str, reason: &str) -> WriteRe
         clear_args.extend_from_slice(&["--if-reason-prefix", reason]);
     }
     let cleared = clear.then(|| verb(&clear_args));
-    let mut answers = vec![("node return", verb_line(&returned))];
-    if let Some(c) = &cleared {
-        answers.push(("maint clear", verb_line(c)));
-    }
     let took = returned.as_ref().is_some_and(|(rc, _)| *rc == 0)
         || cleared.as_ref().is_some_and(|c| c.as_ref().is_some_and(|(rc, _)| *rc == 0));
-    let said = answers.iter().map(|(door, said)| format!("{door}: {said}")).collect::<Vec<_>>().join("; ");
     if took {
         // The door that had nothing to end is no news once the other ended the hold.
         let did = [Some(&returned), cleared.as_ref()].into_iter().flatten().filter(|a| a.as_ref().is_some_and(|(rc, _)| *rc == 0)).map(verb_line).collect::<Vec<_>>().join("; ");
         return Ok(json!({"ok": true, "said": format!("{node}: {did}")}));
     }
     if returned.is_none() || matches!(cleared, Some(None)) {
-        return Err((503, json!({"error": format!("Outcome UNKNOWN: no node verb answered a way to free {node}. Read the Nodes page again before pressing twice."), "code": "unknown"})));
+        return Err(node_unknown());
     }
-    Err(verb_refused(format!("Not done: {node} is not free — {said}")))
+    let doors: Vec<(&str, &Option<(i64, String)>)> = match &cleared {
+        Some(c) => vec![("node return", &returned), ("maint clear", c)],
+        None => vec![("node return", &returned)],
+    };
+    Err(verb_refused_detail(format!("Not done: {node} is not free yet."), verbs_detail(&doors)))
 }
 
 fn post_toggle(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {

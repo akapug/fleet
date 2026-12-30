@@ -132,8 +132,6 @@ pub const REARM_GRACE_S: f64 = 600.0;
 pub const EXPIRY_SKEW_S: f64 = 60.0;
 /// Seconds ended beacon registry rows are retained for diagnostics before prune (prior default `beacons.history_s`).
 pub const HISTORY_S: f64 = 86_400.0;
-/// Maximum ended beacon registry rows retained per seat before oldest eviction (prior default `beacons.history_per_seat`).
-pub const HISTORY_PER_SEAT: usize = 10;
 
 pub fn horizon_s(_settings: &Settings) -> f64 {
     LEASE_S + REARM_GRACE_S + EXPIRY_SKEW_S
@@ -147,15 +145,12 @@ pub struct RegistryRow {
     pub mtime: f64,
 }
 
-/// The knobs [`partition_seat_rows`] reads: when "now" is, where the procfs lives, and the three settings that decide
-/// how old a row may be and how many ended rows a seat keeps.
+/// The knobs [`partition_seat_rows`] reads: when "now" is, where the procfs lives, and the age past which an ended row is dropped.
 #[derive(Clone, Copy)]
 struct PartitionKnobs<'a> {
     now: f64,
     proc: &'a Path,
-    floor: f64,
     history: f64,
-    depth: usize,
 }
 
 pub fn select(
@@ -163,7 +158,7 @@ pub fn select(
     seat: Option<&str>,
     now: f64,
     proc: &Path,
-    settings: &Settings,
+    _settings: &Settings,
 ) -> Result<(Vec<RegistryRow>, Vec<RegistryRow>)> {
     let names = match fs::read_dir(where_) {
         Ok(rd) => rd,
@@ -171,9 +166,7 @@ pub fn select(
         Err(e) => return Err(ChatError::Io(e)),
     };
     let key = seat.map(registry_key);
-    let floor = horizon_s(settings);
     let history = HISTORY_S;
-    let depth = HISTORY_PER_SEAT;
 
     let mut by_seat: BTreeMap<String, Vec<RegistryRow>> = BTreeMap::new();
     for entry in names.flatten() {
@@ -207,7 +200,7 @@ pub fn select(
 
     let mut kept = Vec::new();
     let mut dropped = Vec::new();
-    let knobs = PartitionKnobs { now, proc, floor, history, depth };
+    let knobs = PartitionKnobs { now, proc, history };
     for (_, mut rows) in by_seat {
         partition_seat_rows(&mut rows, knobs, &mut kept, &mut dropped);
     }
@@ -226,13 +219,9 @@ fn partition_seat_rows(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| a.name.cmp(&b.name))
     });
-    let mut ended = 0usize;
     for row in rows.iter().cloned() {
         let age = knobs.now - row.mtime;
-        if pid_running(row.pid, knobs.proc) || age <= knobs.floor {
-            kept.push(row);
-        } else if age <= knobs.history && ended < knobs.depth {
-            ended += 1;
+        if pid_running(row.pid, knobs.proc) || age <= knobs.history {
             kept.push(row);
         } else {
             dropped.push(row);
@@ -946,7 +935,7 @@ pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc
             return Some((DEAF.to_string(), format!("no live beacon: program down ({state}), no live pane or process")));
         }
         if matches!(readings.busy, Reading::Known(true)) {
-            let window = settings.number("beacon_doorbell.busy_hook_s");
+            let window = crate::doorbell::BUSY_HOOK_S;
             // The veto above read the program; say which way, so an unread census is never a silent BUSY.
             let program = match readings.down {
                 Reading::Known(_) => "duty 2's census does not read its program down",
@@ -987,7 +976,7 @@ pub(crate) fn observed_wake_path(seat: &str, readings: &Readings, now: f64, proc
 pub const MID_TURN: &str = "mid-turn: hears it at its next hook";
 
 pub fn busy_hook(store: &crate::store::ChatStore, seat: &str, now: f64) -> bool {
-    let window = store.settings().number("beacon_doorbell.busy_hook_s");
+    let window = crate::doorbell::BUSY_HOOK_S;
     crate::wake::seat_sessions(store, seat, None).into_iter().flatten().any(|session| {
         fleetd_seats::gather::hook_edges(&store.global_dir, &session, now).is_some_and(|edges| crate::look::edges_running(edges, now, window))
     })
@@ -1044,9 +1033,7 @@ pub struct ListenSnapshot {
     where_: PathBuf,
     proc: PathBuf,
     now: f64,
-    floor: f64,
     history: f64,
-    depth: usize,
     index: Option<std::result::Result<SeatRows, ()>>,
 }
 
@@ -1054,14 +1041,11 @@ impl ListenSnapshot {
     /// Prepare a lazy snapshot over `store`'s beacon registry at `now`. No directory I/O happens until an unsettled
     /// seat is queried.
     pub fn new(store: &crate::store::ChatStore, now: f64) -> Self {
-        let settings = store.settings();
         Self {
             where_: registry_dir(&store.global_dir),
             proc: PathBuf::from("/proc"),
             now,
-            floor: horizon_s(&settings),
             history: HISTORY_S,
-            depth: HISTORY_PER_SEAT,
             index: None,
         }
     }
@@ -1095,7 +1079,7 @@ impl ListenSnapshot {
         let key = registry_key(seat);
         let where_ = self.where_.clone();
         let proc = self.proc.clone();
-        let (now, floor, history, depth) = (self.now, self.floor, self.history, self.depth);
+        let (now, history) = (self.now, self.history);
         let candidates = self.load_index()?.get(&key)?;
         let mut rows = Vec::with_capacity(candidates.len());
         for (name, stem, pid) in candidates {
@@ -1119,7 +1103,7 @@ impl ListenSnapshot {
         }
         let mut kept = Vec::new();
         let mut dropped = Vec::new();
-        let knobs = PartitionKnobs { now, proc: &proc, floor, history, depth };
+        let knobs = PartitionKnobs { now, proc: &proc, history };
         partition_seat_rows(&mut rows, knobs, &mut kept, &mut dropped);
         kept.iter().find(|row| row_armed_after(&where_, &proc, row, judged)).map(|row| row.pid)
     }
@@ -1251,6 +1235,27 @@ mod tests {
         assert_eq!(kept_names, ["live.4242.json"]);
         assert_eq!(dropped_names, ["dead.1.json"]);
         let _ = fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn busy_day() {
+        let mut rows: Vec<_> = (1..=12)
+            .map(|pid| RegistryRow {
+                name: format!("a.{pid}.json"),
+                stem: "a".into(),
+                pid,
+                mtime: if pid == 12 { 1.0 } else { 95000.0 },
+            })
+            .collect();
+        let (mut kept, mut dropped) = (vec![], vec![]);
+        partition_seat_rows(
+            &mut rows,
+            PartitionKnobs { now: 100000.0, proc: Path::new("no-proc-here"), history: HISTORY_S },
+            &mut kept,
+            &mut dropped,
+        );
+        assert_eq!((kept.len(), dropped.len()), (11, 1));
+        assert_eq!(dropped[0].pid, 12, "the row older than the history expires");
     }
 
     #[test]
@@ -1407,10 +1412,10 @@ mod tests {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let readings = Readings::default();
         let _ = fs::create_dir_all(store.chat_dir.join(".roster.json"));
-        let unreadable = wake_path("demogd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
+        let unreadable = wake_path("demold-codex", &readings, now, Path::new("/proc"), &settings, &global, &store).0;
         assert_ne!(unreadable, NOT_BEGUN, "an unreadable roster claims nothing: {unreadable}");
         let _ = fs::remove_dir_all(store.chat_dir.join(".roster.json"));
-        let (verdict, why) = wake_path("demogd-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
+        let (verdict, why) = wake_path("demold-codex", &readings, now, Path::new("/proc"), &settings, &global, &store);
         assert_eq!(verdict, DEAF, "a roster that reads empty knows no seat yet: {why}");
         let mut rows = serde_json::Map::new();
         rows.insert("alice".to_string(), serde_json::json!({}));

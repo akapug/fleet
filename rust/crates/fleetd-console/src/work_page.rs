@@ -1,14 +1,17 @@
 
 use crate::backing::PageData;
 use crate::home_work::{being_worked_on, ledger_of, task_stage, STAGES};
-use crate::look::{sheet, tab_on};
+use crate::look::{sheet, swatch, tab_on};
 use crate::look_supply::{facts, folded, Fact};
 use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qv, row_window, same_cli, sopt, sv, val_str};
 use crate::render::{ago_words, esc};
-use serde_json::{Map, Value};
+use crate::settings::ConsoleSettings;
+use fleetd_infra::fs::read_no_follow;
+use fleetd_infra::time::{UtcTimestamp, Zone};
+use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
-pub(crate) const TABS: &[(&str, &str)] = &[("now", "Now"), ("byproject", "By project"), ("all", "All tasks"), ("take", "Who can take it")];
+pub(crate) const TABS: &[(&str, &str)] = &[("now", "Now"), ("byproject", "By project"), ("all", "All tasks"), ("take", "Who can take it"), ("unify", "Unify")];
 const QUIET_S: f64 = 7.0 * 86_400.0;
 const FIRST_SHOWN: usize = 12;
 const PROJECTS_SHOWN: usize = 10;
@@ -25,19 +28,25 @@ pub(crate) fn open_rows_opt(data: &PageData) -> Option<&[Value]> {
 /// The open tasks a Work read holds: under `tasks` from the task record, under `rows` from the live task list.
 pub(crate) fn open_rows(data: &PageData) -> &[Value] { open_rows_opt(data).unwrap_or(&[]) }
 
-pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>, work_default: &str) -> String {
+pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>, settings: &ConsoleSettings, signed_in: bool) -> String {
+    let work_default = settings.work_default.as_str();
     let doc = data.facts.get("document").and_then(Value::as_object).unwrap_or(&data.facts);
     // A filter with no tab named is a question about the whole list.
     let filtered = ["q", "label", "project", "state", "priority", "owner", "quiet", "page"].iter().any(|k| !qv(query, k).is_empty());
     let on = if qv(query, "tab").is_empty() && filtered { "all" } else { tab_on(TABS, query) };
     let head = crate::navplan::strip_on("work", crate::navplan::Here { route: "/work", on: Some(on), ..Default::default() }, true);
     let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
-    if !matches!(text("state"), "" | "ok") {
+    // The unify tab draws the tracker and nothing else, so a task list that did not read does not stand in its place.
+    if !matches!(text("state"), "" | "ok") && on != "unify" {
         return format!(r#"<section class="panel" data-view="work">{head}<p class="notice warn">{}: {}</p>{}</section>"#, esc(text("state")), esc(text("why")), same_cli(&["fab task list --all-projects"]));
     }
     let rows = open_rows(data);
     let health = health_line_html(&data.facts, qv(query, "project"));
     let body = match on {
+        // The unify tracker is the owner's private tracker: a visitor who has not signed in gets only the sign-in line.
+        "unify" if !signed_in => format!(r#"<p class="sub">{}</p>"#, crate::signed::SIGN_IN),
+        // The unify tracker reads by itself, so this tab stands when the task list does not.
+        "unify" => unify_tab(data.facts.get("unify"), &crate::render::display_zone(settings)),
         "byproject" => projects_tab(rows),
         "all" => all_tab(rows, door, query, work_default),
         "take" => take_tab(data, query),
@@ -50,18 +59,21 @@ pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Valu
         let said = val_str(n);
         format!(r#"<p class="{}">{}</p>"#, if said.contains("UNKNOWN") { "notice warn" } else { "notice" }, esc(&said))
     }).collect();
-    let gate = doc.get("gate").and_then(Value::as_u64).map_or_else(|| "how many are on the ledgers fleet counts did not read".to_owned(), |g| own_list_words(g, &gate_projects(doc)));
+    // No project of the fleet's own lists here: nothing is said of them, or of its code.
+    let own = gate_projects(doc);
+    let gate = doc.get("gate").and_then(Value::as_u64).map_or_else(|| "how many are on the ledgers fleet counts did not read".to_owned(), |g| own_list_words(g, &own));
+    let gate = if own.is_empty() { String::new() } else { format!(" {gate};") };
     let age = doc.get("read_at").and_then(Value::as_f64).map_or_else(|| "read time unknown".into(), |at| format!("read {} ago", ago_words((now_epoch() - at).max(0.0) as i64)));
     let foot = if data.state == "unknown" {
         format!(r#"<p class="notice warn">The task list did not read: {}.</p>"#, esc(data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("no reason was given")))
     } else { format!(
-        r#"<p class="sub">{}; {gate}; {age}. Closed tasks are not in this list; branches are on <a href="/lanes">Branches</a>, lands on <a href="/landed">Landed</a>.</p>"#,
+        r#"<p class="sub">{};{gate} {age}. Closed tasks are not in this list; branches are on <a href="/lanes">Branches</a>, lands on <a href="/landed">Landed</a>.</p>"#,
         // The first tab has said the whole number once, in its top row.
         if on == "now" { "Every project is counted".to_owned() } else { format!("{} open tasks in every project", rows.len()) },
     ) };
-    let top_health = if on == "now" { "" } else { health.as_str() };
+    let top_health = if matches!(on, "now" | "unify") { "" } else { health.as_str() };
     // The reach check's count is for whoever builds fleet: folded at the foot.
-    let dead_parts = match dead_parts_line(&data.facts) { line if line.is_empty() => line, line => folded("How much of fleet's code is never run", &line) };
+    let dead_parts = match dead_parts_line(&data.facts) { line if line.is_empty() || own.is_empty() => String::new(), line => folded("How much of fleet's code is never run", &line) };
     format!(r#"<section class="panel" data-view="work">{head}{top_health}{}{notes}{foot}{dead_parts}{}</section>"#, sheet(on, &body), same_cli(&["fab task list --all-projects", "fab task show ID", "fab task health"]))
 }
 
@@ -75,11 +87,14 @@ pub(crate) fn health_fact(read: &crate::home_work::TaskHealth) -> Value {
         .iter()
         .map(|(name, fig)| fleetd_tasks::health::line(name, fig))
         .collect();
+    let old = |fig| fleetd_tasks::health::old_line(fig).unwrap_or_default();
     serde_json::json!({
         "state": "ok",
         "scope": "all projects",
         "line": fleetd_tasks::health::line("all projects", &snap.all),
         "lines": lines,
+        "old": old(&snap.all),
+        "old_lines": snap.by_project.iter().map(|(_, fig)| old(fig)).collect::<Vec<_>>(),
     })
 }
 
@@ -88,11 +103,13 @@ pub(crate) fn health_line_html(facts: &Map<String, Value>, project: &str) -> Str
     match h.get("state").and_then(Value::as_str) {
         Some("ok") => {
             let head = format!("{project}: ");
-            let line = if project.is_empty() { h.get("line").and_then(Value::as_str).unwrap_or("").to_owned() } else {
-                h.get("lines").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).find(|l| l.starts_with(&head))
-                    .map_or_else(|| fleetd_tasks::health::line(project, &Default::default()), str::to_owned)
+            let (line, old) = if project.is_empty() { (h.get("line"), h.get("old")) } else {
+                let at = h.get("lines").and_then(Value::as_array).and_then(|l| l.iter().position(|l| l.as_str().is_some_and(|l| l.starts_with(&head))));
+                at.map_or((None, None), |i| (h["lines"].get(i), h["old_lines"].get(i)))
             };
-            if line.is_empty() { String::new() } else { format!(r#"<p class="sub task-health">{}</p>"#, esc(&line)) }
+            let line = line.and_then(Value::as_str).map_or_else(|| if project.is_empty() { String::new() } else { fleetd_tasks::health::line(project, &Default::default()) }, str::to_owned);
+            [line.as_str(), old.and_then(Value::as_str).unwrap_or("")].into_iter().filter(|s| !s.is_empty())
+                .map(|s| format!(r#"<p class="sub task-health">{}</p>"#, esc(s))).collect()
         }
         _ => {
             let why = h.get("why").and_then(Value::as_str).unwrap_or("task health did not read");
@@ -132,7 +149,8 @@ fn dead_parts_line(facts: &Map<String, Value>) -> String {
 }
 
 fn moved(r: &Value) -> Option<f64> { fopt(r, "updated_at") }
-fn owner(r: &Value) -> &str { sv(r, "owner") }
+/// The record's own answer: a row written "UNOWNED" or "-" has no owner, in the counts as in the list.
+fn owner(r: &Value) -> &str { r.as_object().map_or("", fleetd_tasks::record::owner_of) }
 /// Beside the count of tasks nobody owns: one of them that somebody stopped on purpose is not free to take.
 fn free_note(rows: &[Value]) -> String {
     match rows.iter().filter(|r| owner(r).is_empty() && task_stage(r) == "held").count() { 0 => "free to take".into(), n => format!("free to take, but {n} on hold") }
@@ -294,8 +312,9 @@ fn task_line(r: &Value, door: Option<&str>, now: f64, by_project: bool, _work_de
     let verdict = [sopt(r, "verdict"), sopt(r, "successor").or_else(|| sopt(r, "continued_as"))].into_iter().flatten().collect::<Vec<_>>().join(", now ");
     let verdict = if verdict.is_empty() { String::new() } else { format!(" <small>{}</small>", esc(&verdict)) };
     let (until, hold) = hold_words(r);
+    let waits = match sopt(r, "waits") { Some(w) => format!(", {}", esc(w)), None => String::new() };
     format!(
-        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary>{hold}</details>{}{verdict}</td><td data-l="Who">{}</td>{project}<td data-l="State">{}{until}</td><td data-l="Last touched">{}</td></tr>"#,
+        r#"<tr><td class="cut"><details><summary><code>{}</code> {}</summary>{hold}</details>{}{verdict}</td><td data-l="Who">{}</td>{project}<td data-l="State">{}{waits}{until}</td><td data-l="Last touched">{}</td></tr>"#,
         esc(sv(r, "id")), esc(&title), acts(r, door), esc(who), stage_word(task_stage(r)), esc(&age_words(r, now)),
     )
 }
@@ -389,8 +408,11 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
         return format!(r#"<p class="notice warn">Who can take a task did not read: {}.</p>"#, esc(sopt(plan, "why").unwrap_or("no reason was given")));
     }
     // Only tasks still waiting to start belong here: building, in review, landed, on hold and abandoned are not waiting.
-    let mut items: Vec<&Value> = arr_field(plan, "items").iter().filter(|r| !matches!(task_stage(r), "building" | "review" | "landed" | "held" | "abandoned")).collect();
-    if items.is_empty() { return r#"<p class="sub">No task is waiting to start.</p>"#.into(); }
+    let waiting_rows: Vec<&Value> = arr_field(plan, "items").iter().filter(|r| !matches!(task_stage(r), "building" | "review" | "landed" | "held" | "abandoned")).collect();
+    let (kept, cut): (Vec<&Value>, Vec<&Value>) = waiting_rows.into_iter().partition(|r| sopt(r, "waits").map_or(true, |w| w.trim().is_empty()));
+    let mut items = kept;
+    let waiting_line = if cut.is_empty() { String::new() } else { format!(r#"<p class="sub">{} more wait for another task or a day.</p>"#, cut.len()) };
+    if items.is_empty() { return format!(r#"<p class="sub">No task is waiting to start.</p>{waiting_line}"#); }
     let ready = |r: &Value| !arr_field(r, "now").is_empty();
     items.sort_by_key(|r| (!ready(r), !owner(r).is_empty()));
     let can = items.iter().filter(|r| ready(r)).count();
@@ -404,6 +426,7 @@ fn take_tab(data: &PageData, query: &Map<String, Value>) -> String {
             n => format!(" {n} of them have a state that did not read."),
         }) }
         else { format!(r#"<p class="notice warn">The free lanes did not read: {}.</p>"#, esc(plan.pointer("/resources/why").and_then(Value::as_str).unwrap_or("no reason was given"))) };
+    let lead = format!("{lead}{waiting_line}");
     // A free lane is not leave to take another agent's task, so a task that has one names it.
     let lead = match items.iter().filter(|r| !owner(r).is_empty()).count() {
         0 => lead,
@@ -443,6 +466,118 @@ fn plan_seats(v: Option<&Value>, later: bool) -> String {
         let names = seats.iter().map(|w| esc(w)).collect::<Vec<_>>().join(" ");
         format!("{names} <small>{}</small>", esc(d))
     }).collect::<Vec<_>>().join("<br>")
+}
+
+const UNIFY_FILE: &str = "unify.json";
+const UNIFY_MAX_BYTES: u64 = 512 * 1024;
+/// Over two hours since the tracker last wrote, its numbers may be out of date — the old page's own bar.
+const UNIFY_STALE_S: f64 = 2.0 * 3600.0;
+/// The newest news the tab draws; the rest stay in the file.
+const UNIFY_NEWS_SHOWN: usize = 8;
+
+/// The tracker as a fact: `{"state":"ok","doc":...}` when it reads, else `"missing"` or `"unread"` with its why.
+/// A file that is not there, or that does not read, is UNKNOWN on the page — never a count of zero.
+pub(crate) fn unify_fact(settings: &ConsoleSettings) -> Value {
+    let path = crate::node_history::dir(settings).join(UNIFY_FILE);
+    match read_no_follow(&path, UNIFY_MAX_BYTES, false) {
+        Ok((_, true)) => json!({"state": "unread", "why": format!("the file is over the {UNIFY_MAX_BYTES}-byte bound")}),
+        Ok((bytes, false)) => serde_json::from_slice::<Value>(&bytes).map_or_else(
+            |e| json!({"state": "unread", "why": e.to_string()}),
+            |doc| if doc.is_object() { json!({"state": "ok", "doc": doc}) } else { json!({"state": "unread", "why": "the file holds no document" }) },
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => json!({"state": "missing"}),
+        // No path in the words: a page says what it reads, never where the file stands.
+        Err(e) => json!({"state": "unread", "why": e.to_string()}),
+    }
+}
+
+/// A news item's moment, in milliseconds since the epoch. A number that is not there, or is not one, is UNKNOWN.
+fn stamp_ms(v: &Value) -> Option<u64> {
+    v.get("at").and_then(Value::as_u64).filter(|ms| *ms > 0)
+}
+
+/// A moment as the owner reads his own clock: `<time datetime="...Z">Dec 30, 3:48 AM PST</time>` — the day before it
+/// when it is not today, the zone named once. A moment that does not read is UNKNOWN, never a guess.
+fn day_tag(ms: u64, zone: &Zone) -> String {
+    let secs = (ms / 1000) as i64;
+    UtcTimestamp::from_unix_parts(secs, 0).map_or_else(
+        || r#"<time class="unknown">UNKNOWN</time>"#.to_owned(),
+        |ts| format!(r#"<time datetime="{}">{}, {}</time>"#, ts.format_utc_seconds(), zone.day_clock(secs, zone.date_at(now_epoch() as i64)), zone.abbr_at(secs)))
+}
+
+/// One check's status: its colour, and the word the legend gives it. A word that is not one of the three is neither
+/// counted nor coloured as one of them.
+fn check_status(s: &str) -> Option<(&'static str, &'static str)> {
+    match s { "done" => Some(("var(--ok)", "seen working")), "now" => Some(("var(--warn)", "being worked on")), "open" => Some(("var(--line2)", "not started")), _ => None }
+}
+
+/// The tracker's checks as one bar: a piece per check, its colour its status, its words the check itself.
+fn unify_bar(checks: &[&Value]) -> String {
+    let mut bar = String::from("<div class=\"sbar\">");
+    for c in checks {
+        let (color, _) = check_status(sv(c, "s")).unwrap_or(("var(--mut)", "state not read"));
+        bar.push_str(&format!("<i title=\"{}\" style=\"background:{}\"></i>", esc(sv(c, "t")), color));
+    }
+    bar.push_str("</div>");
+    bar
+}
+
+fn unify_tab(fact: Option<&Value>, zone: &Zone) -> String {
+    let Some(fact) = fact else {
+        return r#"<p class="notice warn">The unify numbers are UNKNOWN: the tracker did not read.</p>"#.to_owned();
+    };
+    let missing = fact.get("state").and_then(Value::as_str) == Some("missing");
+    let Some(doc) = (fact.get("state").and_then(Value::as_str) == Some("ok")).then(|| fact.get("doc")).flatten().filter(|d| d.is_object()) else {
+        // No file is said as such; one that does not read says why, and neither shows a number in its place.
+        let said = if missing { "no unify tracker file was found".to_owned() } else { esc(fact.get("why").and_then(Value::as_str).unwrap_or("the tracker did not read")) };
+        return format!(r#"<p class="notice warn">The unify numbers are UNKNOWN: {said}.</p>"#);
+    };
+    let text = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
+    let steps = doc.get("steps").and_then(Value::as_array).map(Vec::as_slice).unwrap_or(&[]);
+    let checks: Vec<&Value> = steps.iter().flat_map(|s| arr_field(s, "g")).collect();
+    let count = |want: &str| checks.iter().filter(|c| sv(c, "s") == want).count();
+    let (done, doing, open) = (count("done"), count("now"), count("open"));
+    let unread = checks.len() - done - doing - open;
+    // The counter is the whole of the tracker's checks; a tracker with no steps in it says so, never shows 0 of 0.
+    let head = if checks.is_empty() {
+        r#"<p class="lead">This tracker holds no steps.</p>"#.to_owned()
+    } else {
+        format!(r#"<div class="facts"><div class="fact whole"><b>{done} of {}</b> <span>checks seen working</span></div></div>"#, checks.len())
+    };
+    let bar = if checks.is_empty() { String::new() } else { unify_bar(&checks) };
+    let legend = format!(r#"<p class="legend unify-legend"><span>{}seen working</span><span>{}being worked on</span><span>{}not started</span></p>"#,
+        swatch("var(--ok)"), swatch("var(--warn)"), swatch("var(--line2)"));
+    let unread_line = if unread == 0 { String::new() } else { format!(r#"<p class="sub">{unread} check{} whose state did not read.</p>"#, if unread == 1 { "" } else { "s" }) };
+    // The tracker's own last writing: over two hours back, the numbers may be out of date; one that says no time
+    // is UNKNOWN, and so stale.
+    let at = doc.get("updated").and_then(Value::as_u64);
+    // The tracker writes milliseconds; the ceiling is in seconds.
+    let banner = match at {
+        Some(ms) if now_epoch() - ms as f64 / 1000.0 > UNIFY_STALE_S => format!(
+            r#"<p class="notice warn">Not updated for {} hours, so this may be out of date.</p>"#,
+            ((now_epoch() - ms as f64 / 1000.0) / 3600.0).floor() as i64),
+        Some(_) => String::new(),
+        None => r#"<p class="notice warn">When this was last updated is UNKNOWN, so it may be out of date.</p>"#.to_owned(),
+    };
+    let rows: String = steps.iter().map(|s| {
+        let own: Vec<&Value> = arr_field(s, "g").iter().collect();
+        let here = own.iter().filter(|c| sv(c, "s") == "done").count();
+        let whole = !own.is_empty() && here == own.len();
+        let items: String = own.iter().map(|c| {
+            let mark = check_status(sv(c, "s")).map(|(color, _)| format!("<i style=\"background:{color}\"></i>")).unwrap_or_default();
+            let proof = match sopt(c, "e") { Some(e) => format!(" <small>{}</small>", esc(e)), None => String::new() };
+            format!("<li>{mark}{}{proof}</li>", esc(sv(c, "t")))
+        }).collect();
+        format!(r#"<details><summary><code>{}</code> {} <small>{}</small></summary>{}<ul class="unify">{items}</ul></details>"#,
+            esc(sv(s, "n")), esc(sv(s, "t")), if whole { "done".to_owned() } else { format!("{here} of {}", own.len()) }, unify_bar(&own))
+    }).collect();
+    let news: String = doc.get("news").and_then(Value::as_array).into_iter().flatten().take(UNIFY_NEWS_SHOWN).map(|n| {
+        let when = stamp_ms(n).map_or_else(|| "<time class=\"unknown\">UNKNOWN</time>".to_owned(), |ms| day_tag(ms, zone));
+        format!("<p>{when} {}</p>", esc(sv(n, "t")))
+    }).collect();
+    let updated = at.map_or_else(|| "<time class=\"unknown\">UNKNOWN</time>".to_owned(), |ms| day_tag(ms, zone));
+    format!("<h2>{}</h2><p class=\"lead\">{}</p>{banner}{head}{bar}{legend}{unread_line}{rows}<h2>Latest</h2>{news}<p class=\"sub\">Updated {updated}.</p>",
+        esc(text("title")), esc(text("mark")))
 }
 
 #[cfg(test)]
@@ -516,6 +651,32 @@ mod plan_seat_tests {
         ])), &Map::new());
         assert!(mixed.contains("1 of them have a state that did not read."), "{mixed}");
     }
+
+    #[test]
+    fn a_row_that_waits_is_not_offered_as_free_to_take() {
+        let far = 4_000_000_000.0;
+        let row = |id: &str, more: Value| {
+            let mut row = json!({"id": id, "title": format!("title of {id}"), "project": "fleet", "state": "open", "at": 1.0});
+            row.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            crate::home_work::work_row(&row)
+        };
+        let tasks = [
+            row("task/1", json!({})),
+            row("task/2", json!({"after": ["task/9"]})),
+            row("task/3", json!({"waits_for": "the first release", "due": far})),
+            row("task/4", json!({"waits_for": "a day that has come", "due": 2.0})),
+        ];
+        let mut plan = json!({"state": "ok", "resources": {"state": "ok"}, "items": [
+            {"id": "task/1", "project": "fleet", "now": [{"seat": "s1", "why": "1 free lane"}], "later": []}]});
+        reconcile_plan_items(&mut plan, &tasks);
+        let mut facts = Map::new();
+        facts.insert("plan".into(), plan);
+        let page = take_tab(&PageData::ready(Vec::new(), facts), &Map::new());
+        assert!(page.contains("title of task/1") && page.contains("title of task/4"), "free rows stay offered: {page}");
+        assert!(!page.contains("title of task/2"), "its blocker has not ended: {page}");
+        assert!(!page.contains("title of task/3"), "its day has not come: {page}");
+        assert!(page.contains("<b>2</b> of 2 waiting tasks"), "and the count is of those shown: {page}");
+    }
 }
 
 #[cfg(test)]
@@ -563,14 +724,14 @@ mod dead_parts_line_tests {
         let mut wf = Map::new();
         wf.insert("document".into(), json!({"state": "ok", "tasks": []}));
         wf.insert("task_health".into(), health_fact(&reader));
-        let html_all = draw(&PageData::ready(Vec::new(), wf.clone()), None, &Map::new(), "");
+        let html_all = draw(&PageData::ready(Vec::new(), wf.clone()), None, &Map::new(), &ConsoleSettings::default(), true);
         assert!(html_all.contains(&esc(&expected_all)), "Work (all) must carry health::line: {html_all}");
         let burn_all = burndown_health_html(&wf, "");
         assert!(burn_all.contains(&esc(&expected_fleet)), "Burndown (all) must carry per-project health::line: {burn_all}");
 
         let mut q = Map::new();
         q.insert("project".into(), json!("fleet"));
-        let html_proj = draw(&PageData::ready(Vec::new(), wf.clone()), None, &q, "");
+        let html_proj = draw(&PageData::ready(Vec::new(), wf.clone()), None, &q, &ConsoleSettings::default(), true);
         assert!(html_proj.contains(&esc(&expected_fleet)) && !html_proj.contains(&esc(&expected_all)), "Work (?project=fleet) must carry project health::line: {html_proj}");
         let burn_proj = burndown_health_html(&wf, "fleet");
         assert!(burn_proj.contains(&esc(&expected_fleet)), "Burndown (?project=fleet) must carry project health::line: {burn_proj}");
@@ -579,5 +740,103 @@ mod dead_parts_line_tests {
         let mut ef = Map::new();
         ef.insert("task_health".into(), health_fact(&failing));
         assert!(health_line_html(&ef, "").contains("Task health did not read: ledger unreadable."));
+    }
+}
+
+#[cfg(test)]
+mod unify_tab_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A tracker of three steps and five checks: two done, one now, one open, one whose state did not read.
+    /// Nine news, so the eight it draws is a real bound.
+    fn doc() -> Value {
+        let ms = (now_epoch() * 1000.0) as u64;
+        json!({"title": "The two products", "mark": "First goal: our own project runs in the new chat.", "updated": ms - 60_000,
+               "news": std::iter::once(json!({"at": ms - 60_000, "t": "The newest news <b>not markup</b>"}))
+                   .chain((1..9).map(|i| json!({"at": ms - 60_000 * (i + 1) as u64, "t": format!("News number {i}")}))).collect::<Vec<_>>(),
+               "steps": [
+                   {"n": "1", "t": "One set of room rules", "g": [{"t": "The rules are one piece of code", "s": "done", "e": "f6f0ec85e600"}]},
+                   {"n": "2", "t": "The new chat", "g": [{"t": "You write there", "s": "done"}, {"t": "An agent answers", "s": "now"}, {"t": "You see it on your phone", "s": "open"}]},
+                   {"n": "3", "t": "What is left", "g": [{"t": "A check whose state did not read", "s": "?"}]}]})
+    }
+
+    /// danger: lost-data: without the counter, the steps and the news the tab would draw nothing of the tracker, and
+    /// a missing file would look like a day with no work done. It draws the counter, the steps opened without a
+    /// script, and the newest news in his own zone.
+    #[test]
+    fn the_unify_tab_draws_the_counters_the_steps_and_the_news() {
+        let html = unify_tab(Some(&json!({"state": "ok", "doc": doc()})), &Zone::utc());
+        assert!(html.contains("<b>2 of 5</b>"), "the counter counts every check of every step: {html}");
+        assert!(html.contains("checks seen working") && html.contains("seen working</span>") && html.contains("not started</span>"), "{html}");
+        assert!(
+            html.contains(r#"<p class="legend unify-legend"><span><i style="background:var(--ok)"></i>seen working</span><span><i style="background:var(--warn)"></i>being worked on</span><span><i style="background:var(--line2)"></i>not started</span></p>"#),
+            "each swatch sits inside its own label span so mobile layout keeps colours beside their labels: {html}"
+        );
+        assert!(html.contains("First goal: our own project runs in the new chat."), "{html}");
+        assert!(html.contains("<details><summary><code>2</code> The new chat <small>1 of 3</small></summary>"), "{html}");
+        assert!(html.contains("<details><summary><code>1</code> One set of room rules <small>done</small></summary>"), "{html}");
+        assert!(html.contains("f6f0ec85e600</small>"), "a check's proof stays beside it: {html}");
+        assert!(html.contains("1 check whose state did not read."), "{html}");
+        assert!(html.contains("The newest news &lt;b&gt;not markup&lt;/b&gt;"), "a news text is escaped, never markup: {html}");
+        assert!(html.contains("News number 7") && !html.contains("News number 8"), "only the newest eight are drawn: {html}");
+        assert!(html.contains("Updated <time"), "the footer says when the tracker last wrote: {html}");
+        assert!(!html.contains("out of date"), "an hour old is not stale: {html}");
+    }
+
+    /// danger: lost-data: a tracker that is missing, corrupt or unreadable must say UNKNOWN and never show 0 of 0 in
+    /// the counter's place, so a lost file cannot pass for a day with nothing done.
+    #[test]
+    fn a_missing_or_corrupt_tracker_says_unknown_and_never_zero() {
+        for (fact, want) in [
+            (json!({"state": "missing"}), "no unify tracker file was found"),
+            (json!({"state": "unread", "why": "the file is not a document"}), "the file is not a document"),
+        ] {
+            let html = unify_tab(Some(&fact), &Zone::utc());
+            assert!(html.contains("UNKNOWN") && html.contains(want), "{want}: {html}");
+            assert!(!html.contains("0 of") && !html.contains("checks seen working"), "{want} must draw no counter: {html}");
+        }
+        // A file that never arrived at all, and one the page was never given.
+        let none = unify_tab(None, &Zone::utc());
+        assert!(none.contains("UNKNOWN") && none.contains("the tracker did not read"), "{none}");
+        assert!(unify_tab(Some(&json!({"state": "ok", "doc": {"steps": []}})), &Zone::utc()).contains("This tracker holds no steps."), "no steps says so, never 0 of 0");
+    }
+
+    /// danger: reached-people: a tracker two hours past its last writing looked like today's, and the owner reads this
+    /// page every day, so a stale one must say so.
+    #[test]
+    fn a_stale_tracker_says_so_and_one_with_no_time_is_unknown() {
+        let mut old = doc();
+        old["updated"] = json!(((now_epoch() - 3.0 * 3600.0) as u64) * 1000);
+        let html = unify_tab(Some(&json!({"state": "ok", "doc": old})), &Zone::utc());
+        assert!(html.contains("Not updated for 3 hours, so this may be out of date."), "{html}");
+        let mut bare = doc();
+        bare.as_object_mut().unwrap().remove("updated");
+        assert!(unify_tab(Some(&json!({"state": "ok", "doc": bare})), &Zone::utc()).contains("When this was last updated is UNKNOWN"), "no time is UNKNOWN");
+    }
+
+    /// A stamp says the day it was and names the zone once: a news item from three days back read as a bare clock
+    /// said which hour, never which day.
+    #[test]
+    fn a_stamp_says_the_day_and_names_the_zone_once() {
+        let zone = Zone::utc();
+        let secs = (now_epoch() - 3.0 * 86_400.0) as i64;
+        let want = format!("{}, {}", zone.day_clock(secs, zone.date_at(now_epoch() as i64)), zone.abbr_at(secs));
+        let html = unify_tab(Some(&json!({"state": "ok", "doc": json!({"news": [{"at": (secs * 1000) as u64, "t": "Days ago"}]})})), &zone);
+        let stamp = UtcTimestamp::from_unix_parts(secs, 0).unwrap().format_utc_seconds();
+        assert!(html.contains(&format!("<time datetime=\"{stamp}\">{want}</time>")), "a stamp says its day and one zone: {html}");
+    }
+
+    #[test]
+    fn the_unify_fact_reads_the_file_and_says_missing_when_there_is_none() {
+        let dir = std::env::temp_dir().join(format!("fleet-unify-17472-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = ConsoleSettings { node_history_dir: dir.to_string_lossy().into_owned(), ..Default::default() };
+        assert_eq!(unify_fact(&settings), json!({"state": "missing"}), "no file is missing, never a zero");
+        std::fs::write(dir.join("unify.json"), r#"{"title": "T", "steps": [{"n": "1", "g": []}]}"#).unwrap();
+        assert_eq!(unify_fact(&settings)["state"], json!("ok"));
+        std::fs::write(dir.join("unify.json"), "{ not json").unwrap();
+        assert_eq!(unify_fact(&settings)["state"], json!("unread"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

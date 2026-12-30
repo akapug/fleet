@@ -10,7 +10,8 @@ use fleetd_chat::rows::read_checked;
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::crypto::{hex_encode, sha256};
 use fleetd_infra::fs::configwrite;
-use fleetd_infra::time::UtcTimestamp;
+use fleetd_infra::time::{UtcTimestamp, Zone};
+use fleetd_store::config_kind;
 use fleetd_store::secret_names::is_secret_filename;
 use fleetd_store::settings::{products::Product, val};
 use serde_json::{json, Map, Value};
@@ -127,10 +128,34 @@ pub(crate) fn now_epoch() -> i64 {
     UtcTimestamp::now().map_or(0, |t| t.unix_parts().0)
 }
 
+/// The zone a limit's end day reads in: `clock.zone`, the owner's clock, loaded from zoneinfo. A name zoneinfo cannot
+/// load reads UTC, as every other reader of `clock.zone` does (`decisions::owner_zone`). This is the zone the cap word
+/// is lifted at (`fleetd-actuators` tuning `read_cap_word` lifts at `zone.day_end`, zone from `clock.zone`), so the
+/// form, its label and the answer after setting it name the same moment he reads the limit in.
+pub(crate) fn cap_zone(store: &DecisionStore) -> Zone {
+    let mut settings = ConsoleSettings::default();
+    if let Ok(map) = read_settings_map(store) { settings.apply_overrides(&map); }
+    crate::decisions::owner_zone(&settings)
+}
+
+/// The instant a cap word's end day (`YYYY-MM-DD`) ends on the owner's clock: the next local midnight in
+/// [`cap_zone`], the moment `read_cap_word` lifts the word at. None when the day is no date, or its end leaves
+/// years 0001-9999. One function gives that moment to the form, its label, the answer and the refusal alike.
+pub(crate) fn cap_day_end(store: &DecisionStore, day: &str) -> Option<i64> {
+    let (y, m, d) = fleetd_infra::time::parse_date(day)?;
+    cap_zone(store).day_end(y, m, d)
+}
+
+pub(crate) fn cap_day_moment(store: &DecisionStore, day: &str) -> Option<String> {
+    let zone = cap_zone(store);
+    let (y, m, d) = fleetd_infra::time::parse_date(day)?;
+    zone.day_end(y, m, d).map(|end| crate::look::moment_in(&zone, end as f64))
+}
+
 /// A moment on his own clock, "Dec 27, 5:30 PM", never a UTC stamp and never an hour zone he did not name.
-pub(crate) fn format_utc_min(epoch: i64) -> String {
+pub(crate) fn format_utc_min(epoch: i64, zone: &Zone) -> String {
     UtcTimestamp::from_unix_parts(epoch, 0)
-        .map_or_else(|| "at an unrecorded time".into(), |_| crate::look::moment(epoch as f64))
+        .map_or_else(|| "at an unrecorded time".into(), |_| crate::look::moment_in(zone, epoch as f64))
 }
 
 /// A saved plan by the name he gave it: "Everything down", not its stored id. A preset he wrote by hand keeps its word.
@@ -240,27 +265,46 @@ fn read_burn_families(store: &DecisionStore) -> Result<Value, (u16, String)> {
     Ok(json!({ "families": names.into_iter().collect::<Vec<_>>() }))
 }
 
-/// The width a seat's own -1 word ("uncapped") stands for at the spawn door (`fleetd_infra::DECLARED_UNCAPPED_WIDTH`, 12).
-fn uncapped_width() -> Option<i64> {
-    Some(fleetd_infra::DECLARED_UNCAPPED_WIDTH)
+/// The width a seat's own -1 word ("uncapped") stands for at the spawn door: `subagent_cap.declared_uncapped_width` from the
+/// settings map already read, else the shipped catalog default (12). The same law fleetd-planner's `Inputs::word_width`
+/// reads for the door and `capacity set`; this door cannot depend on that crate, so it reads the key itself.
+fn uncapped_width(settings: &Map<String, Value>) -> Option<i64> {
+    const KEY: &str = "subagent_cap.declared_uncapped_width";
+    // A setting that is present but no count is UNREAD (the door's own `as_u64` read), never the shipped default as if set
+    // and never the malformed number itself: only an absent key falls to the catalog.
+    if let Some(v) = settings.get(KEY) {
+        return v.as_u64().and_then(|n| i64::try_from(n).ok());
+    }
+    // Else the shipped catalog's default (12): the same key fleetd-planner's Settings reads when no override saved it.
+    fleetd_store::settings::catalog::Catalog::shipped_fleet_arc()
+        .default_of(KEY)
+        .and_then(|v| val::to_serde(v).as_u64())
+        .and_then(|n| i64::try_from(n).ok())
 }
 
-fn parse_word_cap(words: &[String], name: &str, now_s: i64, uncapped: Option<i64>) -> Option<(Option<i64>, String)> {
+fn parse_word_cap(words: &[String], name: &str, now_s: i64, uncapped: Option<i64>, zone: &Zone) -> Option<(Option<i64>, String, bool)> {
     for word in words {
         let Some((head, rest)) = word.split_once('=') else { continue };
         if head != name { continue; }
         let mut parts = rest.split(':');
         let Ok(n) = parts.next().unwrap_or("").parse::<i64>() else { continue };
         let mut expired = false;
+        let mut malformed = false;
         for clause in parts {
             if let Some((k, day)) = clause.split_once('=') {
                 if matches!(k, "valid_until" | "until") {
-                    expired |= UtcTimestamp::parse_iso_utc(day).is_none_or(|ts| now_s >= ts.unix_parts().0 + 86_400);
+                    match fleetd_infra::time::parse_date(day) {
+                        Some((y, m, d)) => match zone.day_end(y, m, d) {
+                            Some(end) => expired |= now_s >= end,
+                            None => malformed = true,
+                        },
+                        None => malformed = true,
+                    }
                 }
             }
         }
         // A -1 word is the width the door admits at, not an unread cap: null reads as "not checked" downstream.
-        if !expired { return Some((if n < 0 { uncapped } else { Some(n) }, word.clone())); }
+        if !expired { return Some((if n < 0 { uncapped } else { Some(n) }, word.clone(), malformed)); }
     }
     None
 }
@@ -273,20 +317,26 @@ pub(crate) fn read_capacity(store: &DecisionStore, name: &str) -> Result<Value, 
     let words: Vec<String> = settings.get("subagent_cap.by_family").and_then(Value::as_array)
         .into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
     let default_cap = settings.get("subagent_cap.default").and_then(Value::as_i64).unwrap_or(1);
-    let uncapped = uncapped_width();
+    let uncapped = uncapped_width(&settings);
     let own: Vec<&String> = words.iter().filter(|w| w.split_once('=').is_some_and(|(h, _)| h == name)).collect();
     let now_s = now_epoch();
     let read = |path: std::path::PathBuf| read_json_opt(&path, store.max_bytes()).map(|doc| doc.map(|(doc, _)| doc)).map_err(|e| (503, e));
     let seat = read(store.state_root().join("seats").join(format!("{name}.json")))?;
     let family = seat.as_ref().and_then(|doc| doc["family"].as_str()).filter(|f| !f.is_empty()).unwrap_or(name);
-    // The door's order: an agent's own word, its family's card, the family's word, the limit of every agent.
-    let word = |of: &str| parse_word_cap(&words, of, now_s, uncapped);
-    let by_name = || word(name).map(|(limit, word)| (limit, format!("subagent_cap.by_family ({word})")));
+    let zone = cap_zone(store);
+    let word = |of: &str| parse_word_cap(&words, of, now_s, uncapped, &zone);
+    // A malformed word still caps at its head (the actuator and the door both do), and the page tells it as such,
+    // in the actuator's own word (`resolve_value` appends ", word MALFORMED").
+    let said = |word: String, malformed: bool, lead: String| {
+        let source = format!("{lead} ({word})");
+        if malformed { format!("{source}, word MALFORMED") } else { source }
+    };
+    let by_name = || word(name).map(|(limit, word, malformed)| (limit, said(word, malformed, "subagent_cap.by_family".to_owned())));
     let card = read(store.global_dir().join("seat-catalog.json"))?.and_then(|doc| doc["families"][family]["max_subagents"].as_i64());
     let (limit, source) = by_name().filter(|_| seat.is_some())
         .or_else(|| card.map(|n| (Some(n), format!("the card of {family}"))))
         .or_else(by_name)
-        .or_else(|| word(family).map(|(limit, word)| (limit, format!("family {family} via subagent_cap.by_family ({word})"))))
+        .or_else(|| word(family).map(|(limit, word, malformed)| (limit, said(word, malformed, format!("family {family} via subagent_cap.by_family")))))
         .unwrap_or_else(|| (Some(default_cap), format!("subagent_cap.default={default_cap}")));
     // What the door gives this agent now, as its own record of free places has it.
     let slots = read(store.global_dir().join(".state").join(format!("stopguard-slots-{name}.json"))).ok().flatten();
@@ -304,15 +354,14 @@ pub(crate) fn codex_member_id(rec: &Map<String, Value>) -> String {
     hex_encode(&sha256(&[raw.as_bytes()]))[..MEMBER_ID_LEN].to_owned()
 }
 
-pub(crate) fn mask_identity(value: &str) -> String {
-    if let Some((local, domain)) = value.split_once('@') {
-        if !domain.is_empty() && domain.contains('.') {
-            let head = local.chars().next().map_or("?".to_owned(), |c| c.to_string());
-            return format!("{head}\u{2026}@{domain}");
-        }
+pub(crate) fn masked_label(value: &str, mask: impl FnOnce(&str, &str) -> bool) -> String {
+    match value.split_once('@') {
+        Some((local, domain)) if mask(local, domain) => format!("{}\u{2026}@{domain}", local.chars().next().unwrap_or('?')),
+        _ => value.to_owned(),
     }
-    value.to_owned()
 }
+
+pub(crate) fn mask_dotted_email(value: &str) -> String { masked_label(value, |_, domain| domain.contains('.')) }
 
 pub(crate) fn find_codex_member(store: &DecisionStore, key: &str) -> Result<Option<Map<String, Value>>, String> {
     if key.len() != MEMBER_ID_LEN || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -354,23 +403,11 @@ fn read_codex_reset(store: &DecisionStore, key: &str) -> Result<Value, (u16, Str
     };
     let raw_label = member.get("email").or_else(|| member.get("label")).or_else(|| member.get("file"))
         .and_then(Value::as_str).unwrap_or(key);
-    Ok(json!({"label": mask_identity(raw_label), "member": key, "balance": balance, "why": why}))
+    Ok(json!({"label": mask_dotted_email(raw_label), "member": key, "balance": balance, "why": why}))
 }
 
 pub(crate) fn has_parent_dir(p: &Path) -> bool {
     p.components().any(|c| matches!(c, Component::ParentDir))
-}
-
-pub(crate) fn config_kind(path: &Path) -> Option<&'static str> {
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("json") => Some("json"),
-        Some("toml") => Some("toml"),
-        Some("yaml" | "yml") => Some("yaml"),
-        Some("md") => Some("md"),
-        Some("ini" | "conf" | "cfg") => Some("ini"),
-        Some("txt") => Some("text"),
-        _ => None,
-    }
 }
 
 fn is_under_run_dir(root: &Path, path: &Path) -> bool {
@@ -545,7 +582,7 @@ fn read_config(store: &DecisionStore, raw_path: &str) -> Result<Value, (u16, Str
 
 /// The row as duty 8 reads it, live or closed; None when no ledger holds it.
 pub(crate) fn show_task(store: &DecisionStore, rid: &str) -> Result<Option<Value>, String> {
-    let op = store.ops().ok_or("duty 8's task record is not bound to this door")?;
+    let op = store.ops().ok_or("the task record is not connected to this console")?;
     let digits = rid.strip_prefix('#').unwrap_or(rid);
     let id = if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) { format!("task/{digits}") } else { rid.to_owned() };
     let verb = crate::live::task_verb(op, "task.show", &[&id, "--json"])?;
@@ -635,7 +672,7 @@ pub(crate) fn inspect_home_auth(dir: &Path, provider: &str, max_bytes: usize) ->
     let cred_name = if provider == "claude" { ".credentials.json" } else { "auth.json" };
     let Ok(Some((doc, _))) = read_json_opt(&dir.join(cred_name), max_bytes) else { return (false, None) };
     let identity = doc.get("email").or_else(|| doc.get("account_email")).or_else(|| doc.get("identity"))
-        .and_then(Value::as_str).filter(|s| !s.is_empty()).map(mask_identity);
+        .and_then(Value::as_str).filter(|s| !s.is_empty()).map(mask_dotted_email);
     (true, identity)
 }
 
@@ -825,7 +862,7 @@ pub(crate) fn validate_reboot_plan(plan: &Value) -> Result<&Map<String, Value>, 
     Ok(obj)
 }
 
-fn reboot_record_line(plan: Option<&Map<String, Value>>) -> String {
+fn reboot_record_line(plan: Option<&Map<String, Value>>, zone: &Zone) -> String {
     let Some(plan) = plan else {
         return "No plan is saved. After a restart every agent that was up comes back as it was.".into();
     };
@@ -833,11 +870,11 @@ fn reboot_record_line(plan: Option<&Map<String, Value>>) -> String {
     let plabel = reboot_plan_label(preset);
     let edited = if plan.get("edited").and_then(Value::as_bool) == Some(true) { " (edited)" } else { "" };
     let at = |key: &str| plan.get(key).and_then(Value::as_f64).map(|s| s as i64);
-    let saved = at("saved_at").map_or_else(|| "at an unrecorded time".into(), format_utc_min);
+    let saved = at("saved_at").map_or_else(|| "at an unrecorded time".into(), |t| format_utc_min(t, zone));
     let by = plan.get("by").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("an unrecorded writer");
     let when = format!("{plabel}{edited}, saved {saved} by {by}");
     if let Some(used_at) = at("used_at") {
-        return format!("No plan is saved. The last plan ({when}) already ran at {}.", format_utc_min(used_at));
+        return format!("No plan is saved. The last plan ({when}) already ran at {}.", format_utc_min(used_at, zone));
     }
     let seats = plan.get("seats").and_then(Value::as_object);
     let mut parts = Vec::new();
@@ -902,8 +939,9 @@ fn read_reboot_plan(store: &DecisionStore) -> Result<Value, (u16, String)> {
     let presets: Vec<Value> = REBOOT_PRESETS.iter().map(|(id, label, doc)| json!({"id": id, "label": label, "doc": doc})).collect();
     let agents = reboot_agents(store);
     let fills = reboot_fills(store, &agents);
+    let zone = store.owner_zone();
     Ok(json!({
-        "state": "ok", "next": reboot_record_line(valid_plan), "plan": live, "saved": live.is_some(),
+        "state": "ok", "next": reboot_record_line(valid_plan, &zone), "plan": live, "saved": live.is_some(),
         "last_used": last_used, "seats": agents, "presets": presets, "fills": fills, "default_preset": "as-is", "notes": [],
     }))
 }
@@ -911,15 +949,11 @@ fn read_reboot_plan(store: &DecisionStore) -> Result<Value, (u16, String)> {
 pub(crate) fn read_skill(store: &DecisionStore, raw_path: &str) -> Result<Value, (u16, String)> {
     let wanted = raw_path.trim();
     if wanted.is_empty() { return Err((404, "say which skill: its path as this page lists it".into())); }
-    let settings = read_settings_map(store).map_err(|e| (503, e))?;
-    let homes: Vec<PathBuf> = match settings.get("console.skill_homes").and_then(Value::as_array) {
-        Some(arr) => arr.iter().filter_map(Value::as_str).map(PathBuf::from).collect(),
-        None => vec![
-            store.state_root().join("skills"),
-            store.global_dir().join("skills"),
-            store.global_dir().join("skills-hub"),
-        ],
-    };
+    let homes: Vec<PathBuf> = vec![
+        store.state_root().join("skills"),
+        store.global_dir().join("skills"),
+        store.global_dir().join("skills-hub"),
+    ];
     let (mut skills, mut seen_homes) = (Vec::new(), HashSet::new());
     for home in homes {
         let Ok(real_home) = fs::canonicalize(&home) else { continue };
@@ -1046,7 +1080,7 @@ fn read_task_notes(store: &DecisionStore, raw_id: &str) -> Result<Value, (u16, S
         }).collect();
         json!({"room": room, "total": total, "lines": lines})
     } else { Value::Null };
-    Ok(json!({"id": tid, "comments": comments, "note": s_of(row, "note"), "meld": meld}))
+    Ok(json!({"id": tid, "title": s_of(row, "title"), "comments": comments, "note": s_of(row, "note"), "meld": meld}))
 }
 
 /// Each switch as it stands: his override, else the catalog's own default. The Switches page and the door's form read it.
@@ -1103,6 +1137,40 @@ mod delta_tests {
         assert_eq!(cap["limit"], json!(4), "delta subagent_cap.by_family must resolve: {cap}");
         let rungs = read_settings_map(&store).expect("settings")["judge.rungs"].as_array().cloned().expect("a list");
         assert!(!rungs.contains(&json!("public-push")) && !rungs.is_empty(), "delta judge.rungs must resolve: {rungs:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reboot_record_line_prints_in_clock_zone_not_computer_zone() {
+        // Guard: skip if zoneinfo is not installed (CI images, Alpine).
+        if !std::path::Path::new("/usr/share/zoneinfo/Asia/Tokyo").exists() {
+            fleetd_infra::not_run_here!("zoneinfo missing: /usr/share/zoneinfo/Asia/Tokyo");
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("owner-reads-zone-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let global = root.join("_global");
+        std::fs::create_dir_all(&global).unwrap();
+        // Set clock.zone to Tokyo (UTC+9), which differs from the computer's zone (typically UTC or local).
+        std::fs::write(
+            global.join("settings.json"),
+            json!({"clock.zone": "Asia/Tokyo"}).to_string(),
+        ).unwrap();
+        let store = DecisionStore::new(global.clone(), root.join("chat"), root.clone());
+        let plan = json!({
+            "v": 1,
+            "preset": "as-is",
+            "saved_at": 1705320000.0,
+            "by": "test",
+            "seats": {"agent-a": "resume"},
+            "others": "resume"
+        });
+        std::fs::write(global.join("reboot-plan.json"), plan.to_string()).unwrap();
+        let result = read_reboot_plan(&store).expect("read_reboot_plan");
+        let next = result["next"].as_str().expect("next is a string");
+        // In Tokyo (UTC+9), 12:00 UTC = 21:00 JST, so the line must say "9:00 PM".
+        // In UTC or most Western zones, it would say "12:00 PM" or similar.
+        assert!(next.contains("9:00 PM"), "the saved time must print in clock.zone (Tokyo), not the computer's: {next}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

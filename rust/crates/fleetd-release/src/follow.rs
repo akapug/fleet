@@ -104,10 +104,6 @@ pub fn live_release_sha(estate_root: &Path, channel: door::Channel, settings: &d
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FollowAction {
     HandRollback { target_sha: String, actor: String, reason: String, proof: String },
-    CanaryCheck {
-        channel: door::Channel, current_sha: String, rollback_target_sha: String,
-        incarnation: String, flip_ts: u64, readings: Vec<crate::canary::ReleaseHealth>,
-    },
 }
 
 pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &ReleaseSettings, now_secs: u64) -> Result<CommandOutput, ReleaseError> {
@@ -115,12 +111,6 @@ pub fn run_follow_action(estate_root: &Path, action: FollowAction, settings: &Re
         FollowAction::HandRollback { target_sha, actor, reason, proof } => {
             let outcome = door::hand_rollback(estate_root, door::Channel::Prod, &target_sha, &actor, &reason, &proof, settings, now_secs)?;
             Ok(CommandOutput::ok(format!("hand-rolled back production -> {} (actor={actor}){}", outcome.to_sha, door::RESTART_OWED), Some(serde_json::to_value(&outcome)?)))
-        }
-        FollowAction::CanaryCheck { channel, current_sha, rollback_target_sha, incarnation, flip_ts, readings } => {
-            let outcome = crate::canary::evaluate_and_act(
-                estate_root, channel, &current_sha, &rollback_target_sha, &incarnation, flip_ts, &readings, settings, now_secs,
-            )?;
-            Ok(CommandOutput::ok(format!("canary check: decision={:?} rollback={}", outcome.decision, outcome.rollback_performed), Some(serde_json::to_value(&outcome)?)))
         }
     }
 }

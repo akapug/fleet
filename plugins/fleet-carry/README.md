@@ -35,7 +35,7 @@ Only the organization's managed settings can change this, with `prependPlugins`.
 
 | Setting | What it limits |
 |---|---|
-| `compaction.carry_tail_pct` | the share of the window for recent turns |
+| `FLEET_CARRY_TAIL_PCT` (default `10`) | the share of the window for recent turns |
 | `compaction.carry_max_pct` | the share of the window for the person's words |
 | `skills.restore_drop_stale` | whether the texts of skills opened long ago are left out |
 

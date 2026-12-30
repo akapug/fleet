@@ -8,7 +8,7 @@ use crate::backing::PageData;
 use crate::registry::{Page, PAGES};
 use crate::settings::ConsoleSettings;
 use fleetd_infra::time::{civil_from_days, UtcTimestamp, Zone};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -71,7 +71,6 @@ pub struct RenderOptions<'a> {
     /// Unread and @mention totals: `data-unread`, the `<title>(n in chat) ` beacon and the mention favicon dot.
     pub beacon: (u64, u64),
     pub extras: &'a [&'a Page],
-    pub push_key: Option<&'a str>,
     pub card: Option<&'a str>,
 }
 
@@ -166,12 +165,10 @@ pub(crate) fn unmapped_note(workers: &[String]) -> String {
     format!("<details class=\"sub\"><summary>A worker machine is not identified</summary><p>Fleet does not know which device is the Fab worker {}, so it refuses only a device of that name. List its Tailscale ID in <code>console.worker_devices</code>.</p></details>", names.join(", "))
 }
 
-/// The line that says this browser is signed in, on what, and the way out. `device` is the device's network name; without
-/// one the reader is on the computer fleet runs on, and `controls` is the page that signs out.
-pub(crate) fn signed_in_line(device: Option<&str>, away: Option<&str>) -> String {
-    let name = device.map_or_else(|| "this computer".to_owned(), |d| esc(d.split('.').next().unwrap_or(d)));
-    let mut out = format!("<p class=\"me\">Signed in on <b>{name}</b>. You can answer and change things here.");
-    out.push_str("</p>");
+/// Whether the agents take him for away, and the press that says otherwise; on his own device also the windows that wait for
+/// his approval. Who is signed in, and the way out, stand on Settings (crate::places).
+pub(crate) fn away_line(device: bool, away: Option<&str>) -> String {
+    let mut out = String::new();
     if let Some(state) = away.filter(|s| matches!(*s, "away" | "present")) {
         let (says, to, word) = if state == "away" {
             ("You are here. The record still says you are away.", "back", "Tell them I’m back")
@@ -184,18 +181,13 @@ pub(crate) fn signed_in_line(device: Option<&str>, away: Option<&str>) -> String
             crate::press::form("/api/owner/posture", "posture", &serde_json::json!({})), crate::press::END,
         );
     }
-    if device.is_some() {
+    if device {
         out.push_str(r#"<details class="windows" id="device-windows"><summary data-win>Windows</summary>
             <p>Compare the code and address with the window on the hub. Decline if either differs or you didn’t ask.</p>
             <p><strong>Other programs on the hub could read data in this tab and drive this window.</strong> Chat and everyday answers only. No grants.</p>
             <div role="status"></div><button type="button" data-win id="refresh-windows">Refresh windows</button></details>"#);
     }
     out
-}
-
-pub(crate) fn sign_out_line(device: bool, door: Option<&str>) -> String {
-    if device { return r#"<p class="me out"><button type="button" id="owner-sign-out">Sign out</button></p>"#.to_owned(); }
-    door.map_or_else(String::new, |d| format!(r#"<p class="me out"><a href="{}?out=1">Sign out</a></p>"#, esc(d)))
 }
 
 pub(crate) fn door_shell(title: &str, console: &str, main: &str) -> String {
@@ -241,14 +233,37 @@ pub fn render_json_envelope(page: &Page, data: &PageData) -> Vec<u8> {
         .unwrap_or_else(|_| b"{}".to_vec())
 }
 
-pub fn draw_view(
-    page_key: &str,
-    data: &PageData,
-    door: Option<&str>,
-    query: &serde_json::Map<String, Value>,
-    work_default: &str,
+/// Page bodies without live HTTP dependencies. `write` and the owner door grant different controls.
+pub(crate) fn draw_page(
+    page: &Page, data: &PageData, query: &Map<String, Value>, write: bool, door: Option<&str>, settings: &ConsoleSettings, signed_in: bool,
 ) -> Option<String> {
-    crate::pages_b2::draw(page_key, data, door, query, work_default)
+    let panel = |body: String| format!(r#"<section class="panel" data-view="{}">{body}</section>"#, esc(page.key));
+    Some(match page.key {
+        "actuators" | "burndown" | "configs" | "drives" | "experts" | "features" | "fire" | "landed" | "lanes" | "models" | "morning-trend" => {
+            crate::pages_b1::draw(page, data, query, write, door)
+        }
+        // The "Who can take it" and "Unify" tabs read their own sources, so they stand when the task list does not.
+        "work" if data.state != "unknown" || data.facts.contains_key("plan") || data.facts.contains_key("unify") || crate::pages_b2::qv(query, "tab") == "unify" => {
+            crate::work_page::draw(data, door, query, settings, signed_in)
+        }
+        // The list of changes to take out reads by itself, so tab Now draws it when the task list does not.
+        "work" => {
+            let list = if matches!(crate::pages_b2::qv(query, "tab"), "" | "now") { crate::veto::draw_section(&data.facts, door) } else { String::new() };
+            crate::look_supply::unread_page(page.key, "/work", &list, data, query)
+        }
+        "capacity" if data.state == "unknown" => crate::look_supply::unread_page(page.key, "/capacity", "", data, query),
+        "capacity" => crate::capacity_page::draw(data, door, query, settings, signed_in),
+        "projects" | "settings" if data.state == "unknown" => {
+            let mut out = crate::pages_b2::unknown_panel(page.key, page.title, data);
+            // A list that does not read (no settings file yet) takes away none of the keys he may set.
+            let asked = crate::pages_b2::qv(query, "setting");
+            if page.key == "settings" && door.is_some() && !asked.is_empty() { out.push_str(&crate::pages_tail::unlisted_setting(door, asked)); }
+            out
+        }
+        "projects" => panel(crate::pages_ops_supply::draw_projects(data, query)),
+        "settings" => panel(crate::pages_tail::draw_settings(data, door, query)),
+        _ => return None,
+    })
 }
 
 pub fn render_html_with_meta(
@@ -272,9 +287,14 @@ pub fn render_html_with_meta(
         if page.key == "chat" { ",interactive-widget=resizes-content" } else { "" });
     if mentions > 0 { let _ = write!(html, "({} in chat) ", capped(mentions)); }
     let home_css = if page.key == "home" && opts.style.is_empty() { HOME_CSS } else { "" };
+    // A sheet too long to carry inside the page is asked for as a file (crate::http::assets::sheet); the shell's own sheet
+    // and palette stay inline, being small and needed before any other file arrives.
+    let asked = crate::http::sheet(page);
+    let inline: &str = if asked.is_empty() { opts.style } else { "" };
     let mode = if opts.advanced { "advanced" } else { "basic" };
-    let _ = write!(html, "{} - fleet</title><style>{}{}{}{}{}{home_css}{}</style></head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
-        esc(page.title), CSS.as_str(), if opts.push_key.is_some() { PUSH_CSS.as_str() } else { "" }, column_css(settings), PALETTE_CSS.as_str(), opts.style, theme.css);
+    // Every import on the page, and in what it imports, is asked for where the browser keeps it (crate::http::ASSETS_AT).
+    let _ = write!(html, "{} - fleet</title><script type=\"importmap\">{}</script><style>{}{}{}{}{home_css}{}</style>{}</head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
+        esc(page.title), serde_json::json!({"imports": {"/": format!("{}/", *crate::http::ASSETS_AT)}}), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), inline, theme.css, asked);
     if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\" data-rel=\"{}\"", esc(token), esc(&RELEASE)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
     html.push_str("><header class=\"bar\">");
@@ -283,13 +303,10 @@ pub fn render_html_with_meta(
     html.push_str("<input type=\"checkbox\" id=\"menu\" aria-label=\"Menu\"><label for=\"menu\">Menu</label><nav>");
     let board = !opts.extras.is_empty();
     nav_into(page, meta.badges, board, Some(opts.advanced), &mut html);
-    if let Some(key) = opts.push_key {
-        let _ = write!(html, "<div class=\"group device\"><button type=\"button\">This device</button><div class=\"drop\"><div id=\"push\" data-push-key=\"{}\"><button type=\"button\" disabled>Messages on this device</button> <button type=\"button\" hidden>Send a test message</button> <span role=\"status\"></span></div></div></div>", esc(key));
-    }
     html.push_str(
         "</nav>\
          <button type=\"button\" id=\"palette-open\" aria-haspopup=\"dialog\" aria-controls=\"palette\" \
-         aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">as of ",
+         aria-keyshortcuts=\"Control+k Meta+k\">Find</button><span class=\"asof\">",
     );
     // The themes stand between the menu and Find.
     let mut themes = String::new();
@@ -306,9 +323,9 @@ pub fn render_html_with_meta(
     }
     html.push_str("</span></header>");
     let hub_https = meta.hub_https.filter(|s| s.starts_with("https://") && s.len() > "https://".len());
-    // How the page got here is for whoever wonders about the browser's warning: folded, after the page.
+    // How the page got here is for whoever wonders about the browser's warning: folded, last on Settings.
     let mut foot = String::new();
-    if meta.tailnet_http {
+    if meta.tailnet_http && page.key == "settings" {
         foot.push_str(r#"<details class="sub"><summary>About this connection</summary><p>Tailscale encrypts this connection, but this page uses HTTP, not HTTPS."#);
         if let Some(base) = hub_https {
             let url = format!("{base}{}", page.path);
@@ -411,13 +428,18 @@ fn plain_words(html: &str) -> String {
     out.replace("&#9662;", "").replace('"', "&quot;").trim().to_owned()
 }
 
-/// Render an HTML fragment for `?part=<name>` (e.g. `/signing?part=receipts`).
-pub fn render_part_html(page: &Page, part: &str, data: &PageData, settings: &ConsoleSettings) -> String {
+/// Render an HTML fragment for `?part=<name>` (e.g. `/signing?part=receipts`, `/climbs?part=curve&id=NAME`).
+pub fn render_part_html(page: &Page, part: &str, data: &PageData, settings: &ConsoleSettings, query: &Map<String, Value>) -> String {
     let p = esc(part);
     // No `data-part`: the script asks for each of those again, and this part is asked for when its fold is opened.
     if page.key == "guards" {
         let press = !crate::signed::withheld(data) && data.facts.get("write") != Some(&Value::Bool(false)) && !settings.write_routes.is_empty();
         return format!("<section id=\"part-{p}\">{}</section>", crate::guards_page::rest_part(data, press));
+    }
+    // A climb's curve: the holder the page left stands under the climb's own id, and this answers under that same id.
+    if page.key == "climbs" && part == crate::climbs_page::CURVE {
+        let id = query.get("id").and_then(Value::as_str).unwrap_or_default();
+        return crate::climbs_page::curve_for(data, id, &settings.budgets, settings);
     }
     let mut html = format!("<section id=\"part-{p}\" class=\"part-body\" data-page=\"{}\" data-part=\"{p}\" data-state=\"{}\">",
         esc(page.key), esc(&data.state));
@@ -516,7 +538,7 @@ fn close_page(page: &Page, opts: RenderOptions<'_>, foot: &str, html: &mut Strin
     html.push_str(foot);
     palette_into(opts.advanced, opts.extras, html);
     let home = if page.key == "home" && opts.script.is_empty() { HOME_JS.as_str() } else { "" };
-    let _ = write!(html, "<script>{}{home}{}</script><script src=\"/console_push.js\"></script></body></html>", opts.script, PALETTE_JS.as_str());
+    let _ = write!(html, "<script>{}{home}{}</script><script src=\"{}/console_push.js\"></script></body></html>", opts.script, PALETTE_JS.as_str(), *crate::http::ASSETS_AT);
 }
 
 pub(crate) fn display_zone(settings: &ConsoleSettings) -> fleetd_infra::time::Zone {
@@ -571,17 +593,18 @@ fn time_tag_into(ts: Option<UtcTimestamp>, zone: &Zone, out: &mut String) {
 
 fn stamp_into(stamp: &Stamp, zone: &Zone, out: &mut String) {
     if stamp.known == 0 && stamp.unknown == 0 && stamp.untimed == 0 {
+        out.push_str("as of ");
         time_tag_into(stamp.built.or_else(UtcTimestamp::now), zone, out);
         return;
     }
-    let unread = if stamp.unknown > 0 { format!(", {} part{} not loaded", stamp.unknown, if stamp.unknown == 1 { "" } else { "s" }) } else { String::new() };
+    let unread = if stamp.unknown > 0 { format!("{} part{} not loaded", stamp.unknown, if stamp.unknown == 1 { "" } else { "s" }) } else { String::new() };
     if stamp.known == 0 {
-        time_tag_into(None, zone, out);
         out.push_str(&unread);
         return;
     }
+    out.push_str("as of ");
     time_tag_into(stamp.oldest.or(stamp.built).or_else(UtcTimestamp::now), zone, out);
-    out.push_str(&unread);
+    if !unread.is_empty() { let _ = write!(out, ", {unread}"); }
     if stamp.untimed > 0 { let _ = write!(out, ", {} of unknown age", stamp.untimed); }
     if let (Some(oldest), Some(newest)) = (stamp.oldest, stamp.newest) {
         let delta = newest.unix_parts().0 - oldest.unix_parts().0;
@@ -642,6 +665,12 @@ fn compact(value: &Value, max_chars: usize) -> String {
     else { format!("{}…", encoded.chars().take(limit).collect::<String>()) }
 }
 
+pub(crate) fn pill(cls: &str, t: &str) -> String { format!(r#"<span class="pill {cls}">{}</span>"#, esc(t)) }
+
+pub(crate) fn clip(s: &str, n: usize) -> String {
+    s.chars().take(n).collect()
+}
+
 /// `input` HTML-escaped, as a new string: the console's one `esc`.
 pub fn esc(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
@@ -670,7 +699,6 @@ static HOME_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!(".
 
 static DOOR_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_look.css"), crate::press::CSS, include_str!("../assets/console_door.css")]));
 static CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console.css")]));
-static PUSH_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_push.css")]));
 static PALETTE_CSS: LazyLock<String> = LazyLock::new(|| shipped_css(&[include_str!("../assets/console_palette.css")]));
 static PALETTE_JS: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../assets/console_palette.js")]));
 
@@ -820,5 +848,22 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod stamp_load {
+    use super::*;
+
+    /// Where no part of the page gave a time, the header names what is not loaded and no "as of UNKNOWN".
+    #[test]
+    fn a_page_whose_only_part_is_not_loaded_says_no_unknown_time() {
+        let stamp = |known, unknown| Stamp { oldest: None, newest: None, known, unknown, untimed: 0, built: None };
+        let mut said = String::new();
+        stamp_into(&stamp(0, 1), &Zone::utc(), &mut said);
+        assert!(!said.contains("UNKNOWN") && said.contains("1 part not loaded") && !said.starts_with(','), "{said}");
+        let mut timed = String::new();
+        stamp_into(&stamp(1, 1), &Zone::utc(), &mut timed);
+        assert!(timed.contains("as of ") && timed.contains(", 1 part not loaded"), "{timed}");
     }
 }

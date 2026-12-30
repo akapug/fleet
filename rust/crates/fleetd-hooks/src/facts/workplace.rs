@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use super::git::{branch_lease, cached_registry, file_sig, find_git_dir, git_common_dir, head_branch, run_git_bounded, shared_opted_in, shared_top_of};
 use super::{catalog_default, read_json_opt, realpath, LiveFactContext, LiveReader};
 
-pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_home), ("shared.tracked", read_shared_tracked), ("lane.behind", read_lane_behind), ("lane.lease_record", read_lane_lease_record), ("copy.old", read_old_copies)];
+pub(crate) static READERS: &[(&str, LiveReader)] = &[("seat.home", read_seat_home), ("shared.tracked", read_shared_tracked), ("lane.behind", read_lane_behind), ("lane.lease_record", read_lane_lease_record), ("lane.own", read_lane_own), ("copy.old", read_old_copies)];
 
 /// The projects whose seat homes are no workplace, each named by its main checkout's folder, its registry key or its
 /// registry name; "*" is every project. Empty turns the whole rule off.
@@ -118,7 +118,7 @@ fn seat_at(ctx: &LiveFactContext, top: &str) -> Option<String> {
     if guard.0 != dir {
         *guard = (dir.clone(), BTreeMap::new());
     }
-    let racy = ctx.now_epoch - fleetd_store::store_jit::racy_s(&ctx.global_dir);
+    let racy = ctx.now_epoch - fleetd_store::store_jit::RACY_S;
     let mut seen = BTreeMap::new();
     for entry in fs::read_dir(&dir).ok()?.flatten() {
         let path = entry.path();
@@ -293,21 +293,41 @@ fn read_lane_lease_record(ctx: &LiveFactContext, args: &Value) -> Result<Value, 
     Ok(lease_record_of(ctx, args.as_str().ok_or("lane.lease_record wants a path")?).unwrap_or(Value::Null))
 }
 
+/// lane.own {seat, path}: whether `path`, by its real folder, stands in a linked worktree that is this seat's: the one its
+/// record names as its home, or one whose lane it holds. The shared checkout is nobody's own. Read by no rule file, only by
+/// the check on a turn that was called for from outside (crate::outside_turn).
+fn read_lane_own(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let word = |key: &str| args.get(key).and_then(Value::as_str).ok_or("lane.own wants {seat, path}");
+    let (seat, path) = (word("seat")?, word("path")?);
+    let own = (|| {
+        // What is not there yet stands in the nearest folder that is.
+        let there = Path::new(path).ancestors().find(|p| fs::metadata(p).is_ok())?;
+        let real = realpath(there.to_str()?).ok()?;
+        let here = Checkout::at(ctx, &real).filter(|c| c.linked)?;
+        // Its git pointer, or the whole folder: git's own to take away.
+        if real == here.top && there == Path::new(path) || real == format!("{}/.git", here.top) { return None; }
+        if seat_at(ctx, &here.top).is_some_and(|s| s.eq_ignore_ascii_case(seat)) { return Some(()); }
+        let common = git_common_dir(here.gitdir.to_str()?);
+        let (holder, _) = branch_lease(Some(ctx), &common, &here.head()?)?;
+        holder.eq_ignore_ascii_case(seat).then_some(())
+    })();
+    Ok(Value::Bool(own.is_some()))
+}
+
 /// copy.old paths: each old copy one of `paths` stands in, once, by its real folder ([`oldcopy::Known`]). `today` is the
 /// checkout this release serves. Stats and one small read, no git: file reads wait on this. The folders found in no
-/// marked tree are remembered, up to CLEAN_MAX of them, while the markers stay the same.
+/// marked tree are remembered, up to CLEAN_MAX of them.
 fn read_old_copies(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     const CLEAN_MAX: usize = 4096;
-    static CLEAN: LazyLock<Mutex<(Option<Value>, HashSet<PathBuf>)>> = LazyLock::new(Mutex::default);
+    static CLEAN: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Mutex::default);
     let paths = args.get("paths").and_then(Value::as_array).ok_or("copy.old wants {paths}")?;
     let get = |key: &str| setting(ctx, key);
     let known = oldcopy::Known::read(&get);
     let mut held = CLEAN.lock().unwrap_or_else(|e| e.into_inner());
-    let markers = get("legacy_fence.tree_markers");
-    if held.0 != markers || held.1.len() > CLEAN_MAX { *held = (markers, HashSet::new()); }
+    if held.len() > CLEAN_MAX { held.clear(); }
     let mut found: Vec<oldcopy::OldCopy> = Vec::new();
     for path in paths.iter().filter_map(Value::as_str) {
-        let Some(copy) = realpath(path).ok().and_then(|real| known.at(Path::new(&real), &mut held.1)) else { continue };
+        let Some(copy) = realpath(path).ok().and_then(|real| known.at(Path::new(&real), &mut held)) else { continue };
         if !found.iter().any(|f| f.root == copy.root) { found.push(copy); }
     }
     drop(held);

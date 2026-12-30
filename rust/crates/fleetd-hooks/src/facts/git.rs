@@ -26,7 +26,7 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("claims.state", |c, _| read_claims_state(c)), ("fab.node", read_fab_node),
     ("git.head", |_, a| read_git_head(a)), ("git.worktree", |_, a| read_git_worktree(a)),
     ("git.stash_top", |_, a| read_git_stash_top(a)), ("git.common_dir", |_, a| read_git_common_dir(a)),
-    ("git.remote_slugs", read_git_remote_slugs), ("git.push_to", read_git_push_to), ("git.checked_out_ref", |_, a| read_git_checked_out_ref(a)),
+    ("git.remotes", read_git_remotes), ("git.remote_slugs", read_git_remote_slugs), ("git.push_to", read_git_push_to), ("git.main_kept", read_git_main_kept), ("git.checked_out_ref", |_, a| read_git_checked_out_ref(a)),
     ("git.clean_ff", |_, a| read_git_clean_ff(a)),
     ("git.ignored", |c, a| read_git_ignored(Some(c), a)), ("git.tracked", |_, a| read_git_tracked(a)), ("git.rev_parse", |c, a| super::git_attribution::read_git_rev_parse(Some(c), a)),
     ("git.published_tips", |c, a| super::git_attribution::read_git_published_tips(Some(c), a)),
@@ -259,7 +259,8 @@ fn place(base: Option<&str>, path: &str) -> Option<String> {
 /// `cmd` is read with `dirs_on_disk`: a cd that names a folder that is there is taken to have moved the shell, one that
 /// names a folder that is not may leave the command where it stood. `-C` moves each; `--work-tree`, `--git-dir` and the command's
 /// own GIT_WORK_TREE, GIT_DIR name the folder themselves.
-fn places(cmd: &ShellCommand, verb_idx: usize) -> Vec<Option<String>> {
+/// `files` false: a verb that writes only the repository's config, which its git directory names and no work tree does.
+fn places(cmd: &ShellCommand, verb_idx: usize, files: bool) -> Vec<Option<String>> {
     let bases: Vec<Option<String>> = match &cmd.cwds {
         Some(cwds) if !cwds.is_empty() => cwds.clone(),
         Some(_) => vec![None],
@@ -298,6 +299,9 @@ fn places(cmd: &ShellCommand, verb_idx: usize) -> Vec<Option<String>> {
                 i += 1;
             }
             i += 1;
+        }
+        if !files {
+            tree = dir.clone();
         }
         let named = [&tree, &dir].map(|n| n.as_ref().map(|v| v.as_deref().and_then(|v| place(at.as_deref(), v))));
         let mut found: Vec<Option<String>> = named.into_iter().flatten().collect();
@@ -404,6 +408,13 @@ fn parse_subtree_push(rest: &[ShellWord]) -> Option<(Vec<String>, Vec<ShellWord>
     }
 }
 
+const SHARED_CHECKOUT_WRITE_VERBS: &[&str] = &[
+    "stash", "checkout", "restore", "switch", "reset", "merge", "pull", "rebase",
+    "cherry-pick", "revert", "am", "clean", "apply", "rm", "mv", "commit",
+];
+/// The verbs that may write a remote's address into the config a checkout and all its work folders share.
+const CONFIG_WRITE_VERBS: &[&str] = &["config", "remote"];
+
 fn read_git_calls(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let verbs: Vec<String> = match args {
         Value::String(s) => vec![s.clone()],
@@ -411,16 +422,16 @@ fn read_git_calls(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> 
             .ok_or("git.calls wants {verbs}")?.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
         _ => return Err("git.calls wants {verbs}".into()),
     };
-    let writes = ctx.settings.get("shared_checkout.write_verbs").and_then(Value::as_array);
     let mut on_disk: Option<Result<crate::shellread::Read, String>> = None;
     let mut out = Vec::new();
     for (at, cmd) in ctx.shell_read()?.commands.iter().enumerate() {
         let Some((verb, idx)) = find_git_verb(cmd) else { continue };
         if !verbs.iter().any(|v| v == verb) { continue; }
-        // Only a verb that may write a checkout pays for the second reading and the folders it asks for.
-        let found = writes.is_some_and(|w| w.iter().any(|v| v == verb)).then(|| {
+        // Only a verb that may write a checkout or its config pays for the second reading and the folders it asks for.
+        let files = SHARED_CHECKOUT_WRITE_VERBS.contains(&verb);
+        let found = (files || CONFIG_WRITE_VERBS.contains(&verb)).then(|| {
             let read = on_disk.get_or_insert_with(|| ctx.read_shell(true));
-            read.as_ref().ok().and_then(|r| r.commands.get(at)).map_or_else(|| vec![None], |c| places(c, idx))
+            read.as_ref().ok().and_then(|r| r.commands.get(at)).map_or_else(|| vec![None], |c| places(c, idx, files))
         });
         let p = finish_git_cmd(cmd, verb, idx);
         let words = match p.verb {
@@ -689,16 +700,31 @@ const SSH_CONFIG_MAX: u64 = 256 << 10;
 /// holds for the host gives (ssh_config(5)), else the host itself. Err: what stands before any HostName and is not settled here.
 /// `home` is the caller's own, as ssh takes it: a HOME the command sets moves git's config and not ssh's.
 fn ssh_machine(home: Option<&str>, host: &str) -> Result<String, String> {
-    let user = home.map(|h| (Path::new(h).join(".ssh"), "config"));
-    for (base, file) in user.into_iter().chain([(PathBuf::from("/etc/ssh"), "ssh_config")]) {
-        if let Some(name) = ssh_host_name(&base.join(file), &base, home, host, false)? {
-            return Ok(name);
-        }
-    }
-    Ok(host.to_string())
+    Ok(ssh_config_says(home, host, "hostname", None)?.unwrap_or_else(|| host.to_string()))
 }
 
-fn ssh_host_name(file: &Path, base: &Path, home: Option<&str>, host: &str, included: bool) -> Result<Option<String>, String> {
+/// Whether ssh takes `host` to `address` by the files it reads, with no program or machine between that could lead elsewhere.
+/// What is not settled in them is a no.
+fn ssh_leads_to(home: Option<&str>, host: &str, address: &str) -> bool {
+    let says = |key: &str| ssh_config_says(home, host, key, Some(address));
+    says("hostname").is_ok_and(|name| name.as_deref().unwrap_or(host).eq_ignore_ascii_case(address))
+        && ["proxycommand", "proxyjump"].iter().all(|key| says(key).is_ok_and(|by| by.is_none_or(|by| by.eq_ignore_ascii_case("none"))))
+}
+
+/// The first value ssh's files give `host` for `key` (a name in lower case). With `address`, where the host is said to lead, a
+/// `Match host` block that names neither is passed by; every other Match block is not settled here.
+fn ssh_config_says(home: Option<&str>, host: &str, key: &str, address: Option<&str>) -> Result<Option<String>, String> {
+    let user = home.map(|h| (Path::new(h).join(".ssh"), "config"));
+    for (base, file) in user.into_iter().chain([(PathBuf::from("/etc/ssh"), "ssh_config")]) {
+        if let Some(value) = ssh_file_says(&base.join(file), &base, home, host, false, (key, address))? {
+            return Ok(Some(value));
+        }
+    }
+    Ok(None)
+}
+
+fn ssh_file_says(file: &Path, base: &Path, home: Option<&str>, host: &str, included: bool, asked: (&str, Option<&str>)) -> Result<Option<String>, String> {
+    let (wanted, address) = asked;
     let shown = match home.and_then(|h| file.strip_prefix(h).ok()) {
         Some(rest) => format!("~/{}", rest.display()),
         None => file.display().to_string(),
@@ -712,10 +738,18 @@ fn ssh_host_name(file: &Path, base: &Path, home: Option<&str>, host: &str, inclu
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let (key, rest) = line.split_at(line.find(|c: char| c.is_whitespace() || c == '=').unwrap_or(line.len()));
         let key = key.to_ascii_lowercase();
-        if !matches!(key.as_str(), "host" | "match" | "hostname" | "include" | "canonicalizehostname") || (!holds && !matches!(key.as_str(), "host" | "match")) {
+        if !(key == wanted || matches!(key.as_str(), "host" | "match" | "include" | "canonicalizehostname")) || (!holds && !matches!(key.as_str(), "host" | "match")) {
             continue;
         }
+        let hits = |p: &str, name: &str| fleetd_infra::glob::fnmatch_case(name, &p.replace('[', "[[]"));
         if key == "match" {
+            let names = rest.trim().split_once(char::is_whitespace).filter(|(by, list)| by.eq_ignore_ascii_case("host") && !list.contains(['!', '"', '\'', '\\', ' ', '\t']));
+            if let (Some(at), Some((_, list))) = (address, names) {
+                if !list.split(',').any(|p| hits(p, host) || hits(p, at)) {
+                    holds = false;
+                    continue;
+                }
+            }
             return Err(format!("a Match block in {shown} may name its machine"));
         }
         let rest = rest.trim_start();
@@ -723,13 +757,13 @@ fn ssh_host_name(file: &Path, base: &Path, home: Option<&str>, host: &str, inclu
             .ok_or_else(|| format!("{shown} has a quote or a backslash in a line that may name its machine"))?;
         match key.as_str() {
             "host" => {
-                let hit = |p: &str| fleetd_infra::glob::fnmatch_case(host, &p.replace('[', "[[]"));
+                let hit = |p: &str| hits(p, host);
                 holds = words.iter().any(|p| hit(p)) && !words.iter().any(|p| p.strip_prefix('!').is_some_and(hit));
             }
-            "hostname" => {
+            said if said == wanted => {
                 let name = words.first().map(|w| w.replace("%h", host)).unwrap_or_default();
                 if name.is_empty() || name.contains('%') {
-                    return Err(format!("its HostName in {shown} holds a token"));
+                    return Err(format!("its {} in {shown} holds a token", if wanted == "hostname" { "HostName" } else { wanted }));
                 }
                 return Ok(Some(name));
             }
@@ -737,7 +771,7 @@ fn ssh_host_name(file: &Path, base: &Path, home: Option<&str>, host: &str, inclu
             "include" => {
                 for word in &words {
                     for path in ssh_included(word, base, home).ok_or_else(|| format!("{shown} has an Include of {word}"))? {
-                        if let Some(name) = ssh_host_name(&path, base, home, host, true)? {
+                        if let Some(name) = ssh_file_says(&path, base, home, host, true, asked)? {
                             return Ok(Some(name));
                         }
                     }
@@ -1553,8 +1587,15 @@ impl PushScope {
     }
 }
 
+/// `git.remotes` (host.d.ts): the remotes the shared config itself names, wherever they live.
+fn read_git_remotes(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let config = find_git_dir(abs_arg("git.remotes", args)?).map(|gitdir| Path::new(&git_common_dir(&gitdir)).join("config"));
+    Ok(config.and_then(|path| cached_git_config_in(Some(ctx), &path).ok()).map_or(Value::Null, |cfg| json!(cfg.all_remotes)))
+}
+
 fn read_git_remote_slugs(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let dir = args.as_str().ok_or("git.remote_slugs wants a directory")?;
+    if !Path::new(dir).exists() { return Ok(json!({})); }
     let Some(scope) = find_git_dir(dir).and_then(|_| PushScope::read(ctx, dir, &PushEnv::new()).ok()) else { return Ok(Value::Null) };
     let mut slugs = Map::new();
     for name in scope.now.remotes.keys().chain(scope.may.remotes.keys()) {
@@ -1565,6 +1606,19 @@ fn read_git_remote_slugs(ctx: &LiveFactContext, args: &Value) -> Result<Value, S
         }
     }
     Ok(Value::Object(slugs))
+}
+
+/// `git.main_kept` (host.d.ts).
+fn read_git_main_kept(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let common = |dir: &str| find_git_dir(dir).map(|at| realpath(&git_common_dir(&at)).unwrap_or(at));
+    let slugs = |dir: &str| -> BTreeSet<String> {
+        let read = read_git_remote_slugs(ctx, &Value::String(dir.to_owned())).unwrap_or_default();
+        read.as_object().into_iter().flatten().filter_map(|(_, slug)| Some(slug.as_str()?.to_ascii_lowercase())).collect()
+    };
+    let dir = args["dir"].as_str();
+    let (here, asked) = (dir.and_then(common), args["slug"].as_str().map_or_else(|| dir.map(slugs).unwrap_or_default(), |slug| BTreeSet::from([slug.to_ascii_lowercase()])));
+    let kept = fleetd_land::right::kept_checkouts(&ctx.global_dir, &ctx.fab_home());
+    Ok(kept.iter().filter_map(|root| root.to_str()).any(|root| here.is_some() && common(root) == here || !asked.is_disjoint(&slugs(root))).into())
 }
 
 /// `git.push_to` (host.d.ts): where a push goes, with the config lines its own command writes first.
@@ -1579,6 +1633,9 @@ fn read_git_push_to(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
         env: PushEnv,
     }
     let ask: Ask = serde_json::from_value(args.clone()).map_err(|e| format!("git.push_to wants {{dir, to, moved, set, env}}: {e}"))?;
+    if !Path::new(&ask.dir).exists() && ask.set.is_empty() {
+        return Ok(json!({ "slugs": [], "unknown": [], "unsettled": false, "untold": format!("{} does not exist yet, so its remotes cannot be read: run the push as a second command", ask.dir), "remoteless": false }));
+    }
     let mut scope = match PushScope::read(ctx, &ask.dir, &ask.env) {
         Ok(scope) => scope,
         Err(why) => return Ok(json!({ "slugs": [], "unknown": [], "unsettled": false, "untold": why, "remoteless": false })),
@@ -2354,7 +2411,7 @@ pub(crate) fn cached_registry(ctx: &LiveFactContext) -> Arc<CachedRegistry> {
         .collect();
     let reg = Arc::new(CachedRegistry { projects, roots });
     let wall = UtcTimestamp::now().map(UtcTimestamp::as_unix_f64).unwrap_or(ctx.now_epoch);
-    let racy = fleetd_store::store_jit::racy_s(&ctx.global_dir);
+    let racy = fleetd_store::store_jit::RACY_S;
     if sigs.iter().flatten().all(|sig| wall - sig.changed_s() >= racy) {
         let mut held = cache.lock().unwrap_or_else(|e| e.into_inner());
         held.retain(|h| h.global_dir != ctx.global_dir);
@@ -2713,7 +2770,14 @@ fn read_fab_node(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     };
     let needle = name.to_ascii_lowercase();
     if parsed.hub_names.iter().any(|n| n == &needle) { return Ok(Value::Null); }
-    Ok(parsed.nodes.iter().find(|(_, ns)| ns.iter().any(|n| n == &needle)).map_or(Value::Null, |(h, _)| Value::String(h.clone())))
+    if let Some((h, _)) = parsed.nodes.iter().find(|(_, ns)| ns.iter().any(|n| n == &needle)) { return Ok(Value::String(h.clone())); }
+    // Only his own page writes the list. Each word binds a name to the address it stood for when he pressed: a name that leads
+    // elsewhere now, or to the hub, opens nothing, and neither does any under a registry that does not say which one is the hub.
+    let home = ctx.environ.get("HOME").map(String::as_str).filter(|h| !h.is_empty());
+    let listed = ctx.settings.get("judge.administered_hosts").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str)
+        .filter_map(|word| word.split_once('=')).find(|(n, _)| *n == name)
+        .is_some_and(|(_, at)| !parsed.hub_names.is_empty() && !parsed.hub_names.contains(&at.to_ascii_lowercase()) && ssh_leads_to(home, name, at));
+    Ok(if listed { json!({ "opened": name }) } else { Value::Null })
 }
 
 #[cfg(test)]
@@ -3370,7 +3434,7 @@ mod git_facts_security_tests {
         );
         let repo_s = repo.to_string_lossy().into_owned();
         // Warm the process-wide settings catalog OnceLock before measuring thread rchar.
-        let _ = fleetd_store::store_jit::racy_s(&ctx.global_dir);
+        let _ = fleetd_store::store_jit::RACY_S;
         let r0 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         for _ in 0..4 {
             let _ = shared_top_of(&ctx, &repo_s, "fleet");

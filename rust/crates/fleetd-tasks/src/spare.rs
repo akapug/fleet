@@ -34,10 +34,11 @@ fn touch_dir(dir: &Path) {
 }
 
 /// Whether `tree` holds the files of git's index as they are in git, and nothing else at all: no file the index does not
-/// name, no changed file, and no entry git is told to look past (skip-worktree, as a sparse checkout sets it, or
-/// assume-unchanged), whose file could be anybody's while git calls the room clean. The index is the room's own, held
+/// name, no changed file, and no file git is told to look past (skip-worktree or assume-unchanged), which could be
+/// anybody's while git calls the room clean. With `sparse`, a skip-worktree entry with nothing at its path passes: that
+/// is a folder the checkout leaves out, and there is nothing of anybody's there. The index is the room's own, held
 /// against its commit, or `index`, whose room is gone.
-fn exact(git: &Git, git_dir: &Path, tree: &Path, index: Option<&Path>) -> bool {
+fn exact(git: &Git, git_dir: &Path, tree: &Path, index: Option<&Path>, sparse: bool) -> bool {
     let (at, top) = (format!("--git-dir={}", git_dir.display()), format!("--work-tree={}", tree.display()));
     let named = index.map(|i| i.to_string_lossy().into_owned());
     let env: Vec<(&str, &str)> = named.iter().map(|i| ("GIT_INDEX_FILE", i.as_str())).collect();
@@ -51,7 +52,10 @@ fn exact(git: &Git, git_dir: &Path, tree: &Path, index: Option<&Path>) -> bool {
         Some(_) => &["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z"],
     };
     let none = |words: &[&str]| ask(words).is_some_and(|out| out.is_empty());
-    let plain = |out: String| !out.is_empty() && out.split_terminator('\0').all(|entry| entry.starts_with("H "));
+    let gone = |file: &str| tree.join(file).symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    let plain = |out: String| {
+        !out.is_empty() && out.split_terminator('\0').all(|entry| entry.starts_with("H ") || sparse && entry.strip_prefix("S ").is_some_and(gone))
+    };
     ask(&["ls-files", "-v", "-z"]).is_some_and(plain) && none(&["ls-files", "--others", "--directory", "-z"]) && none(changed)
 }
 
@@ -59,7 +63,7 @@ fn exact(git: &Git, git_dir: &Path, tree: &Path, index: Option<&Path>) -> bool {
 /// program that still had the folder open may have written there.
 fn whole(git: &Git, common: &Path, slot: &Path) -> bool {
     let (tree, index) = (slot.join("tree"), slot.join("index"));
-    tree.is_dir() && index.is_file() && exact(git, common, &tree, Some(&index))
+    tree.is_dir() && index.is_file() && exact(git, common, &tree, Some(&index), true)
 }
 
 /// A room's files, renamed out of its place.
@@ -108,8 +112,7 @@ pub fn aside(cx: &Cx, snap: &Snap) -> Result<Option<Aside>, String> {
         }
         held += 1;
     }
-    let lean = ["info/sparse-checkout", "config.worktree"].iter().any(|f| snap.admin.join(f).exists());
-    if held >= cx.st.retire.spare_rooms || lean || !exact(&cx.git, &snap.admin, &snap.path, None) {
+    if held >= cx.st.retire.spare_rooms || !exact(&cx.git, &snap.admin, &snap.path, None, true) {
         return Ok(None);
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
@@ -129,7 +132,7 @@ pub fn aside(cx: &Cx, snap: &Snap) -> Result<Option<Aside>, String> {
         return Ok(None);
     }
     // What was written while it moved is work: the room goes back, and git's own removal judges it.
-    if !exact(&cx.git, &snap.admin, &aside.slot.join("tree"), None) {
+    if !exact(&cx.git, &snap.admin, &aside.slot.join("tree"), None, true) {
         aside.back(snap)?;
         return Ok(None);
     }
@@ -180,8 +183,9 @@ pub fn take(git: &Git, common: &Path, notes: &mut Vec<String>) -> Option<Taken> 
 }
 
 /// Fill a room made with `--no-checkout` from `slot`, which [`take`] read whole, or, where that does not end in exactly its
-/// commit, from nothing.
-pub fn fill(git: &Git, room: &Path, slot: &Path) -> Result<(), String> {
+/// commit, from nothing. `sparse` is the `git sparse-checkout set` words of a room that leaves folders out, set before git
+/// reads the commit in, so it writes none of them; empty for a whole room.
+pub fn fill(git: &Git, room: &Path, slot: &Path, sparse: &[&str]) -> Result<(), String> {
     let admin = crate::vcs::gitdir_of(room).ok_or("the new room's .git file does not read")?;
     let dot = fleetd_infra::fs::read_regular(&room.join(".git")).map_err(|e| e.to_string())?;
     let read_in = || git.run(room, &["read-tree", "--reset", "-u", "HEAD"]);
@@ -192,7 +196,8 @@ pub fn fill(git: &Git, room: &Path, slot: &Path) -> Result<(), String> {
         std::fs::remove_dir(room)?;
         std::fs::rename(slot.join("tree"), room)
     };
-    let filled = place().is_ok() && read_in().ok() && exact(git, &admin, room, None);
+    let lean = || sparse.is_empty() || git.run(room, sparse).ok();
+    let filled = place().is_ok() && lean() && read_in().ok() && exact(git, &admin, room, None, !sparse.is_empty());
     let _ = std::fs::remove_dir_all(slot);
     if filled {
         return Ok(());

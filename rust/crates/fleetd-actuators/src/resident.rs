@@ -1156,7 +1156,9 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
     }
     // Whose lines it takes is known better than who is likely: he is asked.
     if let Some(f) = finding.as_ref().filter(|f| !f.author.is_empty() && kept_quiet.is_none()) {
-        likely = format!("\nTo you because the patch takes a part of {} back; no change is named yet. If another is, you hear it.", f.change);
+        let does = if f.rewrites { format!("writes a line of {} in another way", f.change) } else { format!("takes a part of {} back", f.change) };
+        likely = format!("\nTo you because the patch {does}; no change is named yet. If another is, you hear it.");
+        change.clone_from(&f.change);
         red.seat.clone_from(&f.author);
     }
     let red = &red;
@@ -1177,8 +1179,9 @@ pub fn cure_and_tell(red: &LandRed, id: &str, home: &FireHome, setting: &Setting
             (None, Some(went)) => text.push_str(&went.line),
             _ => {}
         }
-        if in_main.is_none() && finding.is_none() && kept_quiet.is_none() {
-            match crate::cure_up::offer(red, id, home, setting, (patch, job), (&change, &likely), read_first.as_deref()) {
+        let rewrites = finding.as_ref().is_some_and(|f| f.rewrites);
+        if in_main.is_none() && (finding.is_none() || rewrites) && kept_quiet.is_none() {
+            match crate::cure_up::offer(red, id, home, setting, (patch, job), (&change, &likely), (read_first.as_deref(), rewrites)) {
                 crate::cure_up::Offer::Told => {}
                 crate::cure_up::Offer::Closed(why) => closed = Some(why),
                 crate::cure_up::Offer::Quiet(why) => kept_quiet = Some(why),
@@ -1850,7 +1853,7 @@ mod red_over_cache_tests {
             nth: 0,
             since: String::new(),
             job: "job_1".into(),
-            seat: "fleet-demokc".into(),
+            seat: "fleet-demomc".into(),
             guilty: String::new(),
             base: "b".repeat(40),
             ids: vec!["lib:src/lib.rs::t".into()],
@@ -1884,7 +1887,7 @@ mod red_over_cache_tests {
             let landed = Entry::new(
                 30_001,
                 1_700_000_060_000,
-                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demokc".into(), fleetd_land::kinds::Place {
+                Event::Landed(Landed::plain(ChangeId("lane/example-fix".into()), "fleet-demomc".into(), fleetd_land::kinds::Place {
                         commit: Oid::try_from("a".repeat(40)).unwrap(),
                         tree: Oid::try_from("b".repeat(40)).unwrap(),
                         parent: Oid::try_from("c".repeat(40)).unwrap(),

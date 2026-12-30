@@ -3,11 +3,12 @@ mod fires;
 mod propose;
 mod scan;
 
-use fleetd_infra::fs::{create_private_dirs, open_no_follow, read_regular, replace_atomic, ReplaceOptions};
+use fleetd_infra::fs::{create_private_dirs, read_regular, replace_atomic, ReplaceOptions};
 use fleetd_infra::time::Zone;
 use fleetd_store::settings::{catalog::Catalog, products::Product, val};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
+#[cfg(test)]
 use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -54,9 +55,6 @@ impl Cfg {
     }
 
     pub(crate) fn bool(&self, key: &str, default: bool) -> bool { self.val(key).as_bool().unwrap_or(default) }
-    pub(crate) fn str(&self, key: &str, default: &str) -> String {
-        self.val(key).as_str().map(str::to_string).unwrap_or_else(|| default.to_string())
-    }
     pub(crate) fn words(&self, key: &str, default: &[&str]) -> Vec<String> {
         match self.val(key) {
             Value::Array(items) => items.into_iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
@@ -93,14 +91,6 @@ pub(crate) fn write_json_atomic(path: &Path, doc: &Value) -> io::Result<()> {
 
 pub(crate) fn append_jsonl(path: &Path, rows: &[Value]) -> io::Result<()> {
     if rows.is_empty() { return Ok(()); }
-    if let Some(parent) = path.parent() { create_private_dirs(parent)?; }
-    use std::os::unix::fs::OpenOptionsExt as _;
-    let mut opts = OpenOptions::new();
-    opts.create(true).append(true).mode(0o600);
-    let mut fh = open_no_follow(path, &mut opts, true)?;
-    if !fh.metadata()?.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"));
-    }
     let mut buf = String::new();
     for r in rows {
         if let Ok(line) = serde_json::to_string(r) {
@@ -108,7 +98,7 @@ pub(crate) fn append_jsonl(path: &Path, rows: &[Value]) -> io::Result<()> {
             buf.push('\n');
         }
     }
-    fh.write_all(buf.as_bytes())
+    crate::settle::append_log(path, buf.as_bytes(), None, None).ok_or_else(|| io::Error::other("append_log refused"))
 }
 
 pub(crate) fn counts(rows: &[Value]) -> BTreeMap<&'static str, (usize, usize)> {

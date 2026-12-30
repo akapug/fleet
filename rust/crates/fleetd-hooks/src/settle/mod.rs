@@ -1,5 +1,8 @@
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write as _;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -29,9 +32,8 @@ pub(crate) mod ownerwords;
 pub mod owed;
 pub(crate) mod posture;
 pub(crate) mod turn_door;
-mod workingset;
-
-const SEEN_DIR_KEY: &str = "inject.seen_dir";
+pub(crate) mod workingset;
+pub(crate) use workingset::started_in_background;
 
 /// Resolve a directory setting (catalog default if absent/empty), expanding `{global}`, `{fleet}` and leading `~/`.
 pub(crate) fn expand_dir(
@@ -66,13 +68,13 @@ pub(crate) fn expand_dir(
     PathBuf::from(expanded)
 }
 
-/// The seen ledger shared by SessionStart and UPS.
+/// The seen ledger shared by SessionStart and UPS (`<global>/.state/inject-seen`).
 pub(crate) fn inject_seen_dir(
     global_dir: &Path,
-    settings: &BTreeMap<String, Value>,
-    daemon_home: Option<&str>,
+    _settings: &BTreeMap<String, Value>,
+    _daemon_home: Option<&str>,
 ) -> PathBuf {
-    expand_dir(global_dir, settings, daemon_home, SEEN_DIR_KEY, None)
+    global_dir.join(".state").join("inject-seen")
 }
 
 pub const EVENTS: &[Event] = &[
@@ -292,6 +294,23 @@ pub fn after(env: &record::Env<'_>, s: &Settlement) {
         let session = s.payload.get("session_id").and_then(Value::as_str).unwrap_or("");
         turn_close(global_dir, session, None, s.at);
         clear_tools(global_dir, session, s.at);
+        if !subagent {
+            if let Some(text) = s
+                .payload
+                .get("last_assistant_message")
+                .and_then(Value::as_str)
+                .filter(|t| fleetd_infra::statusline::is_reply(t))
+            {
+                crate::facts::directive_results::note_owner_reply(
+                    global_dir,
+                    session,
+                    // A session that runs on through a rename still names itself by the old name.
+                    s.chat_name.clone().map(|name| fleetd_seats::record::current_name(global_dir, env.state_root, name)).as_deref(),
+                    s.at,
+                    text,
+                );
+            }
+        }
         crate::askedpane::at_stop(env, s);
         crate::turnnote::at_stop(env, s);
     }
@@ -637,6 +656,57 @@ pub(super) fn write_counters_checked(path: &Path, doc: &PyJson) -> Result<(), St
 pub(super) fn append_to(path: &Path, options: &mut std::fs::OpenOptions) -> Option<std::fs::File> {
     fleetd_infra::fs::open_no_follow(path, options.append(true).create(true), false).ok()
 }
+
+/// When a plain log moves to `path.1` before this append. Each caller's own order, kept. `Before(limit)`: the write
+/// itself would carry the log past `limit` (settle/prompt.rs `INJECT_LEDGER_MAX_BYTES`, aftlog.rs
+/// `CUTS_MAX_BYTES`). `After(limit)`: the log is already past `limit` when this append finds it (settle/firelog.rs
+/// `FIRE_LOG_MAX`, settle/record.rs `LOG_MAX`).
+pub(crate) enum Roll {
+    Before(u64),
+    After(u64),
+}
+
+/// The six callers of the old per-file bodies (settle/prompt.rs `append_rotating`, aftlog.rs `append_bounded`,
+/// settle/firelog.rs `append`, settle/record.rs `append_rotating`, calibrate/mod.rs `append_jsonl`, ghosttip.rs
+/// `append_jsonl`) differ only in the roll, the lock and whether an error is answered; this is that one act, and each
+/// caller keeps its own bound, roll order and error as an answer. Fail-open: a log that cannot be written costs only
+/// itself, so every failure is `None` and never a hook's answer.
+pub(crate) fn append_log(path: &Path, data: &[u8], roll: Option<Roll>, lock: Option<&Path>) -> Option<()> {
+    let parent = path.parent()?;
+    if fleetd_infra::fs::create_private_dirs(parent).is_err() {
+        return None;
+    }
+    let _held = match lock {
+        Some(lp) => match LockGuard::exclusive_until(lp, Instant::now() + APPEND_LOCK_WAIT, APPEND_LOCK_STEP) {
+            Ok(held) => Some(held),
+            Err(_) => return None,
+        },
+        None => None,
+    };
+    let rolls = match roll {
+        Some(Roll::Before(limit)) => fs::symlink_metadata(path)
+            .is_ok_and(|m| m.is_file() && m.len().saturating_add(data.len() as u64) > limit),
+        Some(Roll::After(limit)) => fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() > limit),
+        None => false,
+    };
+    if rolls {
+        let _ = fs::rename(path, format!("{}.1", path.display()));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.append(true).create(true).mode(0o600);
+    let mut file = match fleetd_infra::fs::open_no_follow(path, &mut options, true) {
+        Ok(f) => f,
+        Err(_) => return None,
+    };
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
+    let _ = file.write_all(data);
+    Some(())
+}
+
+pub(crate) const APPEND_LOCK_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const APPEND_LOCK_STEP: Duration = Duration::from_millis(5);
 
 pub(crate) fn atomic_write_no_sync(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -986,5 +1056,73 @@ mod session_cache_tests {
             "refused spawn must release its reservation under hooks trap_root, not only front state_root"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod append_log_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    /// The log a caller names is written whole and kept private: the file it creates is 0600.
+    #[test]
+    fn append_log_writes_the_line_and_keeps_the_file_private() {
+        let dir = std::env::temp_dir().join(format!("g5-settle-appendlog-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let log = dir.join("ledger.jsonl");
+        assert_eq!(append_log(&log, b"first\n", None, None), Some(()));
+        assert_eq!(append_log(&log, b"second\n", None, None), Some(()));
+        let mode = std::fs::metadata(&log).unwrap().permissions().mode() & 0o777;
+        let body = std::fs::read_to_string(&log).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(mode, 0o600, "the log must be 0600, not the umask's");
+        assert_eq!(body, "first\nsecond\n", "both lines must land in the log");
+    }
+
+    /// A log path that is a symlink is refused: the link is not followed, and its target is untouched.
+    #[test]
+    fn append_log_refuses_a_link_and_never_follows_it() {
+        let dir = std::env::temp_dir().join(format!("g5-settle-appendlog-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.log");
+        std::fs::write(&target, b"kept\n").unwrap();
+        let link = dir.join("ledger.jsonl");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let refused = append_log(&link, b"leaked\n", None, None);
+        let body = std::fs::read_to_string(&target).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(refused, None, "a symlinked log must be refused, not written through");
+        assert_eq!(body, "kept\n", "the link's target must be untouched");
+    }
+
+    /// A log path that is a FIFO is refused without hanging: the append returns, and nothing is written into it.
+    #[test]
+    fn append_log_refuses_a_fifo_without_hanging() {
+        let dir = std::env::temp_dir().join(format!("g5-settle-appendlog-fifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("ledger.jsonl");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let fifo_clone = fifo.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(append_log(&fifo_clone, b"leaked\n", None, None).is_none());
+        });
+        let refused = match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(refused) => {
+                let _ = handle.join();
+                refused
+            }
+            Err(_) => {
+                // Unblock a hung writer the way the sibling tests do, then fail loudly.
+                let _ = std::fs::OpenOptions::new().read(true).open(&fifo);
+                let _ = handle.join();
+                let _ = std::fs::remove_dir_all(&dir);
+                panic!("append_log blocked on a FIFO");
+            }
+        };
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(refused, "a FIFO log must be refused, not written into");
     }
 }

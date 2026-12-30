@@ -15,7 +15,7 @@ const renameAtFabUsage = "usage: fleet projects rename OLD NEW --at-fab [--apply
 func renameAtFab(release string, args []string) int {
 	apply := slices.Contains(args, "--apply")
 	words := slices.DeleteFunc(slices.Clone(args), func(w string) bool { return w == "--apply" || w == "--at-fab" })
-	if len(words) != 2 || !slices.Contains(args, "--at-fab") || !fabdAtom.MatchString(words[0]) || !fabdAtom.MatchString(words[1]) {
+	if len(words) != 2 || !slices.Contains(args, "--at-fab") || !fabd.IsValidProjectAtom(words[0]) || !fabd.IsValidProjectAtom(words[1]) {
 		fmt.Fprintln(os.Stderr, renameAtFabUsage)
 		return 2
 	}
@@ -33,7 +33,7 @@ func renameAtFab(release string, args []string) int {
 		fmt.Fprintf(os.Stderr, "fleet projects rename: this call binds no fabd (%v); nothing was sent\n", err)
 		return fabd.ExitRefused
 	}
-	reply, err := fabd.Call(binding, proto.Request{Op: "project.rename", Fields: map[string]any{"project": was, "name": name}}, "", onboardTimeout)
+	reply, err := fabd.Call(binding, proto.Request{Op: "project.rename", Fields: map[string]any{"project": was, "name": name}}, "", fabd.OnboardTimeout)
 	var refused *fabd.Refused
 	var already *fabd.Unchanged
 	var gone *fabd.Unreachable

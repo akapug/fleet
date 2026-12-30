@@ -1,7 +1,7 @@
 //! The state files a seat's name keys INSIDE: a JSON object whose keys, or an array whose strings, are seat names (the
 //! power-compaction opt-in file is one). A rename moves the seat's key, rooms and rows, and these files with it, or the
-//! seat silently drops out of every feature that reads them by name. Which files are the setting
-//! `seats.rename_keyed_state_files` (paths under `<global>/.state`), so a new file joins by setting, not by code.
+//! seat silently drops out of every feature that reads them by name. Which files are
+//! [`KEYED_STATE_FILES`] (paths under `<global>/.state`).
 //!
 //! Only the top level is touched, and only an entry that is the old name: the value moves under the new name unless the
 //! file already holds the new name, whose own value stands (the old entry then just goes). Every other byte of the

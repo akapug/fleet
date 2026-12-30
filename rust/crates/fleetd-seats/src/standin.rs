@@ -8,7 +8,7 @@
 //! A record holds until its end, and only for the lead it was written for: another authored lead ends it.
 //!
 //! BY ITSELF ([`look`]): the first of the members a team names for it (`fleet team set P --stand-ins`) that is awake and
-//! not at its limit steps in when the lead took no turn for `seats.stand_in_after_min` while asks wait for it, or
+//! not at its limit steps in when the lead took no turn for [`STAND_IN_AFTER_MIN`] (30 min) while asks wait for it, or
 //! while it is out (at rest, stopped or at its limit) and has open rows of its own; it is told of each as it comes, and ends with the lead's next turn. Such a record is short and renewed at each look, so it ends too when nothing looks.
 
 use crate::duty::{project_lead, SeatsDuty};
@@ -123,7 +123,7 @@ pub(crate) fn serve(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], manages:
         };
     }
     let ([seat], Some(until)) = (seats.as_slice(), until) else { return usage("name one seat and --until WHEN") };
-    let until = match crate::lifecycle::parse_until(until, now) {
+    let until = match crate::lifecycle::parse_until(until, now, &crate::lifecycle::owner_zone(global)) {
         (Some(epoch), _) => epoch,
         (None, why) => return usage(&why.unwrap_or_default()),
     };
@@ -167,9 +167,12 @@ pub type Settle = Arc<dyn Fn(&str, &str, &[String]) -> Result<(), String> + Send
 /// A missing or unreadable verdict proves neither readiness nor absence.
 pub type Verdict = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
+/// Minutes a project's lead must take no turn before a stand-in answers for it (30 min).
+pub const STAND_IN_AFTER_MIN: f64 = 30.0;
+
 /// What the front binds.
 pub struct Doors {
-    /// `seats.stand_in_after_min`; 0: nobody steps in by itself.
+    /// Quiet minutes before a stand-in steps in (default [`STAND_IN_AFTER_MIN`] = 30 min; 0 disables in tests).
     pub after_min: Arc<dyn Fn() -> f64 + Send + Sync>,
     pub asks: Asks,
     pub verdict: Verdict,

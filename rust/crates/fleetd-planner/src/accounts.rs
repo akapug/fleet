@@ -25,6 +25,11 @@ const SHORT_USAGE: &str = concat!(
     "usage: fleet accounts short [--json]              the shortname table\n",
     "       fleet accounts short resolve <short|email|label>  either direction",
 );
+const NAMES_USAGE: &str = concat!(
+    "usage: fleet accounts names [--json]\n",
+    "       Each agent's full name, project and family, as the record has it.\n",
+    "example: fleet accounts names",
+);
 
 const NOTHING: &str = "fleet accounts: nothing declared yet — the owner adds these on the cockpit's quota tab, or `fleet accounts seed --apply` adds a row for every account fleet already knows about.";
 
@@ -265,11 +270,11 @@ fn serve_short(root: &Path, args: &[String]) -> CliAnswer {
 
 fn serve_names(root: &Path, args: &[String]) -> CliAnswer {
     if asks_help(args) {
-        return CliAnswer::out(0, SHORT_USAGE.lines().map(String::from).collect());
+        return CliAnswer::out(0, NAMES_USAGE.lines().map(String::from).collect());
     }
     let as_json = args.iter().any(|a| a == "--json");
     if args.iter().any(|a| a != "--json") {
-        return CliAnswer::refuse(2, SHORT_USAGE.to_owned());
+        return CliAnswer::refuse(2, NAMES_USAGE.to_owned());
     }
     let register = match crate::settings::Settings::load(root).and_then(|s| crate::capacity::read_register_with_front(root, &s)) {
         Ok(r) => r,
@@ -310,7 +315,7 @@ fn serve_names(root: &Path, args: &[String]) -> CliAnswer {
 const STORE_ROOT_REL: &str = "accounts/claude";
 const RETIRE_SUFFIX: &str = ".retired-%Y-%m-%d";
 
-fn read_store_settings(root: &Path) -> Result<(bool, PathBuf, String), String> {
+fn read_store_settings(root: &Path) -> Result<(bool, PathBuf, String, PathBuf), String> {
     let settings = crate::settings::Settings::load(root)?;
     let enabled = match settings.get("accounts.store") {
         Value::Bool(v) => v,
@@ -326,7 +331,9 @@ fn read_store_settings(root: &Path) -> Result<(bool, PathBuf, String), String> {
     } else {
         root.join("accounts")
     };
-    Ok((enabled, store_root, RETIRE_SUFFIX.to_owned()))
+    // The usage reader's record, the same file `fleet creds` reads (planner.usage_record).
+    let usage_record = crate::meters::expand(&settings.text("planner.usage_record"));
+    Ok((enabled, store_root, RETIRE_SUFFIX.to_owned(), usage_record))
 }
 
 fn format_retire_suffix(pattern: &str) -> String {
@@ -417,11 +424,32 @@ fn claude_email(doc: &Map<String, Value>) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn serve_store(root: &Path, args: &[String]) -> CliAnswer {
+fn store_usage_text(owner: Option<&str>, accounts: &BTreeMap<String, crate::creds::Account>, now: f64) -> String {
+    let Some(a) = owner.and_then(|e| accounts.get(&e.to_lowercase())) else {
+        return "NOT READ".to_owned();
+    };
+    if a.windows.is_empty() {
+        return "NOT READ".to_owned();
+    }
+    let parts: Vec<String> = a
+        .windows
+        .iter()
+        .map(|(label, left, _)| {
+            let pct = left.map_or_else(|| "?".to_owned(), crate::creds::used);
+            format!("{label} {pct} left")
+        })
+        .collect();
+    let read = a
+        .read_at
+        .map_or_else(|| "read -".to_owned(), |t| format!("read {} ago", fleetd_infra::time::age_dh(now - t)));
+    format!("{} · {read}", parts.join(" / "))
+}
+
+fn serve_store(root: &Path, now: f64, args: &[String]) -> CliAnswer {
     if asks_help(args) {
         return CliAnswer::out(0, vec![STORE_USAGE.to_owned()]);
     }
-    let (enabled, accounts_dir, retire_suffix) = match read_store_settings(root) {
+    let (enabled, accounts_dir, retire_suffix, usage_record) = match read_store_settings(root) {
         Ok(v) => v,
         Err(why) => return CliAnswer::refuse(1, format!("fleet accounts store: UNKNOWN: {why}")),
     };
@@ -432,6 +460,25 @@ fn serve_store(root: &Path, args: &[String]) -> CliAnswer {
     if args.iter().any(|a| !matches!(a.as_str(), "--json" | "--usage")) {
         return CliAnswer::refuse(2, STORE_USAGE.to_owned());
     }
+    let as_usage = args.iter().any(|a| a == "--usage");
+    // Read only when asked: the record is the usage reader's, up to 8 MiB, and `fleet accounts store` without
+    // --usage must stay the read-only inventory it was. A record that did not read leaves every home NOT READ,
+    // with the why named once in the notes.
+    let mut usage_why: Option<String> = None;
+    let usage_accounts: BTreeMap<String, crate::creds::Account> = if as_usage {
+        match crate::creds::read_accounts(&usage_record) {
+            Ok((accounts, _)) => accounts
+                .into_iter()
+                .map(|a| (a.account.to_lowercase(), a))
+                .collect(),
+            Err(why) => {
+                usage_why = Some(why);
+                BTreeMap::new()
+            }
+        }
+    } else {
+        BTreeMap::new()
+    };
     let mut homes: Vec<Value> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     let mut root_errors: Vec<String> = Vec::new();
@@ -490,6 +537,12 @@ fn serve_store(root: &Path, args: &[String]) -> CliAnswer {
                 row.insert("path".to_owned(), json!(p.display().to_string()));
                 row.insert("claude".to_owned(), claude);
                 row.insert("codex".to_owned(), codex);
+                if as_usage {
+                    row.insert(
+                        "usage".to_owned(),
+                        json!(store_usage_text(owner.as_deref(), &usage_accounts, now)),
+                    );
+                }
                 if let Some(own) = owner {
                     row.insert("owner".to_owned(), json!(mask_address(&own)));
                 }
@@ -517,11 +570,14 @@ fn serve_store(root: &Path, args: &[String]) -> CliAnswer {
     }
     homes.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     let rc = if errors.is_empty() { 0 } else { 1 };
-    let notes = if errors.is_empty() {
+    let mut notes = if errors.is_empty() {
         Vec::new()
     } else {
         vec![format!("fleet accounts store: UNKNOWN: {}", errors.join("; "))]
     };
+    if let Some(why) = usage_why {
+        notes.push(format!("fleet accounts store --usage: {why}"));
+    }
     if as_json {
         let doc = json!({
             "enabled": enabled,
@@ -572,8 +628,13 @@ fn serve_store(root: &Path, args: &[String]) -> CliAnswer {
         } else {
             format!("  UNKNOWN: {}", home_errs.join("; "))
         };
+        let usage_part = h
+            .get("usage")
+            .and_then(Value::as_str)
+            .map(|u| format!("  usage={u}"))
+            .unwrap_or_default();
         lines.push(format!(
-            "  {}  claude={claude_s} codex={codex_s}{owner_part}{err_part}",
+            "  {}  claude={claude_s} codex={codex_s}{owner_part}{err_part}{usage_part}",
             pad(h["name"].as_str().unwrap_or(""), 24),
         ));
     }
@@ -605,7 +666,8 @@ pub fn serve(verb: &Verb<'_>, args: &[String]) -> CliAnswer {
     if asks_help(args) {
         let txt = match sub {
             "store" => STORE_USAGE,
-            "short" | "names" => SHORT_USAGE,
+            "short" => SHORT_USAGE,
+            "names" => NAMES_USAGE,
             _ => USAGE,
         };
         return CliAnswer::out(0, txt.lines().map(String::from).collect());
@@ -616,7 +678,7 @@ pub fn serve(verb: &Verb<'_>, args: &[String]) -> CliAnswer {
         "show" => serve_show(verb.state_root, rest),
         "short" => serve_short(verb.state_root, rest),
         "names" => serve_names(verb.state_root, rest),
-        "store" => serve_store(verb.state_root, rest),
+        "store" => serve_store(verb.state_root, verb.now, rest),
         "line" => serve_line(verb.state_root),
         "teach" => CliAnswer::out(
             0,
@@ -714,6 +776,9 @@ mod tests {
 
         let names_out = serve(&verb, &w(&["names", "--json"]));
         assert_eq!(names_out.rc, 0);
+        // the help of names is the help of names, and shows one call.
+        let help = serve(&verb, &w(&["names", "--help"])).lines.join("\n");
+        assert!(help.starts_with("usage: fleet accounts names [--json]") && help.contains("example: fleet accounts names"), "{help}");
         assert_eq!(names_out.lines, vec!["[]"]);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -892,6 +957,122 @@ mod tests {
             assert_eq!(denied.rc, 1, "PermissionDenied on accounts root must fail, got {denied:?}");
             assert!(denied.notes.join("\n").contains("UNKNOWN"), "{denied:?}");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn serve_store_usage_shows_each_accounts_last_read_usage_and_age() {
+        let dir = tmp("store-usage");
+        let sources = Sources::default();
+        let now = 1_700_000_000.0;
+        let verb = Verb {
+            state_root: &dir,
+            caller: Caller::default(),
+            stdin: None,
+            now,
+            sources: &sources,
+            deadline: None,
+        };
+
+        let alpha = dir.join("accounts/alpha");
+        let beta = dir.join("accounts/beta");
+        std::fs::create_dir_all(&alpha).unwrap();
+        std::fs::create_dir_all(&beta).unwrap();
+        std::fs::write(
+            alpha.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "alpha@example.com"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            beta.join(".claude.json"),
+            r#"{"oauthAccount": {"emailAddress": "beta@example.com"}}"#,
+        )
+        .unwrap();
+
+        // The usage reader's v1 record: alpha's last good reading is one hour old, beta's account is absent.
+        let record = dir.join("usage-reader.json");
+        std::fs::write(
+            dir.join("settings.json"),
+            json!({"planner.usage_record": record.display().to_string()}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            &record,
+            json!({
+                "v": 1,
+                "accounts": {
+                    "alpha@example.com": {
+                        "tier": "max",
+                        "gauges": [
+                            {"label": "5h", "utilization": 0.25, "reset": now - 1800.0},
+                            {"label": "7d", "utilization": 0.60, "reset": now + 400_000.0}
+                        ],
+                        "ok_at": now - 3600.0
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Without --usage nothing names usage, in human or --json output.
+        let plain = serve(&verb, &w(&["store"]));
+        assert_eq!(plain.rc, 0, "{plain:?}");
+        assert!(!plain.lines.join("\n").contains("usage="), "{:?}", plain.lines);
+        let plain_json = serve(&verb, &w(&["store", "--json"]));
+        let plain_doc: Value = serde_json::from_str(&plain_json.lines.join("\n")).unwrap();
+        assert!(
+            plain_doc["homes"].as_array().unwrap().iter().all(|h| h.get("usage").is_none()),
+            "{plain_doc}"
+        );
+
+        let human = serve(&verb, &w(&["store", "--usage"]));
+        assert_eq!(human.rc, 0, "{human:?}");
+        let joined = human.lines.join("\n");
+        assert!(
+            joined.contains("usage=5h 75% left / 7d 40% left · read 1h00m ago"),
+            "{joined}"
+        );
+        assert!(joined.contains("usage=NOT READ"), "{joined}");
+        assert!(!joined.contains("alpha@example.com") && !joined.contains("beta@example.com"), "{joined}");
+        // --usage only appends the usage word to each home line: every other line is byte for byte the plain one.
+        assert_eq!(human.lines.len(), plain.lines.len(), "{:?} vs {:?}", human.lines, plain.lines);
+        for (with, without) in human.lines.iter().zip(plain.lines.iter()) {
+            if with == without {
+                continue;
+            }
+            let rest = with
+                .strip_prefix(without.as_str())
+                .unwrap_or_else(|| panic!("--usage moved a line: {with:?} vs {without:?}"));
+            assert!(rest.starts_with("  usage="), "{rest}");
+        }
+
+        let as_json = serve(&verb, &w(&["store", "--json", "--usage"]));
+        assert_eq!(as_json.rc, 0, "{as_json:?}");
+        let text = as_json.lines.join("\n");
+        let doc: Value = serde_json::from_str(&text).unwrap();
+        let homes = doc["homes"].as_array().unwrap();
+        let alpha_row = homes.iter().find(|h| h["name"] == "alpha").unwrap();
+        assert_eq!(
+            alpha_row["usage"],
+            json!("5h 75% left / 7d 40% left · read 1h00m ago"),
+            "{alpha_row}"
+        );
+        let beta_row = homes.iter().find(|h| h["name"] == "beta").unwrap();
+        assert_eq!(beta_row["usage"], json!("NOT READ"), "{beta_row}");
+        assert!(!text.contains("alpha@example.com") && !text.contains("beta@example.com"), "{text}");
+
+        // A record that did not read: every home NOT READ, the why named once in the notes, rc unchanged.
+        std::fs::remove_file(&record).unwrap();
+        let unread = serve(&verb, &w(&["store", "--usage"]));
+        assert_eq!(unread.rc, 0, "{unread:?}");
+        assert!(unread.lines.join("\n").contains("usage=NOT READ"), "{:?}", unread.lines);
+        assert!(
+            unread.notes.join("\n").contains("usage reader has not run"),
+            "{:?}",
+            unread.notes
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

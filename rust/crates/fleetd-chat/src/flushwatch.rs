@@ -394,7 +394,7 @@ fn expired_prefix(path: &Path, floor: f64, stop_at_bytes: u64) -> Result<(usize,
 
 fn room_window_sweep(
     store: &ChatStore,
-    settings: &Settings,
+    _settings: &Settings,
     now: f64,
     quarantined: &BTreeMap<String, String>,
 ) -> Result<(usize, usize, Vec<String>), String> {
@@ -402,7 +402,7 @@ fn room_window_sweep(
     if window_s <= 0.0 {
         return Ok((0, 0, Vec::new()));
     }
-    let cap = settings.usize("chat.room_size_cap_bytes") as u64;
+    let cap = store.room_size_cap_bytes;
     let min_drop = store.room_window_min_drop_bytes;
     let floor = now - window_s;
     let mut looked = 0usize;
@@ -456,7 +456,7 @@ fn room_window_sweep(
 }
 
 /// Set aside torn/undecodable lines in any quarantined room that `room_window_sweep` did not clear
-/// (rooms under `chat.room_size_cap_bytes`, standing rooms, `chat.room_window_s <= 0`, or tears
+/// (rooms under the 2 MiB size cap, standing rooms, `room_window_s <= 0`, or tears
 /// standing inside the kept/in-window region). Zero work when `quarantined` is empty.
 fn torn_quarantine_sweep(
     store: &ChatStore,
@@ -891,7 +891,7 @@ mod tests {
         let ts_in_window = fleetd_infra::time::UtcTimestamp::from_unix_parts((now - 60.0) as i64, 0)
             .unwrap()
             .format_utc_seconds();
-        // Seed a ~3 MiB room (> default 2 MiB chat.room_size_cap_bytes) with in-window timestamps.
+        // Seed a ~3 MiB room (> default 2 MiB room size cap) with in-window timestamps.
         let room_path = store.room_path("bigroom");
         {
             use std::io::Write;
@@ -1064,12 +1064,8 @@ mod tests {
         let mut store = ChatStore::new(&chat_dir, &dir);
         store.room_window_min_drop_bytes = 0;
         store.room_window_s = 60.0;
+        store.room_size_cap_bytes = 4096;
         store.ensure_dirs().unwrap();
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"chat.room_size_cap_bytes": 4096}"#,
-        )
-        .unwrap();
         let settings = Settings::new(&dir);
         let wake = WakePlane::new();
         let pass = Pass::new(&store, &settings, &wake, &dir);
@@ -1138,11 +1134,6 @@ mod tests {
         store.room_window_s = 60.0;
         store.ensure_dirs().unwrap();
         // Default 2 MiB cap so small-room is well under cap; standing room is never window-cut regardless.
-        fs::write(
-            dir.join("settings.json"),
-            r#"{"chat.room_size_cap_bytes": 2097152}"#,
-        )
-        .unwrap();
         let settings = Settings::new(&dir);
         let wake = WakePlane::new();
         let pass = Pass::new(&store, &settings, &wake, &dir);

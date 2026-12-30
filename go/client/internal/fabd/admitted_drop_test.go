@@ -1,6 +1,7 @@
 package fabd
 
 import (
+	"context"
 	"net"
 	"os"
 	"testing"
@@ -13,7 +14,7 @@ import (
 func TestADropAfterAFullRefusalIsAskedAgainWithTheSameRequest(t *testing.T) {
 	t.Cleanup(SetRetryDelays([]time.Duration{time.Millisecond}))
 	saved := fullSleep
-	fullSleep = func(time.Duration) {}
+	fullSleep = func(context.Context, time.Duration) error { return nil }
 	t.Cleanup(func() { fullSleep = saved })
 	dir, err := os.MkdirTemp("/tmp", "fab-dropafterfull-")
 	if err != nil {

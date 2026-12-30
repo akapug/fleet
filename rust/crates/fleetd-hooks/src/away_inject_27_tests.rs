@@ -12,7 +12,7 @@ use crate::away_ending::{clock_refusal, ending_directive, ending_short, headline
 use crate::ghosttip::{self, normalize, settle_after, turn_line, what_next};
 use crate::heldwall::{step_wall, HeldStep, STATE_WALL_MS, STORE_WALL_MS};
 use crate::inject_format::{
-    entry_content_fp, is_cooled, lean_keeps, pointer_line, prompt_budget, prompt_pinned_budget,
+    entry_content_fp, is_cooled, lean_keeps, pointer_line, prompt_pinned_budget, PROMPT_BUDGET,
     render_jit_entry, render_jit_entry_capped, window_cap,
 };
 use crate::pinned::{order_by_prompt, pinned_admission, pinned_alarm, PinnedConfig, PinnedEntry, PinnedLane};
@@ -74,13 +74,12 @@ fn away_ending_headline_format_legend_and_tz_drive_directive_and_short() {
         ("away.ending_mode".into(), json!("headline")),
         ("away.ending_headline_format".into(), json!("<h:mm> // <change> | land N(P) | ACL<n>")),
         ("away.ending_headline_legend".into(), json!("N = read 0-100, (P) = next-hour")),
-        ("away.ending_tz".into(), json!("America/New_York")),
     ]);
     let dir = ending_directive(&settings, None);
     assert!(dir.contains("headline format: <h:mm> // <change> | land N(P) | ACL<n>"), "{dir}");
     assert!(dir.contains("N = read 0-100, (P) = next-hour"), "{dir}");
     assert!(dir.contains("ACL = your alignment confidence"), "{dir}");
-    assert!(dir.contains("TZ=America/New_York date"), "{dir}");
+    assert!(dir.contains("TZ=America/Los_Angeles date"), "{dir}");
 
     // ending_lane picks up configured headline format/legend too.
     let lane = ending_lane(
@@ -95,7 +94,7 @@ fn away_ending_headline_format_legend_and_tz_drive_directive_and_short() {
         1024,
         false,
     );
-    assert!(lane.block.as_deref().is_some_and(|b| b.contains("TZ=America/New_York")), "{lane:?}");
+    assert!(lane.block.as_deref().is_some_and(|b| b.contains("TZ=America/Los_Angeles")), "{lane:?}");
 
     let short_with = ending_short(&settings, None);
     assert!(short_with.contains("scores re-judged this turn"), "{short_with}");
@@ -106,16 +105,11 @@ fn away_ending_headline_format_legend_and_tz_drive_directive_and_short() {
 
 #[test]
 fn away_ending_journal_clock_and_patterns_and_custom_drive_validation() {
-    // away.ending_journal_clock toggles clock instruction in journal directive
-    let mut s = BTreeMap::from([
+    // journal directive omits clock prefix (harness turn footer already shows time)
+    let s = BTreeMap::from([
         ("away.ending_mode".into(), json!("journal")),
-        ("away.ending_journal_clock".into(), json!(false)),
-        ("away.ending_tz".into(), json!("UTC")),
     ]);
     assert!(!ending_directive(&s, None).contains("<h:mma>/"));
-    s.insert("away.ending_journal_clock".into(), json!(true));
-    let with_clock = ending_directive(&s, None);
-    assert!(with_clock.contains("<h:mma>/") && with_clock.contains("TZ=UTC date"), "{with_clock}");
 
     // journal mode uses the shipped default pattern
     assert!(headline_ending(&s, "4 // fixed bug / ACL90", None));
@@ -134,18 +128,12 @@ fn away_ending_journal_clock_and_patterns_and_custom_drive_validation() {
 #[test]
 fn away_ending_clock_skew_minutes_and_tz_refuse_stale_clock() {
     let now_s = 1_797_530_400_i64;
-    let mut s = BTreeMap::from([
+    let s = BTreeMap::from([
         ("away.ending_mode".into(), json!("time")),
-        ("away.ending_tz".into(), json!("America/Los_Angeles")),
     ]);
     assert!(clock_refusal(&s, "10:02am", now_s).is_none());
     let refused = clock_refusal(&s, "10:10am", now_s);
     assert!(refused.as_deref().is_some_and(|r| r.contains("10 minutes apart")), "{refused:?}");
-
-    // Changing away.ending_tz to UTC shifts expected clock to 6:00pm (18:00).
-    s.insert("away.ending_tz".into(), json!("UTC"));
-    assert!(clock_refusal(&s, "6:00pm", now_s).is_none());
-    assert!(clock_refusal(&s, "10:00am", now_s).is_some());
 }
 
 #[test]
@@ -262,7 +250,7 @@ fn away_ghost_tip_seats_log_max_chars_and_next_max_bytes() {
 }
 
 // =========================================================================
-// 14-16. inject.prompt_budget, inject.prompt_pinned_pct, inject.index_projects_max
+// 14-16. prompt budget, prompt pinned pct, index projects max
 // =========================================================================
 
 #[test]
@@ -296,13 +284,10 @@ fn inject_prompt_budget_and_prompt_pinned_pct_reorder_and_cap_pinned() {
         extra: BTreeMap::from([("keywords".into(), json!("clippy, compiler"))]),
     };
 
-    let settings = BTreeMap::from([
-        ("inject.prompt_budget".into(), json!(150)),
-    ]);
-    let pb = prompt_budget(&settings);
-    assert_eq!(pb, 150);
+    let settings = BTreeMap::new();
+    assert_eq!(PROMPT_BUDGET, 2400);
     // 60% of 150 = 90 bytes -> fits ONE rule (~72B), drops the other!
-    let share_60 = prompt_pinned_budget(&settings, pb, 1860);
+    let share_60 = prompt_pinned_budget(&settings, 150, 1860);
     assert_eq!(share_60, 90);
 
     let mut lane = PinnedLane {
@@ -318,7 +303,7 @@ fn inject_prompt_budget_and_prompt_pinned_pct_reorder_and_cap_pinned() {
     assert_eq!(admitted.ids, vec!["rule-beta"]);
     assert_eq!(admitted.dropped_ids, vec!["rule-alpha"]);
     let alarm = pinned_alarm(&admitted, &cfg).unwrap();
-    assert!(alarm.contains("inject.prompt_budget"), "{alarm}");
+    assert!(alarm.contains("prompt budget"), "{alarm}");
 
     // Larger budget admits both rules plus source line.
     let cfg_all = PinnedConfig { pinned_budget: 190, ..PinnedConfig::default() };
@@ -379,24 +364,18 @@ fn inject_jit_entry_chars_cut_marker_and_cut_exception_words() {
 #[test]
 fn inject_entry_render_and_pointer_gloss_chars() {
     let entry = sample_entry("short-rule", "Full long statement text.", "Short author gloss");
-    let mut s = BTreeMap::from([
-        ("inject.entry_render".into(), json!("pointer")),
-        ("inject.pointer_gloss_chars".into(), json!(0)),
-    ]);
+    let s = BTreeMap::new();
 
-    // Already in context + pointer mode + pointer_gloss_chars=0 -> bare pointer id.
-    let ptr0 = render_jit_entry(&entry, &s, true);
-    assert_eq!(ptr0, "PREMISE short-rule:");
+    // Already in context + pointer mode + fixed 120-char gloss cap -> author's short gloss rides beside pointer.
+    let ptr = pointer_line(&entry, &s);
+    assert_eq!(ptr, "PREMISE short-rule: Short author gloss");
+    let refired = render_jit_entry(&entry, &s, true);
+    assert_eq!(refired, "PREMISE short-rule: Short author gloss");
 
-    // Raising pointer_gloss_chars allows the author's gloss to ride beside the pointer.
-    s.insert("inject.pointer_gloss_chars".into(), json!(40));
-    let ptr40 = pointer_line(&entry, &s);
-    assert_eq!(ptr40, "PREMISE short-rule: Short author gloss");
-
-    // Switching inject.entry_render=gloss renders the whole gloss even when already in context.
-    s.insert("inject.entry_render".into(), json!("gloss"));
-    let full = render_jit_entry(&entry, &s, true);
-    assert_eq!(full, "Short author gloss");
+    // A gloss longer than 120 chars stays out of the pointer line -> bare pointer id.
+    let long_gloss = "x".repeat(121);
+    let long_entry = sample_entry("long-rule", "Full long statement text.", &long_gloss);
+    assert_eq!(render_jit_entry(&long_entry, &s, true), "PREMISE long-rule:");
 }
 
 #[test]

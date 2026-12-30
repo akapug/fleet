@@ -1,9 +1,8 @@
 
 #![forbid(unsafe_code)]
 
-// A `git` too old for a flag, for the tests that prove the flagless path (rust/testsupport/oldgit.rs).
+// A `git` too old for a flag, for the tests that prove the flagless path (`src/oldgit.rs`).
 #[cfg(test)]
-#[path = "../../../testsupport/oldgit.rs"]
 mod oldgit;
 
 /// The duty this crate owns, as PLAN.md names it (the front's ledger and typed refusals read it).
@@ -102,8 +101,6 @@ pub struct Duty14Context {
     /// call carried none.
     pub caller: Option<serde_json::Value>,
     pub cwd: Option<PathBuf>,
-    /// Test override for the `age` subprocess timeout (`None` uses the 30s constant).
-    pub age_timeout_s: Option<f64>,
 }
 
 /// Whether an environment name holds a secret, by name alone (its value is never inspected).
@@ -173,7 +170,6 @@ impl Duty14Context {
             global: PathBuf::new(),
             caller: None,
             cwd: None,
-            age_timeout_s: None,
         }
     }
 

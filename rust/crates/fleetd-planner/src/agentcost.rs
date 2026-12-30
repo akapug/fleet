@@ -16,6 +16,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 const HOUR: f64 = 3600.0;
+/// Hours of requests the transcript fold keeps (shipped default).
+const RETAIN_H: f64 = 48.0;
 #[cfg(not(test))]
 const SLICE_BYTES: u64 = 32 << 20;
 /// The same cut in the unit tests, on a smaller slice: three slices are 13 MB to write and fold, not 100 MB.
@@ -190,7 +192,7 @@ impl Fold {
     fn from_bytes(bytes: &[u8], retain_s: f64) -> Result<Self, String> {
         let w: FoldWire = fleetd_infra::json::decode(bytes).map_err(|_| "checkpoint payload is of another shape".to_owned())?;
         if w.shape != SHAPE { return Err("checkpoint is of another shape".into()); }
-        if (w.retain_s - retain_s).abs() > 1e-6 { return Err("checkpoint retention (agentcost.retain_h moved) is of another shape".into()); }
+        if (w.retain_s - retain_s).abs() > 1e-6 { return Err("checkpoint retention moved: checkpoint is of another shape".into()); }
         let mut f = Self { retain_s, bytes_read: w.bytes_read, ids: w.ids, failures: w.failures, agents: w.agents, seen: w.seen, slots: w.slots, ..Self::default() };
         for (a, k, s) in w.meta { f.meta.insert(a, (k, s)); }
         // Collapse legacy symlink-aliased cursors (multiple homes symlinking `projects/` to the same dir)
@@ -457,7 +459,7 @@ impl Reading {
     }
 
     fn refresh(&mut self, root: &Path, s: &Settings, now: f64) -> (u64, bool) {
-        let retain_s = s.number("agentcost.retain_h").unwrap_or(48.0).max(1.0) * HOUR;
+        let retain_s = RETAIN_H * HOUR;
         if self.fold.is_none() {
             match checkpoint::load(&self.ckpt).and_then(|c| Fold::from_bytes(&c.payload, retain_s)) {
                 Ok(mut f) => { self.began = Some(format!("resumed from the checkpoint ({} transcripts' cursors)", f.cursors.len())); f.bytes_read = 0; self.saved_bytes = 0; self.fold = Some(f); }
@@ -551,7 +553,7 @@ impl Reading {
         }
         let by = args.windows(2).find(|w| w[0] == "--by").map(|w| w[1].as_str()).unwrap_or("model");
         if !["model", "agent", "session", "seat", "kind"].contains(&by) { return CliAnswer::refuse(2, "cost: --by takes model, agent, session, seat or kind".into()); }
-        let retain_s = s.number("agentcost.retain_h").unwrap_or(48.0).max(1.0) * HOUR;
+        let retain_s = RETAIN_H * HOUR;
         let asked = match args.windows(2).find(|w| w[0] == "--hours").map(|w| w[1].parse::<f64>().ok().filter(|h| h.is_finite() && *h > 0.0)) {
             Some(None) => return CliAnswer::refuse(2, "cost: --hours takes a number of hours".into()),
             Some(h) => h,
@@ -1031,10 +1033,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// Live hot21: `agentcost.retain_h=1` held 261,526 stale cursors (98.1 MiB census, 64.5 MiB ckpt, 100% of sampled
-    /// files older than 1h), `backlog` held all 434k historical paths, and `delivered`/`session_seat` never pruned.
-    /// Every cursor whose file mtime is older than `floor` must be evicted (including on checkpoint resume), `backlog`
-    /// must hold only in-window transcripts, and `delivered` / `session_seat` must stay bounded.
+    /// Live hot21: a tight retention window held 261,526 stale cursors (98.1 MiB census, 64.5 MiB ckpt, 100% of sampled
+    /// files older than the window), `backlog` held all 434k historical paths, and `delivered`/`session_seat` never
+    /// pruned. Every cursor whose file mtime is older than `floor` must be evicted (including on checkpoint resume),
+    /// `backlog` must hold only in-window transcripts, and `delivered` / `session_seat` must stay bounded.
     #[test]
     fn stale_cursors_backlog_and_delivered_are_evicted_past_retention() {
         let root = scratch();
@@ -1052,8 +1054,9 @@ mod tests {
                 "usage": {"input_tokens": 1, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 0, "output_tokens": 3}}}),
         );
         std::fs::write(&helper, h_lines).unwrap();
-        // Plant 150 old transcripts (mtime << now - 1h) and pre-populate a checkpoint with cursors for all 150.
-        let mut stale_fold = Fold { retain_s: HOUR, ..Fold::default() };
+        // Plant 150 old transcripts (mtime << now - 48h) and pre-populate a checkpoint with cursors for all 150.
+        let retain_s = RETAIN_H * HOUR;
+        let mut stale_fold = Fold { retain_s, ..Fold::default() };
         for i in 0..150 {
             let p = proj.join(format!("old-{i}.jsonl"));
             std::fs::write(&p, line(1000 + i, now - 72.0 * HOUR)).unwrap();
@@ -1068,7 +1071,7 @@ mod tests {
         checkpoint::save(&root.join("folds/agentcost.ckpt"), "fleetd-planner::agentcost", &[], &payload).unwrap();
         std::fs::write(
             root.join("settings.json"),
-            json!({"seatconfig.claude_homes": [root.join("home").to_string_lossy()], "agentcost.retain_h": 1}).to_string(),
+            json!({"seatconfig.claude_homes": [root.join("home").to_string_lossy()]}).to_string(),
         )
         .unwrap();
         let s = Settings::load(&root).unwrap();
@@ -1081,7 +1084,7 @@ mod tests {
             "all 150 stale checkpoint cursors (mtime < floor) must be evicted on refresh"
         );
         let ckpt = checkpoint::load(&root.join("folds/agentcost.ckpt")).unwrap();
-        let reloaded = Fold::from_bytes(&ckpt.payload, HOUR).unwrap();
+        let reloaded = Fold::from_bytes(&ckpt.payload, retain_s).unwrap();
         assert_eq!(reloaded.cursors.len(), 2, "shrunk checkpoint must drop evicted stale cursors");
 
         // Record a delivered switch and verify it is pruned once the agent ages past retain_s.
@@ -1090,7 +1093,7 @@ mod tests {
         let (told, _) = r.sense(&s, now, Some(&lead), Some(&tell));
         assert_eq!(told, 1);
         assert_eq!(r.delivered.len(), 1);
-        let (_, caught_up) = r.refresh(&root, &s, now + 2.0 * HOUR);
+        let (_, caught_up) = r.refresh(&root, &s, now + (RETAIN_H + 1.0) * HOUR);
         assert!(caught_up);
         assert_eq!(
             r.fold.as_ref().unwrap().cursors.len(),
@@ -1146,7 +1149,6 @@ mod tests {
             root.join("settings.json"),
             json!({
                 "seatconfig.claude_homes": [root.join("home").to_string_lossy()],
-                "agentcost.retain_h": 1,
                 "agentcost.refresh_s": 3600
             })
             .to_string(),
@@ -1262,7 +1264,7 @@ mod tests {
         }
         std::fs::write(
             root.join("settings.json"),
-            json!({"seatconfig.claude_homes": homes, "agentcost.retain_h": 1}).to_string(),
+            json!({"seatconfig.claude_homes": homes}).to_string(),
         )
         .unwrap();
         let s = Settings::load(&root).unwrap();
@@ -1289,7 +1291,7 @@ mod tests {
 
         // Legacy checkpoint upgrade proof: seed a checkpoint with 15 symlink-aliased cursors for the same inode.
         let st = std::fs::metadata(&transcript).unwrap();
-        let mut legacy = Fold { retain_s: HOUR, ..Fold::default() };
+        let mut legacy = Fold { retain_s: RETAIN_H * HOUR, ..Fold::default() };
         for (idx, h) in homes.iter().enumerate() {
             let p = PathBuf::from(h).join("projects/demo/sess-shared.jsonl");
             let off = if idx == 7 { st.len() } else { st.len() / 2 };

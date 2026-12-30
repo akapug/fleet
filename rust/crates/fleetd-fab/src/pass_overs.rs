@@ -212,7 +212,7 @@ impl Table {
 
 /// The rule a refusal names, as a short key: the reason's leading snake_case word where fabd wrote one
 /// (`insufficient_cores`, `node_held`, `memory_admission`, `disk_blocked`, `node_loaded`, ...), else the phrase of a
-/// refusal written as a sentence, else the first setting it names (`dispatch.max_inflight`), else what the refusal
+/// refusal written as a sentence, else the first setting it names (`dispatch.launch_workers`), else what the refusal
 /// carries (a disk refusal, a hold, a booking, a core count), else `other`.
 pub fn rule_key(reason: &str, disk: bool, held: bool, booked: bool, cores_short: bool) -> String {
     let reason = reason.strip_prefix(crate::grant_release::PASSED_OVER).unwrap_or(reason).trim();
@@ -220,7 +220,7 @@ pub fn rule_key(reason: &str, disk: bool, held: bool, booked: bool, cores_short:
         ("fab want", FAB_WANT_RULE), ("booked cores leave", "booked_cores"), ("reserve threads", "reserve_threads"),
         ("exceed capacity", "claims_capacity"), ("is stalled", "stall"), ("io_settle_s", "io_settle"),
         ("is under the floor", "speed_floor"), (crate::engine::KEPT_FOR_PIN, "strict_pin"), (crate::engine::KEPT_FOR_OWED, "owed_least"), ("shadow withdrawal", "shadow_withdrawal"),
-        ("higher class was left behind", "research_hold"), ("is in game mode", "game_reserve"),
+        ("is in game mode", "game_reserve"),
     ];
     // A hold carries its holder's own words, which may hold any phrase below.
     if reason.starts_with("node_held:") { return "node_held".to_owned(); }
@@ -251,9 +251,8 @@ mod tests {
         assert_eq!(rule_key("node_status_Offline", false, false, false, false), "node_status_offline");
         assert_eq!(rule_key("node-a fab want 8 leaves 2 free, under ask 4", false, false, false, false), "fab_want");
         assert_eq!(rule_key("node-b booked cores leave 2 free, under ask 4", false, false, false, true), "booked_cores");
-        assert_eq!(rule_key("PASSED OVER: the pool is at dispatch.max_inflight 32", false, false, false, false), "dispatch.max_inflight");
+        assert_eq!(rule_key("PASSED OVER: the launch workers were busy (dispatch.launch_workers 12)", false, false, false, false), "dispatch.launch_workers");
         assert_eq!(rule_key("build_01 fab want 3 leaves 1 free, under ask 2", false, false, false, false), "fab_want");
-        assert_eq!(rule_key("PASSED OVER: its seat build.bot is at dispatch.max_inflight_per_caller 4", false, false, false, false), "dispatch.max_inflight_per_caller");
         assert_eq!(rule_key("the job waits", true, false, false, false), "disk");
         assert_eq!(rule_key("the job waits", false, false, false, false), "other");
         assert_eq!(rule_key("node-a has 5 cores owed to running work reclaiming its least (job_a): 1 free beside them, under ask 2", false, false, false, false), "owed_least");

@@ -16,10 +16,14 @@ use std::time::{Duration, Instant};
 pub const AREA: &str = "peeks";
 const HOLDS: &str = ".holds";
 const ACTIVITY: &str = ".activity";
-const USAGE: &str = "usage: fab work peek <committish> [--repo PATH] [--seat S] [--json] | fab work peek --drop <path-or-committish> [--repo PATH] [--seat S]";
+const USAGE: &str = "usage: fab work peek <committish> [--repo PATH] [--seat S] [--json] | fab work peek --drop <path-or-committish> [--repo PATH] [--seat S]\nOpens a commit in a folder of its own to look at; it holds no lane.\nexample: fab work peek origin/main";
 const POLL: Duration = Duration::from_millis(5);
 
 pub fn run(st: &Settings, state: &Path, args: &[String], cwd: &str, panes: Panes) -> Say {
+    // Asking how it is typed is not a mistake: answer with the usage and code 0, before any word is taken as a flag.
+    if args.iter().any(|word| word == "--help" || word == "-h") {
+        return say(USAGE, "");
+    }
     let (mut repo, mut drop, mut json, mut seat, mut position) = (None, None, false, None, Vec::new());
     let mut words = args.iter();
     while let Some(word) = words.next() {
@@ -469,5 +473,24 @@ mod hardening_w3_tests {
         let kept = room_hold.exists();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(kept, "clear_holds must not wipe .holds on dotdot or container name");
+    }
+}
+
+#[cfg(test)]
+mod help {
+    use super::*;
+
+    /// Asking how it is typed is no mistake, and makes no room.
+    #[test]
+    fn help_of_peek_is_answered_as_help() {
+        let root = std::env::temp_dir().join(format!("peek-help-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let st = Settings::load(&root).unwrap();
+        for word in ["--help", "-h"] {
+            let said = run(&st, &root, &[word.to_owned()], root.to_str().unwrap(), &|| panic!("help asks no pane"));
+            assert_eq!(said.code, 0, "{word}");
+        }
+        assert_eq!(run(&st, &root, &["--nonsense".to_owned()], root.to_str().unwrap(), &|| panic!("no pane")).code, 2);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

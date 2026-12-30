@@ -94,6 +94,14 @@ pub fn word(mode: Option<&Value>, paths: Option<&Value>, job: &JobRecord, docker
     Some(format!("{mode} {} {}", mine.iter().map(|k| k.name).collect::<Vec<_>>().join(","), list.join(" ")))
 }
 
+pub fn receipt(mode: Option<&Value>, paths: Option<&Value>, job: &JobRecord, docker: bool) -> Option<Value> {
+    let w = word(mode, paths, job, docker)?;
+    let mut it = w.split(' ');
+    let mode = it.next().unwrap_or("report");
+    let kinds: Vec<&str> = it.next().unwrap_or("").split(',').filter(|k| !k.is_empty()).collect();
+    Some(json!({ "view": mode, "root": if mode == "enforce" { "read-only" } else { "box" }, "kinds": kinds, "paths": it.collect::<Vec<_>>() }))
+}
+
 /// What report saw one job use outside its list, as its node wrote it (LOOKUP_SH `view-v1`): how many paths it used, how many
 /// were watched, how many could not be, and the first of those used, in `paths`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

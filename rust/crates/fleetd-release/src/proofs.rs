@@ -28,8 +28,7 @@ use std::time::Duration;
 pub(crate) const STATE_DIR: &str = ".state/release-proofs";
 const FOLLOWER_STATE_FILE: &str = "follow-state.json";
 const FOLLOWER_ACTIVATION_FILE: &str = "follow-activation.json";
-const FOLLOW_WATCH_S_KEY: &str = "release.follow.watch_s";
-const DEFAULT_FOLLOW_WATCH_S: u64 = 1500;
+const FOLLOW_WATCH_S: u64 = 1500;
 const DEFAULT_RECEIPTS_DIR: &str = "{global}/.state/goal-receipts";
 
 /// Seconds a started HARM-1 run has to file its receipt (its unit's RuntimeMaxSec): before then a pass starts no other run
@@ -126,7 +125,7 @@ pub(crate) fn load_fleet_settings(global: &Path, now_secs: u64) -> Result<BTreeM
     Ok(view.into_iter().collect())
 }
 
-fn is_hex40(s: &str) -> bool { s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
+fn is_hex40(s: &str) -> bool { fleetd_infra::crypto::is_lower_hex(s, 40) }
 
 fn parse_ts_u64(v: Option<&Value>) -> Option<u64> {
     match v? {
@@ -226,7 +225,7 @@ impl Flips {
     }
 }
 
-pub(crate) fn flips(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_secs: u64) -> Result<Flips, String> {
+pub(crate) fn flips(follower_estate: &Path, _cfg: &BTreeMap<String, Value>, now_secs: u64) -> Result<Flips, String> {
     let hex = |v: Option<&Value>| v.and_then(Value::as_str).filter(|s| is_hex40(s)).map(str::to_owned);
     let activation = match read_regular(&follower_estate.join(FOLLOWER_ACTIVATION_FILE)) {
         Ok(raw) => match serde_json::from_slice::<Value>(&raw) {
@@ -268,25 +267,23 @@ pub(crate) fn flips(follower_estate: &Path, cfg: &BTreeMap<String, Value>, now_s
         match obj.get("watch") {
             None | Some(Value::Null) => {}
             Some(Value::Object(w)) => {
-                let watch_s = cfg.get(FOLLOW_WATCH_S_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_FOLLOW_WATCH_S);
-                if watch_s > 0 {
-                    let Some(armed_at) = parse_ts_u64(w.get("armed_at").filter(|v| v.is_number())) else {
-                        return Err("post-flip watch armed_at unreadable".to_owned());
-                    };
-                    let Some(sha) = hex(w.get("sha")) else {
-                        return Err("post-flip watch names no release".to_owned());
-                    };
-                    let deadline = armed_at.saturating_add(watch_s);
-                    // An armed watch is open until the follower clears it (`keep_open` can extend it past armed_at +
-                    // watch_s, a yield on breach leaves it armed, or the closing tick has not run yet).
-                    let msg = if deadline > now_secs {
-                        format!("the post-flip watch on {} is open until epoch {deadline}", &sha[..12])
-                    } else {
-                        format!("the post-flip watch on {} is still open past epoch {deadline} (waiting for the follower's verdict)", &sha[..12])
-                    };
-                    open.get_or_insert(msg);
-                    held.insert(sha);
-                }
+                let watch_s = FOLLOW_WATCH_S;
+                let Some(armed_at) = parse_ts_u64(w.get("armed_at").filter(|v| v.is_number())) else {
+                    return Err("post-flip watch armed_at unreadable".to_owned());
+                };
+                let Some(sha) = hex(w.get("sha")) else {
+                    return Err("post-flip watch names no release".to_owned());
+                };
+                let deadline = armed_at.saturating_add(watch_s);
+                // An armed watch is open until the follower clears it (`keep_open` can extend it past armed_at +
+                // watch_s, a yield on breach leaves it armed, or the closing tick has not run yet).
+                let msg = if deadline > now_secs {
+                    format!("the post-flip watch on {} is open until epoch {deadline}", &sha[..12])
+                } else {
+                    format!("the post-flip watch on {} is still open past epoch {deadline} (waiting for the follower's verdict)", &sha[..12])
+                };
+                open.get_or_insert(msg);
+                held.insert(sha);
             }
             Some(_) => return Err("post-flip watch arm unreadable".to_owned()),
         }
@@ -698,7 +695,7 @@ pub(crate) fn serve(settings: &ReleaseSettings, as_json: bool, now_secs: u64) ->
             if let Some(sha) = got.lacks_run.as_ref().or(early) {
                 found.run(HARM1, sha, start_harm1(launch, &harm1_store(&cfg, global), &state_dir, &repo, sha, now_secs));
             }
-            let few = got.asks.as_ref().map(|sha| (sha, "missing answers", answers::receipt(global, sha)));
+            let few = got.asks.as_ref().map(|sha| (sha, "missing answers", answers::run_receipt(global, sha)));
             // One commit at a time: a few answers first, as they are cheap.
             if let Some((sha, what, receipt)) = few.or_else(|| got.asks_all.as_ref().map(|sha| (sha, "own test list's", answers::own_receipt(global, sha)))) {
                 let run = OwedRun {

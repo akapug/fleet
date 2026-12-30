@@ -107,6 +107,11 @@ pub fn chain_path(path: &Path) -> PathBuf {
 }
 
 pub fn lock(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGuard> {
+    lock_bounded(path, deadline, poll, None)
+}
+
+/// The lock alone: nothing beside it is read or renumbered.
+fn hold(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGuard> {
     fn open(path: &Path) -> io::Result<File> {
         let file = open_no_follow(
             path,
@@ -121,9 +126,87 @@ pub fn lock(path: &Path, deadline: Instant, poll: Duration) -> io::Result<LockGu
     wait_lock(&sidecar(path, ".lock"), open, deadline, poll)
 }
 
+/// Like [`lock`], but the first holder's remount proof obeys the same byte limit as the ensuing read.
+pub fn lock_bounded(path: &Path, deadline: Instant, poll: Duration, max_bytes: Option<usize>) -> io::Result<LockGuard> {
+    let held = hold(path, deadline, poll)?;
+    if let Some((file, was)) = renumbered(path) {
+        let still = || (Volume::noted(path) == Some(was)).then_some(()).ok_or_else(|| io::Error::other("its volume witness changed"));
+        let proof = Remount { device: was.device, inode: was.inode, volume: was.volume, cursor: None };
+        renumber_bounded(path, &file, &held, proof, max_bytes, still).map_err(|why| {
+            let why = format!("{}: its disk has another device number than its append chain names, and the chain was not renumbered: {why}", path.display());
+            io::Error::new(io::ErrorKind::InvalidData, why)
+        })?;
+        eprintln!("fleetd: ledger {}: verified the same volume, its device was {}", path.display(), was.device);
+        note(path, &file);
+    }
+    Ok(held)
+}
+
+/// What tells a ledger from any other once its disk has another device number: `<ledger>.volume`, private, written by the
+/// first proof of the chain on a device ([`note`]).
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Volume {
+    device: u64,
+    inode: u64,
+    volume: u64,
+}
+
+impl Volume {
+    fn of(file: &File) -> Option<Volume> {
+        let meta = file.metadata().ok()?;
+        Some(Volume { device: meta.dev(), inode: meta.ino(), volume: volume_id(file)? })
+    }
+
+    /// One that is absent, linked, another user's or torn proves nothing.
+    fn noted(path: &Path) -> Option<Volume> {
+        let (file, _) = open_chain(&sidecar(path, ".volume")).ok()??;
+        let mut text = Vec::new();
+        file.take(256).read_to_end(&mut text).ok()?;
+        crate::json::decode(&text).ok()
+    }
+}
+
+/// The ledger and its witness, where its chain still names the device its volume had before. A new number changes nothing
+/// about what is accepted: [`renumber`] proves what an open under the old one would, and only the witness is needed besides.
+/// A chain without one whole record names no device, and opens as it always did. A ledger with a custody cursor keeps its witness there (fleetd-tasks `fence`).
+pub(crate) fn renumbered(path: &Path) -> Option<(File, Volume)> {
+    let was = Volume::noted(path)?;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.dev() == was.device) { return None; }
+    let mut head = [0u8; MAGIC.len() + RECORD];
+    open_chain(&chain_path(path)).ok()??.0.read_exact_at(&mut head, 0).ok()?;
+    // fail-open-allow: a ledger that does not read is not renumbered, and the open that follows says why
+    let file = open_no_follow(path, OpenOptions::new().read(true), true).ok()?;
+    let now = Volume::of(&file)?;
+    let same = now.device != was.device && now == (Volume { device: now.device, ..was });
+    (same && head.strip_prefix(MAGIC)?.starts_with(&was.device.to_le_bytes()) && !fenced(path)).then_some((file, was))
+}
+
+fn fenced(path: &Path) -> bool {
+    fs::symlink_metadata(sidecar(path, ".custody.json")).is_ok()
+}
+
+/// Keep the witness of a ledger just proved on this device, once: it is for a later start, so one that cannot be written
+/// closes no ledger that reads.
+fn note(path: &Path, file: &File) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<PathBuf>> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+    let Some(now) = Volume::of(file).filter(|now| Volume::noted(path) != Some(*now) && !fenced(path)) else { return };
+    let kept = crate::json::encode(&now).map_err(|e| e.to_string())
+        .and_then(|text| super::replace_atomic(&sidecar(path, ".volume"), &text, super::ReplaceOptions { mode: 0o600 }).map_err(|e| e.to_string()));
+    if let Err(why) = kept {
+        if SAID.lock().unwrap_or_else(|e| e.into_inner()).insert(path.to_owned()) {
+            eprintln!("fleetd: ledger {}: its volume was not noted ({why})", path.display());
+        }
+    }
+}
+
 /// [`lock`], a refusal in words: `held` when another writer kept it, else what is wrong with the lock file and the act.
 pub fn lock_said(path: &Path, deadline: Instant, poll: Duration, held: &str) -> Result<LockGuard, String> {
-    lock(path, deadline, poll).map_err(|e| super::lock_refusal(&sidecar(path, ".lock"), &e, held))
+    lock(path, deadline, poll).map_err(|e| lock_error(path, &e, held))
+}
+
+/// Describe a writer lock failure against the ledger's lock sidecar.
+pub fn lock_error(path: &Path, error: &io::Error, held: &str) -> String {
+    super::lock_refusal(&sidecar(path, ".lock"), error, held)
 }
 
 /// Non-blocking probe for whether a writer currently holds `<ledger>.lock` ([`lock`]).
@@ -150,6 +233,11 @@ pub fn flock_held(lock_path: &Path) -> bool {
         Err(std::fs::TryLockError::WouldBlock) => true,
         Err(std::fs::TryLockError::Error(_)) => false,
     }
+}
+
+/// How a record begins: the ledger's device and inode.
+fn place((dev, ino): (u64, u64)) -> [u8; 16] {
+    (u128::from(ino) << 64 | u128::from(dev)).to_le_bytes()
 }
 
 fn pack(
@@ -224,6 +312,7 @@ enum Sink<'a> {
     None,
     All(&'a mut Vec<u8>),
     Tap(&'a mut PrefixTap),
+    Remount { previous: (u64, u64), digest: Option<&'a mut Sha256Running>, records: &'a mut Vec<u8> },
 }
 
 impl Sink<'_> {
@@ -232,6 +321,7 @@ impl Sink<'_> {
             Self::None => {}
             Self::All(bytes) => bytes.extend_from_slice(chunk),
             Self::Tap(tap) => tap.feed(at, chunk),
+            Self::Remount { digest, .. } => if let Some(digest) = digest { digest.update(chunk) },
         }
     }
 }
@@ -340,7 +430,7 @@ fn verify_inner(
     check_size(size, max_bytes)?;
     // Size the sink once upfront (never grown by doubling): whole-file for `All`, tail-only for `Tap`.
     match &mut sink {
-        Sink::None => {}
+        Sink::None | Sink::Remount { .. } => {}
         Sink::All(bytes) => bytes.reserve_exact(size as usize),
         Sink::Tap(tap) => tap.prepare(dev, ino, size),
     }
@@ -355,6 +445,16 @@ fn verify_inner(
         }
         None => (Vec::new(), None),
     };
+    // A remount moves whole records of one identity, never a legacy root. A custody cursor (`digest`) knows a complete chain
+    // too; without one an unsealed suffix or a torn last record is left to the ordinary open. The current number is possible only if the chain rename already completed before a crash.
+    let remount = matches!(sink, Sink::Remount { .. });
+    let recorded = if let Sink::Remount { previous, digest, .. } = &sink {
+        let records = chain.strip_prefix(MAGIC).ok_or("no retained append chain")?;
+        if records.len() < RECORD || digest.is_some() && !records.len().is_multiple_of(RECORD) {
+            return Err(format!("incomplete retained append chain (record {} is torn)", records.len() / RECORD + 1));
+        }
+        if records.starts_with(&place(*previous)) { *previous } else { (dev, ino) }
+    } else { (dev, ino) };
     let mut buf = vec![0u8; READ_CHUNK];
     let mut advised_to = 0u64;
     let (chain_size, mark, pending) = if chain.starts_with(MAGIC) && chain.len() >= MAGIC.len() + RECORD {
@@ -365,15 +465,16 @@ fn verify_inner(
             let word =
                 |k: usize| u64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().expect("8 bytes"));
             let (start, stop) = (word(2), word(3));
-            if (word(0), word(1)) != (dev, ino) || stop > size {
-                return Err("causal chain ledger identity changed or truncated".into());
+            let bad = |why: &str| if remount { format!("{why} (record {} of {count}, bytes {start} to {stop} of {size})", i + 1) } else { why.into() };
+            if (word(0), word(1)) != recorded || stop > size {
+                return Err(bad("causal chain ledger identity changed or truncated"));
             }
             if start != end || stop < start || (i > 0 && stop == start) || raw[32..64] != mark {
-                return Err("causal chain is discontinuous".into());
+                return Err(bad("causal chain is discontinuous"));
             }
             let seal = segment(ledger, start, stop, &mark, &mut sink, &mut buf, Some((size, &mut advised_to)))?;
             if raw[64..96] != seal {
-                return Err("causal chain content mismatch".into());
+                return Err(bad("causal chain content mismatch"));
             }
             (end, mark) = (stop, seal);
         }
@@ -412,6 +513,18 @@ fn verify_inner(
             return Err("causal chain changed during verification".into());
         }
     }
+    if let Sink::Remount { records, digest, .. } = sink {
+        if digest.is_some() && !pending.is_empty() { return Err("unsealed suffix at remount: the last row has no seal".into()); }
+        if recorded != (dev, ino) {
+            *records = chain;
+            records.truncate(chain_size as usize);
+            for row in records[MAGIC.len()..].as_chunks_mut::<RECORD>().0 {
+                row[..16].copy_from_slice(&place((dev, ino)));
+            }
+        }
+    } else if chain_size > 0 {
+        note(ledger_path, ledger);
+    }
     Ok(Seal {
         dev,
         ino,
@@ -422,6 +535,135 @@ fn verify_inner(
         chain_stamp,
         pending,
     })
+}
+
+/// Opaque nonzero volume witness, sampled on the ledger descriptor, never on a second path lookup.
+/// A device-derived id that changes at remount cannot establish continuity.
+pub fn volume_id(file: &File) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    #[allow(unsafe_code)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: fstatfs fills the supplied statfs on success. Linux fsid_t is two contiguous
+        // 32-bit integers; libc keeps the words private. Read only those eight bytes, not padding.
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::zeroed();
+        let id = unsafe {
+            if libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) != 0 { return None; }
+            std::mem::transmute::<libc::fsid_t, u64>(stat.assume_init().f_fsid)
+        };
+        (id != 0).then_some(id)
+    }
+    #[cfg(not(target_os = "linux"))]
+    { let _ = file; None }
+}
+
+/// The witness's checks, all recorded before the device number changed.
+pub struct Remount<'a> {
+    pub device: u64,
+    pub inode: u64,
+    pub volume: u64,
+    /// A committed fence's own: the ledger's size, its digest and the chain's head.
+    pub cursor: Option<(u64, &'a str, &'a str)>,
+}
+
+/// Only for a cold, exclusively locked ledger. Recheck the caller's fence immediately before
+/// publishing; never change the file, boundaries, links or seals. Retrying after the first rename
+/// proves the complete chain again, without rewriting it. The caller publishes its fence last.
+pub fn renumber(path: &Path, file: &File, lock: &LockGuard, was: Remount<'_>, check: impl FnMut() -> io::Result<()>) -> Result<(), String> {
+    renumber_bounded(path, file, lock, was, None, check)
+}
+
+fn renumber_bounded(
+    path: &Path, file: &File, lock: &LockGuard, was: Remount<'_>, max_bytes: Option<usize>, mut check: impl FnMut() -> io::Result<()>,
+) -> Result<(), String> {
+    let chain = chain_path(path);
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if was.device == meta.dev() || was.inode != meta.ino() || was.cursor.is_some_and(|(size, ..)| size != meta.len()) || volume_id(file) != Some(was.volume) {
+        return Err("no proof of volume continuity".into());
+    }
+    let mut digest = Sha256Running::new();
+    let mut records = Vec::new();
+    let sink = Sink::Remount { previous: (was.device, was.inode), digest: was.cursor.is_some().then_some(&mut digest), records: &mut records };
+    let seal = verify_inner(file, path, &chain, sink, max_bytes)?;
+    let agrees = |(_, bytes, head)| digest.hexdigest() == bytes && crate::crypto::hex_encode(&seal.mark) == head;
+    if !seal.holds(&meta) || !was.cursor.is_none_or(agrees) {
+        return Err("retained ledger or chain head changed".into());
+    }
+    publish(path, lock, &seal, &records, &mut check)
+}
+
+/// Put a proved chain's `records` in its place, where nothing has moved since the proof.
+fn publish(path: &Path, lock: &LockGuard, seal: &Seal, records: &[u8], check: &mut dyn FnMut() -> io::Result<()>) -> Result<(), String> {
+    let chain = chain_path(path);
+    let mut validate = || {
+        if !lock.names(&sidecar(path, ".lock"))? || !unmoved(seal, &fs::symlink_metadata(path)?, &chain).map_err(io::Error::other)? {
+            return Err(io::Error::other("ledger, lock or chain changed at remount"));
+        }
+        check()
+    };
+    if records.is_empty() { return validate().map_err(|e| e.to_string()); }
+    super::replace_atomic_checked(&chain, records, super::ReplaceOptions { mode: 0o600 }, validate).map_err(|e| e.to_string())
+}
+
+/// A ledger that was carried to another place, every record of it proved and its writer lock held: what the named act of
+/// moving a folder in (fleetd-tasks `movein`) settles once each of the folder's ledgers is proved. No open asks for this.
+pub struct Carried {
+    path: PathBuf,
+    lock: LockGuard,
+    seal: Seal,
+    records: Vec<u8>,
+    /// The device and inode its records name, and those it has here.
+    pub was: (u64, u64),
+    pub meta: Metadata,
+    pub volume: Option<u64>,
+    pub digest: String,
+    pub head: String,
+    pub count: u64,
+}
+
+/// Prove the ledger at `path` whole: each record's content and order, one identity in all of them, and no byte that no
+/// record seals. It writes nothing beside the lock.
+pub fn carried(path: &Path, deadline: Instant, poll: Duration) -> Result<Carried, String> {
+    let lock = hold(path, deadline, poll).map_err(|e| lock_error(path, &e, "another writer holds its lock"))?;
+    let file = open_no_follow(path, OpenOptions::new().read(true), true).map_err(|e| format!("ledger open: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("ledger stat: {e}"))?;
+    let chain = chain_path(path);
+    let mut first = [0u8; MAGIC.len() + 16];
+    let (records, _) = open_chain(&chain)?.ok_or("its append chain is missing")?;
+    records.read_exact_at(&mut first, 0).map_err(|_| "incomplete retained append chain (record 1 is torn)")?;
+    let word = |at: usize| u64::from_le_bytes(first[at..at + 8].try_into().expect("8 bytes"));
+    let was = (word(MAGIC.len()), word(MAGIC.len() + 8));
+    let (mut digest, mut records) = (Sha256Running::new(), Vec::new());
+    let sink = Sink::Remount { previous: was, digest: Some(&mut digest), records: &mut records };
+    let seal = verify_inner(&file, path, &chain, sink, None)?;
+    if !seal.holds(&meta) { return Err("ledger changed during causal verification".into()); }
+    let (head, count) = (crate::crypto::hex_encode(&seal.mark), (seal.chain_size - MAGIC.len() as u64) / RECORD as u64);
+    Ok(Carried { path: path.to_owned(), lock, seal, records, was, meta, volume: volume_id(&file), digest: digest.hexdigest(), head, count })
+}
+
+impl Carried {
+    /// Whether its records name another file than the one that stands here.
+    pub fn elsewhere(&self) -> bool { !self.records.is_empty() }
+
+    /// The chain of a copy whose words were blanked: the proved records with their bounds and the file they name, each sealed
+    /// anew over `bytes`, which are as long as the proved ones. Also its last seal.
+    pub fn resealed(&self, bytes: &[u8]) -> Result<(Vec<u8>, String), String> {
+        let records = self.records.strip_prefix(MAGIC).ok_or("it stands where it was written; only a copy is blanked")?;
+        if bytes.len() as u64 != self.meta.len() { return Err("the blanked copy has another length".into()); }
+        let (mut chain, mut mark) = (MAGIC.to_vec(), seed());
+        for raw in records.as_chunks::<RECORD>().0 {
+            let word = |k: usize| u64::from_le_bytes(raw[k * 8..k * 8 + 8].try_into().expect("8 bytes"));
+            let seal = sha256(&[&mark, &bytes[word(2) as usize..word(3) as usize]]);
+            chain.extend_from_slice(&pack(self.was.0, self.was.1, word(2), word(3), &mark, &seal));
+            mark = seal;
+        }
+        Ok((chain, crate::crypto::hex_encode(&mark)))
+    }
+
+    /// Bind the proved records to the file that stands here, atomically.
+    pub fn settle(&self, mut check: impl FnMut() -> io::Result<()>) -> Result<(), String> {
+        publish(&self.path, &self.lock, &self.seal, &self.records, &mut check)
+    }
 }
 
 /// Whether nothing moved since `seal`: the ledger is the file it witnessed, and its chain the one it read, or none still.
@@ -598,12 +840,14 @@ fn append_held<E>(
         let _ = file.set_len(start);
         return Ok(Err(AppendFault::Write(e)));
     }
+    let first = state.chain_size == 0;
     if let Ok(after) = file.metadata() {
         if after.len() == start + bytes.len() as u64
             && append(&chain_path(path), &mut state, after.len(), bytes).is_ok()
         {
             state.ledger_stamp = identity(&after);
             *seal = Some(state);
+            if first { note(path, &file); }
         }
     }
     Ok(Ok(()))

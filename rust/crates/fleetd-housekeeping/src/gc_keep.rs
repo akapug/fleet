@@ -1,12 +1,13 @@
 //! What the disk step never takes, whatever a class's paths say: a place a setting names as a record, a folder nobody knows as
 //! a tool's cache, and old scratch that holds work.
 //!
-//! A RECORD IS KNOWN BY THE SETTING THAT NAMES IT. The worktree retirement intents (`work.gc_intent_dir`) lie under a folder
-//! called a cache, so a cache root declared there would have taken them. Every text setting of both catalogs whose name says
-//! a folder or file (`_dir`, `_path`, `_file`, `_ledger`...) and a record ([`DURABLE_SETTING_WORDS`]: intent, journal,
-//! custody...) names one, so a setting added later is read without a word here. Its shipped value counts beside the one set
-//! now: moving a journal does not free the old one. An absolute value keeps that path, everything under it and every folder
-//! above it; a name or a relative path keeps wherever it is found, since the root it hangs from differs by user and by verb.
+//! A RECORD IS KNOWN BY THE SETTING THAT NAMES IT (plus built-in durable record folders such as `worktree-retirement`).
+//! Worktree retirement intents lie under a folder called a cache, so a cache root declared there would have taken them.
+//! Every text setting of both catalogs whose name says a folder or file (`_dir`, `_path`, `_file`, `_ledger`...) and a
+//! record ([`DURABLE_SETTING_WORDS`]: intent, journal, custody...) names one, so a setting added later is read without a
+//! word here. Its shipped value counts beside the one set now: moving a journal does not free the old one. An absolute
+//! value keeps that path, everything under it and every folder above it; a name or a relative path keeps wherever it is
+//! found, since the root it hangs from differs by user and by verb.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -22,6 +23,8 @@ const PLACE_ENDS: [&str; 8] = ["dir", "path", "file", "root", "home", "store", "
 const DURABLE_SETTING_WORDS: [&str; 10] = [
     "intent", "journal", "custody", "ledger", "receipt", "evidence", "record", "outcome", "history", "verdict",
 ];
+/// Built-in durable record directory names (inlined constants, always protected from cache GC).
+const BUILT_IN_RECORD_DIRS: &[&str] = &["worktree-retirement"];
 /// The first bytes of a CACHEDIR.TAG (the Cache Directory Tagging Specification): the tool that made the folder says it is a cache.
 const CACHE_TAG: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
@@ -44,6 +47,9 @@ impl Records {
             PLACE_ENDS.contains(&end) && DURABLE_SETTING_WORDS.iter().any(|w| key.contains(w))
         };
         let mut out = Records::default();
+        for name in BUILT_IN_RECORD_DIRS {
+            out.add_dir(name, name);
+        }
         let fleet = Catalog::shipped_fleet_arc();
         for (key, entry) in fleet.keys.iter().filter(|(k, _)| names(k)) {
             out.add(key, entry.get("default").and_then(|v| v.as_str()), global_dir);
@@ -72,6 +78,10 @@ impl Records {
             }
         }
         Ok(out)
+    }
+
+    fn add_dir(&mut self, label: &str, name: &str) {
+        self.tails.entry(OsString::from(name)).or_default().push((PathBuf::from(name), label.to_owned()));
     }
 
     fn add(&mut self, key: &str, value: Option<&str>, global_dir: Option<&Path>) {

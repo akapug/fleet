@@ -119,7 +119,7 @@ func Starting(sockPath string) bool {
 }
 
 // comingBackBound is how long after a stop on purpose, or after a start began, a caller may wait for the server. A
-// stop takes up to 27 s (fleetd.stop_active_s, stop_budget_s and the 2 s exit tail) and a start up to 16 s until
+// stop takes up to 27 s (20 s active-call drain, stop_budget_s and the 2 s exit tail) and a start up to 16 s until
 // it answers. A stop nobody follows with a start in that time is meant to last.
 const comingBackBound = time.Minute
 

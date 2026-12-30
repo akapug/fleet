@@ -67,7 +67,11 @@ func TestNativeSubmitCushionAtFlagEntry(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "scratch", "fabd-onboarded.json")); !os.IsNotExist(err) {
 		t.Fatalf("refused call left an onboarding mark: %v", err)
 	}
-	writeStubFile(t, settings, `{"disk.cushion.warn_pct":0,"disk.cushion.warn_min_free_gb":9223372036854775807,"disk.cushion.refuse_pct":100}`)
+	t.Cleanup(fabd.SetCushionVolumeForTest(func(string) (string, int64, int64, uint64, error) {
+		const gib = int64(1) << 30
+		return "/disk", 600 * gib, 50 * gib, 1, nil
+	}))
+	writeStubFile(t, settings, `{"disk.cushion.refuse_pct":100}`)
 	code, stdout, stderr := captureRouted(with())
 	var got []string
 	for len(ops) > 0 {

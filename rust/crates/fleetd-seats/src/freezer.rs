@@ -45,7 +45,7 @@ impl Knobs {
         let grace_s = FREEZE_DEADMAN_GRACE_S.min(OVERDUE_GRACE_S - verify_s - 1.0).max(1.0);
         Knobs {
             global: global.to_path_buf(),
-            freeze_dir: text("proxy.freeze_record_dir", FREEZE_RECORD_DIR),
+            freeze_dir: FREEZE_RECORD_DIR.to_owned(),
             cgroup_root: PathBuf::from(text("seat_availability.cgroup_root", "/sys/fs/cgroup")),
             verify_s,
             grace_s,

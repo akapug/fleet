@@ -1,10 +1,10 @@
-//! Tracks per-session taught hook-text kinds in an in-memory LRU cache bounded by
-//! `hooktext.sessions_kept`, backed on disk at `<hooktext.taught_dir>/<pk_slug(session)>.json`
+//! Tracks per-session taught hook-text kinds in an in-memory LRU cache bounded to
+//! 512 sessions, backed on disk at `<hooktext.taught_dir>/<pk_slug(session)>.json`
 //! (`{"v": 1, "session": ..., "kinds": [...]}`) so a resident restart does not re-teach an open
 //! context while a SessionStart/PreCompact boundary (`forget`) clears both disk and memory.
 //!
-//! Also enforces the non-truncating line-length budget receipts `hooktext.stop_line_chars` and
-//! `hooktext.posture_line_chars`: a line past its budget is always delivered whole, and emits a
+//! Also enforces the non-truncating line-length budget receipts (300 chars for Stop lines,
+//! 200 chars for posture lines): a line past its budget is always delivered whole, and emits a
 //! `hooktext.over-budget` receipt (`record_event` -> `.state/hook-events.jsonl`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -19,13 +19,9 @@ use serde_json::{json, Value};
 
 use crate::effects::ValidatedEffect;
 
-/// Sessions whose taught hook texts this resident keeps in memory (default 512, `1..=100_000`).
-pub const SESSIONS_KEY: &str = "hooktext.sessions_kept";
-/// Characters one line of a Stop block's short form may take before emitting an over-budget receipt (default 300, `40..=10_000`).
-pub const STOP_LINE_KEY: &str = "hooktext.stop_line_chars";
-/// Characters the passive-ending posture line may take before emitting an over-budget receipt (default 200, `40..=10_000`).
-pub const POSTURE_LINE_KEY: &str = "hooktext.posture_line_chars";
-/// Prefix stripped from a Stop hold line before measuring against `hooktext.stop_line_chars`.
+/// Label used in over-budget receipts when the passive-ending posture line exceeds its 200-char budget.
+pub const POSTURE_LINE_LABEL: &str = "posture line budget";
+/// Prefix stripped from a Stop hold line before measuring against the 300-char Stop line budget.
 pub const TAG: &str = "[fleet stop-guard] ";
 /// Receipt event name written to `.state/hook-events.jsonl` when a line exceeds its char budget.
 pub const OVER_BUDGET_EVENT: &str = "hooktext.over-budget";
@@ -95,31 +91,19 @@ fn cache() -> &'static Mutex<TaughtCache> {
     CACHE.get_or_init(|| Mutex::new(TaughtCache::default()))
 }
 
-/// Resolve `hooktext.sessions_kept` (default 512, clamped to `1..=100_000`).
-pub fn sessions_kept(settings: &BTreeMap<String, Value>) -> usize {
-    settings
-        .get(SESSIONS_KEY)
-        .and_then(Value::as_i64)
-        .map(|n| n.clamp(1, 100_000) as usize)
-        .unwrap_or(DEFAULT_SESSIONS_KEPT)
+/// Sessions whose taught hook texts this resident keeps in memory (512).
+pub fn sessions_kept(_settings: &BTreeMap<String, Value>) -> usize {
+    DEFAULT_SESSIONS_KEPT
 }
 
-/// Resolve `hooktext.stop_line_chars` (default 300, clamped to `40..=10_000`).
-pub fn stop_line_chars(settings: &BTreeMap<String, Value>) -> usize {
-    settings
-        .get(STOP_LINE_KEY)
-        .and_then(Value::as_i64)
-        .map(|n| n.clamp(40, 10_000) as usize)
-        .unwrap_or(DEFAULT_STOP_LINE_CHARS)
+/// Characters one line of a Stop block's short form may take before emitting an over-budget receipt (300).
+pub fn stop_line_chars(_settings: &BTreeMap<String, Value>) -> usize {
+    DEFAULT_STOP_LINE_CHARS
 }
 
-/// Resolve `hooktext.posture_line_chars` (default 200, clamped to `40..=10_000`).
-pub fn posture_line_chars(settings: &BTreeMap<String, Value>) -> usize {
-    settings
-        .get(POSTURE_LINE_KEY)
-        .and_then(Value::as_i64)
-        .map(|n| n.clamp(40, 10_000) as usize)
-        .unwrap_or(DEFAULT_POSTURE_LINE_CHARS)
+/// Characters the passive-ending posture line may take before emitting an over-budget receipt (200).
+pub fn posture_line_chars(_settings: &BTreeMap<String, Value>) -> usize {
+    DEFAULT_POSTURE_LINE_CHARS
 }
 
 /// Resolve the taught-kind directory under `global_dir`.
@@ -207,7 +191,7 @@ fn save_to_disk(dir: &Path, session: &str, kinds: &BTreeSet<String>) {
 }
 
 /// Has `session` already been taught `kind`? Reads memory first, then `<taught_dir>/<slug>.json`,
-/// populating the in-memory LRU cache bounded by `hooktext.sessions_kept`.
+/// populating the in-memory LRU cache bounded to 512 sessions.
 pub fn is_taught(
     global_dir: &Path,
     settings: &BTreeMap<String, Value>,
@@ -376,22 +360,29 @@ mod tests {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         fs::create_dir_all(&root).unwrap();
-        let settings: BTreeMap<String, Value> =
-            [("hooktext.sessions_kept".to_string(), json!(2))].into_iter().collect();
+        let settings = BTreeMap::new();
+        let dir = taught_dir(&root, &settings, None);
 
+        // Verify LRU eviction directly at cap=2 and disk reload after eviction.
+        let mut local = TaughtCache::default();
+        local.touch_insert((dir.clone(), "s1".into()), BTreeSet::from(["inbox".into()]), 2);
+        local.touch_insert((dir.clone(), "s2".into()), BTreeSet::from(["inbox".into()]), 2);
+        local.touch_insert((dir.clone(), "s3".into()), BTreeSet::from(["beacon".into()]), 2);
+        assert_eq!(local.entries.len(), 2);
+        assert!(!local.entries.contains_key(&(dir.clone(), "s1".into())), "oldest session evicted past cap=2");
+        assert!(local.entries.contains_key(&(dir.clone(), "s2".into())));
+        assert!(local.entries.contains_key(&(dir.clone(), "s3".into())));
+
+        // Full teach/reload path persists to disk and reloads after in-memory removal.
         teach(&root, &settings, None, "s1", "inbox");
-        teach(&root, &settings, None, "s2", "inbox");
-        teach(&root, &settings, None, "s3", "beacon");
-
-        assert_eq!(cached_count_for(&root, &settings, None), 2);
-        assert!(!is_cached(&root, &settings, None, "s1"), "oldest session evicted past sessions_kept=2");
-        assert!(is_cached(&root, &settings, None, "s2"));
-        assert!(is_cached(&root, &settings, None, "s3"));
-
-        // Evicted session still reloads from disk and maintains the 2-entry cap.
+        {
+            let mut guard = cache().lock().unwrap_or_else(|e| e.into_inner());
+            guard.remove(&(dir.clone(), "s1".into()));
+        }
+        assert!(!is_cached(&root, &settings, None, "s1"));
         assert!(is_taught(&root, &settings, None, "s1", "inbox"));
         assert!(!is_taught(&root, &settings, None, "s1", "beacon"));
-        assert_eq!(cached_count_for(&root, &settings, None), 2);
+        assert_eq!(cached_count_for(&root, &settings, None), 1);
 
         let _ = fs::remove_dir_all(&root);
     }

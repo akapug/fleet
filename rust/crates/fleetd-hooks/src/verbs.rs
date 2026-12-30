@@ -72,7 +72,7 @@ use serde_json::{json, Map, Value};
 
 /// The verbs this duty answers on `cli.run` (ledger rows `invocation:routes:fleet hooks` and
 /// `invocation:routes:fleet friction`); `friction` answers through [`crate::friction::serve`].
-pub const VERBS: [&str; 2] = ["hooks", "friction"];
+pub const VERBS: &[&str] = &["hooks", "friction"];
 
 pub const UNANSWERED: &str = "hooks-unanswered.jsonl";
 

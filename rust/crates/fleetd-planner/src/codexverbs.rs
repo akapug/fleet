@@ -51,10 +51,13 @@ verification around a pool change is not bound here; nothing changed"));
     CliAnswer { lines: out, notes, rc }
 }
 
-/// argv.py `guard_tail` with no flags: a junk word refuses before any read, a clean `-h` prints the verb's usage.
+/// argv.py `guard_tail` with no flags: a junk word refuses before any read, a clean `-h` prints the usage and how it is typed.
 fn guard_tail(verb: &str, rest: &[String]) -> Option<CliAnswer> {
     if let Some(junk) = rest.iter().find(|a| !matches!(a.as_str(), "-h" | "--help")) {
         return Some(CliAnswer::refuse(2, format!("fleet codex {verb}: unknown arg '{junk}' (codex {verb})")));
+    }
+    if rest.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return Some(CliAnswer::out(0, vec![USAGE.to_owned(), format!("example: fleet codex {verb}")]));
     }
     (!rest.is_empty()).then(|| CliAnswer::out(0, vec![format!("codex {verb}")]))
 }
@@ -246,5 +249,12 @@ mod tests {
         assert_eq!(policy_members(&list), Some((2, vec!["m1".to_owned()])));
         assert_eq!(policy_members(&json!({"version": 1})), None);
         assert_eq!(policy_members(&json!({"accounts": "x"})), None);
+    }
+    #[test]
+    fn help_of_a_codex_read_says_how_it_is_typed() {
+        for verb in ["list", "pooled", "capacity"] {
+            let said = guard_tail(verb, &["--help".to_owned()]).expect("help answers before any read").lines.join("\n");
+            assert!(said.starts_with("usage: fleet codex"), "{verb}: {said}");
+        }
     }
 }

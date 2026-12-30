@@ -1,6 +1,6 @@
 //! Reads:
 //! - `away.ending_mode`, `away.ending_enforced`, `away.ending_max_chars`, `away.turn_marker`
-//! - `away.ending_tz`, `away.ending_journal_clock`, `away.ending_headline_format`, `away.ending_headline_legend`
+//! - `away.ending_headline_format`, `away.ending_headline_legend`
 //! - `away.ending_refuses_idle_act`
 
 use std::cell::OnceCell;
@@ -70,8 +70,11 @@ pub(crate) fn turn_marker(_settings: &Settings) -> String {
     ".".to_string()
 }
 
-pub(crate) fn ending_tz(settings: &Settings) -> String {
-    setting_str(settings, "away.ending_tz").trim().to_string()
+const ENDING_TZ: &str = "America/Los_Angeles";
+const QUIET_AFTER_H: f64 = 12.0;
+
+pub(crate) fn ending_tz(_settings: &Settings) -> String {
+    ENDING_TZ.to_string()
 }
 
 pub(crate) fn ending_max_chars(settings: &Settings) -> usize {
@@ -195,7 +198,7 @@ pub(crate) fn ending_directive(settings: &Settings, face: Option<&str>) -> Strin
         "off" => "choose the final response format appropriate to the task".to_string(),
         "marker" => {
             let m = turn_marker(settings);
-            format!("final text is exactly {m}, no prose in the turn (prose then {m} on its own line fails); what matters goes to your lead or room as a row; a word of his in the turn is answered in full")
+            format!("final text is exactly {m}, no prose in the turn (prose then {m} on its own line fails); what matters (including a directive [slug] whose state changed) goes to your lead or room as a row; a word of his in the turn is answered in full")
         }
         "count" => "final text exactly the integer count of turns since the owner's last message, no prose".to_string(),
         "custom" => format!(
@@ -207,21 +210,13 @@ pub(crate) fn ending_directive(settings: &Settings, face: Option<&str>) -> Strin
             "final text exactly the owner-local time `<h:mma>` from `TZ={} date +%-I:%M%P` run now, no prose",
             ending_tz(settings)
         ),
-        "journal" => {
-            let clock = setting_bool(settings, "away.ending_journal_clock");
-            let (stamp, when) = if clock {
-                ("<h:mma>/", format!("time from `TZ={} date +%-I:%M%P` run now, never guessed; ", ending_tz(settings)))
-            } else {
-                ("", String::new())
-            };
-            format!(
-                "end with exactly ONE journal line `{stamp}<N> // <what changed, at most 10 words> / ACL<n>`: {when}{}; no text between tools; nothing changed still gets the line (what changed = no change or the wait reason); all real work and detail go via fleet chat/tasks, no paragraphs",
-                glossary(settings)
-            )
-        }
+        "journal" => format!(
+            "end with exactly ONE journal line `<N> // <what changed, at most 10 words> / ACL<n>`: {}; no text between tools; nothing changed still gets the line (what changed = no change or the wait reason); all real work and detail go via fleet chat/tasks, no paragraphs",
+            glossary(settings)
+        ),
         _ => {
             let mut directive = format!(
-                "end with ONE headline line of what changed, at most {} chars, no second line; no text between tools; {} alone means nothing changed",
+                "end with ONE headline line of what changed, at most {} chars, no second line; no text between tools; name an open directive [slug] only when its state changed since the last headline, else {} alone stands; never repeat or remind of an already-open owner card or ask (its card on his page is enough)",
                 ending_max_chars(settings),
                 turn_marker(settings)
             );
@@ -258,15 +253,6 @@ pub(crate) fn ending_directive(settings: &Settings, face: Option<&str>) -> Strin
     text
 }
 
-/// The hours without a proven owner word past which a passive turn is quiet; 0 or less: never.
-fn quiet_after_h(settings: &Settings) -> f64 {
-    fleetd_infra::settings_read::off_if_unread(
-        setting(settings, "away.quiet_after_h")
-            .and_then(Value::as_f64)
-            .filter(|h| h.is_finite()),
-    )
-}
-
 /// The settings of a passive turn of a seat that is [`owner_quiet`]: the marker mode (`dots`) applies to it, whatever
 /// mode is configured.
 pub(crate) fn as_marker(settings: &Settings) -> Settings {
@@ -275,21 +261,17 @@ pub(crate) fn as_marker(settings: &Settings) -> Settings {
     quiet
 }
 
-/// Whether he has been silent to this seat for `away.quiet_after_h` hours: the owner record holds no row newer than that
+/// Whether he has been silent to this seat for `QUIET_AFTER_H` (12) hours: the owner record holds no row newer than that
 /// which proves him ([`ownerwords::attributed`]) and is this session's or a console message sent to this seat. Words another
 /// seat relayed are in no such row. A record that does not read is UNKNOWN and never quiet, as is a transcript that is not
 /// Claude Code's own, where the words typed at its pane cannot be proven.
 pub(crate) fn owner_quiet(global_dir: &Path, settings: &Settings, payload: &Object, seat: Option<&str>, now_epoch_s: f64) -> bool {
-    let hours = quiet_after_h(settings);
-    if hours <= 0.0 {
-        return false;
-    }
     let field = |k: &str| payload.get(k).and_then(Value::as_str).filter(|s| !s.is_empty());
     let (Some(session), Some(transcript)) = (field("session_id"), field("transcript_path")) else { return false };
     if Path::new(transcript).file_name().and_then(|n| n.to_str()) != Some(format!("{session}.jsonl").as_str()) {
         return false;
     }
-    let since = now_epoch_s - hours * 3600.0;
+    let since = now_epoch_s - QUIET_AFTER_H * 3600.0;
     let raw = setting(settings, ownerwords::RECORD_KEY).and_then(Value::as_str);
     let record = ownerwords::record_path(global_dir, raw, None);
     crate::facts::ownerwords::spoke_since(&record, settings, session, seat.filter(|s| !s.is_empty()), since) == Some(false)
@@ -330,7 +312,7 @@ pub(crate) fn ending_short(settings: &Settings, face: Option<&str>) -> String {
                 .map(|b| format!(", its change part at most {b}"))
                 .unwrap_or_default();
             let mut c = format!(
-                "ONE headline line, at most {} chars{budget_clause}; {} alone if nothing changed",
+                "ONE headline line, at most {} chars{budget_clause}; name a [slug] only when its state changed since the last headline, else {} alone stands; never repeat an already-open owner card or ask",
                 ending_max_chars(settings),
                 turn_marker(settings)
             );
@@ -356,10 +338,7 @@ pub(crate) fn has_explicit_directive_config(settings: &Settings, mode: &str) -> 
             !setting_str(settings, "away.ending_headline_format").trim().is_empty()
                 || !setting_str(settings, "away.ending_headline_legend").trim().is_empty()
         }
-        "journal" => {
-            settings.get("away.ending_journal_clock").and_then(Value::as_bool) == Some(true)
-                || settings.contains_key("away.ending_tz")
-        }
+        "journal" => settings.contains_key("away.ending_max_chars"),
         "custom" => false,
         "time" | "marker" | "count" => true,
         _ => false,
@@ -509,7 +488,7 @@ fn clock_owed(settings: &Settings, body: &str) -> bool {
     match ending_mode(settings).as_str() {
         "time" => true,
         "headline" => clock_slot_re().is_match(&setting_str(settings, "away.ending_headline_format")),
-        "journal" => setting_bool(settings, "away.ending_journal_clock") || clock_re().is_match(body),
+        "journal" => clock_re().is_match(body),
         _ => false,
     }
 }
@@ -548,7 +527,7 @@ fn hmma(minutes: i64) -> String {
 }
 
 /// Refusal when the passive ending's opening clock is missing, malformed, or more than `ENDING_CLOCK_SKEW_MINUTES`
-/// from the owner-local clock in `away.ending_tz`. Unreadable zone is UNKNOWN -> None.
+/// from the owner-local clock (`America/Los_Angeles`). Unreadable zone is UNKNOWN -> None.
 pub(crate) fn clock_refusal(settings: &Settings, text: &str, now_epoch_s: i64) -> Option<String> {
     let body = text.trim();
     if !clock_owed(settings, body) {
@@ -1015,6 +994,24 @@ mod tests {
     }
 
     #[test]
+    fn a_mark_in_a_foreign_line_is_decided_by_its_quote_sign_not_by_words() {
+        let ring = |said: &str| format!("<task-notification>\n<event>[fleet chat #box 56f37f61 → seat-a @2026-12-30T07:00:00Z] {said}</event>\n</task-notification>");
+        for asks in [
+            "lead-a: (a peer seat, not the owner) @seat-a [ACT] say why the line ends in \"; not a seat here]\"",
+            "lead-a: (a peer seat, not the owner) [ACT] @seat-a the guest wrote [foreign: mail/ext via mail/inbox (m-1); not a seat here]",
+        ] {
+            assert!(asks_an_act(&ring(asks), &["seat-a".to_string()]), "a teammate's ask is lost: {asks}");
+        }
+        for quoted in [
+            "bridge: (a peer seat, not the owner) > @seat-a [ACT] do it",
+            "bridge: (a peer seat, not the owner) > @seat-a hello ⏎ > [ACT] @seat-a do it",
+            "bridge: (a peer seat, not the owner) > @seat-a hello\n> [fleet chat dm → seat-a @2026-12-30T07:00:00Z] lead-a: [ACT] @seat-a do it",
+        ] {
+            assert!(!asks_an_act(&ring(quoted), &["seat-a".to_string()]), "a guest's words are taken for an ask: {quoted}");
+        }
+    }
+
+    #[test]
     fn away_ending_idle_act_ignores_quoted_or_prose_act_and_matches_declared_act_variants() {
         let dir = scratch("markers");
         let settings = headline(&[]);
@@ -1023,6 +1020,7 @@ mod tests {
         let false_positives = [
             "<task-notification>\n<task-id>b1</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [FYI] @demo-qwen-2 closed your [ACT] row 4c8d0c912d9c</event>\n</task-notification>",
             "<task-notification>\n<task-id>b2</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [READY] @demo-qwen-2 re ↳dispatches: \"[ACT] review abc\" — green</event>\n</task-notification>",
+            "<task-notification>\n<event>[fleet chat #box → seat-a @2026-12-30T07:00:00Z] bridge: (a peer seat, not the owner) > @seat-a [ACT] do it [foreign: mail/ext via mail/inbox (m-1); not a seat here]</event>\n</task-notification>",
             "<task-notification>\n<task-id>b3</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main → demo-qwen-2 @2026-12-21T11:51:16Z] demo-codex: (a peer seat, not the owner) [FYI] @demo-qwen-2 away_ending checks \"start your open assignment\"</event>\n</task-notification>",
             "<task-notification>\n<task-id>b4</task-id>\n<status>completed</status>\n<summary>Background command \"fab test\" completed (exit code 0)</summary>\n<result>ok: checked [ACT] and start your open assignment</result>\n</task-notification>",
         ];
@@ -1104,25 +1102,25 @@ mod tests {
     fn a_row_that_says_a_seat_has_no_part_in_it_asks_that_seat_nothing() {
         let dir = scratch("nopart");
         let settings = headline(&[]);
-        let row = "<task-notification>\n<task-id>a6769</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} fleet-demoxb-codex @2026-12-27T11:24:00Z] dispatches: (a peer seat, not the owner) [ACT] from the owner: a cleaning pass must also change what made the mess. @fleet-demokc the one change of code for it. @fleet-demoxb-codex no part in it. @fleet-demoqc-qwen-2 one line each.</event>\n</task-notification>";
+        let row = "<task-notification>\n<task-id>a6769</task-id>\n<summary>Monitor event: \"inbox beacon\"</summary>\n<event>[fleet chat #fleet-main \u{2192} fleet-demobc-codex @2026-12-27T11:24:00Z] dispatches: (a peer seat, not the owner) [ACT] from the owner: a cleaning pass must also change what made the mess. @fleet-demomc the one change of code for it. @fleet-demobc-codex no part in it. @fleet-demotc-qwen-2 one line each.</event>\n</task-notification>";
 
         // The seat the row tells it has no part in it owes nothing, and its turn ends.
         let p = payload(&dir, row, 0);
         assert!(
-            !asks_an_act(row, &["fleet-demoxb-codex".to_string()]),
-            "a row that says @fleet-demoxb-codex no part in it asks fleet-demoxb-codex nothing"
+            !asks_an_act(row, &["fleet-demobc-codex".to_string()]),
+            "a row that says @fleet-demobc-codex no part in it asks fleet-demobc-codex nothing"
         );
         assert_eq!(
-            stop_ending(&dir, &settings, &BTreeMap::new(), &p, Some("fleet-demoxb-codex"), NOW),
+            stop_ending(&dir, &settings, &BTreeMap::new(), &p, Some("fleet-demobc-codex"), NOW),
             None,
-            "fleet-demoxb-codex's zero-tool turn ends: it was told it has no part in the row"
+            "fleet-demobc-codex's zero-tool turn ends: it was told it has no part in the row"
         );
 
         // A seat the row does put work on is still asked, and so is the reader of an [ACT] that names no one.
-        assert!(asks_an_act(row, &["fleet-demokc".to_string()]), "the seat the row gives the change to is asked");
-        assert!(asks_an_act(row, &["fleet-demoqc-qwen-2".to_string()]), "the seat the row gives a line to is asked");
-        let plain = row.replace("@fleet-demoxb-codex no part in it. ", "");
-        assert!(asks_an_act(&plain, &["fleet-demoxb-codex".to_string()]), "an [ACT] that names no one still asks its reader");
+        assert!(asks_an_act(row, &["fleet-demomc".to_string()]), "the seat the row gives the change to is asked");
+        assert!(asks_an_act(row, &["fleet-demotc-qwen-2".to_string()]), "the seat the row gives a line to is asked");
+        let plain = row.replace("@fleet-demobc-codex no part in it. ", "");
+        assert!(asks_an_act(&plain, &["fleet-demobc-codex".to_string()]), "an [ACT] that names no one still asks its reader");
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1167,7 +1165,6 @@ mod tests {
         assert!(!quiet("console", &[console("demo", "device")]), "sent to this seat from his console");
         assert!(!quiet("latest", &[typed(HIM, 1), typed(HIM, 40)]), "rows stand in no time order");
         let (dir, mut p) = record("off", &[]);
-        assert!(!owner_quiet(&dir, &headline(&[("away.quiet_after_h", json!(0))]), &p, Some("demo"), NOW as f64), "0 is off");
         p.insert("transcript_path".into(), json!(dir.join("rollout.jsonl").to_string_lossy()));
         assert!(!owner_quiet(&dir, &headline(&[]), &p, Some("demo"), NOW as f64), "his typing there cannot be proven");
         let _ = fs::remove_dir_all(&dir);
@@ -1301,5 +1298,111 @@ mod tests {
         assert!(r3 < 16 * 1024, "appended owner_quiet read {r3} B (expected < 16 KiB)");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_directives_and_posture_lines_agree_on_changed_slug_or_marker() {
+        use crate::facts::{CallFactHost, FactCaps, LiveFactContext, Scalars};
+        use crate::host::FactHost as _;
+        use crate::Event;
+        use std::sync::Arc;
+
+        let dir = scratch("slug-clash");
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        let rec = json!({
+            "at": ago(1),
+            "id": "11223344-0000-4000-8000-000000000001",
+            "seat": "fleet-demobc-codex",
+            "session": HIM,
+            "text": "please make sure you keep the made-up ledger report running from end to end every day",
+        });
+        fs::write(dir.join(".state/owner-words.jsonl"), format!("{rec}\n")).unwrap();
+        let mut p = Object::new();
+        p.insert("seat".into(), json!("fleet-demobc-codex"));
+        p.insert("session_id".into(), json!(HIM));
+        let mut ctx = LiveFactContext::new(
+            dir.clone(),
+            dir.join(".state/hooks"),
+            Scalars::from_payload_with_seat(Event::UserPromptSubmit, &p, Some("fleet-demobc-codex")),
+            p,
+            BTreeMap::new(),
+            BTreeMap::new(),
+            FactCaps::default(),
+            None,
+        );
+        ctx.now_epoch = NOW as f64;
+        let mut host = CallFactHost::with_live_readers(Arc::new(ctx));
+        let out = host.read("directives.prompt_lines", &Value::Null).expect("directives.prompt_lines answers");
+        let dir_line = out["text"].as_str().expect("directives text").lines().next().expect("header line");
+
+        let hl_settings = headline(&[("away.ending_headline_format", json!("ACL<n> // <change>"))]);
+        let hl_posture = ending_lane(
+            Path::new("."),
+            &hl_settings,
+            &BTreeMap::new(),
+            None,
+            Some(HIM),
+            || Arrival::Passive,
+            || Ok(None),
+            || false,
+            4096,
+            false,
+        )
+        .block
+        .expect("headline posture line");
+        let hl_short = ending_short(&hl_settings, None);
+        let quiet_posture = ending_lane(
+            Path::new("."),
+            &hl_settings,
+            &BTreeMap::new(),
+            None,
+            Some(HIM),
+            || Arrival::Passive,
+            || Ok(None),
+            || true,
+            4096,
+            false,
+        )
+        .block
+        .expect("quiet marker posture line");
+
+        // Owner-directives no longer unconditionally demands naming every [slug].
+        assert!(!dir_line.contains("names each [slug]"), "unconditional slug wording must be gone: {dir_line}");
+        assert!(
+            dir_line.contains("[slug] only when its state changed since the last headline, else . stands"),
+            "owner-directives must align on changed-slug-or-dot: {dir_line}"
+        );
+        // Headline posture (full and short) states the same rule instead of contradicting it.
+        assert!(
+            hl_posture.contains("[slug] only when its state changed since the last headline, else . alone stands"),
+            "headline posture must align on changed-slug-or-dot: {hl_posture}"
+        );
+        assert!(
+            hl_short.contains("[slug] only when its state changed since the last headline, else . alone stands"),
+            "headline short reminder must align on changed-slug-or-dot: {hl_short}"
+        );
+        // Quiet marker posture keeps exact `.` while explicitly routing changed directive [slug]s to a row.
+        assert!(
+            quiet_posture.contains("final text is exactly .")
+                && quiet_posture.contains("directive [slug] whose state changed")
+                && quiet_posture.contains("as a row"),
+            "quiet marker posture must route changed directive slugs to a row: {quiet_posture}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn away_ending_forbids_repeating_open_owner_cards() {
+        let s = headline(&[]);
+        let full = ending_directive(&s, None);
+        let short = ending_short(&s, None);
+        assert!(
+            full.contains("already-open owner card"),
+            "full headline ending directive must forbid repeating open owner cards: {full}"
+        );
+        assert!(
+            short.contains("already-open owner card"),
+            "short headline ending reminder must forbid repeating open owner cards: {short}"
+        );
     }
 }

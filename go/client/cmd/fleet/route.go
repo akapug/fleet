@@ -178,9 +178,17 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet chat retire-rooms":    serveCLI("chat", "retire-rooms"),
 	"fleet chat seats":           serveChatSeats,
 	"fleet chat claims":          serveCLI("chat", "claims"),
+	"fleet chat machine-key":     serveCLI("chat", "machine-key"),
 	"fleet chat roster":          serveChatSeats,
 	"fleet dm":                   servedBy(chatPostAs("dm")),
 	"fleet map":                  serveCLI("map"),
+	"fleet room":                 serveCLI("room"),
+	"fleet room admit":           serveCLI("room", "admit"),
+	"fleet room dismiss":         serveCLI("room", "dismiss"),
+	"fleet room fleets":          serveCLI("room", "fleets"),
+	"fleet room join":            serveCLI("room", "join"),
+	"fleet room leave":           serveCLI("room", "leave"),
+	"fleet room knows":           serveCLI("room", "knows"),
 	"fleet loop":                 serveCLI("loop"),
 	"fleet land meter":           serveCLI("land", "meter"),
 	"fleet land lease":           serveCLI("land", "lease"),
@@ -334,6 +342,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fleet web read":              serveWebRead,
 	"fleet upstream-watch":        serveCLI("upstream-watch"),
 	"fleet jobs":                  serveCLI("jobs"),
+	"fleet programs":              servePrograms,
 	"fleet notary":                serveCLI("notary"),
 	"fleet who":                   serveCLI("who"),
 	"fleet fleet":                 serveCLI("fleet"),
@@ -408,6 +417,7 @@ var routeHandlers = map[string]func(args []string, call routeCall) routeOutcome{
 	"fab slice-limits":            serveCLI("slice-limits"),
 	"fab score":                   serveCLI("score"),
 	"fleet projects":              serveCLI("projects"),
+	"fleet projects account":      serveCLI("projects", "account"),
 	"fleet team":                  serveCLI("team"),
 	"fleet team set":              serveCLI("team", "set"),
 	"fleet projects list":         serveCLI("projects", "list"),
@@ -979,7 +989,7 @@ func publishedSubverb(table *routeTable, verb string, rest []string) string {
 		return ""
 	}
 	// The command's own published words are the sub-verbs the front knows for this verb.
-	// For "fleet projects", the front's projects.rs SUBVERBS names: state, say, residency, credhome, add, forget,
+	// For "fleet projects", the front's projects.rs SUBVERBS names: account, state, say, residency, credhome, add, forget,
 	// restore, forgotten, repoint, remove-clone, publish, gate, list, move, onboard.
 	// The routes table only has the routes that are actually routed (list, move, publish), but the front knows more.
 	// Check both the routes table and the front's known sub-verbs.
@@ -990,7 +1000,7 @@ func publishedSubverb(table *routeTable, verb string, rest []string) string {
 	// This is a hardcoded list because the Go client cannot read the Rust front's constants at runtime.
 	if verb == "fleet projects" {
 		frontProjectsSubverbs := []string{
-			"state", "say", "residency", "credhome", "add", "forget",
+			"account", "state", "say", "residency", "credhome", "add", "forget",
 			"restore", "forgotten", "repoint", "remove-clone", "publish", "gate", "list", "move", "onboard",
 		}
 		if slices.Contains(frontProjectsSubverbs, word) {
@@ -1027,23 +1037,16 @@ func (t *routeTable) serviceFor(product string) (routeService, bool) {
 	return routeService{}, false
 }
 
+// frontSocket is the fleet service's socket this release's table names, under the fleet global dir: the one every routed
+// verb dials. It is the table's answer, never the home's default (<global>/run/fleetd.sock), which on a paired estate is
+// the old release's hook resident. Each caller keeps its own failure policy: the error says which half was missing.
+// When FLEETD_SOCK is set, that socket is used.
 func (t *routeTable) frontSocket() (string, error) {
 	service, ok := t.serviceFor("fleet")
 	if !ok || service.Socket == "" {
 		return "", fmt.Errorf("%s names no fleet service", routesFile)
 	}
 	return resolveFrontSocketPath(service.Socket)
-}
-
-// resolveFrontSocketForTree resolves the front socket for a release tree through the same single path as frontSocket:
-// routes.json when present, falling back to FLEETD_SOCK -> front.socket_dir -> default fleetd-front/run/fleetd.sock.
-func resolveFrontSocketForTree(tree string) (string, error) {
-	if table, err := loadRoutes(tree); err == nil {
-		if sockPath, err := table.frontSocket(); err == nil {
-			return sockPath, nil
-		}
-	}
-	return resolveFrontSocketPath(filepath.Join("fleetd-front", "run", "fleetd.sock"))
 }
 
 func resolveFrontSocketPath(serviceSocket string) (string, error) {
@@ -1054,64 +1057,7 @@ func resolveFrontSocketPath(serviceSocket string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("no fleet home: %w", err)
 	}
-	if dir, err := frontSocketDirFromSettings(global); err != nil {
-		return "", err
-	} else if dir != "" {
-		return filepath.Join(dir, "fleetd.sock"), nil
-	}
 	return filepath.Join(global, serviceSocket), nil
-}
-
-// frontSocketDirFromSettings reads `front.socket_dir` from `<global>/settings.json` (falling back to
-// `$HOME/.fleet/_global/settings.json` only on EACCES for an isolated OS user whose FLEET_HOME is 0700).
-// Like fleetd-front, use the table socket if settings cannot be read or decoded,
-// but refuse an invalid explicit override in a readable settings object.
-func frontSocketDirFromSettings(global string) (string, error) {
-	readDir := func(path string) (string, bool, error) {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return "", errors.Is(err, os.ErrPermission), nil
-		}
-		var doc map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return "", false, nil
-		}
-		val, ok := doc["front.socket_dir"]
-		if !ok {
-			return "", false, nil
-		}
-		var str string
-		if err := json.Unmarshal(val, &str); err != nil {
-			return "", false, fmt.Errorf("%s: front.socket_dir must be a string path", path)
-		}
-		trimmed := strings.TrimSpace(str)
-		if trimmed == "" {
-			return "", false, nil
-		}
-		if !filepath.IsAbs(trimmed) {
-			return "", false, fmt.Errorf("front.socket_dir must be an absolute path")
-		}
-		for _, part := range strings.Split(filepath.ToSlash(trimmed), "/") {
-			if part == ".." {
-				return "", false, fmt.Errorf("front.socket_dir must not contain ..")
-			}
-		}
-		return filepath.Clean(trimmed), false, nil
-	}
-	dir, denied, err := readDir(filepath.Join(global, "settings.json"))
-	if err != nil || dir != "" {
-		return dir, err
-	}
-	if denied {
-		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
-			fallback := filepath.Join(home, ".fleet", "_global", "settings.json")
-			if fallback != filepath.Join(global, "settings.json") {
-				dir, _, err = readDir(fallback)
-				return dir, err
-			}
-		}
-	}
-	return "", nil
 }
 
 func routeFail(format string, args ...any) {
@@ -1218,6 +1164,10 @@ func runRouted(product string, args []string) {
 					}
 				}
 			} else if route == routeRetired {
+				if at := len(strings.Fields(verb)) - 1; len(args) > at && !strings.HasPrefix(args[at], "-") && !asksHelp(args) && len(movedUnder(table, release, verb)) > 0 {
+					fmt.Fprintf(os.Stderr, "%s: no verb %q; `%s --help` lists its verbs. Nothing changed.\n", verb, args[at], verb)
+					os.Exit(exitRetired)
+				}
 				answerRetired(verb, args, endRowPointer(verb, row.Successor, args))
 			} else {
 				answerNotYet(verb, args, row.Successor)
@@ -1782,7 +1732,7 @@ func (t *routeTable) unwrapped(release string) []string {
 // followPin moves a door-pinned seat onto its pin before any routing: front-seats/<seat> names a release. A pin that
 // exists and does not read fails loudly, never falling back: that seat would run code its pin says it is not.
 func followPin(release string, table *routeTable, product string, args []string) {
-	seat := os.Getenv("FLEET_CHAT_NAME")
+	seat := ownkey.CurrentSeatEnv()
 	root := filepath.Dir(filepath.Dir(release))
 	if seat == "" || strings.ContainsAny(seat, "/\x00") || seat == "." || seat == ".." ||
 		filepath.Base(filepath.Dir(release)) != "releases" {
@@ -2003,8 +1953,8 @@ func runRoutes(args []string) {
 		return
 	}
 	if len(args) > 0 && args[0] == "notyet" {
-		// This verb's answer IS the rows, `why` included, which the dispatch projection sheds (routeclient.py
-		// DROPPED_ROW_KEYS). It reads the release's whole table; every other call keeps the projection.
+		// This verb's answer IS the rows, `why` included, which the dispatch projection sheds (scripts/routes-client
+		// KEYS). It reads the release's whole table; every other call keeps the projection.
 		if whole := readWholeRoutes(release); whole != nil {
 			table = whole
 		}

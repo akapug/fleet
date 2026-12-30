@@ -386,7 +386,7 @@ pub fn read_chat_beacon_with(ctx: &LiveFactContext, proc: &dyn fleetd_seats::cen
         }
     };
     let pane = record.is_some_and(|r| {
-        r.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::hookless(h, Some(r)))
+        r.get("harness").and_then(Value::as_str).is_some_and(|h| fleetd_seats::recipe::fleet_wakes(h, Some(r)))
     });
     if pane { return Ok(stop_ok()); }
     let latch = fleetd_chat::stopread::latch_path(&store, &stop_room(ctx), &seat, ctx.session_id(), BEACON_LATCH);
@@ -494,7 +494,7 @@ fn newest_arm(global_dir: &Path, seat: &str) -> Option<Arm> {
         }
     }
     // A wait armed with no proved process is the seat's unproven record, not a row: still an arm, so the latch moves on
-    // it (epoch `unproven:<armed>`), and it is never read as a live waiter (that is `seat_waiter`'s /proc scan alone).
+    // it (epoch `unproven:<armed>`), and it is never read as a live waiter (that is `seat_waiter_with_lazy_options`'s /proc scan alone).
     if let Some(row) = read_json_opt(&fleetd_chat::beacons::unproven_path(global_dir, seat)).ok().flatten() {
         let at = row.get("armed").and_then(Value::as_f64).unwrap_or(0.0);
         if best.as_ref().is_none_or(|(b, _)| at > *b) {

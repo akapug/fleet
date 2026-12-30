@@ -1,7 +1,7 @@
 use super::*;
 
 const ADOPT_USAGE: &str = "usage: fleet seat add <seat> --adopt-launch PATH [--provider P] [--upstream-model M] [--model M] [--plan P] [--replace] [--dry-run]";
-const ADD_USAGE: &str = "usage: fleet seat add <seat> [--cli CLI] [--harness claude-native|claude-proxy|vendor-cli] [--family F] [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--endpoint URL [--token-file PATH]] [--agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R [--with-rights]] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--replace] [--dry-run]\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository; without it a named home is seeded with preferences only\n  --role R records the role and names the rights it would bring (seats.role_grants); --with-rights gives them to the seat's key\n  what you leave out is taken from the seat name's ending, the programs on PATH and your git folder, and said; --harness then --family name it yourself";
+const ADD_USAGE: &str = "usage: fleet seat add <seat> [--cli CLI] [--harness claude-native|claude-proxy|vendor-cli] [--family F] [--project P] [--model M] [--provider P] [--upstream-model M] [--plan P] [--proxy-port N | --proxy-dir DIR] [--endpoint URL [--token-file PATH]] [--agent-cmd C] [--driver-state DIR] [--cwd DIR | --worktree DIR] [--pane-host H] [--role R [--with-rights]] [--room R] [--config-home DIR] [--approve-start] [--title T] [--repo DIR] [--node N] [--test] [--replace] [--dry-run]\n  a Claude agent is named after its area (<project>-<area>-claude); --test marks a test seat, which takes any name\n  --approve-start (with an absolute --config-home and --cwd) lets the seat's first start trust that worktree and its repository; without it a named home is seeded with preferences only\n  --role R records the role and names the rights it would bring (seats.role_grants); --with-rights gives them to the seat's key\n  what you leave out is taken from the seat name's ending, the programs on PATH and your git folder, and said; --harness then --family name it yourself";
 
 const ADD_VALUED: [&str; 36] = [
     "--harness", "--pane-host", "--cwd", "--role", "--room", "--project", "--model", "--config-home", "--title",
@@ -185,6 +185,7 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
     if let Some(denied) = role_refusal(duty, call, flags.get("--role").map(String::as_str), "fleet seat add") { return denied; }
     let with_rights = flags.contains_key("--with-rights");
     let mut record = Map::new();
+    if flags.contains_key("--test") { record.insert("test".into(), json!(true)); }
     match flags.get("--role").map(|role| (role.trim().to_lowercase(), role_gives(duty, role))) {
         None if with_rights => return CliAnswer::refuse(2, "fleet seat add: --with-rights gives the rights of the role --role names; name one. Nothing was recorded".into()),
         // The seat_keys pass after the add gives the key what the record says was given with the role, and nothing else.
@@ -330,18 +331,37 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
     // home (a proxy's, whose home is `<folder>/claude`) supplies it, as the add below writes the folder's facts under
     // its own words.
     let folder_home = matches!(&slot, record::AddSlot::Folder(base) if base.get("config_home").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty()));
-    if homeless_claude(&record).is_some() && !folder_home {
-        let own = duty.global_dir.join("seats").join(seat).join("claude");
+    let vendor_homeless = record.get("harness").and_then(Value::as_str) == Some(crate::recipe::VENDOR_CLI)
+        && !record.get("config_home").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty());
+    if (homeless_claude(&record).is_some() || vendor_homeless) && !folder_home {
+        // A project with an account of its own gives its agents that account's folder; one that does not read, none at all.
+        let bound = if super::rehome::spends_home_login(&record) {
+            crate::ownaccount::of(&duty.global_dir, record.get("project").and_then(Value::as_str).unwrap_or_default())
+        } else { Ok(None) };
+        let bound = match bound {
+            Ok(bound) => bound,
+            Err(why) => return CliAnswer::refuse(1, format!("fleet seat add: {seat}: {why}. Nothing was recorded")),
+        };
+        let own = bound.as_ref().map_or_else(
+            || duty.global_dir.join("seats").join(seat).join(if vendor_homeless { record.get("cli").and_then(Value::as_str).unwrap_or("cli") } else { "claude" }),
+            |b| b.home.clone());
         let fresh = !own.exists();
+        if let Some(b) = bound.as_ref().filter(|_| fresh) {
+            return CliAnswer::refuse(1, format!("fleet seat add: {seat}: project {0} has an account of its own, and its folder {1} is gone: `fleet projects account {0} {2} --apply` makes it again. Nothing was recorded",
+                b.project, own.display(), if b.key.is_some() { "--api-key" } else { "--sign-in" }));
+        }
         // A seat's own folder that holds a login stays its home, as a --replace finds it.
-        let shared = if crate::rehome::account_of(&own).is_some() { Err(None) } else { super::rehome::shared_home(duty, seat, &record) };
+        let shared = if bound.is_some() || crate::rehome::account_of(&own).is_some() { Err(None) } else { super::rehome::shared_home(duty, seat, &record) };
         let shown = shared.as_ref().unwrap_or(&own).to_string_lossy().into_owned();
         took.push(match &shared {
+            _ if bound.is_some() => format!("--config-home {shown}: the account of its own project (fleet projects account), never the one this Fleet is signed in on"),
             Ok(_) => format!("--config-home {shown}: the fleet home, signed in (accounts.fleet_home_path); --config-home DIR names another"),
             Err(None) => format!("--config-home {shown}: the seat's own folder (--config-home)"),
             Err(Some(why)) => format!("--config-home {shown}: the seat's own folder, not the fleet home: {why} (--config-home)"),
         });
-        if shared.is_err() && fresh && !record.contains_key("endpoint") && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_NATIVE) {
+        if let Some(bound) = bound.as_ref().filter(|b| b.key.is_none() && crate::rehome::account_of(&b.home).is_none()) {
+            took.push(format!("sign in: after `fleet seat spawn {seat}` whoever owns the account of project {} types /login in its window and signs in there, once for all its agents", bound.project));
+        } else if shared.is_err() && fresh && !record.contains_key("endpoint") && record.get("harness").and_then(Value::as_str) == Some(crate::recipe::CLAUDE_NATIVE) {
             took.push(format!("sign in: that home has no login yet; after `fleet seat spawn {seat}`, type /login in the seat's window. A model behind an address of your own needs no sign-in: `fleet seat add {seat} --replace --harness claude-native --family claude --project PROJECT --room ROOM --cwd DIR --endpoint URL --token-file PATH --approve-start` names it, and Fleet starts the agent with that endpoint and key"));
         }
         record.insert("config_home".into(), json!(shown));
@@ -359,8 +379,10 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
     // reads only this stamp (`home::minted_cwd`), so a named home gets preferences alone unless the operator says so.
     if flags.contains_key("--approve-start") {
         let named = |key: &str| record.get(key).and_then(Value::as_str).filter(|s| Path::new(s).is_absolute()).map(str::to_owned);
-        let (Some(home), Some(wt)) = (named("config_home"), named("worktree")) else {
-            return CliAnswer::refuse(1, "fleet seat add: --approve-start binds a home to a worktree, so it needs an absolute --config-home and --cwd. Nothing was recorded".into());
+        let (home, wt) = (named("config_home"), named("worktree"));
+        let (home_missing, cwd_missing) = (home.is_none(), wt.is_none());
+        let (Some(home), Some(wt)) = (home, wt) else {
+            return CliAnswer::refuse(1, approve_start_refusal(duty, call, seat, rest, &flags, home_missing, cwd_missing));
         };
         record.insert("minted_home".into(), crate::home::approval_stamp(&home, &wt));
     }
@@ -384,13 +406,8 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
         )];
         let carries = crate::carryoptin::power_compact(None, record.get("harness").and_then(Value::as_str));
         if carries {
-            let family = record.get("family").and_then(Value::as_str);
-            let words = start_settings_map(&duty.global_dir).ok().and_then(|map| map.get(crate::carryoptin::OPTIN_BYTES_KEY).cloned());
-            if let Some(bytes) = crate::carryoptin::bound_from_words(words.as_ref(), family) {
-                lines.push(format!("  power compaction: on by default, max_carry_bytes {bytes} ({}; no file entry written)", crate::carryoptin::OPTIN_BYTES_KEY));
-            } else {
-                lines.push("  power compaction: on by default (no default bound word names its family; the opt-in file only overrides)".to_owned());
-            }
+            let bytes = crate::carryoptin::DEFAULT_OPTIN_CARRY_BYTES;
+            lines.push(format!("  power compaction: on by default, max_carry_bytes {bytes} (no file entry written)"));
         }
         lines.push(format!("  {}", match start_settings_map(&duty.global_dir) {
             Ok(map) => crate::keycheck::add_plan(&duty.global_dir, &|key| map.get(key).cloned().unwrap_or(Value::Null), &duty.proc_root, seat, &record),
@@ -416,6 +433,7 @@ pub(super) fn seat_add(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> Cl
             }
             lines.extend(room.iter().map(|dir| format!("  {}", make_own_room(seat, dir))));
             lines.extend(no_room.iter().map(|why| format!("  {why}")));
+            lines.extend(super::windows::window_from_server(duty, call, seat, &record));
             lines.extend(crate::team::join_at_open(&duty.global_dir, seat, &record, call.caller).into_iter().map(|words| format!("  {words}")));
             if let Some(dir) = record.get("worktree").and_then(Value::as_str) {
                 lines.extend(duty.start_trust_warning(seat, &record, Path::new(dir), true).map(|words| format!("  {words}")));
@@ -472,6 +490,36 @@ fn make_own_room(seat: &str, dir: &str) -> String {
 /// first unknown flag. A boolean flag binds `String::new()`, so presence is `contains_key`.
 enum AddScan { Help, Words(Vec<String>, BTreeMap<String, String>), Unknown(String) }
 
+const RELATIVE_HOME_FLAGS: [&str; 3] = ["--config-home", "--cwd", "--worktree"];
+fn approve_start_refusal(duty: &SeatsDuty, call: &Call<'_>, seat: &str, rest: &[String], flags: &BTreeMap<String, String>, home_missing: bool, cwd_missing: bool) -> String {
+    let sentence = "fleet seat add: --approve-start binds a home to a worktree, so it needs an absolute --config-home and --cwd. Nothing was recorded";
+    let here = || call.request.get("cwd").and_then(Value::as_str).filter(|dir| Path::new(dir).is_absolute()).map(Path::new);
+    // The words typed, with a relative value of a home flag read against the folder this call was made in: `Components`
+    // drops the `.` and `..` it leaves, so `--cwd .` becomes the folder itself and not a path ending in `/.`.
+    let mut words: Vec<String> = vec!["fleet".to_owned(), "seat".to_owned(), "add".to_owned()];
+    let mut typed = rest.iter();
+    while let Some(word) = typed.next() {
+        words.push(word.clone());
+        if !ADD_VALUED.contains(&word.as_str()) { continue; }
+        // As in scan_add, the next word is a value even if it looks like another flag.
+        let Some(value) = typed.next() else { return sentence.to_owned() };
+        if RELATIVE_HOME_FLAGS.contains(&word.as_str()) && !Path::new(value).is_absolute() {
+            let Some(base) = here() else { return sentence.to_owned() };
+            words.push(base.join(value).components().collect::<PathBuf>().to_string_lossy().into_owned());
+        } else {
+            words.push(value.clone());
+        }
+    }
+    // A flag the words left out is added with the real path; one they typed stands as it now reads.
+    if home_missing && !flags.contains_key("--config-home") {
+        match crate::record::seat_dir(&duty.global_dir.join("seats"), seat) { Ok(dir) => { words.push("--config-home".into()); words.push(dir.to_string_lossy().into_owned()); }, Err(_) => return sentence.to_owned() }
+    }
+    if cwd_missing && !flags.contains_key("--cwd") && !flags.contains_key("--worktree") {
+        match here() { Some(dir) => { words.push("--cwd".into()); words.push(dir.to_string_lossy().into_owned()); }, None => return sentence.to_owned() }
+    }
+    format!("{sentence} Run: {}", words.iter().map(|word| fleetd_infra::shell::quote(word)).collect::<Vec<_>>().join(" "))
+}
+
 fn scan_add(rest: &[String]) -> Result<AddScan, String> {
     let (mut words, mut seen, mut i) = (Vec::new(), BTreeMap::<String, String>::new(), 0);
     while i < rest.len() {
@@ -482,7 +530,7 @@ fn scan_add(rest: &[String]) -> Result<AddScan, String> {
             if seen.contains_key(word) { return Err(format!("{word} wants one value")); }
             seen.insert(word.to_owned(), value.clone());
             i += 2;
-        } else if word == "--replace" || word == "--dry-run" || word == "--mint-proxy" || word == "--approve-start" || word == "--with-rights" {
+        } else if word == "--replace" || word == "--dry-run" || word == "--mint-proxy" || word == "--approve-start" || word == "--with-rights" || word == "--test" {
             seen.insert(word.to_owned(), String::new());
             i += 1;
         } else if word.starts_with("--") {

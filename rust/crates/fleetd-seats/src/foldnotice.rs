@@ -11,7 +11,7 @@ pub struct CarriedCron {
 }
 
 /// The tail window an over-bound fold read instead of its whole source: a seat whose fold would need more child memory
-/// than `compaction.fold_child_memory_bytes` folds the last `compaction.fold_source_tail_bytes` of its transcript
+/// than the child memory bound (10.5 GiB) folds the last 1 GiB tail window of its transcript
 /// (foldprocess::fold_source). The fold names both the window and the whole source.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceWindow {

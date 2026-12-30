@@ -136,7 +136,7 @@ pub trait Readers: Send + Sync {
         self.state_dir()
     }
     /// The seat's cap as the spawn door admits it: a count, or for an uncapped word the declared width
-    /// (`fleetd_infra::DECLARED_UNCAPPED_WIDTH`); None only when no law names a width.
+    /// (`subagent_cap.declared_uncapped_width`); None only when no law names a width.
     fn limit(&self, seat: &str) -> Result<Option<i64>, Unread>;
     /// The seat's project and provider word, as its memo says them.
     fn project(&self, seat: &str) -> Value;
@@ -1079,12 +1079,14 @@ fn project_of(record: Option<&Value>, roster: Option<&Value>) -> Value {
     roster.and_then(|r| r.get("project")).cloned().unwrap_or(Value::Null)
 }
 
-/// Whether `seat` of `family` is in an advisory mode under `bones.idleseat.advisory_modes`: its family (or pool family
+/// Whether `seat` of `family` is in an advisory mode under `ADVISORY_MODES` (`codex=SIP`): its family (or pool family
 /// word) is named by a `<family>=<MODE>[+<MODE>]` rule AND the seat's actual measured pool mode matches one of those
-/// modes. A family merely mentioned in the setting while running in another mode (e.g. `codex=SIP` while in `NORMAL` or
+/// modes. A family merely mentioned while running in another mode (e.g. `codex=SIP` while in `NORMAL` or
 /// `BURN`) is NOT advisory.
+const ADVISORY_MODES: [&str; 1] = ["codex=SIP"];
+
 fn advisory_mode_for(
-    advisory_words: &[String],
+    advisory_words: &[&str],
     family: &str,
     pool_family: &str,
     seat_mode: Option<&str>,
@@ -1101,7 +1103,7 @@ fn advisory_mode_for(
 
 /// Whether `seat` (or its `family`) has a configured prepaid API-credit account that is NOT currently draining.
 /// Resolves the same key `Credit::gate` uses (seat first, else family), so a family-keyed draining account (such as
-/// `openai-api-astra` for `fleet-astra-demosb`) is never mistaken for non-draining prepaid credit.
+/// `openai-api-astra` for `fleet-astra-demovb`) is never mistaken for non-draining prepaid credit.
 fn prepaid_non_draining(credit: &crate::apicredit::Credit, seat: &str, family: Option<&str>) -> bool {
     let key = [Some(seat), family]
         .into_iter()
@@ -1123,7 +1125,7 @@ fn strength_for(held: &crate::resident::Held, root: &Path, seat: &str, now: f64)
         _ => None,
     };
     let rest = |f: &dyn Fn(&fleetd_seats::wake::rest::RestRecord) -> bool| rested.as_ref().filter(|r| f(r)).is_some();
-    let advisory_words = s.words("bones.idleseat.advisory_modes");
+    let advisory_words = &ADVISORY_MODES;
     let advisory_mode = family.as_deref().is_some_and(|fam| {
         let pool_fam = crate::modes::family_word(fam, &s);
         let has_rule = advisory_words.iter().filter_map(|w| w.split_once('=')).any(|(f, _)| {
@@ -1144,7 +1146,7 @@ fn strength_for(held: &crate::resident::Held, root: &Path, seat: &str, now: f64)
             .ok()
             .and_then(|(modes, _)| crate::modes::seat_mode(&modes, fam, project, seat, &s))
             .map(|(m, _)| m);
-        advisory_mode_for(&advisory_words, fam, &pool_fam, mode.as_deref())
+        advisory_mode_for(advisory_words, fam, &pool_fam, mode.as_deref())
     });
     let facts = crate::board::StrengthFacts {
         credit_shut: held.inputs.credit_gate(seat).is_some(),
@@ -1190,7 +1192,7 @@ impl Readers for Wired {
                     .inputs
                     .word_width(s, -1)
                     .map(|w| Some(w as i64))
-                    .ok_or_else(|| Unread::Other(format!("{}: declared uncapped width is no count", cap.source))),
+                    .ok_or_else(|| Unread::Other(format!("{}: subagent_cap.declared_uncapped_width is no count", cap.source))),
                 Limit::Unknown => Err(Unread::Other(cap.source)),
             },
             Err(raised) if raised.kind == "FamilyUnknown" => Err(Unread::FamilyUnknown),
@@ -1270,18 +1272,29 @@ impl Readers for Wired {
         let Ok(memos) = held.room.fresh(s, now) else { return };
         let modes = crate::reading::modes_sample_from_held(&held.inputs, &held.room, held.publication_fresh_until, now)
             .map(|(modes, _)| modes).unwrap_or_default();
-        let (mut seats, mut pools) = (Map::new(), BTreeMap::<String, (i64, Option<i64>)>::new());
+        let (mut seats, mut pools) = (Map::new(), BTreeMap::<String, (i64, Option<i64>, i64)>::new());
+        // Every agent of a pool has a say in what it may reach, resting ones too.
+        let mut members = BTreeMap::<String, Vec<&str>>::new();
+        for (name, seat) in held.inputs.register.iter().flatten().filter(|(_, seat)| seat.gone.is_none()) {
+            if let Ok(family) = seat.family.as_deref() {
+                members.entry(crate::doorb::pool_of(family, seat.project.as_deref(), s)).or_default().push(name);
+            }
+        }
         for m in &memos {
             let (Some(family), Some(running)) = (m.family.as_deref(), m.running) else { continue };
             let pool = crate::doorb::pool_of(family, m.project.as_deref(), s);
             let in_budget = |b: &crate::words::Budget| held.inputs.members(b).iter().any(|(n, _)| *n == m.name);
             let (lanes, _, _) = crate::modes::family_width(family, m.project.as_deref(), Some(&m.name), in_budget, &held.inputs.budgets, &modes, s);
-            let (working, of) = pools.entry(pool.clone()).or_default();
+            let (working, of, awake) = pools.entry(pool.clone()).or_default();
             *working += running - m.waiting.unwrap_or(0);
             *of = of.or(lanes);
+            *awake += m.cap.as_i64().unwrap_or(0).max(0);
             seats.insert(m.name.clone(), json!(pool));
         }
-        let pools: Map<String, Value> = pools.into_iter().map(|(pool, (working, of))| (pool, json!({"working": working, "of": of}))).collect();
+        let pools: Map<String, Value> = pools.into_iter().map(|(pool, (working, lanes, awake))| {
+            let of = held.inputs.pool_limit(members.get(&pool).map_or(&[][..], Vec::as_slice), pool.contains('@'), lanes, awake);
+            (pool, json!({"working": working, "of": of}))
+        }).collect();
         let work = self.work(seats.keys(), now);
         let text = json!({"at": now, "seats": seats, "pools": pools, "work": work}).to_string();
         let _ = fleetd_infra::fs::replace_atomic(&self.state_dir().join("pool-helpers.json"), text.as_bytes(),
@@ -1547,7 +1560,8 @@ fn run<R: Readers>(
     prove: fn(Option<&Harness>, &BTreeSet<String>) -> Option<Harness>,
 ) {
     let period = || {
-        let sample = live.readers.number("bones.lanecap.sample_s");
+        const LANECAP_SAMPLE_S: f64 = 60.0;
+        let sample = LANECAP_SAMPLE_S;
         let half = live.readers.number("stopguard.slots_memo_s") / 2.0;
         let p = if sample >= 1.0 { half.min(sample) } else { half };
         if p.is_finite() && p >= 1.0 { p } else { 1.0 }
@@ -2210,17 +2224,19 @@ mod tests {
             orchestration_usd: 0.0,
             drain_campaign_usd: drain_usd,
             empty_since: None,
+            rest: None,
+            refused_at: None,
             requests: 1,
             unread: 0,
             gated: None,
         };
         credit.accounts.insert("openai-api-astra".into(), Ok(acct(0.0)));
-        assert!(prepaid_non_draining(&credit, "fleet-astra-demosb", Some("openai-api-astra")));
+        assert!(prepaid_non_draining(&credit, "fleet-astra-demovb", Some("openai-api-astra")));
         // Family-keyed account actively draining must NOT count as non-draining prepaid credit.
         credit.accounts.insert("openai-api-astra".into(), Ok(acct(40.0)));
-        assert!(!prepaid_non_draining(&credit, "fleet-astra-demosb", Some("openai-api-astra")));
+        assert!(!prepaid_non_draining(&credit, "fleet-astra-demovb", Some("openai-api-astra")));
         // Advisory order must match the seat's actual mode, not merely name the family.
-        let rules = vec!["codex=SIP".to_owned()];
+        let rules = ["codex=SIP"];
         assert!(advisory_mode_for(&rules, "codex", "codex", Some("SIP")));
         assert!(!advisory_mode_for(&rules, "codex", "codex", Some("NORMAL")));
         assert!(!advisory_mode_for(&rules, "codex", "codex", Some("BURN")));

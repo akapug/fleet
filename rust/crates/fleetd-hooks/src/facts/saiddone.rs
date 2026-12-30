@@ -366,10 +366,6 @@ fn to_json(v: &PyJson) -> Value {
 
 fn json(v: Option<&PyJson>) -> Value { v.map_or(Value::Null, to_json) }
 
-/// `acts` joins string values in written order, except Bash, which reads only `command`.
-/// `agyPart` replaces remapped calls' inputs with just the named arguments below, coercing even non-strings.
-/// Under `acts`, a call that is no act has no input. A `to` is read by name, so it stays whole, and so does an agy
-/// argument, which is JSON the rule decodes.
 fn pairs(call: &PyJson, agy: bool, acts: Option<&Acts>) -> Value {
     let Some(PyJson::Object(items)) = call.get(if agy { "args" } else { "input" }) else {
         return if agy { Value::Array(Vec::new()) } else { Value::Null };
@@ -377,6 +373,7 @@ fn pairs(call: &PyJson, agy: bool, acts: Option<&Acts>) -> Value {
     let name = call.get("name").and_then(PyJson::as_str).unwrap_or_default();
     Value::Array(items.iter().filter(|(k, v)| match (agy, name) {
         (_, "Bash") => k == "command",
+        (_, "REPL" | "Eval") => k == "code",
         (true, "run_command") => k == "CommandLine",
         (true, "edit_file" | "write_file") => k == "Path",
         (true, "send_message") => k == "Recipient" || k == "Message",
@@ -384,7 +381,7 @@ fn pairs(call: &PyJson, agy: bool, acts: Option<&Acts>) -> Value {
         (true, "post_message") => k == "text",
         _ => matches!(v, PyJson::Str(_)) && acts.is_none_or(|a| a.tools.iter().any(|t| t == name)),
     }).map(|(k, v)| Value::Array(vec![Value::String(k.clone()), match (acts, v) {
-        (Some(a), PyJson::Str(s)) if !agy && name != "Bash" && k != "to" => Value::String(act_text(s, a.chars)),
+        (Some(a), PyJson::Str(s)) if !agy && name != "Bash" && !(matches!(name, "REPL" | "Eval") && k == "code") && k != "to" => Value::String(act_text(s, a.chars)),
         _ => to_json(v),
     }])).collect())
 }

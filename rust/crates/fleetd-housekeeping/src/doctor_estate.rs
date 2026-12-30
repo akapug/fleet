@@ -47,7 +47,7 @@ impl EstateContext {
             .map(|h| PathBuf::from(h).join(".local/bin"));
         let artifact_root = settings.text("seats.artifact_root");
         Self {
-            durable_dir: state_root.join(settings.text("chat.durable_dir")),
+            durable_dir: state_root.join("chat-durable"),
             artifacts_dir: (!artifact_root.is_empty()).then(|| fleet_global.join(artifact_root)),
             follower_state: follower_state(fleet_global),
             pause_registry: fleet_global.join(".state").join("pauses.jsonl"),
@@ -229,12 +229,176 @@ pub fn check_estate(ctx: &EstateContext, now_s: f64) -> Vec<Check> {
         ctx.unanswered_tail_bytes.min(64 * MIB),
     ));
     out.push(check_sensors(&ctx.fleet_global, now_s));
+    out.push(crate::doctor::unread_settings_check(&ctx.fleet_global));
     crate::doctor::guard_check_names(out)
+}
+
+#[derive(Debug, Clone)]
+pub struct Computer<'a> {
+    /// `std::env::consts::OS`: "linux", "macos", ...
+    pub os: &'a str,
+    /// `/proc/version`'s text; empty where it does not read.
+    pub proc_version: &'a str,
+    /// `/.dockerenv` or `/run/.containerenv` exists: this is a container.
+    pub container: bool,
+    /// The server's login service is set up: see [`starts_at_login`].
+    pub service_enabled: bool,
+    /// `/var/lib/systemd/linger/<user>` exists: the user manager runs at boot, so a unit comes back.
+    pub linger: bool,
+}
+
+/// Owned form of [`Computer`], so [`read_computer`] can hand back a `Computer` that borrows from it.
+#[derive(Debug, Default)]
+pub struct ComputerOwned {
+    pub os: &'static str,
+    pub proc_version: String,
+    pub container: bool,
+    pub service_enabled: bool,
+    pub linger: bool,
+}
+
+impl ComputerOwned {
+    /// The borrowed [`Computer`] view of the owned facts.
+    pub fn computer(&self) -> Computer<'_> {
+        Computer {
+            os: self.os,
+            proc_version: &self.proc_version,
+            container: self.container,
+            service_enabled: self.service_enabled,
+            linger: self.linger,
+        }
+    }
+}
+
+/// The name `fleet doctor` prints the line under; it is news, never a fault.
+const COMPUTER_NAME: &str = "this computer";
+
+/// The `fleet doctor` line: what kind of computer this is, and whether Fleet starts again after a restart there. Always
+/// OK — it tells, it finds no fault, and a fresh install still exits 0. "yes" needs the service and, on Linux/WSL,
+/// linger; a Mac needs the plist only; a container answers "unknown". A "no" names the one missing thing.
+pub fn check_computer(computer: &Computer) -> Check {
+    let lowered = computer.proc_version.to_ascii_lowercase();
+    let kind = if computer.container {
+        "container"
+    } else if computer.os == "macos" {
+        "Mac"
+    } else if lowered.contains("microsoft") || lowered.contains("wsl") {
+        "Windows with WSL"
+    } else if computer.os == "linux" {
+        "Linux"
+    } else {
+        computer.os
+    };
+    let back: String = if computer.container {
+        "unknown".to_string()
+    } else if computer.os == "macos" {
+        if computer.service_enabled { "yes".to_string() } else { "no, because the login service is not set up (sh install --service)".to_string() }
+    } else {
+        let why = if !computer.service_enabled {
+            Some("the login service is not set up (sh install --service)")
+        } else if !computer.linger {
+            Some("linger is not enabled (loginctl enable-linger)")
+        } else {
+            None
+        };
+        match why {
+            None => "yes".to_string(),
+            Some(why) => format!("no, because {why}"),
+        }
+    };
+    Check::say(COMPUTER_NAME, OK, format!("{kind}. Fleet starts again after a restart: {back}"))
+}
+
+/// Whether the server's login service is set up to start: on Linux its unit is linked into `default.target.wants`
+/// (what `systemctl --user enable` does), on a Mac its plist is in `~/Library/LaunchAgents`. Any `fleet-fleetd*` name
+/// counts: the installer's, and a release door's.
+pub fn starts_at_login(os: &str, home: &Path, config: &Path) -> bool {
+    let (dir, end) = match os {
+        "macos" => (home.join("Library/LaunchAgents"), ".plist"),
+        _ => (config.join("systemd/user/default.target.wants"), ".service"),
+    };
+    if !dir.is_absolute() {
+        return false;
+    }
+    // fail-open-allow: a folder that does not read holds no service this line could name; it then says "not set up".
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    entries.flatten().any(|e| {
+        e.file_name().to_str().is_some_and(|n| n.starts_with("fleet-fleetd") && n.ends_with(end))
+            && fs::metadata(e.path()).is_ok_and(|m| m.is_file())
+    })
+}
+
+/// Resolve `(home, config)` for [`starts_at_login`]: ignores empty or relative `HOME` / `XDG_CONFIG_HOME`, falling
+/// back to the account's passwd home when `HOME` is empty or relative so empty env never resolves against CWD.
+pub fn login_service_paths(
+    home_env: Option<&std::ffi::OsStr>,
+    xdg_config_env: Option<&std::ffi::OsStr>,
+    passwd_home: Option<&Path>,
+) -> (PathBuf, PathBuf) {
+    let home = home_env
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| passwd_home.filter(|p| p.is_absolute()).map(Path::to_path_buf))
+        .unwrap_or_default();
+    let config = xdg_config_env
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| home.is_absolute().then(|| home.join(".config")))
+        .unwrap_or_default();
+    (home, config)
+}
+
+fn valid_username(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/') && !name.contains('\0')
+}
+
+/// Whether systemd user linger is enabled in `linger_dir` (normally `/var/lib/systemd/linger`): prefers the
+/// effective account login over `$USER`, rejects empty/path-like usernames, and requires a real linger directory
+/// holding a regular (non-symlink) marker file named for that user.
+pub fn linger_enabled_in(linger_dir: &Path, login: Option<&str>, env_user: Option<&str>) -> bool {
+    let Some(user) = login.filter(|u| valid_username(u)).or_else(|| env_user.filter(|u| valid_username(u))) else {
+        return false;
+    };
+    // fail-open-allow: a missing or non-directory linger root holds no linger marker, so linger is off.
+    let Ok(dir_meta) = fs::symlink_metadata(linger_dir) else {
+        return false;
+    };
+    if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
+        return false;
+    }
+    let marker = linger_dir.join(user);
+    // fail-open-allow: an absent or non-regular linger marker means linger is not enabled for this user.
+    fs::symlink_metadata(&marker).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+/// Read the five facts off this host: file reads and env lookups, no process.
+pub fn read_computer() -> ComputerOwned {
+    let mut out = ComputerOwned::default();
+    out.os = std::env::consts::OS;
+    // fail-open-allow: /proc/version is news for this line; an unread kernel version leaves it empty, which is the honest answer.
+    out.proc_version = fs::read_to_string("/proc/version").unwrap_or_default();
+    out.container = Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
+    let home_env = std::env::var_os("HOME");
+    let xdg_env = std::env::var_os("XDG_CONFIG_HOME");
+    let passwd_home = home_env.as_deref().is_none_or(|v| !Path::new(v).is_absolute()).then(fleetd_infra::account::own_home).flatten();
+    let (home, config) = login_service_paths(home_env.as_deref(), xdg_env.as_deref(), passwd_home.as_deref());
+    out.service_enabled = starts_at_login(out.os, &home, &config);
+    let login = fleetd_infra::account::login(fleetd_infra::fs::current_uid()).ok().flatten();
+    let env_user = std::env::var("USER").ok();
+    out.linger = linger_enabled_in(Path::new("/var/lib/systemd/linger"), login.as_deref(), env_user.as_deref());
+    out
 }
 
 /// A check over the unit census that has none: n/a where no user manager runs, UNKNOWN where one did not answer.
 fn units_unread(name: &str, why: &str) -> Check {
-    Check::say(name, if why == NO_USER_MANAGER { NA } else { UNKNOWN }, why)
+    if why != NO_USER_MANAGER {
+        return Check::say(name, UNKNOWN, why);
+    }
+    // On macOS the `--service` install writes LaunchAgents, which this systemd census does not read: still n/a,
+    // but the line says so rather than leaving a Mac reader to wonder where its agents went.
+    #[cfg(target_os = "macos")]
+    let why = "no systemd user manager runs here; the macOS login services are LaunchAgents this census does not read";
+    Check::say(name, NA, why)
 }
 
 fn check_launcher(release: Option<&Path>, bin: Option<&Path>) -> Check {
@@ -689,7 +853,7 @@ fn check_roster(
             DURABLE,
             FAULT,
             format!("{shown} is on {kind}, which a reboot empties"),
-            "set chat.durable_dir to a folder on disk",
+            "place chat-durable on a disk filesystem, not tmpfs",
             None,
         ));
         return;

@@ -227,6 +227,11 @@ pub fn describe(root: &Path) -> Result<Value> {
               "keys": keys, "sign_failures": FAILURES.load(Ordering::Relaxed)}))
 }
 
+/// The public half as `chat.room_machines` holds it, 64 hex letters; mints the key when there is none.
+pub fn public_hex(root: &Path) -> Result<String> {
+    Ok(crypto::hex_encode(&crypto::ed25519_public_key(&ensure(root)?)))
+}
+
 pub fn rotate(root: &Path, revoke: bool) -> Result<Value> {
     let _held = MINT.lock().unwrap_or_else(|e| e.into_inner());
     let old = crypto::ed25519_public_key(&ensure_held(root)?);

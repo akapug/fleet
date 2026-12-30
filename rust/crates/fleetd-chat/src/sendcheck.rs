@@ -255,7 +255,7 @@ fn explicit_targets(row: &Map<String, Value>, my_names: &BTreeSet<String>) -> Ve
             push(item);
         }
     }
-    for tok in crate::address::addressed_tokens(word(row, "text")) {
+    for tok in crate::address::addressed_tokens(fleetd_infra::chat_lead::heard(row).unwrap_or_default()) {
         push(&tok);
     }
     out
@@ -280,7 +280,7 @@ fn addressed_to_seat(
     if names_contain(my_names, word(cand, "rfrom")) {
         return true;
     }
-    let text = word(cand, "text");
+    let text = fleetd_infra::chat_lead::heard(cand).unwrap_or_default();
     crate::address::mentions_any(text, name_vec) || crate::deliverable::pair_row(settings, cand, room, name_vec)
 }
 

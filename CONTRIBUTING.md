@@ -50,7 +50,6 @@ flowchart LR
 | `rust/crates/fleetd-planner` | accounts, quota, capacity |
 | `rust/crates/fleetd-gates` | testing and landing a lane |
 | `rust/crates/fleetd-land` | landing many changes at once, with their tests behind them |
-| `rust/crates/fleetd-judge` | judging one gate check, and the land queue Fab serves |
 | `rust/crates/fleetd-fab` | Fab: queue, machines, jobs, logs |
 | `rust/crates/fleetd-console` | the web console |
 | `rust/crates/fleetd-release` | installing and updating releases |
@@ -62,7 +61,7 @@ flowchart LR
 | `rules/` | hook rules (TypeScript), listed in `rules/files.txt` |
 | `culture/`, `contrib/cultures/` | rule sets and team styles. `plain`, seven short engineering rules, is the default |
 | `docs/` | guides for people who use Fleet |
-| `go/kept-client/routes.json`, `go/kept-client/routes-client.json` | the route table: one entry per `fleet` and `fab` command, and the client's projection of it |
+| `go/kept-client/routes.json` | the route table: one entry per `fleet` and `fab` command. `scripts/routes-client` makes the small copy an installed client reads |
 | `ledger/` | the JSONL tables the server embeds at build time: routes, jobs and verbs, settings and verbs, one per duty |
 | `checks/` | the push scan the Git hooks run (`checks --pushed`), its policy in `settings.json`, and the budgets the server's build-time wiring check reads; the rest of the internal checks stay out of this copy |
 | `blackbox/` | one expected-answer fixture the chat boundary lib tests read at build time; the other recordings stay out of this copy |

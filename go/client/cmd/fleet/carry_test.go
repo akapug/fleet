@@ -279,3 +279,35 @@ func TestSlowFrontPowerCompactFoldMissIsScored(t *testing.T) {
 		t.Fatalf("owed fold: %v", rows)
 	}
 }
+
+// danger: lost-data: a missed fold scored while a renamed agent carries old FLEET_CHAT_NAME would attribute the fold to the old seat
+func TestScoreMissedFoldResolvesRenamedSeat(t *testing.T) {
+	home, err := os.MkdirTemp("", "cf-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
+	global := filepath.Join(home, "_global")
+	state := filepath.Join(global, "fleetd-front")
+	if err := os.MkdirAll(filepath.Join(global, ".state"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(global, ".state", "actors.json"),
+		[]byte(`{"by_name":{"old-carry":"a1"},"actors":{"a1":{"canonical_name":"new-carry"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sockPath, stop := fakeFleetd(t, state, "hang")
+	defer stop()
+	publishCarry(t, state, "s-ren", carryRules)
+	publishOwner(t, state, "s-ren", carryOwner)
+	t.Setenv("FLEET_HOME", home)
+	t.Setenv("FLEET_CHAT_NAME", "old-carry")
+	if _, errOut, rc := runCLI(t, `{"hook_event_name":"SessionStart","source":"compact","session_id":"s-ren"}`,
+		"hook", "--sock", sockPath, "--timeout", "300"); rc != 0 {
+		t.Fatalf("rc=%d stderr=%q", rc, errOut)
+	}
+	rows := scoreRows(t, state)
+	if len(rows) != 1 || rows[0]["seat"] != "new-carry" {
+		t.Fatalf("expected seat new-carry, got %v", rows)
+	}
+}

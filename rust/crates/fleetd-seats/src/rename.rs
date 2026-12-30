@@ -11,8 +11,8 @@
 //! holder's name (`face.binding` pair), so the plan refuses a new name that looks like another holder's of the same face, and
 //! the step after chat asks again under the faces lock and moves the name the claim is read by. It is undone like the rest.
 //!
-//! State also moves the entries INSIDE the flat seat-keyed files `seats.rename_keyed_state_files` names (by default
-//! the power-compaction opt-in file), in [`keyed`]; the same undo rule holds.
+//! State also moves the entries INSIDE the flat seat-keyed files [`keyed`] names (the
+//! power-compaction opt-in file); the same undo rule holds.
 //!
 //! Every project's authored team that names the old name names the new one, in the same role ([`crate::team::relabels`]),
 //! after the record and lineage steps.
@@ -176,7 +176,7 @@ pub enum PlanStop {
 /// What a plan found, kept so `apply` does not read it twice.
 pub struct Plan {
     state: state::Books,
-    /// The seat-keyed state files (`seats.rename_keyed_state_files`) that name the old name inside.
+    /// The seat-keyed state files ([`keyed`]) that name the old name inside.
     keyed: keyed::Keyed,
     wall: Option<Value>,
     moves: Vec<Move>,

@@ -129,7 +129,7 @@ impl Settings {
 
     /// A key's effective value whoever catalogues it: this catalog's (`value`), else the override of a key another
     /// product's catalog owns (`foreign`), None when neither has it. For a reader shared with another duty that reads
-    /// keys duty 9 does not catalog (fleetd-seats `beacon_arm` reads `seats_advice.beacon_mode`).
+    /// keys duty 9 does not catalog.
     pub fn lookup(&self, key: &str) -> Option<Value> {
         if catalog_row(key).is_some() { Some(self.value(key)) } else { self.foreign(key) }
     }
@@ -192,11 +192,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("fleetd-chat-settings-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let s = Settings::new(&dir);
-        assert_eq!(s.int("chat.search_max_rows"), 200);
+        assert_eq!(s.int("chat.read_budget_bytes"), 10240);
         assert_eq!(s.number("chat.shared_lock_wait_s"), 30.0);
         assert_eq!(s.words("chat.join_reserved_names"), ["owner", "all", "here", "everyone", "anyone"]);
-        std::fs::write(dir.join("settings.json"), br#"{"chat.search_max_rows": 7, "chat.read_budget_bytes": 5}"#).unwrap();
-        assert_eq!(s.int("chat.search_max_rows"), 7);
+        std::fs::write(dir.join("settings.json"), br#"{"chat.reach_s": 120, "chat.read_budget_bytes": 5}"#).unwrap();
+        assert_eq!(s.int("chat.reach_s"), 120);
         assert_eq!(s.int("chat.read_budget_bytes"), 10240, "below the catalog's min: the default stands");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -208,9 +208,9 @@ mod tests {
         let global = base.join("_global");
         let state_root = global.join("fleetd-front");
         std::fs::create_dir_all(&state_root).unwrap();
-        std::fs::write(global.join("settings.json"), br#"{"chat.search_max_rows": 9}"#).unwrap();
+        std::fs::write(global.join("settings.json"), br#"{"chat.read_budget_bytes": 4096}"#).unwrap();
         let s = Settings::new(&state_root);
-        assert_eq!(s.int("chat.search_max_rows"), 9);
+        assert_eq!(s.int("chat.read_budget_bytes"), 4096);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -242,10 +242,10 @@ mod fail_open_wave7_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let outside = dir.join("outside.json");
-        std::fs::write(&outside, br#"{"chat.search_max_rows": 7}"#).unwrap();
+        std::fs::write(&outside, br#"{"chat.read_budget_bytes": 4096}"#).unwrap();
         std::os::unix::fs::symlink(&outside, dir.join("settings.json")).unwrap();
-        let got = Settings::new(&dir).int("chat.search_max_rows");
+        let got = Settings::new(&dir).int("chat.read_budget_bytes");
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(got, 200, "Settings::overrides must refuse symlinked settings.json");
+        assert_eq!(got, 10240, "Settings::overrides must refuse symlinked settings.json");
     }
 }

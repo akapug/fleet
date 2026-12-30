@@ -10,7 +10,7 @@ use std::path::Path;
 
 pub const ADMIN_KEY_FILE: &str = "admin-key.json";
 
-pub const ADMIN_NAME: &str = "admin";
+pub use fleetd_infra::outside::ADMIN_NAME;
 
 const MASTER_BYTES: usize = 64;
 

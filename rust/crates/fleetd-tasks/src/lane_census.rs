@@ -13,6 +13,26 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 const BOUND_CLAUDE_CENSUS_MAX: usize = 32;
 
+// Only the implicit resident fallback is on the offer caller's clock. An explicit carried
+// reader (hourly list or lane-fill) owns its count. The callback is synchronous and shared.
+std::thread_local! {
+    static BOUND_BUDGET: std::cell::Cell<Option<(std::time::Instant, f64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Start and limit of the current synchronous fallback, including time waiting for the census.
+pub fn bound_count_budget() -> Option<(std::time::Instant, f64)> {
+    BOUND_BUDGET.get()
+}
+
+fn with_bound_budget<T>(seconds: f64, read: impl FnOnce() -> T) -> T {
+    struct Back(Option<(std::time::Instant, f64)>);
+    impl Drop for Back {
+        fn drop(&mut self) { BOUND_BUDGET.set(self.0); }
+    }
+    let _back = Back(BOUND_BUDGET.replace(Some((std::time::Instant::now(), seconds))));
+    read()
+}
+
 static CLAUDE_CENSUS: OnceLock<Mutex<HashMap<PathBuf, fleetd_seats::helperdoor::SubagentCensus>>> =
     OnceLock::new();
 
@@ -58,7 +78,7 @@ pub struct Knobs {
     pub worktree_pattern: String,
     /// Bound on one branch ancestry read (`merge-base --is-ancestor`, `rev-list`).
     pub git_timeout_s: f64,
-    /// `lane_ledger.read_cache_bytes`: the most the kept reads of unchanged transcripts may weigh (`Kept`). 0 keeps none.
+    /// Maximum bytes kept in the transcript read cache (`Kept`; default `READ_CACHE_BYTES`, 0 disables).
     pub read_cache_bytes: u64,
     /// `<status>` words on a `<task-notification>` that prove a subagent stopped.
     pub stop_statuses: Vec<String>,
@@ -81,11 +101,8 @@ const GIT_TIMEOUT_S: f64 = 5.0;
 impl Knobs {
     /// From the state root's flat settings. A value outside its shipped range refuses the read.
     pub fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
-        let bytes = |key, default, min, max| -> Result<u64, String> {
-            Ok(number(v, key, default, min, max)?.max(0.0) as u64)
-        };
         Ok(Knobs {
-            live_max_age_s: number(v, "subagent_cap.live_max_age_s", 14400.0, 60.0, 604_800.0)?,
+            live_max_age_s: fleetd_seats::helperdoor::DEFAULT_LIVE_MAX_AGE_S,
             tail_bytes: fleetd_seats::helperdoor::DEFAULT_TAIL_BYTES,
             head_bytes: HEAD_BYTES,
             show_s: ENDED_SHOW_MIN * 60.0,
@@ -93,7 +110,7 @@ impl Knobs {
             lane_types: LANE_AGENT_TYPES.iter().map(|s| (*s).to_owned()).collect(),
             worktree_pattern: "-wt[/-]".to_owned(),
             git_timeout_s: GIT_TIMEOUT_S,
-            read_cache_bytes: bytes("lane_ledger.read_cache_bytes", READ_CACHE_BYTES as f64, 0.0, 1_073_741_824.0)?,
+            read_cache_bytes: READ_CACHE_BYTES,
             stop_statuses: fleetd_seats::helperdoor::DEFAULT_STOP_STATUSES.iter().map(|s| (*s).to_owned()).collect(),
             waiting_marker: fleetd_seats::helperdoor::DEFAULT_WAITING_MARKER.to_owned(),
             interrupt_marker: fleetd_infra::SUBAGENT_INTERRUPT_MARKER.to_owned(),
@@ -448,7 +465,8 @@ fn living_in_app_helper_rows_read(
         None => bound_claude_census(global),
     };
     let effective_census = claude_census.or(bound_census.as_ref());
-    let reading = fleetd_seats::helperdoor::living_brief_with(&[sub_dir], 0.0, effective_census, &stop);
+    let read = || fleetd_seats::helperdoor::living_brief_with(&[sub_dir], 0.0, effective_census, &stop);
+    let reading = if bound_census.is_some() { with_bound_budget(stop.count_budget_s, read) } else { read() };
     if let Some(why) = reading.unknown() {
         return Err(why);
     }
@@ -1177,7 +1195,7 @@ fn agy_killed(parent_dir: &Path, cid: &str, k: &Knobs) -> bool {
 
 /// Cached wrapper over `agy_is_running`, keyed in `KEPT` by `(path, Ident, tail_bytes)`.
 /// Non-regular files (e.g. symlinks) and unread tails fail closed (`None`) and are never cached;
-/// `lane_ledger.read_cache_bytes == 0` bypasses the cache.
+/// `read_cache_bytes == 0` bypasses the cache.
 fn agy_is_running_kept(child_path: &Path, st: &std::fs::Metadata, k: &Knobs) -> Option<bool> {
     let cap = k.read_cache_bytes;
     if cap == 0 || !st.is_file() {
@@ -1609,7 +1627,7 @@ struct Said {
     at: Option<String>,
 }
 
-/// `lane_ledger.read_cache_bytes`' shipped default: room for the reads of a few thousand live lanes.
+/// Default transcript read cache cap (16 MiB): room for the reads of a few thousand live lanes.
 pub const READ_CACHE_BYTES: u64 = 16 << 20;
 /// What one kept transcript costs beyond the strings it holds: its path key, the map slot, the Arcs.
 const ENTRY_OVERHEAD: usize = 256;
@@ -1753,7 +1771,7 @@ struct Kept {
 
 static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
 
-/// `f` over the kept reads, trimmed to `cap` bytes first, so a lowered `lane_ledger.read_cache_bytes` holds at the next
+/// `f` over the kept reads, trimmed to `cap` bytes first, so a lowered `read_cache_bytes` holds at the next
 /// read, never only at the next keep. A cap of 0 never comes here: it reads around the cache (`forget_kept`).
 fn kept<T>(cap: u64, f: impl FnOnce(&mut Kept) -> T) -> T {
     let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -1814,7 +1832,7 @@ fn kept_memo_put(path: &Path, mut entry: MemoCached) {
     c.trim(READ_CACHE_BYTES);
 }
 
-/// `lane_ledger.read_cache_bytes` 0, the rollback: drop any cached reads under `scope` so nothing
+/// `read_cache_bytes == 0`: drop any cached reads under `scope` so nothing
 /// kept for this session answers again, without wiping unrelated sessions' kept reads.
 fn forget_kept_under(scope: &Path) {
     let mut held = KEPT.lock().unwrap_or_else(|e| e.into_inner());
@@ -2143,7 +2161,7 @@ fn tail_facts_append(path: &Path, ident: Ident, k: &Knobs, prev: &TailAppend) ->
 
 /// The transcript's tail facts: kept when its identity has not moved, read incrementally when appended on the same
 /// inode within `tail_bytes`, else full tail read (and kept when the read answered).
-/// With `lane_ledger.read_cache_bytes` 0 it is read every time and nothing is kept.
+/// With `read_cache_bytes == 0` it is read every time and nothing is kept.
 fn kept_facts(path: &Path, ident: Ident, k: &Knobs) -> Option<Arc<Said>> {
     let cap = k.read_cache_bytes;
     if cap == 0 {
@@ -2181,7 +2199,7 @@ fn kept_facts(path: &Path, ident: Ident, k: &Knobs) -> Option<Arc<Said>> {
 
 /// The transcript's agent: kept when neither its head nor its meta.json moved (including across appends on the same
 /// inode once the head is settled or above `head_bytes`), else read (and kept when every read answered).
-/// With `lane_ledger.read_cache_bytes` 0 it is read every time and nothing is kept.
+/// With `read_cache_bytes == 0` it is read every time and nothing is kept.
 fn kept_agent(id: &str, path: &Path, ident: Ident, k: &Knobs) -> Arc<Agent> {
     let cap = k.read_cache_bytes;
     if cap == 0 {
@@ -2476,7 +2494,7 @@ fn fill_tree(row: &mut Map<String, Value>, tree: &Path, agent: &Agent) {
     }
     let events = head_log_bytes
         .as_deref()
-        .map(|b| reflog_text(&String::from_utf8_lossy(b)))
+        .map(|b| reflog_events(&String::from_utf8_lossy(b)))
         .unwrap_or_default();
     let since = agent.spawned_at.unwrap_or(0.0);
     let (made, kept, _, _) = own_commits(&events, since);
@@ -2501,7 +2519,7 @@ fn fill_tree(row: &mut Map<String, Value>, tree: &Path, agent: &Agent) {
         let full_ref = format!("refs/heads/{branch}");
         if crate::gitfiles::refname_ok(full_ref.as_bytes()) {
             let kept_branch = own_commits(
-                &reflog(&common.join("logs").join("refs").join("heads").join(&branch)),
+                &reflog_events(&read_text(&common.join("logs").join("refs").join("heads").join(&branch), 1 << 20).unwrap_or_default()),
                 0.0,
             )
             .1;
@@ -2774,37 +2792,7 @@ fn fill_dirty(rows: &mut [Value], k: &Knobs) {
     }
 }
 
-fn gitdir_of(worktree: &Path) -> Option<PathBuf> {
-    let dot = worktree.join(".git");
-    match file_kind(&dot) {
-        Kind::Dir => Some(dot),
-        Kind::File => {
-            let text = read_text(&dot, 4096)?;
-            let got = text.trim().strip_prefix("gitdir:")?.trim();
-            let path = PathBuf::from(got);
-            Some(if path.is_absolute() {
-                path
-            } else {
-                worktree.join(path)
-            })
-        }
-        Kind::None => None,
-    }
-}
-
-fn commondir_of(gitdir: &Path) -> PathBuf {
-    match read_text(&gitdir.join("commondir"), 4096) {
-        Some(text) if !text.trim().is_empty() => {
-            let path = PathBuf::from(text.trim());
-            if path.is_absolute() {
-                path
-            } else {
-                gitdir.join(path)
-            }
-        }
-        _ => gitdir.to_path_buf(),
-    }
-}
+use crate::gitread::{commondir_of, gitdir_of, reflog_header};
 
 fn ref_sha(common: &Path, reference: &str) -> Option<String> {
     if !reference.starts_with("refs/") || !crate::gitfiles::refname_ok(reference.as_bytes()) {
@@ -2812,7 +2800,7 @@ fn ref_sha(common: &Path, reference: &str) -> Option<String> {
     }
     if let Some(loose) = read_text(&common.join(reference), 128) {
         let loose = loose.trim();
-        if loose.len() >= 40 && loose.len() <= 64 && loose.chars().all(|c| c.is_ascii_hexdigit()) {
+        if crate::gitread::oid(loose) {
             return Some(loose.to_owned());
         }
     }
@@ -2822,25 +2810,14 @@ fn ref_sha(common: &Path, reference: &str) -> Option<String> {
     }
 }
 
-fn reflog(path: &Path) -> Vec<(f64, String, String, String)> {
-    let Some(text) = read_text(path, 1 << 20) else {
-        return Vec::new();
-    };
-    reflog_text(&text)
-}
-
-fn reflog_text(text: &str) -> Vec<(f64, String, String, String)> {
+/// One reflog's events: when each line happened, the two ids it moves between, and the message after its tab.
+fn reflog_events(text: &str) -> Vec<(f64, String, String, String)> {
     let mut events = Vec::new();
     for line in text.lines() {
-        let (head, msg) = line.split_once('\t').unwrap_or((line, ""));
-        let parts: Vec<&str> = head.split_whitespace().collect();
-        if parts.len() < 4 {
-            continue;
-        }
-        let Ok(at) = parts[parts.len() - 2].parse::<f64>() else {
-            continue;
-        };
-        events.push((at, parts[0].to_owned(), parts[1].to_owned(), msg.to_owned()));
+        let head = line.split('\t').next().unwrap_or(line);
+        let msg = line.split_once('\t').map(|(_, m)| m).unwrap_or("");
+        let Some((at, old, new)) = reflog_header(head) else { continue };
+        events.push((at as f64, old.to_owned(), new.to_owned(), msg.to_owned()));
     }
     events
 }
@@ -3665,6 +3642,27 @@ mod hardening_tests {
         k.git_timeout_s = f64::INFINITY;
         let mut row = json!({"running": false, "common": common.to_string_lossy()});
         grade_land(&mut row, &agent, &k);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ref_sha_reads_only_an_id_the_estates_one_reader_answers() {
+        let dir = std::env::temp_dir().join(format!("g5-census-ref-sha-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let common = dir.join("repo").join(".git");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let cases = [
+            ("a".repeat(40), true),
+            ("b".repeat(64), true),
+            ("C".repeat(40), false),
+            ("d".repeat(50), false),
+            ("e".repeat(39), false),
+        ];
+        for (i, (body, reads)) in cases.iter().enumerate() {
+            let name = format!("refs/heads/case{i}");
+            std::fs::write(common.join(&name), format!("{body}\n")).unwrap();
+            assert_eq!(ref_sha(&common, &name).is_some(), *reads, "{name} holds {} chars", body.len());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

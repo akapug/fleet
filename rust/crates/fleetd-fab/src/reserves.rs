@@ -62,6 +62,11 @@ pub const LAND_FIRST_KEY: &str = "placement.land.reserve_first";
 pub const LAND_WAITED_FIRST_KEY: &str = "placement.land.waited_first_s";
 /// LAND_WAITED_FIRST_KEY's default.
 pub const DEFAULT_LAND_WAITED_FIRST_S: u64 = 120;
+/// How many seconds a waiting job of landing work at priority background stands in line before it is p0 (`JobEngine::raise_waited_background`):
+/// the rounds behind main are sent at background so they take spare room, and none may stand long for that. 0: never.
+pub const LAND_BACKGROUND_P0_KEY: &str = "placement.land.background_p0_after_s";
+/// LAND_BACKGROUND_P0_KEY's default.
+pub const DEFAULT_LAND_BACKGROUND_P0_S: u64 = 300;
 /// How long the cores that come free on one node stay with a land or p0 job waiting short of its least there
 /// (`JobEngine::core_hold`), from its first hold: the node stays the same while it can still run the job, the
 /// leasts of several such jobs add up, and new work below them starts on none of those cores unless it is over
@@ -218,12 +223,14 @@ pub struct Policy {
     pub land_first: bool,
     /// LAND_WAITED_FIRST_KEY (default DEFAULT_LAND_WAITED_FIRST_S; 0: never).
     pub land_waited_first_s: u64,
+    /// LAND_BACKGROUND_P0_KEY (default DEFAULT_LAND_BACKGROUND_P0_S; 0: never).
+    pub land_background_p0_s: u64,
 }
 
 /// Every setting key `Policy::read` inspects.
-const SETTING_KEYS: [&str; 8] = [
+const SETTING_KEYS: [&str; 9] = [
     LEND_KEY, TABLE_KEY, LAND_FLOOR_KEY, LAND_PATIENCE_KEY, LAND_FINISH_AWARE_KEY,
-    LAND_FLOOR_WAIT_KEY, LAND_FIRST_KEY, LAND_WAITED_FIRST_KEY,
+    LAND_FLOOR_WAIT_KEY, LAND_FIRST_KEY, LAND_WAITED_FIRST_KEY, LAND_BACKGROUND_P0_KEY,
 ];
 
 type CachedPolicy = ([Option<Value>; SETTING_KEYS.len()], Arc<Policy>);
@@ -272,6 +279,7 @@ impl Policy {
             land_floor_wait_s: get(LAND_FLOOR_WAIT_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_FLOOR_WAIT_S),
             land_first: get(LAND_FIRST_KEY).and_then(Value::as_bool).unwrap_or(true),
             land_waited_first_s: get(LAND_WAITED_FIRST_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_WAITED_FIRST_S),
+            land_background_p0_s: get(LAND_BACKGROUND_P0_KEY).and_then(Value::as_u64).unwrap_or(DEFAULT_LAND_BACKGROUND_P0_S),
         };
         let shipped = &*SHIPPED_RECORDS;
         let live = settings.get(TABLE_KEY).or_else(|| extra.get(TABLE_KEY)).and_then(|v| parse_table(v).ok()).unwrap_or_default();
@@ -336,7 +344,7 @@ pub fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
     if key == LAND_PATIENCE_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
     if key == LAND_FIRST_KEY { return Some(ok(v.is_boolean(), "true or false")); }
     if key == LAND_FINISH_AWARE_KEY { return Some(ok(v.is_boolean(), "true or false")); }
-    if key == LAND_FLOOR_WAIT_KEY || key == LAND_WAITED_FIRST_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
+    if key == LAND_FLOOR_WAIT_KEY || key == LAND_WAITED_FIRST_KEY || key == LAND_BACKGROUND_P0_KEY { return Some(ok(v.is_u64(), "a whole number of seconds")); }
     None
 }
 

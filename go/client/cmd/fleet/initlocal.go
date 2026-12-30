@@ -37,12 +37,15 @@ import (
 	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/proto"
+	"github.com/akapug/fleet/client/internal/terminal"
 )
 
-const initLocalUsage = `usage: fab init-local [--project NAME] [--state-root DIR]
+const initLocalUsage = `usage: fab init-local [--project NAME] [--state-root DIR] [--yes]
 Sets up Fab on this machine in one command: creates fabd's data folder (~/.fab/fabd), starts it, adds this
 checkout's project and a client key for it under ~/.fab/<project>/fabd-client, and prints the command that runs
-a job. Safe to run again: nothing changes when the set up is already there.`
+a job. The first time it also looks at this computer (Linux) and says what it is good for: your yes, or --yes, sets how
+much memory and how many threads Fab leaves to you and your agents. Safe to run again: nothing changes when the set up is
+already there.`
 
 // Test seams: the release this binary runs from, the process runner, the detached start and the clock.
 var (
@@ -118,7 +121,7 @@ func registryProject(globalDir, checkout string) string {
 	if err != nil {
 		return ""
 	}
-	if top := repoOf([]string{"--repo", checkout}); top != "" {
+	if top := fabd.RepoOf([]string{"--repo", checkout}); top != "" {
 		checkout = top
 	}
 	if name, _ := fabd.MatchProject(records, checkout); initLocalAtom.MatchString(name) {
@@ -149,12 +152,52 @@ func olderFabd(root, release string) (pid, runs string) {
 	return "", ""
 }
 
+// initLocalFit says what this computer is good for and, on a yes, has fabd's first start keep the plan's settings. A computer
+// it cannot read keeps the shipped ones: no plan stops a set up.
+func initLocalFit(fabdBin, root string, yes bool, stdout, stderr io.Writer) {
+	read := func(more ...string) (plan struct {
+		Lines []string       `json:"lines"`
+		Sets  map[string]any `json:"sets"`
+	}, ok bool) {
+		out, err := initLocalRun(os.Environ(), fabdBin, append([]string{"fit"}, more...)...)
+		return plan, err == nil && json.Unmarshal([]byte(out), &plan) == nil && len(plan.Lines) > 0
+	}
+	plan, ok := read()
+	if !ok {
+		return
+	}
+	fmt.Fprintln(stdout, "This computer:")
+	for _, line := range plan.Lines {
+		fmt.Fprintln(stdout, "  "+line)
+	}
+	const question = "Leave that much to you and your agents?"
+	if !yes {
+		if terminal.CanAsk() {
+			yes = terminal.Yes(question)
+		} else {
+			fmt.Fprintln(stdout, question)
+		}
+	}
+	if !yes {
+		// A second init-local skips fit once fabd.json exists. Give the actual opt-in instead.
+		fmt.Fprintf(stdout, "Fab keeps its own defaults. To recalculate and use the plan at Fab's next start, run:\n  %s fit --state-root %s --apply\n", shellWord(fabdBin), shellWord(root))
+		return
+	}
+	sets, _ := json.Marshal(plan.Sets)
+	if _, ok := read("--state-root", root, "--apply"); !ok {
+		fmt.Fprintln(stderr, "fab init-local: the plan's settings were not written; Fab keeps its own defaults")
+		return
+	}
+	fmt.Fprintf(stdout, "Set: %s, in %s.\n", sets, filepath.Join(root, "fabd.json"))
+}
+
 // initLocal is the command body: returns the exit status (never os.Exit itself, so tests drive it).
 func initLocal(args []string, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("fab init-local", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
 	projectFlag := fs.String("project", "", "")
 	stateRootFlag := fs.String("state-root", "", "")
+	yesFlag := fs.Bool("yes", false, "")
 	help := fs.Bool("help", false, "")
 	fs.BoolVar(help, "h", false, "")
 	if err := fs.Parse(args); err != nil {
@@ -202,7 +245,7 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 		project = registryProject(globalDir, cwd)
 	}
 	if project == "" {
-		project = unregisteredProject
+		project = fabd.UnregisteredProject
 	}
 	if !initLocalAtom.MatchString(project) {
 		fmt.Fprintf(stderr, "fab init-local: project %q is no plain project name (a letter or digit, then letters, digits, dot, underscore or dash)\n", project)
@@ -217,11 +260,9 @@ func initLocal(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stderr, "fab init-local: fabd init failed: %v\n%s\n", err, strings.TrimSpace(out))
 			return 1
 		}
+		initLocalFit(fabdBin, root, *yesFlag, stdout, stderr)
 	}
 	sock := filepath.Join(root, "run", "fabd.sock")
-	if sockDir, serr := frontSocketDirFromSettings(globalDir); serr == nil && sockDir != "" {
-		sock = filepath.Join(sockDir, "fabd.sock")
-	}
 	token := filepath.Join(root, "credentials", "domain-admin.token")
 	adminEnv := append(append([]string{}, os.Environ()...), "FABD_SOCKET="+sock, "FABD_TOKEN_FILE="+token)
 	admin := func(parts ...string) (string, error) {

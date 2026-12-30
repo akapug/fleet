@@ -25,7 +25,7 @@
 //! - Never follows symlinks and refuses non-regular files (`open_no_follow` + `is_file()`).
 //! - Never holds the cache mutex across disk I/O.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::io::{self, Read as _, Seek as _, SeekFrom};
 use std::os::unix::fs::MetadataExt as _;
@@ -33,7 +33,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use fleetd_infra::transcript::{
     put_warm_tail, read_full_tail, read_tail_if_warm_with, read_warm_suffix_with,
     MAX_HOLD_BYTES, MAX_TAIL_ENTRIES as MAX_ENTRIES,
@@ -50,6 +50,7 @@ const DEFAULT_VERIFY_BYTES_CONST: usize = 4096;
 pub const DEFAULT_IDLE_S: u64 = 180;
 pub const DEFAULT_IDLE: Option<Duration> = Some(Duration::from_secs(DEFAULT_IDLE_S));
 
+/// Git racy-clean window (2 s, matching `fleetd-chat/src/statkey.rs`).
 const RACY_NS: i64 = 2_000_000_000;
 
 /// Read `punt.tail_hold_bytes` from `settings` (or catalog default when absent; non-int/negative -> 0).
@@ -174,11 +175,8 @@ const PROMPT_INDEX_VERIFY_MIN: usize = 64;
 /// (200x smaller than an 8 MiB `TailCache` buffer) and already hard-bounded to `MAX_ENTRIES` (256) and
 /// `PROMPT_INDEX_MAX_BYTES` (8 MiB), so seats paused 3-60 min on Fab waits or chat waits keep their
 /// offset index instead of triggering an 8 MiB cold re-read on `fleetd-body`.
-pub const PROMPT_INDEX_IDLE_S: u64 = 3600;
+const PROMPT_INDEX_IDLE_S: u64 = 3600;
 
-fn prompt_index_idle_ttl(settings: &BTreeMap<String, Value>) -> Option<Duration> {
-    idle_ttl(settings).map(|d| d.max(Duration::from_secs(PROMPT_INDEX_IDLE_S)))
-}
 
 /// A line the strict scan refuses: where it starts, and whether it is not UTF-8 (which refuses the WHOLE window for the
 /// readers that decode it as one text, so it counts after a match too).
@@ -229,7 +227,6 @@ struct PromptIndexEntry {
     mtime_ns: i64,
     ctime_ns: i64,
     settled_proof: bool,
-    last_access: Instant,
     tail_overlap: Vec<u8>,
     trailing_partial: Vec<u8>,
     prompts: Vec<(u64, u64, String)>,
@@ -257,91 +254,36 @@ impl PromptIndexEntry {
     }
 }
 
-#[derive(Default)]
-struct PromptIndexCache {
-    tick: u64,
-    total_bytes: usize,
-    last_idle: Option<Duration>,
-    entries: HashMap<PathBuf, (u64, PromptIndexEntry)>,
-    order: BTreeMap<u64, PathBuf>,
-}
-
-impl PromptIndexCache {
-    fn prune_idle(&mut self, now: Instant, idle: Option<Duration>) {
-        self.last_idle = idle;
-        let Some(ttl) = idle else { return };
-        while let Some((&oldest_tick, oldest_path)) = self.order.first_key_value() {
-            let expired = self
-                .entries
-                .get(oldest_path)
-                .is_none_or(|(_, e)| now.saturating_duration_since(e.last_access) >= ttl);
-            if !expired {
-                break;
-            }
-            if let Some(path) = self.order.remove(&oldest_tick) {
-                if let Some((_, entry)) = self.entries.remove(&path) {
-                    self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes());
-                }
-            }
-        }
-    }
-
-    fn touch_and_clone(
-        &mut self,
-        path: &Path,
-        idle: Option<Duration>,
-        now: Instant,
-    ) -> Option<PromptIndexEntry> {
-        self.prune_idle(now, idle);
-        let old_tick = self.entries.get(path)?.0;
-        self.tick = self.tick.wrapping_add(1);
-        if let Some(k) = self.order.remove(&old_tick) {
-            self.order.insert(self.tick, k);
-        }
-        let slot = self.entries.get_mut(path)?;
-        slot.0 = self.tick;
-        slot.1.last_access = now;
-        Some(slot.1.clone())
-    }
-
-    fn remove(&mut self, path: &Path) {
-        if let Some((old_tick, entry)) = self.entries.remove(path) {
-            self.order.remove(&old_tick);
-            self.total_bytes = self.total_bytes.saturating_sub(entry.approx_bytes());
-        }
-    }
-
-    fn put(&mut self, path: PathBuf, entry: PromptIndexEntry, idle: Option<Duration>, now: Instant) {
-        self.prune_idle(now, idle);
-        self.remove(&path);
-        let bytes = entry.approx_bytes();
-        if bytes > PROMPT_INDEX_MAX_BYTES / 2 {
-            return;
-        }
-        while self.total_bytes.saturating_add(bytes) > PROMPT_INDEX_MAX_BYTES
-            || self.entries.len() >= MAX_ENTRIES
-        {
-            let Some((_, oldest_path)) = self.order.pop_first() else {
-                break;
-            };
-            if let Some((_, old)) = self.entries.remove(&oldest_path) {
-                self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes());
-            }
-        }
-        self.tick = self.tick.wrapping_add(1);
-        self.order.insert(self.tick, path.clone());
-        self.entries.insert(path, (self.tick, entry));
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-    }
-}
-
-static PROMPT_INDEX: OnceLock<Mutex<PromptIndexCache>> = OnceLock::new();
-
-fn prompt_index() -> &'static Mutex<PromptIndexCache> {
+/// The offset-only prompt index per settled transcript, on the shared stat-and-stamp keeper: an entry over
+/// half the byte budget is not held (the answer is still given), and one nobody asks for in the cache's
+/// idle TTL goes by StatCache's own clock. The 1-hour floor (`PROMPT_INDEX_IDLE_S`) is raised from the
+/// default 10 min via [`StatCache::with_idle_ttl`], so seats paused 3-60 min keep their index instead of
+/// paying an 8 MiB cold re-read.
+fn prompt_index() -> &'static Mutex<StatCache<PathBuf, PromptIndexEntry>> {
+    static PROMPT_INDEX: OnceLock<Mutex<StatCache<PathBuf, PromptIndexEntry>>> = OnceLock::new();
     PROMPT_INDEX.get_or_init(|| {
-        fleetd_infra::heap::sweep_static(prompt_index, |held| held.prune_idle(Instant::now(), held.last_idle));
-        Mutex::default()
+        let cache = Mutex::new(
+            StatCache::new(MAX_ENTRIES)
+                .with_max_bytes(PROMPT_INDEX_MAX_BYTES)
+                .with_max_item_bytes(PROMPT_INDEX_MAX_BYTES / 2)
+                .with_idle_ttl(Duration::from_secs(PROMPT_INDEX_IDLE_S)),
+        );
+        fleetd_infra::heap::sweep_static(prompt_index, |held| {
+            held.prune_idle(Instant::now());
+        });
+        cache
     })
+}
+
+/// Read the cached index for `path` as the old `touch_and_clone` did: `get_if` drops an entry idle past
+/// the cache's idle TTL (`PROMPT_INDEX_IDLE_S`) and refreshes its clock on a fresh hit, so a settled
+/// transcript asked for every few minutes keeps its index instead of paying an 8 MiB cold re-read.
+fn prompt_index_hit(path: &Path) -> (Option<PromptIndexEntry>, bool) {
+    let mut held = prompt_index().lock().unwrap_or_else(|e| e.into_inner());
+    match held.get_if(path, |_, _| true) {
+        Some(e) => (Some(e.clone()), true),
+        None => (None, false),
+    }
 }
 
 /// Index every complete `\n`-terminated line in `raw` (whose byte 0 is at `base_offset`),
@@ -425,7 +367,6 @@ pub fn find_prompt_in_tail(
     }
     let verify_len = verify_bytes(settings).max(PROMPT_INDEX_VERIFY_MIN);
     let tail_idle = idle_ttl(settings);
-    let idx_idle = prompt_index_idle_ttl(settings);
 
     // fail-open-allow: returns PromptLookup::Fallback so caller runs its strict read_tail path
     let Ok(mut fh) = fleetd_infra::fs::open_no_follow(path, OpenOptions::new().read(true), true) else {
@@ -438,18 +379,13 @@ pub fn find_prompt_in_tail(
         return PromptLookup::Fallback;
     }
     let (dev, ino, size) = (meta.dev(), meta.ino(), meta.len());
-    let now = Instant::now();
     let mtime_opt = stat_ns(meta.mtime(), meta.mtime_nsec());
     let ctime_opt = stat_ns(meta.ctime(), meta.ctime_nsec());
     let now_opt = now_unix_ns();
     let settled = is_settled(mtime_opt, ctime_opt, now_opt);
 
     let window_start = size.saturating_sub(limit);
-    let cached = prompt_index()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .touch_and_clone(path, idx_idle, now);
-    let had_cached = cached.is_some();
+    let (cached, had_cached) = prompt_index_hit(path);
 
     let mut resolved: Option<PromptIndexEntry> = None;
 
@@ -475,11 +411,20 @@ pub fn find_prompt_in_tail(
                     if ok && fh.metadata().is_ok_and(|m| m.len() == size && m.dev() == dev && m.ino() == ino) {
                         if settled && !entry.settled_proof {
                             entry.settled_proof = true;
-                            entry.last_access = now;
+                            let cost = entry.approx_bytes();
+                            let stamp = FileStamp {
+                                dev,
+                                ino,
+                                len: size,
+                                mtime: mtime_opt.unwrap_or(0),
+                                mtime_nsec: 0,
+                                ctime: ctime_opt.unwrap_or(0),
+                                ctime_nsec: 0,
+                            };
                             prompt_index()
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .put(path.to_path_buf(), entry.clone(), idx_idle, now);
+                                .put(path.to_path_buf(), stamp, entry.clone(), cost);
                         }
                         resolved = Some(entry);
                     }
@@ -528,11 +473,20 @@ pub fn find_prompt_in_tail(
                                         entry.mtime_ns = m;
                                         entry.ctime_ns = c;
                                         entry.settled_proof = settled;
-                                        entry.last_access = now;
+                                        let cost = entry.approx_bytes();
+                                        let stamp = FileStamp {
+                                            dev,
+                                            ino,
+                                            len: size,
+                                            mtime: m,
+                                            mtime_nsec: 0,
+                                            ctime: c,
+                                            ctime_nsec: 0,
+                                        };
                                         prompt_index()
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner())
-                                            .put(path.to_path_buf(), entry.clone(), idx_idle, now);
+                                            .put(path.to_path_buf(), stamp, entry.clone(), cost);
                                     }
                                     resolved = Some(entry);
                                 }
@@ -582,17 +536,26 @@ pub fn find_prompt_in_tail(
                 mtime_ns: mtime_opt.unwrap_or(0),
                 ctime_ns: ctime_opt.unwrap_or(0),
                 settled_proof: settled && actual_size == size,
-                last_access: now,
                 tail_overlap,
                 trailing_partial,
                 prompts,
                 bad_lines,
             };
             if mtime_opt.is_some() && ctime_opt.is_some() && actual_size == size {
+                let cost = built.approx_bytes();
+                let stamp = FileStamp {
+                    dev,
+                    ino,
+                    len: actual_size,
+                    mtime: mtime_opt.unwrap_or(0),
+                    mtime_nsec: 0,
+                    ctime: ctime_opt.unwrap_or(0),
+                    ctime_nsec: 0,
+                };
                 prompt_index()
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
-                    .put(path.to_path_buf(), built.clone(), idx_idle, now);
+                    .put(path.to_path_buf(), stamp, built.clone(), cost);
                 // The same bounded tail window answers the shared `read_tail` readers next (said-done's Stop `saiddone.turn`,
                 // ownerwords, prompt_hold, state_claim). Hand it to the tail cache instead of dropping it with `got`: a Stop right
                 // after this prompt upload read the same 4 MiB again. Skip when we just read it out of `TailCache`.
@@ -854,14 +817,13 @@ mod tests {
         );
 
         // 3. PromptIndexCache must survive a 5-minute idle gap (past TailCache's 180 s TTL).
-        let now = Instant::now();
+        //    StatCache's own idle clock (DEFAULT_IDLE_TTL = 10 min) is longer than 5 min, so the
+        //    entry must still be there; no hand-in "now" is needed.
         {
-            let mut idx = prompt_index().lock().unwrap_or_else(|e| e.into_inner());
-            let idle = idx.last_idle;
-            idx.prune_idle(now + Duration::from_secs(DEFAULT_IDLE_S + 120), idle);
+            let idx = prompt_index().lock().unwrap_or_else(|e| e.into_inner());
             assert!(
-                idx.entries.contains_key(&p),
-                "PromptIndexCache entry (~40 KiB) must not evict after 5 min (last_idle={idle:?})"
+                idx.get_entry(&p).is_some(),
+                "PromptIndexCache entry (~40 KiB) must not evict after 5 min"
             );
         }
     }

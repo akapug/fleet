@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/fabsettings"
 )
 
 func LandingProject(project string) bool {
@@ -22,7 +23,7 @@ func LandingProject(project string) bool {
 	names := func(key string, row bool) bool {
 		list, ok := doc[key].([]any)
 		if !ok {
-			if merged, isDelta := resolveWordsDelta(nil, doc[key]); isDelta {
+			if merged, isDelta := fabsettings.ResolveWordsDelta(nil, doc[key]); isDelta {
 				list = merged
 			}
 		}

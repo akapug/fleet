@@ -96,11 +96,11 @@ impl ChatRename {
         // plan already resolved the enrolled key; the lease resolves its session from the locked roster.
         let proof = RosterAuthority::Key { public_key: public_key_hex, session: None };
         let write = roster_write(&self.chat, old.trim(), proof, None).map_err(refused)?;
-        roster::rename_key(&self.chat, &write, old, new).map_err(refused)?;
+        let old_key = roster::prepare_rename(&self.chat, &write, old, new).map_err(refused)?;
         if self.store_root.is_some() {
             self.relabel_by_key(lease, public_key_hex, new, key)?;
         }
-        roster::rename_held(&self.chat, old, new, write).map_err(refused)?;
+        roster::finish_rename(&self.chat, old, new, write, old_key).map_err(refused)?;
         Ok(())
     }
 }
@@ -168,6 +168,29 @@ impl ChatIdentityRename for ChatRename {
             Ok(Some(Err(err))) | Err(err) => Held::Unknown(format!("the identity store did not answer ({err})")),
             Ok(None) => Held::Unknown(format!("no identity is enrolled under the key {public_key_hex}")),
         }
+    }
+
+    fn renew_key(&self, seat: &str, old: &str, new: &str) -> Result<(), Error> {
+        fn swap(value: &mut serde_json::Value, old: &str, new: &str) {
+            match value {
+                serde_json::Value::Object(row) => for (key, value) in row.iter_mut() {
+                    if key == "public_key_hex" && value.as_str() == Some(old) { *value = new.into(); } else { swap(value, old, new); }
+                },
+                serde_json::Value::Array(rows) => rows.iter_mut().for_each(|value| swap(value, old, new)),
+                _ => {}
+            }
+        }
+        let mut write = roster_write(&self.chat, seat, RosterAuthority::Local, None).map_err(refused)?;
+        let was = write.rows.clone();
+        for name in roster::canonical_keys(seat, &was) {
+            if let Some(row) = write.rows.get_mut(&name) { swap(row, old, new); }
+        }
+        if write.rows != was { roster::publish(&self.chat, &write.rows).map_err(refused)?; }
+        Ok(())
+    }
+
+    fn whoami(&self, socket: &std::path::Path, key: &std::path::Path) -> Result<serde_json::Value, Error> {
+        crate::outbox::call(&socket.to_string_lossy(), key, &serde_json::json!({"op": "session.whoami"}), std::time::Duration::from_secs(20)).map_err(unreadable)
     }
 
     fn hold_identity_store(&self) -> Result<Option<store::shared::StoreLease>, Error> {

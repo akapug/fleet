@@ -5,6 +5,9 @@
 //! through `Record::publish`, and this tick runs a second on ([`super::GATHER`], so a burst is one run) without waiting for
 //! `LOOK_S`; the owner of a row whose own block went is woken with a `task.freed`.
 //!
+//! A ROW THAT BECOMES READY ([`ready_for`]: filed, handed over or reopened with its whole brief, or its brief completed)
+//! wakes the starter for its owner too ([`READY`]), so it does not stand until the starter's next look, up to 5 minutes on.
+//!
 //! The same tick ends a `BLOCKED:` that has had its answer or its time ([`super::blockend`]).
 //!
 //! The row keeps `after_freed` and, from its first lane claim, helper or claim after that, `after_begun`: `fleet q lane-fill`
@@ -31,6 +34,20 @@ pub const FREED: &str = "task.freed";
 
 /// The event of a task write that lifts a hold, its data the seat to wake ("" where only this tick has to look).
 pub(crate) const LIFTED: &str = "task.lifted";
+
+/// The event of a task write that makes a row ready to start, its data the row's owner as `seat`. It goes to the starter
+/// alone: nothing was held, so there is no wait to end and nobody to tell.
+pub(crate) const READY: &str = "task.ready";
+
+/// The owner to wake when writing `next` over `prev` gives that seat a row with a whole brief it did not hold before. It
+/// reads the brief without the starter's rule about who wrote it: a woken look judges the row again.
+pub(crate) fn ready_for(prev: Option<&Map<String, Value>>, next: &Map<String, Value>) -> Option<String> {
+    let owner = |row: &Map<String, Value>| row.get("owner").and_then(Value::as_str).unwrap_or("").to_owned();
+    let briefed = |row: &Map<String, Value>| !ended(row) && crate::brief::inspect(row).complete();
+    let to = owner(next);
+    let held = prev.is_some_and(|prev| owner(prev) == to && briefed(prev));
+    (!to.is_empty() && !held && briefed(next)).then_some(to)
+}
 
 /// The seat to name in [`LIFTED`] when writing `next` over `prev` lifts a hold, else None. It reads wider than the block
 /// reader does (any `UNBLOCKED:` line counts): a woken look reads the row again and decides.
@@ -66,6 +83,49 @@ pub struct Binds {
 /// The items `row` waits for, as written.
 pub(crate) fn items_of(row: &Map<String, Value>) -> Vec<&str> {
     row.get("after").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect()
+}
+
+pub(crate) fn clear_wait(row: &mut Map<String, Value>) {
+    for key in ["after", "after_freed", "after_begun", "after_repo"] {
+        row.remove(key);
+    }
+}
+
+/// Drops every `live:SHA` wait item named in `why` (a taken-out-of-main free) from `row`.
+pub(crate) fn drop_taken_out_live(row: &mut Map<String, Value>, items: &[&str], why: &str) {
+    let kept: Vec<&str> = items
+        .iter()
+        .copied()
+        .filter(|item| !(item.starts_with("live:") && names_live_item(why, item)))
+        .collect();
+    if kept.len() == items.len() {
+        return;
+    }
+    if kept.is_empty() {
+        row.remove("after");
+        row.remove("after_repo");
+    } else {
+        row.insert("after".into(), Value::from(kept.clone()));
+        if !kept.iter().any(|item| item.starts_with("live:")) {
+            row.remove("after_repo");
+        }
+    }
+}
+
+fn names_live_item(why: &str, item: &str) -> bool {
+    let bytes = why.as_bytes();
+    let mut start = 0;
+    while let Some(pos) = why[start..].find(item) {
+        let at = start + pos;
+        let before_ok = at == 0 || !bytes[at - 1].is_ascii_alphanumeric();
+        let end = at + item.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + 1;
+    }
+    false
 }
 
 /// Whether the blocker `row` has ended (module doc).
@@ -469,12 +529,25 @@ pub fn mount(bones: &Bones, global: &Path, binds: Binds) -> Result<(), String> {
             let out = out_of_main(&rows, &mut seen);
             let gone = |repo: &str, sha: &str| out.contains(&(repo.to_owned(), sha.to_owned()));
             let mut due = freeable_in(&rows, now, &|repo, sha| gone(repo, sha) || live(repo, sha), Some(&global), state_root.as_deref());
-            // The commit a row waited for that was taken out of main, and the words that say so.
+            // All commits a row waited for that were taken out of main, and the words that say so.
             let undone = |id: &str| {
                 let row = rows.get(id).filter(|r| waiting(r))?;
                 let repo = row.get("after_repo").and_then(Value::as_str)?;
-                let sha = items_of(row).into_iter().filter_map(|i| i.strip_prefix("live:")).find(|sha| gone(repo, sha))?;
-                Some((sha.to_owned(), format!("live:{sha} was taken out of main, so it is not live; land the change again and wait for the new commit")))
+                let shas: Vec<&str> = items_of(row)
+                    .into_iter()
+                    .filter_map(|i| i.strip_prefix("live:"))
+                    .filter(|sha| gone(repo, sha))
+                    .collect();
+                if shas.is_empty() {
+                    return None;
+                }
+                let items: Vec<String> = shas.iter().map(|sha| format!("live:{sha}")).collect();
+                let why = if items.len() == 1 {
+                    format!("{} was taken out of main, so it is not live; land the change again and wait for the new commit", items[0])
+                } else {
+                    format!("{} were taken out of main, so they are not live; land the change again and wait for the new commit", items.join(", "))
+                };
+                Some((shas.join("+"), why))
             };
             let over = waits_over(&rows, now, &live, Some(&global));
             due.extend(over.into_iter().filter(|id| !due.contains(id)).collect::<Vec<_>>());
@@ -593,6 +666,11 @@ mod tests {
             ["task/4", "task/6", "task/7"],
             "an at: hold ends by itself at its moment"
         );
+        let freed_taken_out = rows(json!({
+            "task/10": {"state": "open", "after_freed": now - 5.0, "note": format!("free: live:{sha} was taken out of main")},
+        }));
+        assert!(!waiting(freed_taken_out.get("task/10").unwrap()));
+        assert!(freeable(&freed_taken_out, now, &|_, _| true).is_empty());
     }
 
     #[test]
@@ -721,7 +799,15 @@ mod tests {
             git(&["commit", "-q", "-m", file]);
             git(&["rev-parse", "HEAD"])
         };
-        let (base, fabd, other) = (commit("a"), commit("rust/crates/fleetd-fab/x.rs"), commit("b"));
+        // Each lands as a lane does: a merge on main's line.
+        let land = |file: &str| {
+            git(&["checkout", "-q", "--detach"]);
+            let sha = commit(file);
+            git(&["checkout", "-q", "-"]);
+            git(&["merge", "-q", "--no-ff", "-m", "land", &sha]);
+            git(&["rev-parse", "HEAD"])
+        };
+        let (base, fabd, other) = (commit("a"), land("rust/crates/fleetd-fab/x.rs"), land("b"));
         std::fs::create_dir_all(root.join("releases").join(&other)).unwrap();
         std::os::unix::fs::symlink(root.join("releases").join(&other), root.join("live")).unwrap();
         std::fs::write(root.join("settings.json"), json!({fleetd_infra::release_estate::ESTATE_ROOT_KEY: &root, "fabd_node.root": &root}).to_string()).unwrap();

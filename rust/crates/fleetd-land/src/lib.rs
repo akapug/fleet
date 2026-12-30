@@ -2,7 +2,7 @@
 //!
 //! `engine` runs these in one process:
 //!   enter    (A) merges a change onto the head in memory, type-checks the merged tree, publishes it by compare-and-swap
-//!   choose   (B) names the few tests a change gets, inside a budget of core time
+//!   choose   (B) names the few tests a change gets, inside a budget of test time
 //!   behind   (C) spends a fixed number of cores on the tests with the most risk and age, on the newest head
 //!   take_out (D) finds what is behind a red test and takes it out
 //!

@@ -17,6 +17,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+/// The book of the agents a person stopped (`fleet stop`), beside the drain manifests and of their shape. Its own file:
+/// `latest.json` holds the whole fleet's admission, and a stop of one agent holds no other.
+const STOP_BOOK: &str = "stop.json";
+const STOP_LOCK: &str = ".stop.lock";
+/// The rest record's field a `fleet stop` leaves, beside [`DRAIN_REST_FIELD`].
+pub const STOP_REST_FIELD: &str = "fleet_stop";
+/// How long a stop or a start waits for the other one's short hold of the book.
+const STOP_LOCK_WAIT_S: f64 = 20.0;
+/// How long after its hold a cut that has not ended counts as left behind.
+const STOP_FINISH_AFTER_S: f64 = 30.0;
+
 /// Canonical whole-fleet drain manifest directory under `<global>` (shared with `crate::admission`).
 pub const DIR: &str = "fleet_drain";
 pub const MANIFEST_V: i64 = 1;
@@ -190,6 +201,9 @@ pub struct Member {
     /// The helpers this drain's exit cut, by name and id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut: Vec<String>,
+    /// The date the rest it had before a `fleet stop` ended at, put back by the start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rest_until_before: Option<f64>,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -508,6 +522,10 @@ fn slug_epoch(by: &str, now: f64) -> String {
     format!("{head}-{secs}")
 }
 
+#[cfg(test)]
+#[path = "fleetdrain_stop_tests.rs"]
+mod stop_tests;
+
 /// Exclusive non-blocking transition lock for whole-fleet drain/wake mutations.
 pub fn acquire_transition(global: &Path, verb: &str) -> Result<fleetd_infra::fs::LockGuard, String> {
     let dir = drain_dir(global);
@@ -634,6 +652,243 @@ pub fn write_manifest(global: &Path, manifest: &Manifest, update_latest: bool) -
     Ok(())
 }
 
+pub fn stop_path(global: &Path) -> PathBuf {
+    drain_dir(global).join(STOP_BOOK)
+}
+
+pub fn read_stop(global: &Path) -> Reader<Manifest> {
+    read_one_manifest(&stop_path(global))
+}
+
+/// Whom a `fleet start` still has to bring back.
+pub fn stopped(book: &Manifest) -> impl Iterator<Item = &Member> {
+    book.members.iter().filter(|m| book.woken_at.is_none() && !matches!(m.wake.as_deref(), Some("woken" | "kept-resting" | "dormant")))
+}
+
+fn write_stop(global: &Path, book: &Manifest) -> Result<(), String> {
+    crate::home::create_private_dir(&drain_dir(global)).map_err(|e| format!("fleet_drain dir: {e}"))?;
+    crate::wake::write_atomic_json(&stop_path(global), &serde_json::to_value(book).map_err(|e| e.to_string())?)
+}
+
+fn acquire_stop(global: &Path) -> Result<fleetd_infra::fs::LockGuard, String> {
+    let dir = drain_dir(global);
+    crate::home::create_private_dir(&dir).map_err(|e| format!("fleet_drain dir: {e}"))?;
+    let started = std::time::Instant::now();
+    loop {
+        match fleetd_infra::fs::LockGuard::try_exclusive(&dir.join(STOP_LOCK)) {
+            Ok(guard) => return Ok(guard),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && started.elapsed().as_secs_f64() < STOP_LOCK_WAIT_S => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("another stop or start holds the stop book ({e}); ask again")),
+        }
+    }
+}
+
+/// What the cut of one agent found: whether anything of it ran (and is gone now), or why it could not be ended.
+#[derive(Debug, Clone)]
+pub struct Cut {
+    pub seat: String,
+    pub had: Result<bool, String>,
+    pub took_s: f64,
+    /// What it had under way, as the start tells it.
+    pub doing: Vec<String>,
+}
+
+/// Arguments for [`stop`].
+#[derive(Debug, Clone)]
+pub struct StopRequest {
+    pub by: String,
+    pub because: String,
+    pub seats: Vec<String>,
+    /// The asker's own seat: held now, cut by a second call once it has read the answer.
+    pub spare: Option<String>,
+}
+
+/// One line of the stop's answer.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StopSaid {
+    Stopped(f64),
+    AtRest,
+    Failed(String),
+    Later,
+}
+
+/// How an agent's line in the answer of a stop or a start opens, for the console, which counts them.
+pub const STOPPED_IN: &str = "stopped in ";
+pub const WAS_AT_REST: &str = "was at rest";
+pub const STARTED: &str = "started";
+
+impl StopSaid {
+    pub fn words(&self) -> String {
+        match self {
+            StopSaid::Stopped(s) => format!("{STOPPED_IN}{} s", s.ceil().max(1.0) as u64),
+            StopSaid::AtRest => WAS_AT_REST.to_owned(),
+            StopSaid::Failed(why) => format!("could not be stopped: {why}"),
+            StopSaid::Later => "held; your own turn ends right after this answer".to_owned(),
+        }
+    }
+}
+
+/// The rest that holds `seat` at `now`, if one does; Err when its record does not read.
+pub fn standing_rest(ports: &dyn DrainPorts, seat: &str, now: f64) -> Result<Option<RestRecord>, String> {
+    match ports.rest(seat) {
+        Reader::Unknown(why) => Err(format!("its rest record does not read ({why})")),
+        Reader::Read(r) if !crate::wake::rest::over(&r, now) => Ok(Some(r)),
+        _ => Ok(None),
+    }
+}
+
+/// `fleet stop`: HOLD every named agent first (its rest record, and its line in the stop book), then CUT what runs of
+/// them all at once. An agent already held keeps what the book says of it, so a second stop changes nothing, and a stop
+/// that died between hold and cut is finished by asking it again.
+pub fn stop(ports: &dyn DrainPorts, global: &Path, req: &StopRequest) -> Result<Vec<(String, StopSaid)>, String> {
+    let _guard = acquire_stop(global)?;
+    let records = ports.records()?;
+    let now = ports.now();
+    let mut book = match read_stop(global) {
+        Reader::Read(book) if book.woken_at.is_none() => book,
+        Reader::Read(_) | Reader::Absent => Manifest { v: MANIFEST_V, epoch: slug_epoch("stop", now), at: now, kind: "stop".to_owned(), ..Default::default() },
+        // Stop wins over a book that does not read: it is kept aside, never written over.
+        Reader::Unknown(_) => {
+            let path = stop_path(global);
+            std::fs::rename(&path, path.with_extension(format!("unread-{}", now as u64))).map_err(|e| format!("the stop book does not read and would not move aside ({e}); nothing was stopped"))?;
+            Manifest { v: MANIFEST_V, epoch: slug_epoch("stop", now), at: now, kind: "stop".to_owned(), ..Default::default() }
+        }
+    };
+    book.by = req.by.clone();
+    book.because = req.because.clone();
+    book.boot_id = ports.boot_id();
+    book.phase = "rests".to_owned();
+    let mut said: Vec<(String, StopSaid)> = Vec::new();
+    let mut to_cut: Vec<(String, Map<String, Value>)> = Vec::new();
+    for seat in &req.seats {
+        let Some(record) = records.get(seat) else {
+            said.push((seat.clone(), StopSaid::Failed("it has no seat record".to_owned())));
+            continue;
+        };
+        let state = ports.state(seat);
+        if state.as_ref().is_ok_and(|s| s.retired) {
+            continue;
+        }
+        let standing = match standing_rest(ports, seat, now) {
+            Err(why) => {
+                said.push((seat.clone(), StopSaid::Failed(why)));
+                continue;
+            }
+            Ok(standing) => standing,
+        };
+        let held = book.members.iter().position(|m| &m.seat == seat);
+        let ours_stands = held.is_some_and(|i| standing.as_ref().is_some_and(|r| Some(r.at) == book.members[i].rest_at));
+        let mut member = match held {
+            Some(i) if ours_stands => {
+                let mut member = book.members.remove(i);
+                member.exit = None;
+                member.wake = None;
+                member.wake_why = None;
+                member
+            }
+            _ => {
+                // One a start could not bring back has lost its rest but not what the first stop saw of it.
+                let old = held.map(|i| book.members.remove(i)).filter(|m| !matches!(m.wake.as_deref(), Some("woken" | "kept-resting" | "dormant")));
+                Member {
+                    live: old.as_ref().is_some_and(|m| m.live),
+                    cut: old.map(|m| m.cut).unwrap_or_default(),
+                    seat: seat.clone(),
+                    session: record.get("session").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
+                    harness: record.get("harness").and_then(Value::as_str).map(str::to_owned),
+                    pane_host: record.get("pane_host").and_then(Value::as_str).map(str::to_owned),
+                    ..Default::default()
+                }
+            }
+        };
+        member.busy = state.as_ref().is_ok_and(|s| s.busy);
+        member.state = state.ok().map(|s| s.state);
+        if !ours_stands {
+            // A rest that lets asks or words through does not hold a stopped agent.
+            let rested_before = standing.as_ref().filter(|r| !crate::wake::rest::answers_only(r) && !crate::wake::rest::any_word(r));
+            member.was_resting = rested_before.is_some();
+            member.rest_until_before = rested_before.and_then(|r| r.until);
+            match rested_before {
+                Some(r) if r.until.is_none() => {
+                    member.rest = Some("resting".to_owned());
+                    member.rest_at = Some(r.at);
+                }
+                _ => match ports.mark_rest(seat, &req.because, None, &book.epoch) {
+                    Ok(mark) => {
+                        member.rest = Some("rested".to_owned());
+                        member.rest_at = Some(mark.at);
+                    }
+                    Err(why) => {
+                        said.push((seat.clone(), StopSaid::Failed(format!("its hold was not written ({why}), so it was not cut"))));
+                        continue;
+                    }
+                },
+            }
+        }
+        book.members.push(member);
+        write_stop(global, &book)?;
+        if req.spare.as_deref().is_some_and(|own| own.eq_ignore_ascii_case(seat)) {
+            said.push((seat.clone(), StopSaid::Later));
+        } else {
+            to_cut.push((seat.clone(), record.clone()));
+        }
+    }
+    for cut in ports.cut_all(&to_cut) {
+        let Some(member) = book.members.iter_mut().find(|m| m.seat == cut.seat) else { continue };
+        let line = match cut.had {
+            Ok(true) => {
+                if !member.was_resting {
+                    member.live = true;
+                }
+                if !cut.doing.is_empty() {
+                    member.cut = cut.doing;
+                }
+                member.exit = Some("exited".to_owned());
+                if member.was_resting && !member.busy { StopSaid::AtRest } else { StopSaid::Stopped(cut.took_s) }
+            }
+            Ok(false) => {
+                member.exit = Some("not-running".to_owned());
+                StopSaid::AtRest
+            }
+            Err(why) => {
+                member.live = !member.was_resting;
+                member.exit = Some("unverified".to_owned());
+                StopSaid::Failed(why)
+            }
+        };
+        said.push((cut.seat, line));
+    }
+    let all_cut = !said.iter().any(|(_, line)| *line == StopSaid::Later);
+    book.phase = if all_cut { "done" } else { "exits" }.to_owned();
+    if !book.members.is_empty() {
+        write_stop(global, &book)?;
+    }
+    said.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(said)
+}
+
+/// A stop whose cut did not end (the server died between hold and cut), as the request that finishes it.
+pub fn stop_unfinished(global: &Path, now: f64) -> Option<StopRequest> {
+    let Reader::Read(book) = read_stop(global) else { return None };
+    if book.woken_at.is_some() {
+        return None;
+    }
+    // Not while the stop that held it may still be at its cut, or its asker still reads the answer.
+    let due = |m: &&Member| m.wake.is_none() && m.exit.is_none() && m.rest_at.is_some_and(|at| now > at + STOP_FINISH_AFTER_S);
+    let seats = book.members.iter().filter(due).map(|m| m.seat.clone()).collect::<Vec<_>>();
+    (!seats.is_empty()).then(|| StopRequest { by: book.by, because: book.because, seats, spare: None })
+}
+
+/// The words the first turn of a start begins with, for an agent the start book is bringing back.
+pub fn stopped_line(global: &Path, seat: &str) -> Option<String> {
+    let Reader::Read(book) = read_stop(global) else { return None };
+    let m = book.members.iter().find(|m| m.seat.eq_ignore_ascii_case(seat) && m.wake.as_deref() == Some("admitting"))?;
+    let since = m.rest_at.and_then(crate::lifecycle::epoch_ts).unwrap_or_default();
+    let doing = if m.cut.is_empty() { String::new() } else { format!(" When you were stopped you had under way: {}.", m.cut.join("; ")) };
+    Some(format!("A person stopped you ({}, since {since}) and has now started you again.{doing} Go on with what you were doing. ", book.because))
+}
+
 /// Live state snapshot of one seat needed by `drain`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SeatState {
@@ -651,7 +906,7 @@ pub trait DrainPorts {
     fn mark_rest(&self, seat: &str, because: &str, until: Option<f64>, epoch: &str) -> Result<RestRecord, String>;
     fn is_live(&self, seat: &str, record: &Map<String, Value>) -> Option<bool>;
     fn send_exit(&self, seat: &str, record: &Map<String, Value>) -> Result<(), String>;
-    /// Confirm the harness's exit dialog (`seats.relaunch_now_dialog`, e.g. "Exit and stop tasks") if shown
+    /// Confirm the harness's exit dialog ("Exit and stop tasks") if shown
     /// while waiting for exit. Returns true once confirmed so the loop answers at most once.
     fn confirm_exit_dialog(&self, _seat: &str, _record: &Map<String, Value>, _step_s: f64) -> bool {
         false
@@ -661,6 +916,10 @@ pub trait DrainPorts {
         Vec::new()
     }
     fn tell_cut(&self, _seat: &str, _record: &Map<String, Value>, _left: &[String]) {}
+    /// [`stop`]'s cut: end at once everything that runs of each of these agents, all of them side by side.
+    fn cut_all(&self, seats: &[(String, Map<String, Value>)]) -> Vec<Cut> {
+        seats.iter().map(|(seat, _)| Cut { seat: seat.clone(), had: Err("this door cuts nothing".to_owned()), took_s: 0.0, doing: Vec::new() }).collect()
+    }
     fn boot_id(&self) -> Option<String>;
     fn now(&self) -> f64;
     fn sleep(&self, seconds: f64);
@@ -676,6 +935,8 @@ pub trait WakePorts: Sync {
     fn is_live(&self, seat: &str) -> Option<bool>;
     fn resume(&self, seat: &str, idle: bool) -> Result<String, String>;
     fn verify(&self, seat: &str, idle: bool) -> Result<(), String>;
+    /// End again an agent a stop took back while this start was bringing it up.
+    fn recut(&self, _seat: &str) {}
     fn now(&self) -> f64;
     fn sleep(&self, seconds: f64);
 }
@@ -1129,9 +1390,25 @@ fn end_drain_rest(ports: &dyn WakePorts, m: &Member, because: &str) -> Result<()
 
 /// Execute whole-fleet wake (`fleet fleet wake`).
 pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeConfig) -> Result<WakeReport, String> {
-    let _guard = if req.dry { None } else { Some(acquire_transition(global, "wake")?) };
-    let latest_manifest = match read_latest(global) {
+    wake_book(ports, global, req, cfg, false)
+}
+
+/// `fleet start`: the wake over the stop book. It holds the book only while it writes, so that a stop asked during a
+/// start is served at once and wins.
+pub fn start(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeConfig) -> Result<WakeReport, String> {
+    wake_book(ports, global, req, cfg, true)
+}
+
+fn wake_book(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeConfig, stops: bool) -> Result<WakeReport, String> {
+    let mut guard = match (req.dry, stops) {
+        (true, _) => None,
+        (false, true) => Some(acquire_stop(global)?),
+        (false, false) => Some(acquire_transition(global, "wake")?),
+    };
+    let write = |m: &Manifest, update_latest: bool| if stops { write_stop(global, m) } else { write_manifest(global, m, update_latest) };
+    let latest_manifest = match if stops { read_stop(global) } else { read_latest(global) } {
         Reader::Read(m) => m,
+        Reader::Absent if stops => return Err("nobody is stopped".to_owned()),
         Reader::Absent => return Err("no fleet drain manifest - nothing was drained, so there is nobody to wake".to_owned()),
         Reader::Unknown(why) => return Err(format!("the fleet drain manifest is UNKNOWN ({why}); waking nobody")),
     };
@@ -1252,6 +1529,21 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
             }
         }
         let mut idle = false;
+        // A rest with a date that the stop wrote over: put back while the date still holds.
+        if let Some(until) = m.members[idx].rest_until_before {
+            if until > ports.now() {
+                if !req.dry {
+                    if let Err(why) = ports.mark_rest(&m.members[idx].seat, "the rest it had before it was stopped", Some(until)) {
+                        held.push(HeldEntry { seat: Some(m.members[idx].seat.clone()), why: format!("its earlier rest was not put back: {why}") });
+                        continue;
+                    }
+                }
+                m.members[idx].wake = Some("kept-resting".to_owned());
+                kept.push(m.members[idx].seat.clone());
+                continue;
+            }
+            m.members[idx].was_resting = false;
+        }
         let is_resting = m.members[idx].was_resting || m.members[idx].rest.as_deref() == Some("resting");
         let headless = ports.headless(&m.members[idx].seat, &m.members[idx]);
         if is_resting {
@@ -1284,7 +1576,7 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
         if !m.members[idx].live {
             if m.members[idx].rest.as_deref() == Some("rested") && !req.dry {
                 m.members[idx].wake = Some("admitting".to_owned());
-                write_manifest(global, &m, update_latest)?;
+                write(&m, update_latest)?;
                 let because = format!("fleet fleet wake (epoch {})", m.epoch);
                 if let Err(why) = end_drain_rest(ports, &m.members[idx], &because) {
                     let msg = format!("dormant, and its drain rest not ended: {why}");
@@ -1385,7 +1677,10 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
         for &(idx, _) in &legs {
             m.members[idx].wake = Some("admitting".to_owned());
         }
-        write_manifest(global, &m, update_latest)?;
+        write(&m, update_latest)?;
+        if stops {
+            guard = None;
+        }
         let because = format!("fleet fleet wake (epoch {})", m.epoch);
         let run_one = |idx: usize, idle: bool| -> Result<WakeStep, WakeErr> {
             let member = &m.members[idx];
@@ -1551,9 +1846,28 @@ pub fn wake(ports: &dyn WakePorts, global: &Path, req: &WakeRequest, cfg: &WakeC
         }
     }
     m.wake_held = held.clone();
-    if !req.dry {
-        write_manifest(global, &m, update_latest)?;
+    if stops && !req.dry {
+        // Read again under the book's lock: what a stop took back meanwhile keeps the stop's words.
+        if guard.is_none() {
+            guard = Some(acquire_stop(global)?);
+        }
+        if let Reader::Read(mut book) = read_stop(global) {
+            for now_held in &mut book.members {
+                match m.members.iter().find(|x| x.seat == now_held.seat) {
+                    Some(x) if x.rest_at == now_held.rest_at => *now_held = x.clone(),
+                    Some(x) if x.wake.is_some() => ports.recut(&now_held.seat),
+                    _ => {}
+                }
+            }
+            let resolved = book.members.iter().all(|x| x.wake.as_deref().is_some_and(|w| RESOLVED_WAKES.contains(&w)));
+            book.woken_at = resolved.then(|| ports.now());
+            book.wake_held = held.clone();
+            write_stop(global, &book)?;
+        }
+    } else if !req.dry {
+        write(&m, update_latest)?;
     }
+    drop(guard);
 
     Ok(WakeReport {
         epoch: m.epoch,

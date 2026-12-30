@@ -16,6 +16,8 @@ use std::process::Child;
 
 /// The network device of the tailnet on this machine.
 const TAILNET_DEVICE: &str = "tailscale0";
+/// How long the program has to say what it lacks.
+const CHECK: Duration = Duration::from_secs(20);
 /// Connections that wait while the phone's is looked up; the system turns away the rest. As many are taken at one wake.
 const WAITING: i32 = 64;
 const MOST_S: u64 = 7200;
@@ -42,8 +44,75 @@ pub(super) struct Told {
     pub(super) refused: u64,
 }
 
+/// The calling app for the phone, at the version we tried (docs/install.md says the same): a page reads it from the answer.
+/// `own` is the version of our own build where the hub holds it ([`own_version`]).
+fn app(own: Option<String>) -> Value {
+    json!({
+        "name": "baresip", "version": "96.1.7",
+        "play": "https://play.google.com/store/apps/details?id=com.tutpro.baresip",
+        "fdroid": "https://f-droid.org/packages/com.tutpro.baresip/",
+        "github": "https://github.com/juha-h/baresip-studio/releases/tag/96.1.7",
+        "own": own,
+    })
+}
+
+/// Our own calling app: these three files in `<global>/fleet-call/`, put there by the owner and part of no repository.
+const APK: &str = "FleetCall.apk";
+const LICENSE: &str = "LICENSE.txt";
+
+/// A regular file of that folder; a link is not followed.
+fn own_file(global: &Path, name: &str) -> Option<(File, u64)> {
+    let (file, meta) = fleetd_infra::fs::open_regular(&global.join("fleet-call").join(name)).ok()??;
+    Some((file, meta.len()))
+}
+
+/// The line of version.txt, when all three files are there; else the app is offered to nobody.
+fn own_version(global: &Path) -> Option<String> {
+    own_file(global, APK).and(own_file(global, LICENSE))?;
+    let mut text = String::new();
+    own_file(global, "version.txt")?.0.take(100).read_to_string(&mut text).ok()?;
+    Some(text.lines().next()?.trim().to_owned()).filter(|v| !v.is_empty())
+}
+
+/// The two addresses under `/fleet-call/`, fixed names, so nothing of an address goes into a path. Who may ask is the
+/// caller's to check. -> the answer's head, the file and its length.
+pub(super) fn own_download(global: &Path, path: &str) -> Option<(HttpResponse, File, u64)> {
+    let (name, content_type, extra) = match path {
+        "/fleet-call/FleetCall.apk" => (APK, "application/vnd.android.package-archive", "Content-Disposition: attachment; filename=\"FleetCall.apk\"\r\n"),
+        "/fleet-call/LICENSE.txt" => (LICENSE, "text/plain; charset=utf-8", ""),
+        _ => return None,
+    };
+    own_version(global)?;
+    let (file, len) = own_file(global, name)?;
+    Some((HttpResponse { status: 200, content_type: content_type.into(), body: Vec::new(), extra_headers: extra.into(), head_only: false }, file, len))
+}
+
+/// The words that start the release's own program for a call, or one sentence: what calls still need here. The program is
+/// asked itself what it lacks; that starts it, so it is asked when fleetd starts and never for a page.
+fn own_program(release: Option<&Path>, private: bool) -> Result<Vec<String>, String> {
+    let script = release.map(|r| r.join("contrib/phone-call/call.py")).filter(|p| p.is_file())
+        .ok_or("This copy of Fleet does not carry the calling program, so it cannot take calls.")?;
+    if !private {
+        return Err("Calls need the private network: set console.tailnet_bind to this computer's Tailscale address.".into());
+    }
+    let words = vec!["python3".to_owned(), "-I".to_owned(), script.to_string_lossy().into_owned()];
+    let mut ask = std::process::Command::new(&words[0]);
+    // With the PATH the program gets for a call.
+    ask.args(&words[1..]).arg("--check").env_clear().env("PATH", std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()));
+    match fleetd_infra::child::capped(&mut ask, None, CHECK, 4096) {
+        Ok(said) if said.ok() && said.out_text().trim().is_empty() => Ok(words),
+        Ok(said) if said.ok() => Err(said.out_text().trim().to_owned()),
+        Ok(_) => Err("The calling program did not say what it needs: run it with --check to see why.".into()),
+        Err(_) => Err("Calls need python3 3.12 or later on this computer.".into()),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Calls {
+    /// Why this console can take no call: the one thing it lacks, as the look at start found it.
+    missing: Mutex<Option<String>>,
+    /// The program is the release's own, so what it needs of the voice is known.
+    own: AtomicBool,
     bell: Mutex<Option<UnixStream>>,
     told: Mutex<Told>,
     hang_up: AtomicBool,
@@ -63,6 +132,16 @@ impl Calls {
         self.hang_up.store(true, Ordering::SeqCst);
         self.ring();
     }
+
+    /// Look once for the release's own program. -> its words; else why is kept for the page.
+    pub(super) fn find(&self, private: bool, release: Option<&Path>) -> Option<Vec<String>> {
+        let found = own_program(release, private);
+        *self.missing.lock().unwrap_or_else(|e| e.into_inner()) = found.as_ref().err().cloned();
+        self.own.store(found.is_ok(), Ordering::SeqCst);
+        found.ok()
+    }
+
+    pub(super) fn missing(&self) -> Option<String> { self.missing.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
     pub(super) fn told(&self) -> Told { self.told.lock().unwrap_or_else(|e| e.into_inner()).clone() }
 
@@ -150,10 +229,28 @@ impl Console {
         Some(CallLine { calls: Arc::clone(&self.calls), thread: Some(thread) })
     }
 
-    /// What the Voice page draws of it, for the signed-in device `device`. The address is for the phone that may call alone.
+    /// What a page draws of it, for the signed-in device `device`: the calling app, and the state (on, off, other, or none
+    /// with the one thing missing). The address is for the phone that may call alone.
     pub(super) fn calls_state(&self, device: &OwnerDevice, addr: SocketAddr, time: u64) -> io::Result<Value> {
+        let mut state = self.line_state(device, addr, time)?;
+        state["app"] = app(own_version(&self.store.global_dir()));
+        let voice = self.calls.own.load(Ordering::SeqCst).then(|| self.chat.as_ref().and_then(|chat| chat.call_lacks())).flatten();
+        if let Some(why) = voice {
+            // Nothing to set up yet; a window that stands keeps its Off button and says it too.
+            if state["state"] == "off" { state["state"] = json!("none"); }
+            state["missing"] = json!(why);
+        } else if state["state"] == "on" {
+            // Calls work; the page says beside them that a text written for the voice does not count.
+            if let Some(why) = self.chat.as_ref().and_then(|chat| chat.voice_rules_why()) {
+                state["missing"] = json!(why);
+            }
+        }
+        Ok(state)
+    }
+
+    fn line_state(&self, device: &OwnerDevice, addr: SocketAddr, time: u64) -> io::Result<Value> {
         if self.settings.call_program.is_empty() {
-            return Ok(json!({"state": "none"}));
+            return Ok(self.calls.missing().map_or_else(|| json!({"state": "none"}), |why| json!({"state": "none", "missing": why})));
         }
         let Some(window) = self.windows.call(time)? else {
             return Ok(json!({"state": "off", "phone": self.is_phone(addr, device)}));

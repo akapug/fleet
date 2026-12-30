@@ -19,7 +19,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 /// Usage text for `fleet land`.
-const USAGE: &str = "usage: %s where SHA|LANE...   (is it on main, live, taken out, tested)\n       %s enter [--request N] [--because REASON]\n       %s undo NAME WHY\n       %s giveup LANE WHY\n       %s round [--repo DIR]\n       %s read SHA [WORDS | --no [--not-live] WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nSays where a change stands (`where`), puts committed work on main (`enter`), takes a landing out (`undo`), gives up a refused lane (`giveup`), starts the next behind-main round now (`round`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
+const USAGE: &str = "usage: %s where SHA|LANE...   (is it on main, live, taken out, tested)\n       %s enter [--request N] [--because REASON]\n       %s answer ID WORDS|--stdin\n       %s undo NAME WHY\n       %s giveup LANE WHY\n       %s round [--repo DIR]\n       %s read SHA [WORDS | --fix COMMIT WHY | --no [--not-live] WHY]\n       %s yes SHA\n       %s unread\n       %s heads\n       %s may [FOLDER]\n       %s danger PROJECT.json PATH...\n       %s out REPO.json CHANGE [LOG]\n       %s meter [--json] [--repo DIR]\n       %s lease pass|release ...\n       %s export-check [COMMIT [WAIT_S]] [--base SHA] [--checked | --part=graph]\nSays where a change stands (`where`), puts committed work on main (`enter`), answers on a request where people keep main (`answer`), takes a landing out (`undo`), gives up a refused lane (`giveup`), starts the next behind-main round now (`round`), records or holds cross-family reads (`read`, `yes`, `unread`), checks permissions or risk (`may`, `danger`, `out`), or reads the land meter (`meter`).";
 
 /// Flags that only belonged to the removed plain `fleet land [--apply]` command.
 const OLD_PLAIN_FLAGS: [&str; 6] = ["--apply", "--repo", "--fix", "--via-fabd", "--json", "--past-jam"];
@@ -160,10 +160,8 @@ pub struct LandDuty {
     /// The release tree the measured checkout is found from (escalation `measured_repo`): what `meter`
     /// reads for a served caller the operator bindings name no repository for.
     release_tree: Option<PathBuf>,
-    /// The new landing system (next.rs): its logs and stores, the maker of the part that merges, a fab client that is not
-    /// the release's own.
+    /// Landing logs and stores, and an optional job client instead of the release's own.
     pub(super) desk: fleetd_land::desk::Desk,
-    pub(super) parts: Arc<fleetd_land::desk::Parts>,
     pub(super) fab: Option<PathBuf>,
     /// Signs the orders for a project that a process of its own stands for.
     pub(super) seal: Option<Arc<super::stand::Seal>>,
@@ -171,6 +169,13 @@ pub struct LandDuty {
     pub(super) requests_here: bool,
     /// Settled `FileStamp` and error/unowned-head cooldown cache for `tell_new_dead_parts`.
     pub(super) dead_parts_gate: std::sync::Mutex<super::next::DeadPartsGate>,
+    /// The landings, by key, whose author has heard them while the helper that handed them in has not yet.
+    pub(super) author_heard: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The landings, by key, whose helper has heard them. The heard file is taken on that pass, so a later
+    /// pass would offer the line again unless this set still says the helper heard it.
+    pub(super) helper_heard: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// The engines this fleetd keeps, by project (keeper.rs).
+    pub(super) engines: std::sync::Mutex<std::collections::BTreeMap<String, super::keeper::Engine>>,
 }
 
 impl LandDuty {
@@ -181,6 +186,11 @@ impl LandDuty {
 
     /// The service over an explicit fleet home and fab home.
     pub fn with_homes(fleet_home: &Path, fab_home: &Path) -> LandDuty {
+        Self::with_client(fleet_home, fab_home, None)
+    }
+
+    /// Substitute the job client, not the door that checks policy at the push.
+    pub fn with_client(fleet_home: &Path, fab_home: &Path, fab: Option<PathBuf>) -> LandDuty {
         let desk = fleetd_land::desk::Desk::new(fleet_home);
         LandDuty {
             fleet_home: fleet_home.to_owned(),
@@ -197,11 +207,13 @@ impl LandDuty {
             estate_pair: None,
             release_tree: None,
             desk,
-            parts: Arc::new(super::next::door),
-            fab: None,
+            fab,
             seal: None,
             requests_here: false,
             dead_parts_gate: std::sync::Mutex::default(),
+            author_heard: std::sync::Mutex::default(),
+            helper_heard: std::sync::Mutex::default(),
+            engines: std::sync::Mutex::default(),
         }
         .with_git_env(&[])
         .with_env(&[])
@@ -284,12 +296,6 @@ impl LandDuty {
             .map(|(k, v)| ((*k).to_owned(), v.map(str::to_owned)))
             .collect::<Vec<_>>()
             .into();
-        self
-    }
-
-    /// The service entering changes through `parts`, its jobs sent by the client `fab`.
-    pub fn with_parts(mut self, parts: Arc<fleetd_land::desk::Parts>, fab: Option<PathBuf>) -> Self {
-        (self.parts, self.fab) = (parts, fab);
         self
     }
 
@@ -660,7 +666,8 @@ impl LandDuty {
         if rest.len() > 1 || !folder.is_absolute() {
             return CliAnswer::refuse(2, right::USAGE.into());
         }
-        match self.rights(call, caller, |who, facts| right::say(who, &folder, facts)) {
+        let kept = |name: &str| super::kept_main::keeps(self.fleet_home(), self.fab_home(), name);
+        match self.rights(call, caller, |who, facts| right::say(who, &folder, facts, &kept)) {
             Ok(lines) => CliAnswer::out(0, lines),
             Err(why) => CliAnswer::refuse(1, format!("fleet land may: {why}")),
         }
@@ -685,13 +692,19 @@ impl LandDuty {
 
     /// What right.rs judges by, as it is now.
     pub(super) fn facts<T>(&self, ask: impl FnOnce(&fleetd_land::right::Facts) -> T) -> T {
+        let global = self.fleet_home.join("_global");
+        let tasks = self.tasks().map(Arc::as_ref);
+        let handed = |seat: &str, project: &str, lane_top: &Path| {
+            super::lanetask::handed_land_row(&global, tasks, seat, project, lane_top)
+        };
         ask(&fleetd_land::right::Facts {
-            global: &self.fleet_home.join("_global"),
+            global: &global,
             fab_home: &self.fab_home,
             trunk: &trunk_of,
             slug: &crate::commitguard::hostpath::github_slug,
             anon_probe: None,
             native: &|| super::next::native_family(&self.next_settings()),
+            handed_land: Some(&handed),
             now: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64()),
         })
     }
@@ -772,6 +785,7 @@ impl Duty for LandDuty {
                     Some("where") => return Ok(super::where_is::say(&self.fleet_home, &words[2..]).to_value()),
                     Some("enter") => return Ok(self.next_enter(&words[2..], call, caller).to_value()),
                     Some("read") => return Ok(self.next_read(&words[2..], call, caller).to_value()),
+                    Some("answer") => return Ok(self.next_answer(&words[2..], call, caller).to_value()),
                     Some("yes") => return Ok(self.next_yes(&words[2..], call, caller)),
                     Some("unread") => return Ok(self.next_unread(&words[2..], call, caller).to_value()),
                     Some("undo") => return Ok(self.next_undo(&words[2..], call, caller).to_value()),

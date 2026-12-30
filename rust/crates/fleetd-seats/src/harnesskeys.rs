@@ -13,10 +13,8 @@ pub const COMPACT_WINDOW_KEY: &str = "seatconfig.auto_compact_window";
 pub const COMPACT_ENABLED: &str = "autoCompactEnabled";
 pub const AUTO_CONTINUE: &str = "autoContinueAtUsageLimit";
 pub const AUTO_COMPACT_WINDOW_ENV: &str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
-pub const SUBAGENT_CACHE_TTL_KEY: &str = "seatconfig.subagent_prompt_cache_ttl";
+pub const SUBAGENT_CACHE_TTL_DEFAULT: &str = "1h";
 pub const SUBAGENT_CACHE_TTL: &str = "subagentPromptCacheTtl";
-/// The values Claude Code reads (v2.1.242+); any other it ignores, so fleet renders none other.
-pub const SUBAGENT_CACHE_TTLS: [&str; 2] = ["1h", "5m"];
 /// Claude Code's own switch for its account question (2.1.339); read from a home's env when a session starts, never after.
 pub const ACCOUNT_DIALOG_OFF: &str = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG";
 pub const ACCOUNT_COPY_KEY: &str = "autoswitch.account_copy_auto_send";
@@ -54,6 +52,10 @@ pub struct Listing {
     pub rest: String,
     pub bundled: i64,
     pub headroom: f64,
+    /// Optional state directory where fleet records the exact `skillOverrides` entries it wrote per home,
+    /// so a fleet-written `"off"` moves with later `skills.rest_listing` changes or `skills.front` promotions
+    /// without erasing a user-written `"on"` or `"off"`.
+    pub rendered_dir: Option<PathBuf>,
 }
 
 /// Which homes ask no account question: those proven on a switch-pool account, the owner's accounts that seats share. A
@@ -61,7 +63,7 @@ pub struct Listing {
 /// the fleet home (the pool's link) and a switch's target are judged by their account alone, never kept by a guest seat.
 #[derive(Debug, Clone, Default)]
 pub struct AccountQuestion {
-    /// `switchrule.pool_plan`, lowercased: a plan that does not start with it is not in the pool; empty names no pool.
+    /// Switch pool plan prefix, lowercased (`"max"`): a plan that does not start with it is not in the pool; empty names no pool.
     pub pool_plan: String,
     /// The accounts whose conversations are closed, by the rule the autoswitch pass answers by.
     pub closed: crate::accountpage::Closed,
@@ -118,8 +120,7 @@ impl Want {
             (Some(on), Some(window)) if window > 0 => want.compaction = Some((on, window)),
             _ => want.notes.push(format!("compaction left as it is: {COMPACT_ENABLED_KEY} or {COMPACT_WINDOW_KEY} does not read")),
         }
-        let ttl = settings.get(SUBAGENT_CACHE_TTL_KEY).and_then(Value::as_str).unwrap_or("").trim();
-        want.subagent_ttl = Some(if SUBAGENT_CACHE_TTLS.contains(&ttl) { ttl.to_owned() } else { String::new() });
+        want.subagent_ttl = Some(SUBAGENT_CACHE_TTL_DEFAULT.to_owned());
         let rest = settings.get(REST_KEY).and_then(Value::as_str).unwrap_or("").to_owned();
         match hub.filter(|h| h.is_dir()) {
             None => want.notes.push("skill listing left as it is: the skills hub is absent".to_owned()),
@@ -133,6 +134,7 @@ impl Want {
                     rest,
                     bundled: SKILL_LISTING_BUNDLED_CHARS,
                     headroom: SKILL_LISTING_HEADROOM,
+                    rendered_dir: None,
                 });
             }
         }
@@ -226,21 +228,60 @@ pub fn description(path: &Path) -> String {
     value.to_owned()
 }
 
-pub fn skill_overrides(listing: &Listing, current: &Map<String, Value>) -> Map<String, Value> {
+fn rendered_ledger_path(dir: &Path, cdir: &Path) -> PathBuf {
+    let real = std::fs::canonicalize(cdir).unwrap_or_else(|_| cdir.to_path_buf());
+    let key = &fleetd_infra::crypto::sha256_hex(real.to_string_lossy().as_bytes())[..24];
+    dir.join(format!("{key}.json"))
+}
+
+fn read_rendered(listing: &Listing, cdir: &Path) -> BTreeMap<String, String> {
+    let Some(dir) = &listing.rendered_dir else { return BTreeMap::new() };
+    let Ok(bytes) = fleetd_infra::fs::read_regular(&rendered_ledger_path(dir, cdir)) else { return BTreeMap::new() };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+// writes: fleet's own
+fn write_rendered(listing: &Listing, cdir: &Path, rendered: &BTreeMap<String, String>) -> Result<(), String> {
+    let Some(dir) = &listing.rendered_dir else { return Ok(()) };
+    let path = rendered_ledger_path(dir, cdir);
+    if rendered.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let body = serde_json::to_vec(rendered).map_err(|e| format!("{}: {e}", path.display()))?;
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = dir.join(format!(".{}.{}.{seq}.tmp", path.file_name().and_then(|n| n.to_str()).unwrap_or("rendered"), std::process::id()));
+    std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
+}
+
+fn skill_overrides(listing: &Listing, current: &Map<String, Value>, prior: &BTreeMap<String, String>) -> (Map<String, Value>, BTreeMap<String, String>) {
     let mut out = current.clone();
+    let mut next = BTreeMap::new();
     for name in skill_names(&listing.hub).into_iter().chain(UNSHARED_REST.map(str::to_owned)) {
         let held = out.get(&name).and_then(Value::as_str);
-        // Matching today's setting is not ownership: an explicit on/off must survive a later change or promotion.
-        let ours = held.is_some_and(|s| RENDERED_RESTS.contains(&s));
+        // Matching today's setting is not ownership: an explicit on/off must survive a later change or promotion,
+        // while a value fleet itself rendered (a RENDERED_RESTS state, or an exact value recorded in the home's ledger)
+        // moves with skills.rest_listing and clears on front promotion.
+        let ours = held.is_some_and(|s| RENDERED_RESTS.contains(&s) || prior.get(&name).map(String::as_str) == Some(s));
         if listing.front.contains(&name) || listing.rest == "on" {
             if ours {
                 out.remove(&name);
             }
         } else if ours || !out.contains_key(&name) {
-            out.insert(name, Value::String(listing.rest.clone()));
+            out.insert(name.clone(), Value::String(listing.rest.clone()));
+            next.insert(name, listing.rest.clone());
         }
     }
-    out
+    (out, next)
 }
 
 pub fn listing_need(listing: &Listing, overrides: &Map<String, Value>) -> i64 {
@@ -277,13 +318,14 @@ pub fn declared_window(doc: &Map<String, Value>) -> i64 {
     value.filter(|&v| v > 0).unwrap_or(LISTING_WINDOW_TOKENS)
 }
 
-fn with_listing(doc: &mut Map<String, Value>, listing: &Listing) -> Result<(), String> {
+fn with_listing(doc: &mut Map<String, Value>, listing: &Listing, cdir: &Path) -> Result<BTreeMap<String, String>, String> {
     let current = match doc.get(OVERRIDES_KEY) {
         None => Map::new(),
         Some(Value::Object(m)) => m.clone(),
         Some(_) => return Err(format!("{OVERRIDES_KEY} is not an object")),
     };
-    let want = skill_overrides(listing, &current);
+    let prior = read_rendered(listing, cdir);
+    let (want, rendered) = skill_overrides(listing, &current, &prior);
     let need = listing_need(listing, &want);
     let fraction = listing_fraction(need, declared_window(doc), listing.headroom);
     // A home whose own fraction already covers the need keeps it: a larger budget is the owner's deliberate spend.
@@ -298,7 +340,7 @@ fn with_listing(doc: &mut Map<String, Value>, listing: &Listing) -> Result<(), S
         doc.insert(OVERRIDES_KEY.to_owned(), Value::Object(want));
     }
     doc.insert(BUDGET_KEY.to_owned(), budget);
-    Ok(())
+    Ok(rendered)
 }
 
 fn env_word<'a>(doc: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
@@ -308,10 +350,10 @@ fn env_word<'a>(doc: &'a Map<String, Value>, key: &str) -> Option<&'a Value> {
 pub fn plan(cdir: &Path, want: &Want) -> Result<Plan, String> {
     let path = cdir.join("settings.json");
     let got = configwrite::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-    plan_over(cdir, &got, want)
+    plan_over(cdir, &got, want).map(|(plan, _)| plan)
 }
 
-fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<Plan, String> {
+fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<(Plan, Option<BTreeMap<String, String>>), String> {
     let path = got.path.clone();
     let held: Map<String, Value> = if got.content.trim().is_empty() {
         Map::new()
@@ -324,6 +366,7 @@ fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<Plan, 
     };
     let mut doc = held.clone();
     let mut said = Vec::new();
+    let mut rendered = None;
     let refused = |e: String| format!("{}: {e}", path.display());
     if let Some(compaction) = want.compaction {
         with_compaction(&mut doc, compaction).map_err(refused)?;
@@ -339,7 +382,7 @@ fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<Plan, 
         }
     }
     if let Some(listing) = &want.listing {
-        with_listing(&mut doc, listing).map_err(refused)?;
+        rendered = Some(with_listing(&mut doc, listing, cdir).map_err(refused)?);
         if held.get(OVERRIDES_KEY) != doc.get(OVERRIDES_KEY) || held.get(BUDGET_KEY) != doc.get(BUDGET_KEY) {
             let hidden = doc.get(OVERRIDES_KEY).and_then(Value::as_object)
                 .map_or(0, |o| o.values().filter(|v| v.as_str() == Some(listing.rest.as_str())).count());
@@ -368,7 +411,7 @@ fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<Plan, 
         }
     }
     let doc = (doc != held).then_some(doc);
-    Ok(Plan { path, doc, said })
+    Ok((Plan { path, doc, said }, rendered))
 }
 
 /// Write one home's plan through the config writer: the home's file is planned again as
@@ -377,14 +420,23 @@ fn plan_over(cdir: &Path, got: &configwrite::Read, want: &Want) -> Result<Plan, 
 pub fn apply(plan: &Plan, want: &Want, backups: &Path) -> Result<bool, String> {
     let (Some(_), Some(cdir)) = (&plan.doc, plan.path.parent()) else { return Ok(false) };
     let named = |e: String| format!("{}: {e}", plan.path.display());
+    let mut rendered = None;
     let wrote = configwrite::update(&plan.path, "json", backups, |got| {
-        let Some(doc) = plan_over(cdir, got, want)?.doc else { return Ok(None) };
+        let (planned, next_rendered) = plan_over(cdir, got, want)?;
+        let Some(doc) = planned.doc else { return Ok(None) };
+        rendered = next_rendered;
         serde_json::to_string_pretty(&Value::Object(doc)).map(|body| Some(format!("{body}\n"))).map_err(|e| named(e.to_string()))
     });
-    wrote.map(|w| w.is_some()).map_err(|why| match why {
+    let changed = wrote.map(|w| w.is_some()).map_err(|why| match why {
         Unsaved::Change(why) => why,
         Unsaved::Read(e) | Unsaved::Write(e) => named(e.to_string()),
-    })
+    })?;
+    if changed {
+        if let (Some(listing), Some(rendered)) = (&want.listing, &rendered) {
+            write_rendered(listing, cdir, rendered)?;
+        }
+    }
+    Ok(changed)
 }
 
 #[cfg(test)]

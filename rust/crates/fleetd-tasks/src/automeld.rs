@@ -5,7 +5,7 @@
 //! 2. Reads existing rows in `<room>`; if `AUTO_TASK <rid>` is absent, prepares the blind
 //!    converge invite through `fleetd_chat::meld::invite_converge_blind` and posts each
 //!    prepared row as a signed keyed machine row (`from = "auto-meld"`).
-//! 3. When `meld.auto_open_prior_asks` is enabled and no `"PRIOR ASKS"` row is present,
+//! 3. When no `"PRIOR ASKS"` row is present and `sessions.cv_exe` is available,
 //!    runs `cv --frozen search` / `cv --frozen show --kind prompt --json`, bounded by
 //!    its per-call timeout and total budget,
 //!    and posts the cited block as a keyed machine row (`key = "auto-meld/<rid>/prior-asks-v1"`).
@@ -442,7 +442,7 @@ where
     };
     // `--batch` answers from one pinned index snapshot with no discovery: measured on the hub, the same query's 533
     // matches came back in 0.06 s this way and in 15.5 s as a one-shot `--frozen search`, which re-plans every session
-    // first (setup 15.3 s of it) and so ran past meld.auto_open_prior_asks_timeout_s.
+    // first (setup 15.3 s of it) and so ran past the 15 s prior-asks timeout.
     let search_argv = vec![
         cv_exe.to_owned(),
         "--frozen".into(),
@@ -490,7 +490,7 @@ where
         None | Some(Value::Null) => &[],
         _ => return Err("cv search returned no JSON hits".to_owned()),
     };
-    let mut asks: Vec<(String, String, Option<i64>, Option<String>)> = Vec::new();
+    let mut asks: Vec<(String, Option<i64>, Option<String>)> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut bytes_spent: u64 = 0;
     let mut show_calls: usize = 0;
@@ -578,7 +578,7 @@ where
                 .and_then(Value::as_str)
                 .filter(|t| !t.is_empty())
                 .map(str::to_owned);
-            asks.push((text.to_owned(), sid.to_owned(), index, stamp));
+            asks.push((sid.to_owned(), index, stamp));
         }
     }
     let refs: Vec<&str> = row
@@ -615,16 +615,15 @@ where
         }
     );
     let mut body = Vec::new();
-    for (text, sid, index, stamp) in asks.iter().take(quotes) {
+    for (sid, index, stamp) in asks.iter().take(quotes) {
         let mut where_s = format!("cv show {sid}");
         if let Some(idx) = index {
             where_s.push_str(&format!(" --range {idx}.."));
         }
-        let stamp_part = match stamp {
-            Some(st) => format!(", {st}"),
-            None => String::new(),
-        };
-        body.push(format!("{text}\n— {where_s}{stamp_part}"));
+        body.push(format!(
+            "{} — {where_s}",
+            fleetd_store::grants::pacific(stamp.as_deref().unwrap_or(""))
+        ));
     }
     if body.is_empty() {
         Ok(head)
@@ -1120,9 +1119,17 @@ mod tests {
                     .to_owned(),
                 ));
             }
+            let long = (0..200)
+                .map(|i| format!("quagmire{i} zephyr{i} bramble{i}"))
+                .collect::<Vec<_>>()
+                .join(" ");
             Ok((
                 0,
-                r#"[{"index":9,"text":"use a converge meld by default for this"}]"#.to_owned(),
+                serde_json::to_string(&json!([{
+                    "index": 9,
+                    "text": format!("use a converge meld by default for this. {long}"),
+                }]))
+                .unwrap(),
             ))
         };
         let out = collect_prior_asks_with(
@@ -1136,11 +1143,15 @@ mod tests {
         )
         .unwrap();
         assert!(
-            out.starts_with("PRIOR ASKS 1 distinct matching owner prompt in 3 searched cv sessions"),
+            out.starts_with("PRIOR ASKS 2 distinct matching owner prompts in 3 searched cv sessions"),
             "{out}"
         );
-        assert!(out.contains("use a converge meld by default for this"), "{out}");
-        assert!(out.contains("cv show one --range 4.."), "{out}");
+        assert!(!out.contains("quagmire") && !out.contains("zephyr") && !out.contains("bramble"), "{out}");
+        for line in out.lines().skip(1).filter(|l| !l.is_empty() && *l != "---") {
+            let (_, place) = line.split_once(" — ").unwrap_or_else(|| panic!("PRIOR ASKS carries text: {line}"));
+            assert!(place.starts_with("cv show "), "PRIOR ASKS carries text: {line}");
+        }
+        assert!(out.contains("2026-11-23 1:31am PT — cv show one --range 4.."), "{out}");
         assert!(out.contains("ROW REFS ask:f7aa99b609dd"), "{out}");
         assert!(!out.contains("{ember}"), "{out}");
         assert!(!out.contains("Owner, verbatim"), "{out}");

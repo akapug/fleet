@@ -1,5 +1,6 @@
 
 use crate::settings::Settings;
+use fleetd_infra::attribution::py_splitlines;
 use fleetd_infra::regex::{python, secret_patterns, secret_patterns_default, Regex};
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -102,37 +103,6 @@ pub fn scan(text: &str, settings: Option<&Settings>) -> (Vec<String>, Vec<String
     }
     let env: BTreeSet<String> = env.into_iter().collect();
     (env.into_iter().collect(), secrets.into_iter().collect(), labels.into_iter().collect())
-}
-
-/// str.splitlines: \n, \r\n, \r and the other line boundaries Python splits on.
-fn py_splitlines(text: &str) -> Vec<&str> {
-    if text.is_empty() {
-        return Vec::new();
-    }
-    if text.is_ascii()
-        && ['\n', '\r', '\x0b', '\x0c', '\x1c', '\x1d', '\x1e'].iter().all(|&c| !text.contains(c))
-    {
-        return vec![text];
-    }
-    let (mut out, mut start, mut skip_lf) = (Vec::new(), 0, false);
-    for (i, c) in text.char_indices() {
-        if skip_lf {
-            skip_lf = false;
-            if c == '\n' {
-                start = i + 1;
-                continue;
-            }
-        }
-        if matches!(c, '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}') {
-            out.push(&text[start..i]);
-            start = i + c.len_utf8();
-            skip_lf = c == '\r';
-        }
-    }
-    if start < text.len() {
-        out.push(&text[start..]);
-    }
-    out
 }
 
 /// `check`: the refusal of an outbound body, or None when it is clean.

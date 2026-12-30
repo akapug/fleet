@@ -65,10 +65,10 @@ func fakeSettingsGetMany(t *testing.T, root string, data map[string]any, ok bool
 func TestSettingsGetManyAnswersEachKeyInOneRequest(t *testing.T) {
 	state := t.TempDir()
 	seatKey(t, state)
-	lines := []string{"console.chat_rooms_shown = 30 (default)", "fleet.culture = 'plain' (default)"}
+	lines := []string{"stack.look_s = 30 (default)", "fleet.culture = 'plain' (default)"}
 	sockPath, cap, stop := fakeSettingsGetMany(t, state, map[string]any{"out": lines}, true, "")
 	defer stop()
-	out, errOut, rc := runCLI(t, "", "settings", "get", "console.chat_rooms_shown", "fleet.culture", "--sock", sockPath)
+	out, errOut, rc := runCLI(t, "", "settings", "get", "stack.look_s", "fleet.culture", "--sock", sockPath)
 	if rc != 0 || errOut != "" {
 		t.Fatalf("two known keys: rc=%d stdout=%q stderr=%q", rc, out, errOut)
 	}
@@ -80,14 +80,14 @@ func TestSettingsGetManyAnswersEachKeyInOneRequest(t *testing.T) {
 		t.Fatalf("a multi-key ask did not ride settings.get_many: %v", req)
 	}
 	keys, ok := req["keys"].([]any)
-	if !ok || len(keys) != 2 || keys[0] != "console.chat_rooms_shown" || keys[1] != "fleet.culture" {
+	if !ok || len(keys) != 2 || keys[0] != "stack.look_s" || keys[1] != "fleet.culture" {
 		t.Fatalf("the keys did not arrive in order: %v", req["keys"])
 	}
 
 	// An unknown key: the server names it, and the call exits non-zero.
 	sockPath2, _, stop2 := fakeSettingsGetMany(t, t.TempDir(), nil, false, "no.such_key is not a fleet settings key")
 	defer stop2()
-	out2, errOut2, rc2 := runCLI(t, "", "settings", "get", "console.chat_rooms_shown", "no.such_key", "--sock", sockPath2)
+	out2, errOut2, rc2 := runCLI(t, "", "settings", "get", "stack.look_s", "no.such_key", "--sock", sockPath2)
 	if rc2 == 0 {
 		t.Fatalf("an unknown key must exit non-zero: rc=%d stdout=%q stderr=%q", rc2, out2, errOut2)
 	}

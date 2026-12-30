@@ -1,7 +1,7 @@
 
 use crate::backing::{read_cached_bounded_bytes, PageData, ReadError};
 use crate::live::LocalOp;
-use crate::render::esc;
+use crate::render::{clip, esc};
 use fleetd_infra::fs::read_no_follow;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -85,20 +85,12 @@ fn known(v: &Value) -> Option<&Value> {
     (!v.is_null() && !is_unknown(v)).then_some(v)
 }
 
-fn clip(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
-
 fn s<'a>(v: &'a Value, k: &str) -> &'a str {
     v.get(k).and_then(Value::as_str).unwrap_or("")
 }
 
 fn why_of(v: &Value) -> Option<String> {
     v.get("why").and_then(Value::as_str).map(str::to_owned)
-}
-
-fn is_hex(s: &str, min: usize, max: usize) -> bool {
-    (min..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn read_uncached_text(path: &Path, cap: u64) -> Result<String, String> {
@@ -194,7 +186,7 @@ pub(crate) fn live_release_sha(src: &Sources) -> Option<String> {
     let exe = std::fs::read_link(src.proc_self.join("exe")).ok()?;
     let comps: Vec<String> = exe.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
     for w in comps.windows(2) {
-        if w[0] == "releases" && is_hex(&w[1], 7, 40) {
+        if w[0] == "releases" && fleetd_infra::crypto::is_lower_hex_range(&w[1], 7, 40) {
             return Some(w[1].to_ascii_lowercase());
         }
     }
@@ -216,13 +208,13 @@ fn origin_main(repo: &Path) -> Result<(String, String), String> {
     let loose = gitdir.join("refs/remotes/origin/main");
     if let Ok(bytes) = read_cached_bounded_bytes(&loose, 4096) {
         let sha = String::from_utf8_lossy(&bytes).trim().to_owned();
-        if is_hex(&sha, 40, 40) {
+        if fleetd_infra::crypto::is_lower_hex(&sha, 40) {
             return Ok((sha, format!("{}", loose.display())));
         }
     }
     let packed = gitdir.join("packed-refs");
     match fleetd_infra::revlist_cache::lookup_packed_ref_status(&gitdir, "refs/remotes/origin/main") {
-        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(sha) if is_hex(&sha, 40, 40) => {
+        fleetd_infra::revlist_cache::PackedRefStatus::Resolved(sha) if fleetd_infra::crypto::is_lower_hex(&sha, 40) => {
             Ok((sha, format!("{} refs/remotes/origin/main", packed.display())))
         }
         _ => Err(format!("origin/main unread under {}", gitdir.display())),
@@ -689,6 +681,12 @@ pub(crate) fn main_in_words(readings: &[Value], withheld: bool, now: f64, zone: 
         let landed = row("goal.main.lands_per_day_min").and_then(|r| r["value"].as_u64()).map_or_else(String::new, |n| format!(": {n} did in the last 24 hours, all projects together"));
         let _ = write!(out, "<p>The whole test run comes after a change is on main. A test that fails there keeps no other change from landing{landed}. Fleet looks for the change that broke it, and a new version of fleet can wait until few enough fail. Home and Health do not count this among what is wrong.</p>");
     }
+    let lanes = &main["lane_jobs"];
+    if let (Some(failed), Some(only)) = (lanes["failed"].as_u64(), lanes["only_main"].as_u64()) {
+        let _ = write!(out, "<p>Of {failed} test runs of changes not yet on main that failed in the last {} hours, about {only} failed only because of a test that was failing on main ({} in 100; the goal is at most {}).</p>", lanes["hours"], lanes["in_100"], lanes["bar"]);
+    } else if lanes["why"].is_string() {
+        out.push_str("<p>How many test runs of changes not yet on main failed only because of a test that was failing on main is not known just now.</p>");
+    }
     if let Some((red, r)) = row("goal.main.red_minutes_24h_max").and_then(|r| Some((r["value"].as_u64()?, r))) {
         let of = r["of_minutes"].as_u64().map_or_else(String::new, |n| format!(" of the {n} that were watched"));
         let goal = r["bar_value"].as_f64().map_or_else(String::new, |n| format!(" The goal is at most {n} minutes."));
@@ -896,7 +894,7 @@ fn read_release_proof(src: &Sources, settings: Option<&Map<String, Value>>, rele
 }
 
 fn release_proof_reading(proof: &Value, max_age_h: f64) -> Value {
-    let bar = format!("green at most {max_age_h} h old, or red with its page delivered");
+    let bar = format!("passed in the last {max_age_h} hours, or failed and you were told");
     let basis = "the release follower's release-proof.jsonl rows for the served release";
     let label = "staging proof of the served release";
     if is_unknown(proof) {
@@ -1050,7 +1048,7 @@ fn read_console_pass_reading(src: &Sources, repo: Option<&Path>, live_release: O
         .filter(|s| !s.is_empty());
     let widths_required: Vec<String> = CONSOLE_WALK_WIDTHS_DEFAULT.iter().map(|w| (*w).to_owned()).collect();
     let bar = format!(
-        "all required widths walked ({}), majors_open == 0, matching live release",
+        "every page opened at each screen width ({}), no serious fault left open, on the version now running",
         widths_required.join(", ")
     );
     let (expanded, source) = match raw {
@@ -1269,7 +1267,7 @@ fn read_boot_epoch(proc_root: &Path) -> Option<f64> {
 }
 
 fn read_reboot_acceptance_reading(src: &Sources, now: f64) -> Value {
-    const BAR: &str = "scripts/reboot-acceptance PASS after a real reboot of this machine (failed == 0, no_dm == false, of this boot, <= 30 days, boot setup unchanged)";
+    const BAR: &str = "a check after a real restart of this computer passed: since it last started, at most 30 days ago, with the start-up setup unchanged";
     let path = src.global.join(REBOOT_ACCEPTANCE_REL_PATH);
     let path_str = path.display().to_string();
     let bytes = match read_cached_bounded_bytes(&path, FILE_CAP as usize) {
@@ -1368,7 +1366,7 @@ fn read_reboot_acceptance_reading(src: &Sources, now: f64) -> Value {
 }
 
 fn read_release_vs_main_reading(repo: Option<&Path>, live_release: Option<&str>, max_ahead: f64) -> Value {
-    let bar_txt = format!("ahead at most {max_ahead}: the live release is a main commit (minted), not a hot-swap");
+    let bar_txt = format!("at most {max_ahead} changes in the running version that the main code does not have");
     let (Some(repo), Some(rel)) = (repo, live_release) else {
         let why = if live_release.is_none() { "served release unread" } else { "release.follow.repo not set or not a git checkout" };
         return keyed(reading("live release vs main", Value::Null, Value::Null, "git rev-list", Some(why.into()), Some(&bar_txt)), "goal.bar.release_ahead_max", json!(max_ahead));
@@ -1477,13 +1475,17 @@ pub(crate) fn read_release_readings(src: &Sources, seats: Option<&PageData>, now
 
 fn goal_with_unit(key: Option<&str>, n: f64) -> String {
     let num = if n.fract() == 0.0 { format!("{n:.0}") } else { format!("{n}") };
+    // Each says which side of the number is good: a bare number beside a reading says neither.
     match key {
-        Some("goal.bar.app_psi_max_pct" | "goal.bar.main_cover_min_pct") => format!("{num}%"),
-        Some("goal.main.red_minutes_24h_max" | "stack.land.p50_max_min") => format!("{num} min"),
-        Some("goal.main.lands_per_day_min") => format!("{num} / 24h"),
-        Some("goal.main.release_proof_max_age_h" | "goal.bar.vm_boot_max_age_h") => format!("{num} h"),
-        Some("stack.hub.resident_growth_mb_h") => format!("{num} MB/h"),
-        Some("stack.hub.births_per_s_bar") => format!("{num} / s"),
+        Some("goal.bar.app_psi_max_pct") => format!("at most {num}%"),
+        Some("goal.bar.main_cover_min_pct") => format!("at least {num}%"),
+        Some("goal.main.red_minutes_24h_max") => format!("at most {num} min"),
+        Some("stack.land.p50_max_min") => format!("under {num} min"),
+        Some("goal.main.lands_per_day_min") => format!("at least {num} a day"),
+        Some("goal.main.release_proof_max_age_h" | "goal.bar.vm_boot_max_age_h") => format!("at most {num} h"),
+        Some("stack.hub.resident_growth_mb_h") => format!("under {num} MB/h"),
+        Some("stack.hub.births_per_s_bar") => format!("under {num} a second"),
+        Some("goal.bar.due_jobs_no_run_max" | "goal.bar.unmounted_watches_max" | "goal.bar.release_ahead_max") => format!("at most {num}"),
         _ => num,
     }
 }
@@ -1506,7 +1508,9 @@ pub(crate) fn draw_readings_table(readings: &[Value], withheld: bool) -> String 
         return "<p class=\"sub\">No readings bound.</p>".into();
     }
     // A value as it was read; else why there is none, which may itself be withheld; else nothing.
+    // "plain" is a person's words for a value that is written for a program; ?format=json keeps the value.
     let value = |r: &Value| match r.get("value") {
+        _ if r["plain"].is_string() => r["plain"].as_str().map(str::to_owned),
         Some(Value::String(v)) => Some(v.clone()),
         Some(v) if !v.is_null() => Some(v.to_string()),
         Some(_) => said(withheld, r, &["why"]).map(str::to_owned),
@@ -1874,15 +1878,15 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(
             root.join("settings.json"),
-            json!({"bones.goal.console_walk_surface": {"add": ["src/extra.rs"], "drop": ["staging/console_walk.py"]}}).to_string(),
+            json!({"seat.dont_ask_tools": {"add": ["ExtraTool"], "drop": ["Write"]}}).to_string(),
         ).unwrap();
         let settings = load_settings(&Sources::live(&root)).expect("load_settings");
-        let surface: Vec<&str> = settings.get("bones.goal.console_walk_surface")
+        let tools: Vec<&str> = settings.get("seat.dont_ask_tools")
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).collect())
             .unwrap_or_default();
-        assert!(surface.contains(&"fleetd/console*") && surface.contains(&"src/extra.rs"), "added + default surface kept: {surface:?}");
-        assert!(!surface.contains(&"staging/console_walk.py"), "dropped surface omitted: {surface:?}");
+        assert!(tools.contains(&"Read") && tools.contains(&"ExtraTool"), "added + default words kept: {tools:?}");
+        assert!(!tools.contains(&"Write"), "dropped word omitted: {tools:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

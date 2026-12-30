@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 func frontOnboard(project string) string {
@@ -13,7 +15,7 @@ func frontOnboard(project string) string {
 	if err != nil {
 		return fmt.Sprintf("the front was not asked to add it (%v)", err)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), onboardTimeout)
+	ctx, cancel := context.WithTimeout(context.Background(), fabd.OnboardTimeout)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, self, "cli", "projects", "onboard", project, "--apply").CombinedOutput()
 	if err == nil {

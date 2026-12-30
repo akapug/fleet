@@ -151,20 +151,20 @@ func (s *landAuditSeconds) UnmarshalJSON(raw []byte) error {
 }
 
 type landCounter struct {
-	V                       *float64           `json:"v"`
-	At                      *float64           `json:"at"`
-	Entry                   *string            `json:"entry"`
-	Head                    *string            `json:"head"`
-	Base                    *string            `json:"base"`
-	Ref                     *string            `json:"ref"`
-	RC                      *float64           `json:"rc"`
-	Said                    *string            `json:"said"`
-	Why                     *string            `json:"why"`
-	RungS                   *float64           `json:"rung_s"`
-	Job                     landBool           `json:"job"`
-	CleanMerge              landBool           `json:"clean_merge"`
-	Modules                 *float64           `json:"modules"`
-	Prior                   landStrings        `json:"prior"`
+	V          *float64    `json:"v"`
+	At         *float64    `json:"at"`
+	Entry      *string     `json:"entry"`
+	Head       *string     `json:"head"`
+	Base       *string     `json:"base"`
+	Ref        *string     `json:"ref"`
+	RC         *float64    `json:"rc"`
+	Said       *string     `json:"said"`
+	Why        *string     `json:"why"`
+	RungS      *float64    `json:"rung_s"`
+	Job        landBool    `json:"job"`
+	CleanMerge landBool    `json:"clean_merge"`
+	Modules    *float64    `json:"modules"`
+	Prior      landStrings `json:"prior"`
 	PriorOf                 landKeeperCount    `json:"prior_of"`
 	JobIDs                  landStrings        `json:"job_ids"`
 	QueueS                  *float64           `json:"queue_s"`

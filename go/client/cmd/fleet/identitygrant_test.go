@@ -1,7 +1,6 @@
 package main
 
 import (
-	"github.com/akapug/fleet/client/internal/testdir"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -87,17 +86,7 @@ func TestIdentityGrantPublicRouteUsesShippedNativeWriter(t *testing.T) {
 	// user-facing spelling is reachable in the artifact we ship.
 	table := movedTable()
 	table["routes"], table["domains"] = shipped.Routes, shipped.Domains
-	estate, entry := plantPair(t, buildClient(t), table)
-	// plantPair normally derives a fixture projection from that table. Consume
-	// the checked-in dispatch bytes instead: the source route alone previously
-	// passed this test while the projection real callers read was stale.
-	projection, err := os.ReadFile(filepath.Join(testdir.Dir(t), routesProjection))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(estate, "releases", testNew, routesProjection), projection, 0o644); err != nil {
-		t.Fatal(err)
-	}
+	_, entry := plantPair(t, buildClient(t), table)
 	state := grantState(t)
 	socket, captured, stop := fakeFleetdAuth(t, state)
 	defer stop()

@@ -17,6 +17,26 @@ import (
 // programs are first words that mean a command whose `--` was forgotten: unknownTestArgs answers those.
 var programs = []string{"bash", "cargo", "cd", "env", "go", "just", "make", "node", "npm", "npx", "pnpm", "pytest", "python", "python3", "python3.14", "sh", "timeout", "uv", "yarn"}
 
+// CommitAsProgram is the one reading of "HEAD -- COMMAND" for both fab clients: when the first word is a git commit
+// name and the second is `--`, the caller meant the commit, not a program, and the job must not go. It returns the
+// refusal line, or "" when the words are no commit before `--`. No git call: the words say it.
+func CommitAsProgram(words []string) string {
+	if len(words) < 2 || words[1] != "--" {
+		return ""
+	}
+	first := words[0]
+	if first != "HEAD" && first != "ORIG_HEAD" && first != "FETCH_HEAD" && !strings.HasPrefix(first, "origin/") {
+		return ""
+	}
+	quoted := make([]string, len(words[2:]))
+	for i, w := range words[2:] {
+		quoted[i] = Quote(w)
+	}
+	return "fab test: REFUSED, nothing sent: " + first +
+		" is a commit, not a program: put it as --ref " + first + ", then -- COMMAND. This is the call that works:\n" +
+		"  fab test --ref " + first + " -- " + strings.Join(quoted, " ")
+}
+
 // Asked reports whether the words left of a line with no command are test names.
 func Asked(argv, command []string, kind string) bool {
 	return kind == "TEST" && len(command) == 0 && len(argv) > 0 && !slices.Contains(programs, argv[0]) &&
@@ -51,6 +71,7 @@ type testTree struct {
 	all    map[string][]string // index(), once built
 	bodies map[string]string   // show(), by file
 	tested map[string]bool     // which .rs files hold a test attribute, once searched
+	blocks map[string][]string // which .rs files hold a `mod NAME {` block, by NAME, once searched
 }
 
 // hits are the lines that define a searched name, by that name, in git grep's order.
@@ -152,6 +173,7 @@ var (
 	noAuto    = regexp.MustCompile(`(?m)^autotests\s*=\s*false`)
 	pathAttr  = regexp.MustCompile(`#\[path\s*=\s*"([^"]+)"\]`)
 	modDecl   = regexp.MustCompile(`^\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;`)
+	modBlock  = regexp.MustCompile(`^\s*(?:pub(?:\([a-z]+\))? )?mod\s+(\w+)\s*\{`)
 	inclusion = regexp.MustCompile(`^\s*include!\s*\(\s*"([^"]+)"`)
 )
 
@@ -311,12 +333,11 @@ func (t *testTree) goRun(file string, funcs []string) (testRun, bool) {
 
 var goFunc = regexp.MustCompile(`(?m)^func (Test\w*)\(`)
 
-// fileRun is the start for a whole test file.
-func (t *testTree) fileRun(file string) (testRun, bool) {
+func (t *testTree) fileRun(file, filter string) (testRun, bool) {
 	base := path.Base(file)
 	switch {
 	case strings.HasSuffix(base, ".rs"):
-		return t.rustRun(file, "")
+		return t.rustRun(file, filter)
 	case strings.HasSuffix(base, "_test.go"):
 		var funcs []string
 		for _, m := range goFunc.FindAllStringSubmatch(t.show(file), -1) {
@@ -333,6 +354,74 @@ func (t *testTree) fileRun(file string) (testRun, bool) {
 		return testRun{count: "shell", dir: ".", argv: argv}, true
 	}
 	return testRun{}, false
+}
+
+// moduleFiles are the .rs files a word ending in `::` names as a module: the last part's stem or its FOLDER/mod.rs,
+// on a path the parts before it fit (`duty::rest_end_tests::` is src/duty/rest_end_tests.rs), that hold a test the way
+// places() counts one (a test attribute, or modules tests are read in from). Several fit: all of them, as a name in
+// several places gives all of them.
+func (t *testTree) moduleFiles(whole string) []string {
+	parts := strings.Split(whole, "::")
+	last := parts[len(parts)-1]
+	if last == "" {
+		return nil
+	}
+	want := strings.Join(parts, "/")
+	var out []string
+	tested := t.rustTested()
+	for _, f := range t.blockFiles(parts) {
+		if tested[f] || t.declaresModules(f) {
+			out = append(out, f)
+		}
+	}
+	var cands []string
+	for _, f := range t.files {
+		if !strings.HasSuffix(f, ".rs") {
+			continue
+		}
+		stem := strings.TrimSuffix(path.Base(f), ".rs")
+		if stem != last && !(stem == "mod" && path.Base(path.Dir(f)) == last) {
+			continue
+		}
+		mod := strings.TrimSuffix(strings.TrimSuffix(f, ".rs"), "/mod")
+		if mod != want && !strings.HasSuffix(mod, "/"+want) {
+			continue
+		}
+		cands = append(cands, f)
+	}
+	if len(cands) == 0 {
+		return out
+	}
+	for _, f := range cands {
+		if tested[f] || t.declaresModules(f) {
+			out = append(out, f)
+		}
+	}
+	return out
+}
+
+func (t *testTree) moduleFilter(whole string, file string) string {
+	if slices.Contains(t.blockFiles(strings.Split(whole, "::")), file) {
+		return whole + "::"
+	}
+	return ""
+}
+
+// blockFiles are the files whose `mod NAME {` block the word names: NAME is its last part, and the parts before it
+// fit the file's own module path, so `modes::tests` is modes.rs's block and not every crate's `mod tests`.
+func (t *testTree) blockFiles(parts []string) []string {
+	before := strings.Join(parts[:len(parts)-1], "/")
+	var out []string
+	for _, f := range t.rustBlocks()[parts[len(parts)-1]] {
+		mod := strings.TrimSuffix(f, ".rs")
+		for _, root := range []string{"/mod", "/lib", "/main"} {
+			mod = strings.TrimSuffix(mod, root)
+		}
+		if before == "" || mod == before || strings.HasSuffix(mod, "/"+before) {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 // files named by word: a path (from the caller's folder or the root), or a test file's stem or base name.
@@ -361,6 +450,19 @@ func (t *testTree) named(word, prefix string) []string {
 		out = append(out, f)
 	}
 	return out
+}
+
+func (t *testTree) rustBlocks() map[string][]string {
+	if t.blocks == nil {
+		t.blocks = map[string][]string{}
+		for _, line := range t.git("grep", "-n", "-E", `^[[:space:]]*(pub(\([a-z]+\))? )?mod[[:space:]]+[A-Za-z0-9_]+[[:space:]]*\{`, t.tip, "--", "*.rs") {
+			file, sep, text := t.grepLine(line)
+			if m := modBlock.FindStringSubmatch(text); m != nil && sep == ':' {
+				t.blocks[m[1]] = append(t.blocks[m[1]], file)
+			}
+		}
+	}
+	return t.blocks
 }
 
 // rustTested reads one search of the tree for every .rs file that holds a test attribute. The pattern has no bracket
@@ -535,8 +637,21 @@ func split(whole string) (head, name string) {
 func (t *testTree) resolve(word, prefix string) []testRun {
 	var out []testRun
 	whole := strings.TrimSuffix(word, "::")
-	for _, file := range t.named(whole, prefix) {
-		if run, ok := t.fileRun(file); ok {
+	files := t.named(whole, prefix)
+	if strings.HasSuffix(word, "::") {
+		files = append(files, t.moduleFiles(whole)...)
+	}
+	seen := map[string]bool{}
+	for _, file := range files {
+		if seen[file] {
+			continue
+		}
+		seen[file] = true
+		filter := ""
+		if strings.HasSuffix(word, "::") {
+			filter = t.moduleFilter(whole, file)
+		}
+		if run, ok := t.fileRun(file, filter); ok {
 			run.file = file
 			out = append(out, run)
 		}

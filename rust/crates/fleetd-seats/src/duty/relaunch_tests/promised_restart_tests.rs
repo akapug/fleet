@@ -108,7 +108,7 @@ fn a_fresh_start_relaunch_drains_past_ten_minutes_and_ends_its_pause_after_its_h
     helpers.store(1, Ordering::SeqCst);
     let _ = env.duty.queued_relaunches_as_kernel();
 
-    // Past seats.restart_promise_s (600s) but inside seats.fresh_start_drain_h (4h): stays draining, NOT taken back.
+    // Past PROMISE_DEFAULT_S (600s) but inside FRESH_START_DRAIN_DEFAULT_H (4h): stays draining, NOT taken back.
     let mut doc = q::read(&records, "me").expect("queued");
     let quiet = doc.get(q::QUIET_AT).and_then(Value::as_f64).expect("quiet_at");
     doc.insert(q::QUIET_AT.into(), json!(quiet - 900.0));
@@ -117,7 +117,7 @@ fn a_fresh_start_relaunch_drains_past_ten_minutes_and_ends_its_pause_after_its_h
     assert!(q::read(&records, "me").is_some_and(|d| !d.contains_key(q::TAKEN_BACK)), "fresh start must not take back at 10m");
     assert!(told.lock().unwrap().is_empty(), "must not tell seat to go on working inside hours bound: {:?}", told.lock().unwrap());
 
-    // Past seats.fresh_start_drain_h (4h): pause ends and says so once.
+    // Past FRESH_START_DRAIN_DEFAULT_H (4h): pause ends and says so once.
     let mut doc = q::read(&records, "me").expect("queued");
     let queued_at = doc.get(q::QUEUED_AT).and_then(Value::as_f64).expect("queued_at");
     doc.insert(q::QUEUED_AT.into(), json!(queued_at - 4.0 * 3600.0 - 60.0));
@@ -196,16 +196,21 @@ fn a_stalled_folder_move_tells_the_lead_once_while_work_stays_held() {
     let (mut env, con, _) = devin("move-long-turn");
     let records = env.root.join("_global/fleetd-front/seats");
     let to = env.root.join("second");
+    let third = env.root.join("third");
     fs::create_dir(&to).unwrap();
-    let told: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    fs::create_dir(&third).unwrap();
+    let told: Arc<Mutex<Vec<(String, String, String)>>> = Arc::default();
     let into = Arc::clone(&told);
-    env.duty.seat_tell = Some(Arc::new(move |to: &str, text: &str, _: &str| { into.lock().unwrap().push((to.to_owned(), text.to_owned())); Ok(()) }));
+    env.duty.seat_tell = Some(Arc::new(move |to: &str, text: &str, key: &str| {
+        into.lock().unwrap().push((to.to_owned(), text.to_owned(), key.to_owned()));
+        Ok(())
+    }));
     head(&con, 1, "user", 7200);
     turn(&env, 7200.0, None);
     let (rc, text) = env.relaunch(&["--cwd", to.to_str().unwrap()]);
     assert!(rc == 0 && text.contains("queued"), "{rc} {text}");
     env.duty.queued_relaunches_as_kernel();
-    assert!(told.lock().unwrap().iter().all(|(who, _)| who == "me"));
+    assert!(told.lock().unwrap().iter().all(|(who, _, _)| who == "me"));
     let mut doc = q::read(&records, "me").unwrap();
     let queued = doc[q::QUEUED_AT].as_f64().unwrap();
     doc.insert(q::QUEUED_AT.into(), json!(queued - 3601.0));
@@ -218,7 +223,38 @@ fn a_stalled_folder_move_tells_the_lead_once_while_work_stays_held() {
     assert!(!q::is_fresh_start(&doc) && !doc.contains_key(q::QUIET_AT) && !doc.contains_key(q::TAKEN_BACK));
     assert!(doc["args"].as_array().unwrap().windows(2).any(|p| p[0] == "--cwd" && p[1] == json!(to)));
     assert!(env.events().is_empty() && env.old_alive());
+    let first_key = {
+        let got = told.lock().unwrap();
+        let lead_rows: Vec<_> = got.iter().filter(|(who, _, _)| who == "lead-a").collect();
+        assert_eq!(lead_rows.len(), 1, "{got:?} {said:?}");
+        assert!(lead_rows[0].1.contains("me") && lead_rows[0].1.contains("held"));
+        lead_rows[0].2.clone()
+    };
+
+    // Redirecting the stalled move to a new folder starts that move's own clock (does not fire immediately
+    // on the old queued_at) and uses a distinct idempotency key so landtell::told never swallows it as KeyReused.
+    let (rc, text) = env.relaunch(&["--cwd", third.to_str().unwrap()]);
+    assert!(rc == 0 && text.contains("queued"), "{rc} {text}");
+    env.duty.queued_relaunches_as_kernel();
+    {
+        let got = told.lock().unwrap();
+        assert_eq!(
+            got.iter().filter(|(who, _, _)| who == "lead-a").count(),
+            1,
+            "redirected move must wait its own long_turn_bound before telling lead again: {got:?}"
+        );
+    }
+    let mut doc = q::read(&records, "me").unwrap();
+    let move_at = doc.get("move_queued_at").and_then(Value::as_f64).unwrap_or_else(|| doc[q::QUEUED_AT].as_f64().unwrap());
+    doc.insert("move_queued_at".into(), json!(move_at - 3601.0));
+    q::write(&records, "me", &doc).unwrap();
+    env.duty.queued_relaunches_as_kernel();
+    env.duty.queued_relaunches_as_kernel();
+    env.relaunch(&["--cwd", third.to_str().unwrap()]);
+    env.duty.queued_relaunches_as_kernel();
     let got = told.lock().unwrap();
-    assert_eq!(got.iter().filter(|(who, _)| who == "lead-a").count(), 1, "{got:?} {said:?}");
-    assert!(got.iter().any(|(who, text)| who == "lead-a" && text.contains("me") && text.contains("held")));
+    let lead_rows: Vec<_> = got.iter().filter(|(who, _, _)| who == "lead-a").collect();
+    assert_eq!(lead_rows.len(), 2, "redirected stalled move must tell lead once for third: {got:?}");
+    assert!(lead_rows[1].1.contains(third.to_str().unwrap()), "{lead_rows:?}");
+    assert_ne!(lead_rows[1].2, first_key, "redirected move must not reuse the prior move's idempotency key");
 }

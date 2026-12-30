@@ -39,6 +39,9 @@ struct Commit {
 /// (common dir, HEAD's commit, what can change a commit's history under it, path, how many).
 type Key = (PathBuf, String, String, String, String);
 
+/// Not StatCache: the key is a five-part tuple (common dir, HEAD commit, the stamp that can change its
+/// history, path, count), and eviction is by a running `tick` written on every touch — not by a file
+/// stamp StatCache stamps against. The stamp is part of the key, not the cache's stamp argument.
 #[derive(Default)]
 struct Kept {
     tick: u64,

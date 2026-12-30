@@ -5,6 +5,7 @@ use crate::decisions::DecisionStore;
 use crate::live::LiveSources;
 use crate::look_home::Going;
 use crate::render::{ago_words, esc};
+use crate::roster::epoch_secs;
 use crate::settings::ConsoleSettings;
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -57,14 +58,9 @@ fn hold_of(row: &Value) -> Option<String> {
 /// A stamp as epoch seconds: a number, a number or an ISO time in words, or a record of a touch ({"ts": ..}).
 fn stamp(v: Option<&Value>) -> Option<f64> {
     match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => s.trim().parse().ok().or_else(|| {
-            fleetd_infra::time::UtcTimestamp::parse_iso_utc(s.trim()).map(fleetd_infra::time::UtcTimestamp::as_unix_f64)
-        }),
         touch @ Value::Object(_) => stamp(touch.get("ts")),
-        _ => None,
+        _ => epoch_secs(v?),
     }
-    .filter(|t| t.is_finite())
 }
 
 pub(crate) fn work_row(row: &Value) -> Value {
@@ -85,6 +81,11 @@ pub(crate) fn work_row(row: &Value) -> Value {
         let sd = row.get("standdown").unwrap_or(&Value::Null);
         let words = |key: &str| sd.get(key).and_then(Value::as_str).unwrap_or("").chars().take(200).collect::<String>();
         out.insert("held".into(), json!({"why": why, "by": words("by"), "ends": words("ends"), "until": sd.get("until").and_then(Value::as_f64)}));
+    }
+    if let Some(obj) = row.as_object() {
+        if let Some(wait) = fleetd_tasks::resident::offer::is_waiting(obj, now_s()) {
+            out.insert("waits".into(), json!(wait));
+        }
     }
     // The newest of its stamps; a row with none says null, never an age.
     let moved = [stamp(row.get("touched")), stamp(row.get("last_updated"))].into_iter().flatten().reduce(f64::max).or_else(|| stamp(row.get("at")));
@@ -126,6 +127,12 @@ pub(crate) fn gate_open(rows: &[Value], settings: &ConsoleSettings) -> u64 {
     total
 }
 
+/// The lists [`gate_open`] counts, or none where no open row is on one of them: another's fleet is not told of ours.
+pub(crate) fn own_lists<'a>(rows: &[Value], settings: &'a ConsoleSettings) -> &'a [String] {
+    let kept = |row: &Value| settings.ledger_projects.contains(&ledger_of(row));
+    if rows.iter().any(kept) { &settings.ledger_projects } else { &[] }
+}
+
 /// The rows the Work page counts: `fab task list`'s own answer where the front binds it, which reads a row nobody has
 /// spoken for as abandoned; else the task record.
 fn work_rows(tasks: Option<&TaskRows>, live: &LiveSources) -> Result<Vec<Value>, String> {
@@ -157,7 +164,7 @@ pub(crate) fn read_work(tasks: Option<&TaskRows>, settings: &ConsoleSettings) ->
             let mut doc = Map::new();
             doc.insert("state".into(), json!("ok"));
             doc.insert("gate".into(), json!(gate_open(&rows, settings)));
-            doc.insert("gate_projects".into(), json!(settings.ledger_projects));
+            doc.insert("gate_projects".into(), json!(own_lists(&rows, settings)));
             doc.insert("gate_why".into(), Value::Null);
             doc.insert("notes".into(), json!([]));
             doc.insert("read_at".into(), json!(now_s()));
@@ -458,7 +465,7 @@ fn supply_counts(d: &Value) -> Value {
 /// Home's count of open work, the rows Work lists.
 fn work_counts(rows: &[Value], settings: &ConsoleSettings) -> Value {
     let doing = being_worked_on(rows);
-    json!({"state": "ok", "open": rows.len(), "doing": doing, "gate": gate_open(rows, settings), "gate_projects": settings.ledger_projects})
+    json!({"state": "ok", "open": rows.len(), "doing": doing, "gate": gate_open(rows, settings), "gate_projects": own_lists(rows, settings)})
 }
 
 /// Every open row the Work page holds, as its reader keeps them (live.rs `work`, or [`read_work`]).
@@ -600,10 +607,16 @@ pub(crate) fn refresh_held_home(
     PageData::ready(home_reports(&facts), facts)
 }
 
+/// A source that read, or is being read. A new install has no land, no machine and no AI account yet, which is no
+/// fault; every other source is always there.
+fn answered(key: &str, fact: &Value) -> bool {
+    fact["state"] == "ok" || fact["pending"] == true || (matches!(key, "health" | "lands" | "nodes" | "supply") && fact["absent"] == true)
+}
+
 fn home_reports(facts: &Map<String, Value>) -> Vec<SourceReport> {
     ["release", "on_you", "chat", "seats", "work", "projects", "lands", "map", "reboot", "supply", "mood", "settings", "nodes"].iter().map(|k| {
         let fact = facts.get(*k).unwrap_or(&Value::Null);
-        if fact["state"] == "ok" || fact["pending"] == true { SourceReport::ready(k, Path::new("<bound reader>"), true, 0) }
+        if answered(k, fact) { SourceReport::ready(k, Path::new("<bound reader>"), true, 0) }
         else { SourceReport::unknown(k, Path::new("<bound reader>"), true, fact["why"].as_str().unwrap_or("")) }
     }).collect()
 }
@@ -620,8 +633,7 @@ fn tile(href: &str, label: &str, big: &str, sub: &str, warn: bool) -> String {
         "AI budget left" => "Supply",
         _ => label,
     };
-    format!(r#"<a class="tile{}" href="{}" data-home-key="{}"><span class="lab">{}</span><span class="big">{}</span><span class="sub">{}</span></a>"#,
-        if warn { " warn" } else { "" }, esc(href), esc(key), esc(label), esc(big), esc(sub))
+    crate::pages_b1::keyed_tile(href, key, label, big, sub, warn)
 }
 
 fn unread_tile(href: &str, label: &str, fact: &Value) -> String {
@@ -651,8 +663,10 @@ pub(crate) const TABS: [(&str, &str); 2] = [("now", "Now"), ("all", "All tiles")
 const AGE_SHOWN_S: f64 = 60.0;
 /// How many reasons stand under "Needs attention".
 const REASONS_SHOWN: usize = 3;
-/// How many agents Home tells how it is going with; each may cost a read of its transcript.
+/// How many agents Home tells how it is going with, and of how many it looks whether they said something; each may cost a
+/// read of its transcript.
 pub(crate) const AGENTS_SHOWN: usize = 5;
+pub(crate) const AGENTS_READ: usize = 12;
 /// A pool with less than this left warns.
 const POOL_LOW_PCT: f64 = 10.0;
 
@@ -862,7 +876,8 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
         let (left, name) = (share(main).unwrap_or(0.0), str_of(main, "name"));
         let low = share(&s["lowest"]).filter(|low| *low < left && str_of(&s["lowest"], "name") != name);
         let of = format!("of {}", plan_name(name));
-        let also = low.map_or_else(|| of.clone(), |low| format!("{of}; lowest: {} {low:.0}%", plan_name(str_of(&s["lowest"], "name"))));
+        let also = low.map_or_else(|| of.clone(), |low| format!("{of}; lowest in use: {} {low:.0}%", plan_name(str_of(&s["lowest"], "name"))));
+        let also = match n(&s["spent"]) { 0 => also, empty => format!("{also}; {empty} empty") };
         (format!("{left:.0}%"), format!("{also}{held}"), low.unwrap_or(left) < POOL_LOW_PCT)
     }));
     out + &crate::look_home::status_tiles(&tiles)
@@ -985,8 +1000,7 @@ fn troubles(f: &Map<String, Value>) -> Vec<String> {
     }
     let unread: Vec<&str> = [("health", "fleetd's health"), ("seats", "agents"), ("lands", "lands"), ("asks_late", "things you asked for"), ("work", "open work"), ("nodes", "machines"), ("supply", "supply")]
         .into_iter()
-        // A new install has no land, no machine and no AI account yet, which is no fault; every other source is always there.
-        .filter(|(key, _)| fact(key)["state"] != "ok" && !(matches!(*key, "health" | "lands" | "nodes" | "supply") && fact(key)["absent"] == true) && fact(key)["pending"] != true)
+        .filter(|(key, _)| !answered(key, fact(key)))
         .map(|(_, name)| name).collect();
     if !unread.is_empty() { all.push(format!("not read: {}", esc(&unread.join(", ")))); }
     all
@@ -999,7 +1013,8 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
     tiles.push_str(&opt_tile("/on-you", "On you", &f["on_you"], |o| { let (d, a) = (n(&o["decisions"]), n(&o["asks"])); let pl = |n: u64| if n == 1 { "" } else { "s" }; let vague = match n(&o["vague_asks"]) { 0 => String::new(), v => format!("; {v} other ask{}", pl(v)) }; let p = n(&o["panes"]); let asked = match p { 0 if o["panes_unread"] == true => "; the agents' windows were not read".to_owned(), 0 => String::new(), p => format!(", {p} question{} in agents' windows", pl(p)) }; ((d + a + p).to_string(), format!("{d} decision{}, {a} thing{} to do{asked}{vague}", pl(d), pl(a)), d + a + p > 0) }));
     tiles.push_str(&opt_tile("/work", "Work", &f["work"], |w| {
         let projects: Vec<String> = w["gate_projects"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-        (n(&w["open"]).to_string(), format!("open tasks; {}; {} being worked on{}", crate::work_page::own_list_words(n(&w["gate"]), &projects), n(&w["doing"]), look_owed_note(w)), false)
+        let own = if projects.is_empty() { String::new() } else { format!(" {};", crate::work_page::own_list_words(n(&w["gate"]), &projects)) };
+        (n(&w["open"]).to_string(), format!("open tasks;{own} {} being worked on{}", n(&w["doing"]), look_owed_note(w)), false)
     }));
     tiles.push_str(&opt_tile("/on-you?tab=asked", "Things you asked for", f.get("asks_late").unwrap_or(&Value::Null), asked_words));
     let chat = &f["chat"];
@@ -1065,7 +1080,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
         let low = n(&m["counts"]["1"]) + n(&m["counts"]["2"]);
         let unread = n(&m["unread"]);
         let unread_s = if unread > 0 { format!(", {unread} did not read") } else { String::new() };
-        (mood_counts(&m["counts"]), format!("of the {} agents on record, archived ones too: {} stale, {} no reading{unread_s}; each agent's face and its capability dots on the Agent roster", n(&m["seats"]), n(&m["stale"]), n(&m["no_reading"])), low > 0 || unread > 0)
+        (mood_counts(&m["counts"]), format!("of {} agents, closed and stopped test ones left out: {} stale, {} no reading{unread_s}; each agent's face and its capability dots on the Agent roster", n(&m["seats"]), n(&m["stale"]), n(&m["no_reading"])), low > 0 || unread > 0)
     }));
     tiles.push_str(&opt_tile("/settings", "Settings", &f["settings"], |s| (n(&s["not_default"]).to_string(), format!("settings changed from their default, of fleet's {}; fab's are on Settings too", n(&s["keys"])), false)));
     tiles.push_str(&later_tile("/nodes", "Nodes", &f["nodes"], "no machine has reported yet", |nd| {

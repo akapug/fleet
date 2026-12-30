@@ -6,7 +6,7 @@
 //! A CLAUDE CODE COMPACTION IS PRECOMPUTED. PreCompact fires once when the background summary starts and the summary is
 //! applied 15-27 minutes later, so the carry is re-read against the transcript at SessionStart(compact) ([`attach`]),
 //! never trusted from PreCompact alone: the owner words typed since are merged in, and a manifest past
-//! `compaction.powercompact_stale_manifest_s` (the shipped Fleet catalog's default, 2400 s) rides under its age banner.
+//! [`STALE_MANIFEST_S`] (2400 s) rides under its age banner.
 //!
 //! ONE CARRIER PER GENERATION. The generation a start carries is reserved for that one response (never its logical call:
 //! two answers to one client attempt are two holders) under the session's carry lock: an overlapping start is answered
@@ -39,7 +39,7 @@ use serde_json::Value;
 
 pub use attach::{fold_carry, hook_compact, inline_carry, precompact, precompact_in, release, render_manifest, settle_consume, settle_precompact, standing_head, FoldCarry, AGY_CARRY_TAG, CONSUME, PLUGIN_ROW_FRESH_S, PRECOMPACT, RESERVE_S, RULES_FILE};
 pub use fallback::refresh_head_for_seat;
-pub(crate) use attach::{agy_checkpoint_carry, agy_helper_carry, delegated_within, seat_pages, devin_compact_carry, mark_devin_compact};
+pub(crate) use attach::{resume_key, agy_checkpoint_carry, agy_helper_carry, delegated_within, seat_pages, devin_compact_carry, mark_devin_compact};
 pub use condense::{active_withdrawals, extract_tool_outcome_hint_with_meta, Withdrawal, WITHDRAWN_TOMBSTONE_PREFIX};
 pub use owners::{answered_in, capture, distinct, OwnerReader, OwnerWord};
 pub use replies::{answers, step, Reply, Step, TurnWatch};
@@ -50,15 +50,14 @@ pub const ENV_ENABLE: &str = "FLEET_POWER_COMPACT";
 pub const ENABLED_SETTING: &str = "powercompact.enabled";
 pub const SUMMARY_INSTRUCTIONS_SETTING: &str = fleetd_infra::scoped_words::SUMMARY;
 const OPTIN_FILE: &str = "optin-seats.json";
-const INLINE_MAX_BYTES_SETTING: &str = "compaction.powercompact_inline_max_bytes";
 const TAIL_BUDGET_SETTING: &str = "compaction.powercompact_tail_tokens";
-pub const STALE_MANIFEST_SETTING: &str = "compaction.powercompact_stale_manifest_s";
-/// Dedicated byte budget for the `DELEGATED RESULTS` projection in compaction carry (0 = off).
-pub const DELEGATED_RESULTS_BYTES_SETTING: &str = "compaction.delegated_results_bytes";
+/// Seconds after PreCompact capture past which a manifest with appended bytes rides under its STALE banner (2400 s
+/// covers Claude Code's 15-27 minute precomputed compaction tail with room).
+pub const STALE_MANIFEST_S: f64 = 2400.0;
+/// Dedicated byte budget for the `DELEGATED RESULTS` projection in compaction carry (4 KiB).
 pub const DEFAULT_DELEGATED_RESULTS_BYTES: usize = 4096;
 const DEFAULT_INLINE_MAX_BYTES: usize = 9000;
 const DEFAULT_STEERING_MAX_BYTES: usize = 4096;
-const DEFAULT_CARRY_MAX_BYTES: usize = 8192;
 const DEFAULT_TAIL_WINDOW_S: i64 = 1800;
 const BYTES_PER_TOKEN: i64 = 4;
 const DEFAULT_TAIL_MAX_BYTES: usize = 24_000 * BYTES_PER_TOKEN as usize;
@@ -149,8 +148,6 @@ impl<'a> Knobs<'a> {
     pub(crate) fn inline_max_bytes(&self, seat: Option<&str>) -> usize {
         self.seat_int(seat, "inline_max_bytes")
             .filter(|v| *v >= 0)
-            .or_else(|| fleetd_seats::profiles::int(self.settings, self.state_root, self.global_dir, seat, INLINE_MAX_BYTES_SETTING))
-            .or_else(|| self.setting_int(INLINE_MAX_BYTES_SETTING).filter(|v| *v >= 0))
             .map_or(DEFAULT_INLINE_MAX_BYTES, |v| v as usize)
     }
 
@@ -169,24 +166,8 @@ impl<'a> Knobs<'a> {
                 return b as usize;
             }
         }
-        let (harness, rec_family) = seat
-            .map(|s| fleetd_seats::carryoptin::record_words(self.state_root, self.global_dir, s))
-            .unwrap_or((None, None));
-        let family = rec_family.or_else(|| {
-            (harness.as_deref() == Some("claude-native")).then(|| {
-                self.settings
-                    .get("seats.native_family")
-                    .or_else(|| crate::facts::catalog_default("seats.native_family"))
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|f| !f.is_empty())
-                    .map(str::to_owned)
-            }).flatten()
-        });
-        let words = self.settings.get(fleetd_seats::carryoptin::OPTIN_BYTES_KEY)
-            .or_else(|| crate::facts::catalog_default(fleetd_seats::carryoptin::OPTIN_BYTES_KEY));
-        fleetd_seats::carryoptin::bound_from_words(words, family.as_deref())
-            .map_or(DEFAULT_CARRY_MAX_BYTES, |v| v as usize)
+        let _ = (seat, self.settings);
+        fleetd_seats::carryoptin::DEFAULT_OPTIN_CARRY_BYTES as usize
     }
 
     fn tail_window_s(&self, seat: Option<&str>) -> i64 {
@@ -215,26 +196,18 @@ impl<'a> Knobs<'a> {
         fleetd_seats::profiles::int(self.settings, self.state_root, self.global_dir, seat, TAIL_BUDGET_SETTING)
     }
 
-    /// The seconds after its capture past which a manifest with bytes appended since is out of date: the setting when it
-    /// holds a positive whole number, else the catalog's default (one copy of the bound, never a literal beside it).
+    /// The seconds after its capture past which a manifest with bytes appended since is out of date.
     pub fn stale_manifest_s(&self) -> f64 {
-        self.setting_int(STALE_MANIFEST_SETTING)
-            .filter(|v| *v > 0)
-            .or_else(|| crate::facts::catalog_default(STALE_MANIFEST_SETTING).and_then(Value::as_i64))
-            .expect("the shipped Fleet catalog declares compaction.powercompact_stale_manifest_s") as f64
+        STALE_MANIFEST_S
     }
 
     fn handoff_tail_bytes(&self) -> u64 {
         524_288
     }
 
-    /// `compaction.delegated_results_bytes` read live per answer: 0 disables `DELEGATED RESULTS` immediately.
+    /// Dedicated byte budget for `DELEGATED RESULTS` in compaction carry.
     pub fn delegated_results_bytes(&self) -> usize {
-        let live = live_settings_doc(self.global_dir)
-            .and_then(|v| v.get(DELEGATED_RESULTS_BYTES_SETTING).filter(|v| !v.is_boolean()).and_then(Value::as_i64));
-        live.or_else(|| self.setting_int(DELEGATED_RESULTS_BYTES_SETTING))
-            .filter(|v| *v >= 0)
-            .map_or(DEFAULT_DELEGATED_RESULTS_BYTES, |v| v as usize)
+        DEFAULT_DELEGATED_RESULTS_BYTES
     }
 
     fn selfcheck_frame_text(&self) -> Option<String> {
@@ -502,8 +475,7 @@ mod tests {
             fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(front.join("seats"), front.join("seats")), seat, &mut rec.as_object().cloned().unwrap()).unwrap();
         }
         let file = json!({"quill-out": false, "quill-num": 16384, "quill-kept": {"max_carry_bytes": 4096}});
-        let mut settings = BTreeMap::new();
-        settings.insert("powercompact.optin_default_bytes".to_owned(), json!(["zeta=32768", "*=65536"]));
+        let settings = BTreeMap::new();
         let env = BTreeMap::new();
         let mut wrong = Vec::new();
         for (label, written) in [("file names others", true), ("file absent", false)] {
@@ -516,7 +488,7 @@ mod tests {
                 let got = knobs.enabled(&env, Some(seat));
                 if got != want { wrong.push(format!("{label}: {seat} power-compact {got}, want {want}")); }
             }
-            let mut want_bound = vec![("quill-native", 32768), ("quill-proxy", 65536)];
+            let mut want_bound = vec![("quill-native", 65536), ("quill-proxy", 65536)];
             if written { want_bound.extend([("quill-num", 16384), ("quill-kept", 4096)]); }
             for (seat, want) in want_bound {
                 let got = knobs.carry_max_bytes(Some(seat));
@@ -538,9 +510,7 @@ mod tests {
         fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(front.join("seats"), front.join("seats")), "quill-case-num", &mut json!({"seat": "quill-case-num", "harness": "claude-proxy", "family": "eta"}).as_object().cloned().unwrap()).unwrap();
         fleetd_seats::record::put_map(&fleetd_seats::record::Register::new(front.join("seats"), front.join("seats")), "quill-legacy-native", &mut json!({"seat": "quill-legacy-native", "harness": "claude-native"}).as_object().cloned().unwrap()).unwrap();
         fs::write(store_dir(&dir).join(OPTIN_FILE), json!({"QUILL-CASE-OUT": false, "QUILL-CASE-NUM": 16384}).to_string()).unwrap();
-        let mut settings = BTreeMap::new();
-        settings.insert("powercompact.optin_default_bytes".to_owned(), json!(["claude=32768", "*=65536"]));
-        settings.insert("seats.native_family".to_owned(), json!("claude"));
+        let settings = BTreeMap::new();
         let knobs = Knobs::new(&dir, &settings);
         let env = BTreeMap::new();
         let out_enabled = knobs.enabled(&env, Some("quill-case-out"));
@@ -549,7 +519,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         assert!(!out_enabled, "case-insensitive false must opt out a Claude seat");
         assert_eq!(num_bound, 16384, "case-insensitive numeric entry must set carry bound");
-        assert_eq!(legacy_bound, 32768, "legacy claude-native record without family must inherit seats.native_family");
+        assert_eq!(legacy_bound, 65536, "legacy claude-native record without family uses default opt-in carry bound");
     }
 
     #[test]
@@ -582,7 +552,7 @@ mod tests {
         let moved = base.join("moved");
         fs::create_dir_all(&live).unwrap();
         let settings = live.join("settings.json");
-        fs::write(&settings, json!({ DELEGATED_RESULTS_BYTES_SETTING: 1234 }).to_string()).unwrap();
+        fs::write(&settings, json!({ "compaction.block_chars": 1234 }).to_string()).unwrap();
 
         // Shift clock past the 2s settle window so the first read populates CACHE with (live/settings.json, stamp).
         let _clk = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(3));

@@ -11,7 +11,6 @@ use crate::friction::{refusals_by_guard, FRICTION_TAIL_MAX_BYTES};
 use crate::friction::dial::{read_dial, DIAL_DEFAULT};
 
 /// Guards whose refusals are not the seat's friction: a Stop hold is its own message and a re-stop passes.
-pub(crate) const SKIP_KEY: &str = "friction.tell_skip_guards";
 const SKIP_DEFAULT: &str = "stop-guard";
 const DAY_S: f64 = 86_400.0;
 
@@ -40,16 +39,11 @@ fn save(global_dir: &Path, seat: &str, doc: &Map<String, Value>) {
     let _ = crate::settle::atomic_write_no_sync(&told_path(global_dir, seat), Value::Object(doc.clone()).to_string().as_bytes(), 0o600);
 }
 
-fn is_skipped(settings: &BTreeMap<String, Value>, guard: &str, check: &str) -> bool {
-    let matches = |entry: &str| {
-        entry == guard
-            || (!check.is_empty()
-                && (entry == check || entry.strip_prefix(guard).and_then(|r| r.strip_prefix(':')) == Some(check)))
-    };
-    match settings.get(SKIP_KEY).and_then(Value::as_array) {
-        Some(list) => list.iter().filter_map(Value::as_str).any(matches),
-        None => matches(SKIP_DEFAULT),
-    }
+fn is_skipped(_settings: &BTreeMap<String, Value>, guard: &str, check: &str) -> bool {
+    SKIP_DEFAULT == guard
+        || (!check.is_empty()
+            && (SKIP_DEFAULT == check
+                || SKIP_DEFAULT.strip_prefix(guard).and_then(|r| r.strip_prefix(':')) == Some(check)))
 }
 
 /// Effective count and busiest check for `guard` after dropping skipped entries.

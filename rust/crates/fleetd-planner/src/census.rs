@@ -54,7 +54,7 @@ pub fn helpers_of(global: &Path, record: &Map<String, Value>, pids: &[i32], proc
     let census = std::sync::Mutex::new(Census::default());
     let list = |session: &str, path: &str| {
         with_count_budget(budget, || {
-            with_census(global, &census, true, |guard, now, k| {
+            with_census(global, &census, true, None, |guard, now, k| {
                 guard.helpers(&json!({"session_id": session, "transcript_path": path}), now, k)
             })
         })
@@ -83,20 +83,19 @@ pub fn helpers_of(global: &Path, record: &Map<String, Value>, pids: &[i32], proc
         "pi" => Ok(pi_helpers(proc_root, pids)?.into_iter()
             .map(|(pid, kind)| json!({"id": pid.to_string(), "label": kind, "act": null, "age_s": null, "state": "working"})).collect()),
         "devin" => {
+            if pids.is_empty() {
+                return Err("no process id names its live process".into());
+            }
             let store = fleetd_seats::devinstore::store_of(record).ok_or("its record names no Devin data home")?;
             let since = record.get("started_at").and_then(Value::as_f64);
             let sessions = fleetd_seats::devinstore::held_sessions(&store, proc_root, pids)?;
-            if sessions.is_empty() {
-                return Err("none of its processes holds a Devin session".into());
-            }
             let mut out = Vec::new();
             for session in sessions {
                 let ids = crate::devin::running_ids(&store, &session, since)?;
                 // A title is a name only: one that did not read leaves the helper listed without it.
                 let briefs = crate::devin::briefs_of(&store, &session, since, None).map(|b| b.briefs).unwrap_or_default();
                 out.extend(ids.into_iter().map(|id| {
-                    let label: String = briefs.iter().find(|b| b.agent == id).map_or("", |b| b.title.trim()).chars().take(60).collect();
-                    json!({"id": id, "label": label, "act": null, "age_s": null, "state": "working"})
+                    fleetd_seats::helperdoor::devin_line(&session, &id, briefs.iter().find(|b| b.agent == id))
                 }));
             }
             out.sort_by_key(helper_group);
@@ -111,15 +110,36 @@ pub fn devin_reader() -> fleetd_seats::atrest::DevinSubagents {
     std::sync::Arc::new(crate::devin::running_of)
 }
 
+fn offer_budget() -> Option<(Instant, f64)> {
+    if OWN_BUDGET_S.get().is_some() { return None; }
+    fleetd_tasks::lane_census::bound_count_budget().filter(|&(_, seconds)| seconds <= HOURLY_COUNT_BUDGET_S)
+}
+
 fn with_census<T>(
     global: &Path,
     census: &Mutex<Census>,
     fresh_proc: bool,
+    offer: Option<(Instant, f64)>,
     f: impl FnOnce(&mut Census, f64, &Knobs) -> Result<T, String>,
 ) -> Result<T, String> {
-    let knobs = Knobs::of(&Settings::load(global).map_err(|why| format!("settings unread ({why})"))?).reserve_off();
+    let mut knobs = Knobs::of(&Settings::load(global).map_err(|why| format!("settings unread ({why})"))?).reserve_off();
     let now = fleetd_infra::time::UtcTimestamp::now().ok_or("the clock did not read")?.as_unix_f64();
-    let mut guard = census.lock().map_err(|_| "the helper census is poisoned")?;
+    let mut guard = if let Some((start, seconds)) = offer {
+        // An hourly pass may still own the shared cursor. Its mutex wait is part of the offer.
+        knobs.count_budget_s = seconds;
+        let end = budget_deadline(start, seconds);
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() { return Err(unread_words("budget".into(), start, None, &knobs)); }
+            match census.try_lock() {
+                Ok(guard) => break guard,
+                Err(std::sync::TryLockError::Poisoned(_)) => return Err("the helper census is poisoned".into()),
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(left.min(std::time::Duration::from_millis(5))),
+            }
+        }
+    } else {
+        census.lock().map_err(|_| "the helper census is poisoned")?
+    };
     if fresh_proc {
         guard.look_again().map_err(|why| format!("the process table did not list ({why})"))?;
     }
@@ -145,7 +165,10 @@ fn claude_rows_with(
         Ok(m) if !m.file_type().is_dir() => return Err(format!("{} is not a directory", dir.display())),
         Ok(_) => {}
     }
-    with_census(global, census, !age_cap, |guard, now, knobs| guard.helper_door_rows_mode(sess, now, knobs, age_cap))
+    let offer = if age_cap { offer_budget() } else { None };
+    with_census(global, census, !age_cap, offer, |guard, now, knobs| {
+        guard.helper_door_rows_mode(sess, now, knobs, age_cap)
+    })
 }
 
 /// Unique normalized top-level agy transcripts held by `pids` via `<proc_root>/<pid>/fd/*` presence locks, deduplicated
@@ -275,7 +298,14 @@ pub fn helper_census_with_carried(
     };
     let carried_rows: fleetd_seats::atrest::ClaudeHelperRows = {
         let (global, census) = (global.to_path_buf(), Arc::clone(&shared_census));
-        Arc::new(move |dir: &Path| with_count_budget(HOURLY_COUNT_BUDGET_S, || claude_rows_with(&global, &census, dir, true)))
+        Arc::new(move |dir: &Path| {
+            let read = || claude_rows_with(&global, &census, dir, true);
+            if OWN_BUDGET_S.get().is_some() || offer_budget().is_some() {
+                read()
+            } else {
+                with_count_budget(HOURLY_COUNT_BUDGET_S, read)
+            }
+        })
     };
     let devin_sessions: fleetd_seats::atrest::DevinSessions = Arc::new(devin_sessions_of);
     let seat_helpers: fleetd_seats::atrest::SeatHelpers = {
@@ -314,7 +344,7 @@ pub fn helper_census_with_carried(
                 "agy" => {
                     let roots = agy_root_transcripts(proc_root, pids)?;
                     // AGY helper counts do not read Claude's `/proc` task-output holders; avoid an unnecessary `/proc` walk.
-                    with_census(&global, &census, false, |guard, now, knobs| {
+                    with_census(&global, &census, false, None, |guard, now, knobs| {
                         let mut total: usize = 0;
                         for root in &roots {
                             let sid = agy_conversation_id(root).unwrap_or_default();
@@ -431,9 +461,9 @@ pub struct Knobs {
     pub machine_wait_commands: Vec<String>,
     pub count_budget_s: f64,
     pub shell_search_max: usize,
-    /// Seconds one pass over the process table's task-output holders answers every count
-    /// (`subagent_cap.shell_snapshot_s`): the pass reads every process's fd 1 and 2, and it was taken once a count, so
-    /// a burst of turn ends walked /proc once each. 0 walks it at every count.
+    /// Seconds one pass over the process table's task-output holders answers every count (2 s default): the pass reads
+    /// every process's fd 1 and 2, and it was taken once a count, so a burst of turn ends walked /proc once each. 0
+    /// walks it at every count.
     pub shell_snapshot_s: f64,
     /// The shell memo's bound, the most rows the live-shell owner memo and the transcripts' start indexes each hold
     /// (`subagent_cap.shell_memo_max`).
@@ -467,6 +497,7 @@ pub(crate) fn with_count_budget<T>(seconds: f64, f: impl FnOnce() -> T) -> T {
 pub const HOURLY_COUNT_BUDGET_S: f64 = 10.0;
 
 const SHELL_SEARCH_MAX: usize = 400;
+const SHELL_SNAPSHOT_S: f64 = 2.0;
 const SHELL_MEMO_MAX: usize = 4096;
 const NOTIFY_SCAN_MAX: u64 = 64;
 const REPORTED_QUIET_S: f64 = 600.0;
@@ -477,7 +508,7 @@ impl Knobs {
     pub fn of(s: &Settings) -> Knobs {
         let n = |k: &str| s.number(k).unwrap_or_default();
         Knobs {
-            live_max_age_s: n("subagent_cap.live_max_age_s"),
+            live_max_age_s: fleetd_seats::helperdoor::DEFAULT_LIVE_MAX_AGE_S,
             tail_bytes: fleetd_seats::helperdoor::DEFAULT_TAIL_BYTES,
             notify_window_bytes: fleetd_seats::helperdoor::DEFAULT_NOTIFY_WINDOW_BYTES,
             notify_scan_max: NOTIFY_SCAN_MAX,
@@ -496,7 +527,7 @@ impl Knobs {
                 .collect(),
             count_budget_s: OWN_BUDGET_S.get().unwrap_or_else(|| n("subagent_cap.count_budget_s")).max(0.0),
             shell_search_max: SHELL_SEARCH_MAX,
-            shell_snapshot_s: n("subagent_cap.shell_snapshot_s").max(0.0),
+            shell_snapshot_s: SHELL_SNAPSHOT_S,
             shell_memo_max: SHELL_MEMO_MAX,
             reserve_root: std::path::PathBuf::new(),
             reserve_ttl_s: fleetd_infra::spawnreserve::RESERVATION_TTL_S,
@@ -986,7 +1017,7 @@ impl Census {
     }
 
     /// Like [`helper_door_rows`]; when `age_cap` is true (hourly list `planlead::carried` and `lane-fill-nudge`),
-    /// transcripts untouched for `subagent_cap.live_max_age_s` settle as `HelperVerdict::Ended` without opening `.meta.json`
+    /// transcripts untouched for `DEFAULT_LIVE_MAX_AGE_S` (4 h) settle as `HelperVerdict::Ended` without opening `.meta.json`
     /// or `.jsonl`, while `holders_mode` still upgrades any old helper holding a live `/proc` shell to `Runs::Shell`.
     fn helper_door_rows_mode(
         &mut self,
@@ -995,7 +1026,7 @@ impl Census {
         k: &Knobs,
         age_cap: bool,
     ) -> Result<Vec<(String, PathBuf, HelperVerdict)>, String> {
-        let start = Instant::now();
+        let start = offer_budget().filter(|_| age_cap).map_or_else(Instant::now, |(start, _)| start);
         let deadline = budget_deadline(start, k.count_budget_s);
         let walked = transcripts(sess, now, Some(deadline), &Knobs { live_max_age_s: f64::INFINITY, ..k.clone() })
             .map_err(|Unread(what)| unread_words(what, start, None, k))?;
@@ -1020,7 +1051,7 @@ impl Census {
                     }
                     done
                 });
-            if silent && !over && Instant::now() >= deadline {
+            if !over && Instant::now() >= deadline && (silent || (age_cap && offer_budget().is_some())) {
                 return Err(unread_words("budget".into(), start, Some(rows.len() as u64), k));
             }
             let read = if over {
@@ -1170,8 +1201,9 @@ impl Census {
             let age_s = records.iter().rev().find_map(|r| r["created_at"].as_str())
                 .and_then(fleetd_infra::time::UtcTimestamp::parse_rfc3339)
                 .map(|t| (now - t.as_unix_f64()).max(0.0));
-            let state = if waiting { "waits for its background task" } else { "working" };
-            out.push(json!({"id": cid, "label": label.unwrap_or_default(), "act": said.or_else(called), "age_s": age_s, "state": state, "brief": path, "folder": folder}));
+            let job_only = waiting && agyledger::read(&path, Some(budget_deadline(Instant::now(), k.count_budget_s))).is_ok_and(|l| l.each_open(fleetd_seats::gather::job_task));
+            let state = if job_only { "waits for a fab job" } else if waiting { "waits for its background task" } else { "working" };
+            out.push(json!({"id": cid, "label": label.unwrap_or_default(), "act": said.or_else(called), "age_s": age_s, "state": state, "job_only": job_only, "brief": path, "folder": folder}));
         }
         // The same order as [`Census::helpers`]: an agy helper stands at no permission question, so group 0 stays
         // empty and the ten-minute group is what the sort moves.
@@ -1426,8 +1458,8 @@ impl Census {
                 if read != Some(true) {
                     continue;
                 }
-                // The room's path whole, at its END: `fleet-demofc-glm-2` is a room of its own and must not be answered for
-                // `fleet-demofc-glm` by a prefix of its path, whatever the command words around it.
+                // The room's path whole, at its END: `fleet-demohc-glm-2` is a room of its own and must not be answered for
+                // `fleet-demohc-glm` by a prefix of its path, whatever the command words around it.
                 let room_path = Path::new(room);
                 let at_end = |text: &str| {
                     let got = Path::new(text);
@@ -1968,7 +2000,7 @@ impl Census {
 
     /// [`Census::agent_alive`] as a restart or a fold switch waits on it: a helper is also gone once it shows no sign
     /// of life. With no transcript left, its `agent-<id>.meta.json` says so by `finished`, or by standing unwritten for
-    /// `subagent_cap.live_max_age_s`. A transcript that stood that long reads as ended too, unless a call or background
+    /// `DEFAULT_LIVE_MAX_AGE_S`. A transcript that stood that long reads as ended too, unless a call or background
     /// shell of it is open. None (UNKNOWN) with no file of the helper at all, or a fresh meta alone.
     pub fn helper_alive(&mut self, transcript: &Path, agent: Option<&str>, k: &Knobs) -> Option<bool> {
         let plain = fleetd_infra::transcript::plain_name(transcript);
@@ -3282,18 +3314,39 @@ pub struct Shell {
 /// {session id: {shell id: Shell}}: the process table's task-output holders by session.
 type Holders = BTreeMap<String, BTreeMap<String, Shell>>;
 
+#[derive(Default)]
+struct SharedHolders {
+    last: Option<(Instant, Arc<Holders>)>,
+    told: HashMap<i64, Told>,
+}
+
+static SHARED_HOLDERS: OnceLock<Mutex<SharedHolders>> = OnceLock::new();
+
+#[cfg(test)]
+impl Census {
+    /// Backdate both this census's cached holders snapshot and the process-wide shared holders snapshot by `by`,
+    /// so tests can exercise the 2 s door window vs 15 s memo window without sleeping.
+    pub(crate) fn age_holders(&mut self, by: std::time::Duration) {
+        if let Some((at, _)) = self.procs.as_mut() {
+            if let Some(older) = at.checked_sub(by) {
+                *at = older;
+            }
+        }
+        let mut shared = SHARED_HOLDERS.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
+        if let Some((at, _)) = shared.last.as_mut() {
+            if let Some(older) = at.checked_sub(by) {
+                *at = older;
+            }
+        }
+    }
+}
+
 /// The newest pass over /proc, for every census of this process, and what it learned of each command line. The
 /// front holds four censuses (the spawn door's and the slots writer's, a rest's, a relaunch's, the team page's);
 /// each took its own pass. The lock is held through a pass, so readers that find it past the window together wait
 /// for one.
 fn shared_holders(window_s: f64) -> std::io::Result<(Instant, Arc<Holders>)> {
-    #[derive(Default)]
-    struct Shared {
-        last: Option<(Instant, Arc<Holders>)>,
-        told: HashMap<i64, Told>,
-    }
-    static SHARED: OnceLock<Mutex<Shared>> = OnceLock::new();
-    let mut shared = SHARED.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
+    let mut shared = SHARED_HOLDERS.get_or_init(Mutex::default).lock().unwrap_or_else(|p| p.into_inner());
     if let Some((at, all)) = shared.last.as_ref().filter(|(at, _)| at.elapsed().as_secs_f64() < window_s) {
         return Ok((*at, Arc::clone(all)));
     }
@@ -3973,8 +4026,8 @@ pub fn agy_session(pid: i64, proc: &Path) -> Option<Map<String, Value>> {
 }
 
 impl Census {
-    fn agy_ids(&mut self, parent: &Path, deadline: Option<Instant>) -> Result<Vec<String>, Unread> {
-        agyledger::read(parent, deadline).map(|l| l.ids).map_err(Unread)
+    fn agy_ledger(&mut self, parent: &Path, deadline: Option<Instant>) -> Result<agyledger::AgyLedger, Unread> {
+        agyledger::read(parent, deadline).map_err(Unread)
     }
 
     fn agy_killed_cached(&mut self, parent_dir: &Path, cid: &str) -> bool {
@@ -4045,8 +4098,8 @@ impl Census {
         let mut parents = vec![(parent.clone(), 0usize)];
         while let Some((parent, depth)) = parents.pop() {
             let parent_dir = up(&parent, 3);
-            let ids = self.agy_ids(Path::new(&parent), Some(deadline)).map_err(|Unread(how)| walk(how))?;
-            for cid in ids {
+            let ledger = self.agy_ledger(Path::new(&parent), Some(deadline)).map_err(|Unread(how)| walk(how))?;
+            for cid in ledger.ids {
                 if Instant::now() >= deadline {
                     return Err(walk("budget".into()));
                 }
@@ -4065,7 +4118,12 @@ impl Census {
                 if depth < AGY_NEST_MAX && brain.join(&cid).join(".system_generated/subagents").is_dir() {
                     parents.push((child.to_string_lossy().into_owned(), depth + 1));
                 }
-                let verdict = if self.agy_killed_cached(&parent_dir, &cid) || started.is_some_and(|at| mtime(&st) < at) {
+                let refused = ledger.refused.iter().any(|(id, at)| *id == cid
+                    && fleetd_infra::time::UtcTimestamp::parse_rfc3339(at).is_some_and(|ts| {
+                        let m = mtime(&st);
+                        if at.contains('.') { m <= ts.as_unix_f64() } else { m.floor() <= ts.as_unix_f64() }
+                    }));
+                let verdict = if refused || self.agy_killed_cached(&parent_dir, &cid) || started.is_some_and(|at| mtime(&st) < at) {
                     Some((false, false))
                 } else {
                     match self.agy_is_running_cached(&child, k, Some(deadline)) {
@@ -4206,6 +4264,141 @@ mod tests {
         let at = |id: &str| lines.iter().position(|l| l["id"].as_str() == Some(id)).unwrap_or_else(|| panic!("no {id}: {lines:?}"));
         assert!(at("asked") < at("silent") && at("silent") < at("job"), "{lines:?}");
 
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_agy_helper_that_only_waits_for_a_fab_job_is_said_so_and_no_other() {
+        let root = std::env::temp_dir().join(format!("fleet-helpers-job-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let brain = root.join(".gemini/antigravity-cli/brain");
+        let parent = agy_transcript(&brain, "parent-job");
+        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        let wrapped = |cmd: &str| format!("bash /g/.state/hooks/.state/hub-cost/scripts/call_9f3a01.sh {}", fleetd_infra::shell::quote(cmd));
+        let pushed = "cd /room && \\\nfab test -- bash -lc 'set -e\npnpm test'";
+        let mine = "WT=/room\nfab test --repo \"$WT\" --cores 2:8 -- bash -c 'go test ./...'";
+        let cases: [(&str, Vec<String>, bool); 8] = [
+            ("wait", vec![wrapped("fab job wait job_0123456789abcdef01234567")], true),
+            ("test", vec![wrapped(pushed), wrapped(mine), wrapped("env -u GIT_CONFIG_GLOBAL timeout 600 fab test -- true 2>&1 | tail -40")], true),
+            ("timer", vec!["Timer: 300s, Prompt: look at the job".to_owned()], false),
+            ("chain", vec![wrapped("fab test -- true && git push")], false),
+            ("beside", vec![wrapped("fab job wait job_0123456789abcdef01234567"), wrapped("cargo build")], false),
+            ("cancel", vec![wrapped("fab test --cancel-on-exit -- true")], false),
+            ("cut", vec![wrapped("fab test -- true")], false),
+            ("inside", vec![wrapped("fab test -- true")], false),
+        ];
+        let mut spawned = String::new();
+        for (cid, tasks, _) in &cases {
+            spawned += &format!("{}\n", json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": cid}))}));
+            let child = agy_transcript(&brain, cid);
+            fs::create_dir_all(child.parent().unwrap()).unwrap();
+            let mut lines = String::new();
+            for (n, task) in tasks.iter().enumerate() {
+                let mut rec = json!({"type": "GENERIC", "status": "RUNNING", "content": format!(
+                    "Tool is running as a background task with task id: {cid}/task-{n}\nTask Description: {task}\nTask logs are available at: file:///x")});
+                if *cid == "cut" { rec["truncated_fields"] = json!(["content"]); }
+                lines += &format!("{rec}\n");
+            }
+            let last = if *cid == "inside" {
+                json!({"type": "PLANNER_RESPONSE", "status": "DONE", "tool_calls": [{"name": "run_command"}]})
+            } else {
+                json!({"type": "PLANNER_RESPONSE", "status": "DONE", "content": "I wait."})
+            };
+            fs::write(&child, format!("{lines}{last}\n")).unwrap();
+        }
+        fs::write(&parent, spawned).unwrap();
+
+        let mut k = knobs();
+        k.live_max_age_s = f64::INFINITY;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let lines = Census::default().helpers(&json!({"transcript_path": parent.to_string_lossy()}), now, &k).unwrap();
+        for (cid, _, job_only) in &cases {
+            let line = lines.iter().find(|l| l["id"] == json!(cid)).unwrap_or_else(|| panic!("no {cid}: {lines:?}"));
+            assert_eq!(line["job_only"], json!(job_only), "{cid}: {line}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn an_agy_helper_the_account_refused_is_not_counted_at_work() {
+        let root = std::env::temp_dir().join(format!("fleet-helpers-refused-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let brain = root.join(".gemini/antigravity-cli/brain");
+        let parent = agy_transcript(&brain, "parent-refused");
+        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        let (later, before) = ("2099-01-01T00:00:00Z", "2020-01-01T00:00:00Z");
+        let quota = "RESOURCE_EXHAUSTED (code 429): Individual quota reached.";
+        let notice = |cid: &str, at: &str, kind: &str, sender: &str, error: &str| json!({"type": kind, "status": "DONE", "created_at": at, "content": format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp={at} sender={sender} priority=MESSAGE_PRIORITY_HIGH content=The subagent Build (self) with id \"{cid}\" encountered an error and has either stopped or failed to start execution: {error}\n</SYSTEM_MESSAGE>")});
+        let cases = [
+            ("refused", notice("refused", later, "SYSTEM_MESSAGE", "system", quota), false),
+            ("resumed", notice("resumed", before, "SYSTEM_MESSAGE", "system", quota), true),
+            ("quoted", notice("quoted", later, "SYSTEM_MESSAGE", "quoted", quota), true),
+            ("shown", notice("shown", later, "GENERIC", "system", quota), true),
+            ("other", notice("other", later, "SYSTEM_MESSAGE", "system", "UNAVAILABLE (code 503)."), true),
+        ];
+        let mut said = String::new();
+        for (cid, record, _) in &cases {
+            said += &format!("{}\n", json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": cid}))}));
+            said += &format!("{record}\n");
+            let child = agy_transcript(&brain, cid);
+            fs::create_dir_all(child.parent().unwrap()).unwrap();
+            fs::write(&child, format!("{}\n", json!({"type": "GENERIC", "status": "DONE", "content": "a tool's answer"}))).unwrap();
+        }
+        fs::write(&parent, said).unwrap();
+
+        let mut k = knobs();
+        k.live_max_age_s = f64::INFINITY;
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let payload = json!({"transcript_path": parent.to_string_lossy()});
+        let lines = Census::default().helpers(&payload, now, &k).unwrap();
+        for (cid, _, runs) in &cases {
+            assert_eq!(lines.iter().any(|l| l["id"] == json!(cid)), *runs, "{cid}: {lines:?}");
+        }
+        assert_eq!(Census::default().live(&payload, None, now, &k)["live"], json!(4));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Whole-second RFC3339 refusal timestamp (`YYYY-MM-DDTHH:MM:SSZ`) must treat a child whose
+    /// nanosecond mtime falls in that same second (`T + 0.5`) as refused, while a later second
+    /// (`T + 1.0`) or a write past a fractional timestamp (`T + 0.25` vs `T + 0.5`) still runs.
+    #[test]
+    fn an_agy_helper_refused_in_the_same_second_as_its_nanosecond_mtime_is_refused() {
+        let root = std::env::temp_dir().join(format!("fleet-helpers-refused-samesec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let brain = root.join(".gemini/antigravity-cli/brain");
+        let parent = agy_transcript(&brain, "parent-refused-samesec");
+        fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        let t_secs: i64 = 1_767_096_000;
+        let whole_ts = fleetd_infra::time::epoch_ts(t_secs);
+        let frac_ts = whole_ts.replace('Z', ".250Z");
+        let quota = "RESOURCE_EXHAUSTED (code 429): Individual quota reached.";
+        let notice = |cid: &str, at: &str| json!({"type": "SYSTEM_MESSAGE", "status": "DONE", "created_at": at, "content": format!(
+            "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp={at} sender=system priority=MESSAGE_PRIORITY_HIGH content=The subagent Build (self) with id \"{cid}\" encountered an error and has either stopped or failed to start execution: {quota}\n</SYSTEM_MESSAGE>")});
+        let cases = [
+            ("same-sec", &whole_ts, t_secs as f64 + 0.5, false),
+            ("next-sec", &whole_ts, t_secs as f64 + 1.0, true),
+            ("frac-after", &frac_ts, t_secs as f64 + 0.5, true),
+            ("frac-before", &frac_ts, t_secs as f64 + 0.1, false),
+        ];
+        let mut said = String::new();
+        for (cid, ts, child_mtime, _) in &cases {
+            said += &format!("{}\n", json!({"type": "GENERIC", "content": format!("Created the following subagent: {}", json!({"conversationId": cid}))}));
+            said += &format!("{}\n", notice(cid, ts));
+            let child = agy_transcript(&brain, cid);
+            fs::create_dir_all(child.parent().unwrap()).unwrap();
+            fs::write(&child, format!("{}\n", json!({"type": "GENERIC", "status": "DONE", "content": "a tool's answer"}))).unwrap();
+            fs::File::options().write(true).open(&child).unwrap().set_modified(fleetd_infra::time::safe_system_time(*child_mtime)).unwrap();
+        }
+        fs::write(&parent, said).unwrap();
+
+        let mut k = knobs();
+        k.live_max_age_s = f64::INFINITY;
+        let payload = json!({"transcript_path": parent.to_string_lossy()});
+        let lines = Census::default().helpers(&payload, t_secs as f64 + 10.0, &k).unwrap();
+        for (cid, _, _, runs) in &cases {
+            assert_eq!(lines.iter().any(|l| l["id"] == json!(cid)), *runs, "{cid}: {lines:?}");
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -4363,7 +4556,6 @@ mod tests {
     fn a_fold_and_a_rest_see_a_shell_started_since_the_shared_pass() {
         let root = temp_dir("fresh-pass");
         let sid = format!("fresh-pass-{}", std::process::id());
-        fs::write(root.join("settings.json"), json!({"subagent_cap.shell_snapshot_s": 60}).to_string()).unwrap();
         // A process of its own stands in for the harness that holds the session: this test's would claim the shells the
         // tests beside it start, which descend from it.
         let mut harness = std::process::Command::new("sleep").arg("60").spawn().unwrap();
@@ -4449,7 +4641,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Work per count is bounded: N counts inside `subagent_cap.shell_snapshot_s` take one pass over /proc, not N.
+    /// Work per count is bounded: N counts inside `shell_snapshot_s` take one pass over /proc, not N.
     #[test]
     fn counts_inside_the_snapshot_window_share_one_proc_pass() {
         let mut k = knobs();
@@ -4688,7 +4880,6 @@ mod tests {
             root.join("settings.json"),
             json!({
                 "subagent_cap.count_budget_s": 1e-9,
-                "subagent_cap.live_max_age_s": 0.0,
             })
             .to_string(),
         )
@@ -4702,6 +4893,32 @@ mod tests {
             why.contains("subagent_cap.count_budget_s"),
             "the door's unread names its own budget, not the hourly list's: {why}"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn offer_uses_bound_caller_budget_but_hourly_pass_keeps_its_own() {
+        use fleetd_tasks::resident::offer::Rules;
+        let root = temp_dir("offer-budget");
+        for folder in ["chat", ".state", "fleetd-front/panes", "parent/subagents"] {
+            fs::create_dir_all(root.join(folder)).unwrap();
+        }
+        fs::write(root.join("settings.json"), r#"{"subagent_cap.count_budget_s": 0.000000001}"#).unwrap();
+        fs::write(root.join("chat/.claims.json"), r#"{"_fence":1}"#).unwrap();
+        fs::write(root.join("parent.jsonl"), "{}\n").unwrap();
+        fs::write(root.join("parent/subagents/agent-budget.jsonl"), "{}\n").unwrap();
+        let now = 1_798_100_000.0;
+        let memo = json!({"v":1, "seat":"seat-0", "at":now, "free":2, "running":0, "effective":2,
+            "subagents":{"transcript_path":root.join("parent.jsonl")}});
+        fs::write(root.join(".state/stopguard-slots-seat-0.json"), memo.to_string()).unwrap();
+        let row = json!({"id":"task/55555", "owner":"seat-0", "status":"open", "refs":[], "criteria":["done"]});
+        let (_, carried) = helper_census_with_carried(&root);
+        fleetd_tasks::lane_census::bind_claude_census(&root, carried);
+        let offer = || Rules::of_root(&root).why_not_offer(&row, now);
+        let refused = Some("living helpers did not read: passed subagent_cap.count_budget_s (0.000000001 s)".to_owned());
+        assert_eq!(offer(), refused);
+        assert_eq!(with_count_budget(HOURLY_COUNT_BUDGET_S, offer), None);
+        assert_eq!(offer(), refused);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -5133,8 +5350,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demofc-glm-2` is a room of its own. A helper
-    /// of `seat` whose open command names `fleet-demofc-glm-2`'s path is asked for the room `fleet-demofc-glm`: the room at the END of
+    /// A room whose path is a PREFIX of another's must not be claimed by it: `fleet-demohc-glm-2` is a room of its own. A helper
+    /// of `seat` whose open command names `fleet-demohc-glm-2`'s path is asked for the room `fleet-demohc-glm`: the room at the END of
     /// its path is the one answered, so the other room's pid is named as nobody's rather than as this helper's.
     #[test]
     fn a_room_of_its_own_is_not_named_as_a_shorter_room_it_starts_like() {
@@ -5738,7 +5955,7 @@ mod tests {
         want("its transcript stood a day inside a shell call", true);
 
         // A helper parked on its own background shell has closed tool_use (open is empty) and ended its turn waiting for
-        // <task-notification>: it still works until that background shell ends, even past subagent_cap.live_max_age_s.
+        // <task-notification>: it still works until that background shell ends, even past live_max_age_s (4 h).
         let bg_wait = ln(json!({"timestamp": ts(-90_000.0), "type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use", "id": "bg1", "name": "Bash", "input": {"command": "long-watch", "run_in_background": true}}]}}))
             + &ln(json!({"timestamp": ts(-90_000.0), "type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "bg1", "content": "Command running in background with ID: bshell01."}]}, "toolUseResult": {"backgroundTaskId": "bshell01"}}))
             + &ln(json!({"timestamp": ts(-90_000.0), "type": "assistant", "message": {"stop_reason": "end_turn", "content": [{"type": "text", "text": "waiting for bshell01"}]}}));
@@ -7300,6 +7517,36 @@ mod hardening_tests {
         keep();
         fs::write(&meta, "{\"finished\":true}\n").unwrap();
         assert!(shared_walk_get(&sess, &child, true, sig).is_none(), "the finished record appeared beside it: the stop is seen at once");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Brand-new Devin seat (neither `sessions.db` nor `session_locks/` exists yet):
+    /// with a live pid, `helpers_of` must agree with `devin_sessions_of` (`Ok(vec![])`, idle 0)
+    /// so `relaunch.rs` `door_of_with` does not stall in `Step::Unread`; with empty `pids`,
+    /// or when only one of store/locks exists, it must still fail closed (`Err`).
+    #[test]
+    fn helpers_of_brand_new_devin_seat_returns_empty_and_guards_empty_pids() {
+        let root = std::env::temp_dir().join(format!("fleet-census-devin-new-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let devin_data = root.join("devin-data");
+        let proc_root = root.join("proc");
+        fs::create_dir_all(&devin_data).unwrap();
+        fs::create_dir_all(&proc_root).unwrap();
+        let Value::Object(rec) = json!({
+            "v": 2,
+            "seat": "seat-devin-new",
+            "family": "devin",
+            "harness": "vendor-cli",
+            "cli": "devin",
+            "agent_cmd": format!("env XDG_DATA_HOME={} devin", devin_data.display()),
+            "started_at": 1_700_000_000.0
+        }) else { unreachable!() };
+        assert_eq!(helpers_of(&root, &rec, &[52_001], &proc_root), Ok(Vec::new()));
+        assert!(helpers_of(&root, &rec, &[], &proc_root).is_err(), "empty pids must fail closed");
+        let store = fleetd_seats::devinstore::store_of(&rec).expect("devin store path");
+        fs::create_dir_all(store.parent().unwrap()).unwrap();
+        fs::write(&store, b"").unwrap();
+        assert!(helpers_of(&root, &rec, &[52_001], &proc_root).is_err(), "store without locks must fail closed");
         let _ = fs::remove_dir_all(&root);
     }
 }

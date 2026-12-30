@@ -620,8 +620,9 @@ pub(crate) fn pct_g(v: f64) -> String {
     if v.fract() == 0.0 && v.abs() < 1e6 { format!("{}", v as i64) } else { format!("{v}") }
 }
 
-/// {`<provider>:<masked address>`: reading} of each account, plus one per bucket group of a bucket provider. Pure.
-pub fn account_readings(rec: Option<&Value>, s: &Settings, now: f64) -> Map<String, Value> {
+/// {`<provider>:<masked address>`: reading} of each account, plus one per bucket group of a bucket provider. An account
+/// past its age limit takes its status-line reading from `lines` (crate::statusreading). Pure.
+pub fn account_readings(rec: Option<&Value>, lines: &[Value], s: &Settings, now: f64) -> Map<String, Value> {
     let Some(rec) = rec else { return Map::new() };
     let max_age = MAX_AGE_S;
     let mut readings = rec["accounts"].as_object().cloned().unwrap_or_default();
@@ -638,9 +639,20 @@ pub fn account_readings(rec: Option<&Value>, s: &Settings, now: f64) -> Map<Stri
         }
     }
     let collected = num(rec.get("at"));
+    let lined = crate::statusreading::place(lines, rec, max_age, now).best;
     let mut out = Map::new();
-    for (address, reading) in readings {
-        let age = reading_age(Some(&reading), collected, now);
+    for (address, mut reading) in readings {
+        let mut age = reading_age(Some(&reading), collected, now);
+        let mut source = SOURCE;
+        // Past its age limit the account's status line stands in; a sign-in the host says ended, an unproven/ambiguous
+        // identity, or an unavailable/skewed clock (age == None) stays the host's own word.
+        let past = truthy(reading.get("identity_key"))
+            && age.is_some_and(|a| a > max_age)
+            && !reading.get("error").is_some_and(|e| sign_in_ended(&words(Some(e))));
+        if let Some((at, stood)) = lined.get(address.as_str()).filter(|_| past)
+            .and_then(|line| num(line.get("at")).zip(crate::statusreading::stand_in(line, &reading, now))) {
+            (age, source, reading) = (Some(now - at), crate::statusreading::SOURCE, stood);
+        }
         let mut why = reading_why(Some(&reading), age, max_age, Some(now));
         let error = reading.get("error");
         let limited = truthy(error) && !pane_event(error) && is_rate_limit(&words(error));
@@ -660,7 +672,7 @@ pub fn account_readings(rec: Option<&Value>, s: &Settings, now: f64) -> Map<Stri
         let used = best.filter(|_| why.is_none()).and_then(|b| num(b.get("used_pct")));
         out.insert(address, json!({"used_pct": used, "left_pct": used.map(|u| ((100.0 - u) * 10.0).round() / 10.0),
             "window_min": best.and_then(|b| b.get("window_min")), "reset_at": best.and_then(|b| b.get("reset_at")),
-            "source": SOURCE, "age_s": age, "why": why, "observed_at": num(reading.get("updated_at")),
+            "source": source, "age_s": age, "why": why, "observed_at": num(reading.get("updated_at")),
             "retry_at": num(reading.get("retry_at")), "identity_key": reading.get("identity_key"),
             "expires_at": expiry(reading.get("expires_at")), "windows": if why.is_some() { vec![] } else { windows },
             "active": reading.get("active") == Some(&json!(true)),

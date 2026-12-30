@@ -19,6 +19,8 @@ mod units;
 use crate::custody::{Book, Grants};
 use crate::workgc_rotation::{run_rotation_pass, CandidateRoom, REAP_PER_PASS_KEY};
 use crate::git::{Git, How, Ran};
+use crate::gitread::reflog_header;
+use crate::gitread::oid;
 use crate::settings::Settings;
 use crate::work::{on_remote, Asked, OnRemote};
 use fleetd_infra::gcmounts::{self, create_dir_0700, trash_base, MOUNT_REGISTRY};
@@ -446,7 +448,7 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
     let remaining = rooms.len().saturating_sub(collected.len());
     let alarm = settings.reap_alarm_rooms > 0 && remaining > settings.reap_alarm_rooms;
     if alarm {
-        lines.push(format!("fab work gc: ALARM {remaining} rooms stay registered, past work.reap.alarm_rooms ({})", settings.reap_alarm_rooms));
+        lines.push(format!("fab work gc: ALARM {remaining} rooms stay registered, past alarm threshold ({})", settings.reap_alarm_rooms));
     }
     let mut kept = serde_json::Map::new();
     for r in rooms.iter().filter(|r| r.verdict == Verdict::Keep) {
@@ -478,15 +480,10 @@ pub fn pass_in_step(state_root: &Path, repo: &Path, settings: &Settings, apply: 
 
 const MOVES_LEDGER: &str = "gc-moves.jsonl";
 
-/// The moves ledger's path: `gc.moves_ledger` when it names a non-empty path (expanded against the user's home),
-/// else `<state root>/.state/gc-moves.jsonl` (matching `gc_disk::moves_ledger` and `shipped_fleet.json`).
+/// The moves ledger's canonical path under `<state root>/.state/gc-moves.jsonl`
+/// (matching `gc_disk::moves_ledger`).
 fn moves_ledger_path(state_root: &Path) -> PathBuf {
-    let values = crate::resident::values_arc(state_root);
-    values.get("gc.moves_ledger").and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty())
-        .map(|raw| fleetd_infra::fs::configwrite::expand_path(raw, None))
-        .unwrap_or_else(|| state_root.join(".state").join(MOVES_LEDGER))
+    state_root.join(".state").join(MOVES_LEDGER)
 }
 
 /// Append this pass's removal of `path` to the moves ledger. The row carries the occupancy answer at
@@ -1361,12 +1358,8 @@ fn backfill_manifest_size(entry: &Path, size: u64, nodes: u64, now_s: i64) {
 
 /// Advisory overflow above `work.gc_trash_keep`, now and after proposed arrivals. This is not
 /// a deletion list: trash-reap still checks retention, custody and the reviewed manifest.
-/// Each names the count, the bytes those entries hold and the oldest one's collection time, per trash and in total.
-pub fn trash_bound(settings: &Settings, incoming: &[PathBuf]) -> Result<Value, String> {
-    trash_bound_with(settings, incoming, &TrashBoundOpts::default())
-}
-
-/// Like [`trash_bound`], honoring O(change) manifest sizing vs a rare full-tree audit walk.
+/// Each names the count, the bytes those entries hold and the oldest one's collection time, per trash and in total,
+/// honoring O(change) manifest sizing vs a rare full-tree audit walk ([`TrashBoundOpts`]).
 pub fn trash_bound_with(settings: &Settings, incoming: &[PathBuf], opts: &TrashBoundOpts) -> Result<Value, String> {
     let trash = trash_root(&settings.gc_trash_dir)?;
     let keep = settings.gc_trash_keep;
@@ -1857,7 +1850,7 @@ fn resolve_head_oid(room: &Path, admin_dir: &Path, room_common: &Path, gc: &GcGi
         cache::HeadRead::Fallback => {
             let head = gc.call(room, &["rev-parse", "--verify", "HEAD"], None);
             let tip = head.out.trim();
-            (head.ok() && head.err.is_empty() && is_oid(tip) && !tip.bytes().all(|b| b == b'0')).then(|| tip.to_owned())
+            (head.ok() && head.err.is_empty() && oid(tip) && !tip.bytes().all(|b| b == b'0')).then(|| tip.to_owned())
         }
     }
 }
@@ -2036,7 +2029,7 @@ fn plan(
                     _ => {
                         let head = gc.call(&admin, &["--git-dir=.", "rev-parse", "--verify", "HEAD"], None);
                         let t = head.out.trim();
-                        if !head.ok() || !head.err.is_empty() || !is_oid(t) {
+                        if !head.ok() || !head.err.is_empty() || !oid(t) {
                             rooms.push(keep_gone(room_path, "its record has no readable HEAD commit".to_owned(), admin));
                             continue;
                         }
@@ -2196,7 +2189,7 @@ fn plan(
         let trunk_oid = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(root, trunk).or_else(|| {
             let r = gc.call(root, &["rev-parse", "--verify", "--quiet", trunk], None);
             let s = r.out.trim();
-            (r.ok() && r.err.is_empty() && is_oid(s)).then(|| s.to_owned())
+            (r.ok() && r.err.is_empty() && oid(s)).then(|| s.to_owned())
         });
         let fp = cache::repo_fingerprint(repo_common, trunk, trunk_oid.as_deref(), settings.board.git_file_bytes);
 
@@ -2807,7 +2800,7 @@ fn admin_branch(admin: &Path, settings: &Settings) -> Option<String> {
     if let Some(r) = head.strip_prefix("ref: ") {
         return Some(r.strip_prefix("refs/heads/").unwrap_or(r).to_owned());
     }
-    is_oid(head).then(|| "detached".to_owned())
+    oid(head).then(|| "detached".to_owned())
 }
 
 fn seat_home(branch: &str, settings: &Settings) -> Option<String> {
@@ -2995,7 +2988,7 @@ fn record_custody(
         _ => {
             let head = gc.call(admin, &["--git-dir=.", "rev-parse", "--verify", "HEAD"], None);
             let t = head.out.trim();
-            if !head.ok() || !head.err.is_empty() || !is_oid(t) {
+            if !head.ok() || !head.err.is_empty() || !oid(t) {
                 return Err("its record has no readable HEAD commit");
             }
             t.to_owned()
@@ -3294,7 +3287,7 @@ fn read_head_reflog(admin_dir: &Path, tip: Option<&str>, settings: &Settings) ->
             Ok(raw) => {
                 let named = std::str::from_utf8(&raw).map_err(|_| "its REBASE_HEAD or CLAUDE_BASE has unreadable bytes")?.trim();
                 if !named.is_empty() {
-                    if !is_oid(named) || named.len() != t.len() {
+                    if !oid(named) || named.len() != t.len() {
                         return Err("its REBASE_HEAD or CLAUDE_BASE has a malformed commit id");
                     }
                     roots.insert(named.to_owned());
@@ -3317,7 +3310,7 @@ fn read_head_reflog(admin_dir: &Path, tip: Option<&str>, settings: &Settings) ->
     let mut last_event = None;
     for (i, line) in complete.split('\n').enumerate() {
         if i as u64 + 1 >= settings.retire.reflog_cap { return Err("its HEAD reflog reaches work.reflog_only_cap"); }
-        let (at, old, new) = parse_reflog_header(line.split('\t').next().unwrap_or(line)).ok_or("its HEAD reflog has a malformed record")?;
+        let (at, old, new) = reflog_header(line.split('\t').next().unwrap_or(line)).ok_or("its HEAD reflog has a malformed record")?;
         if line.contains('\0') || tip.is_some_and(|t| old.len() != t.len() || new.len() != t.len()) { return Err("its HEAD reflog has a malformed record"); }
         last_event = Some(at);
         if tip.is_some() { roots.extend([old, new].into_iter().filter(|oid| oid.bytes().any(|b| b != b'0')).map(str::to_owned)); }
@@ -3341,37 +3334,6 @@ fn check_reflog_backend(room: &Path, gc: &GcGit) -> Result<(), &'static str> {
         return Err("its HEAD reflog storage is unsupported or UNKNOWN");
     }
     Ok(())
-}
-
-/// The epoch on a reflog line's header, or None when the header is not one git wrote.
-fn is_oid(t: &str) -> bool {
-    matches!(t.len(), 40 | 64) && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn parse_reflog_header(head: &str) -> Option<(i64, &str, &str)> {
-    let mut fields = head.splitn(3, ' ');
-    let (old, new, rest) = (fields.next()?, fields.next()?, fields.next()?);
-    if !is_oid(old) || !is_oid(new) {
-        return None;
-    }
-    // The identity's email bracket: a space, then `<...>`. A header without one is not a reflog line.
-    let open = rest.rfind('<')?;
-    if open == 0 || rest.as_bytes()[open - 1] != b' ' {
-        return None;
-    }
-    let close = open + rest[open..].find('>')?;
-    let after = rest[close + 1..].strip_prefix(' ')?;
-    let (epoch, zone) = after.split_once(' ')?;
-    if zone.contains(' ') {
-        return None;
-    }
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let zone_ok = zone.len() == 5 && zone.starts_with(['+', '-']) && digits(&zone[1..]);
-    if !zone_ok || !digits(epoch.strip_prefix('-').unwrap_or(epoch)) {
-        return None;
-    }
-    let at = epoch.parse::<i64>().ok().filter(|at| at.unsigned_abs() <= (1_u64 << 53))?;
-    Some((at, old, new))
 }
 
 fn lane_root(root: &Path) -> Result<PathBuf, String> {
@@ -4464,9 +4426,12 @@ mod hardening_w3_tests {
             File::open(&f).unwrap().set_times(times).unwrap();
         }
 
+        let fab_home = dir.join("fab");
+        fs::create_dir_all(fab_home.join("_global")).unwrap();
+        fs::write(state_root.join("settings.json"), r#"{"trash.mount_dir":""}"#).unwrap();
         let settings_of = |touch_idle_s: i64| {
             fs::write(
-                state_root.join("settings.json"),
+                fab_home.join("_global/settings.json"),
                 json!({
                     "work.gone_room_h": 0, "work.gc_trash_dir": trash.to_string_lossy(),
                     "work.gc_per_pass": 32,
@@ -4474,12 +4439,11 @@ mod hardening_w3_tests {
                     "work.gc_idle_s": 3 * 86_400,
                     "work.reap.abandon_days": 0,
                     "work.reap.touch_idle_s": touch_idle_s,
-                    "trash.mount_dir": "",
                 })
                 .to_string(),
             )
             .unwrap();
-            Settings::load(&state_root).unwrap()
+            Settings::load_work_gc(&state_root, &fab_home).unwrap()
         };
         let line_for = |got: &Value, room: &Path| -> String {
             let key = format!(" {} ", room.display());
@@ -4492,6 +4456,13 @@ mod hardening_w3_tests {
                 .unwrap_or_else(|| panic!("no verdict line for {}: {}", room.display(), got["lines"]))
                 .to_owned()
         };
+
+        // An operator may protect a checkout longer than a day. The three-day control must then stay too.
+        let stricter = settings_of(4 * 86_400);
+        cache::evict_root_for_test(&dir);
+        let plan = pass_at(&state_root, &repo, &stricter, false, now).unwrap();
+        let decision = line_for(&plan, &idle);
+        assert!(decision.starts_with("  KEEP") && decision.contains("work.reap.touch_idle_s"), "{decision}");
 
         // 1. A day is the setting: the checkout somebody worked in stays, and the line NAMES what moved.
         let settings = settings_of(86_400);

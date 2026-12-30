@@ -7,6 +7,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/byname"
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 // byNameRepo is one workspace one folder down, a go module beside it, and a test to name.
@@ -111,6 +114,56 @@ func TestACargoCommandRunsInTheFolderThatHoldsItsManifest(t *testing.T) {
 	}
 }
 
+func TestAnEnvWordBeforeCargoRunsInTheFolderThatHoldsItsManifest(t *testing.T) {
+	repo := byNameRepo(t)
+	c := &canned{t: t, jobID: "job_env_word", project: "proj_env"}
+	s := setupEnv(t, c.handle)
+	said, code := captureStderr(t, []string{"test", "--repo", repo, "--detach", "--", "env", "FAB_WHOLE=1", "cargo", "test", "-p", "fleetd-tasks"})
+	if code != 0 {
+		t.Fatalf("exit %d, want 0: %s", code, said)
+	}
+	var sent []any
+	for _, r := range s.Seen() {
+		if r.Op == "job.submit" {
+			sent, _ = r.Fields["argv"].([]any)
+		}
+	}
+	if got := fmt.Sprint(sent); got != "[sh -c cd rust && env FAB_WHOLE=1 cargo test -p fleetd-tasks]" {
+		t.Fatalf("sent %s, want the whole call in rust/ with its env words kept", got)
+	}
+	if !strings.Contains(said, "runs in rust/") {
+		t.Errorf("said %q, want the start line to say it runs in rust/", said)
+	}
+	if strings.Contains(said, "REFUSED") || strings.Contains(said, "--manifest-path") {
+		t.Errorf("said %q, want no refusal and no printed corrected line", said)
+	}
+	// The env words move the reading of the command only: a --manifest-path of its own is still read past them.
+	if folder, why := wrongRoot(repo, "HEAD", strings.Fields("env FOO=bar cargo test --manifest-path Cargo.toml -p a")); folder != "" || !strings.Contains(why, "Cargo.toml") {
+		t.Errorf("an env word hid the manifest: runs in %q, %q", folder, why)
+	}
+	// A rooted tree, with an env word: the root has its manifest, so the job goes at the root as today.
+	rooted := t.TempDir()
+	if err := os.WriteFile(filepath.Join(rooted, "Cargo.toml"), []byte("[workspace]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	commitAll(t, rooted, []string{"init", "-q"})
+	c2 := &canned{t: t, jobID: "job_rooted_env", project: "proj_env"}
+	s2 := setupEnv(t, c2.handle)
+	run([]string{"test", "--repo", rooted, "--quiet", "--detach", "--", "env", "FAB_WHOLE=1", "cargo", "test", "-p", "a"})
+	var sentRooted []any
+	for _, r := range s2.Seen() {
+		if r.Op == "job.submit" {
+			sentRooted, _ = r.Fields["argv"].([]any)
+		}
+	}
+	if len(sentRooted) == 0 {
+		t.Fatalf("a rooted tree sent no job")
+	}
+	if got := fmt.Sprint(sentRooted); strings.Contains(got, "cd ") {
+		t.Fatalf("a rooted tree ran in a folder: %s", got)
+	}
+}
+
 func TestUnrunnableFirstWordSendsNoJob(t *testing.T) {
 	repo := byNameRepo(t)
 	for _, tc := range []struct {
@@ -132,6 +185,44 @@ func TestUnrunnableFirstWordSendsNoJob(t *testing.T) {
 		}
 		if got := unrunnable(repo, "HEAD", words); (got != "") != tc.refused {
 			t.Errorf("%s: %q", tc.command, got)
+		}
+	}
+}
+
+func TestCommitBeforeSeparatorSendsNoJob(t *testing.T) {
+	repo := makeGitRepo(t)
+	c := &canned{t: t, jobID: "job_head", project: "proj_env"}
+	s := setupEnv(t, c.handle)
+	said, code := captureStderr(t, []string{"test", "--repo", repo, "--quiet", "--detach", "--", "HEAD", "--", "bash", "-c", "true"})
+	if code != fabd.ExitRefused {
+		t.Fatalf("exit = %d, want %d: %s", code, fabd.ExitRefused, said)
+	}
+	if !strings.Contains(said, "--ref HEAD") || !strings.Contains(said, "fab test --ref HEAD -- bash -c true") {
+		t.Fatalf("said %q, want the corrected line with --ref HEAD", said)
+	}
+	// A word holding a blank is quoted, so copying the printed line runs it as one argument, not several.
+	if got := byname.CommitAsProgram([]string{"HEAD", "--", "bash", "-c", "cd rust && cargo test"}); !strings.Contains(got, `'cd rust && cargo test'`) {
+		t.Errorf("a blank-holding word was not quoted: %q", got)
+	}
+	for _, r := range s.Seen() {
+		if r.Op == "job.submit" {
+			t.Fatalf("a job was sent: %v", r.Fields)
+		}
+	}
+	// "HEAD http://x" with no `--` is no commit before a separator: it passes, as today.
+	if got := byname.CommitAsProgram([]string{"HEAD", "http://x"}); got != "" {
+		t.Errorf("HEAD http://x refused: %q", got)
+	}
+	// A commit name before `--` other than HEAD is refused too; origin/... as well.
+	for _, words := range [][]string{{"ORIG_HEAD", "--", "true"}, {"FETCH_HEAD", "--", "true"}, {"origin/main", "--", "true"}} {
+		if got := byname.CommitAsProgram(words); !strings.Contains(got, "--ref") {
+			t.Errorf("%v: %q, want the --ref line", words, got)
+		}
+	}
+	// No second word `--`, or no second word at all: as today.
+	for _, words := range [][]string{{"HEAD"}, {"HEAD", "bash", "-c", "true"}, {"bash", "--", "true"}} {
+		if got := byname.CommitAsProgram(words); got != "" {
+			t.Errorf("%v refused: %q", words, got)
 		}
 	}
 }

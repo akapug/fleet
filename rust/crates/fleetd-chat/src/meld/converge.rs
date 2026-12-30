@@ -160,8 +160,6 @@ fn valid_witness_word(s: &str) -> bool {
     !s.is_empty() && s.len() <= 80 && s.bytes().all(|b| is_seat_byte(b) || matches!(b, b':' | b'/' | b'+'))
 }
 
-fn is_hex40(s: &str) -> bool { s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) }
-
 fn parse_contest_line(payload: &str) -> Option<Map<String, Value>> {
     let Value::Object(mut map) = serde_json::from_str::<Value>(payload).ok()? else { return None };
     let mut witness = Map::new();
@@ -172,7 +170,7 @@ fn parse_contest_line(payload: &str) -> Option<Map<String, Value>> {
         }
     }
     let round_ok = map.get("round").and_then(Value::as_i64).is_some_and(|n| (1..=9999).contains(&n));
-    let tip_ok = map.get("tip").and_then(Value::as_str).is_some_and(is_hex40);
+    let tip_ok = map.get("tip").and_then(Value::as_str).is_some_and(|s| fleetd_infra::crypto::is_lower_hex(s, 40));
     let req_keys: &[&str] = match map.get("kind").and_then(Value::as_str)? {
         "best" | "built" => &["seat"],
         "finding" => &["id", "text"],

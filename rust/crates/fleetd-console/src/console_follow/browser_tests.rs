@@ -85,7 +85,7 @@ impl Served {
         if root.join("estate.json").is_file() {
             live.op = Some(busy::op(root.clone()));
             let (global, root) = (global.clone(), root.clone());
-            live.settings = Some(Arc::new(move |product: &str, q: &str, cap: usize| fleetd_store::settings::SettingsDuty::new_at(&global, &root).console_read(product, q, cap)));
+            live.settings = Some(Arc::new(move |product: &str, look: &fleetd_store::settings::look::Look<'_>, cap: usize| fleetd_store::settings::SettingsDuty::new_at(&global, &root).console_read(product, look, cap)));
         } else if board.is_file() {
             live.op = Some(Arc::new(move |_: &str, _: Map<String, Value>| Ok(json!({"rc": 0, "notes": [], "lines": [std::fs::read_to_string(&board).map_err(|e| e.to_string())?]}))));
         }
@@ -154,8 +154,13 @@ impl Served {
         signed.split("Set-Cookie: ").nth(1).unwrap_or_else(|| panic!("the device signs in: {signed:.300}")).split(';').next().unwrap().to_owned()
     }
 
+    /// Two things make it a real device and not a nobody. The value is the bare token, not the `fleet_owner=<token>` pair
+    /// [`Self::device_cookie`] returns for a raw `Cookie:` header: CDP takes the name separately, and a pair here made the
+    /// console read `fleet_owner=fleet_owner=<token>` and renew nothing. And the cookie stands on the device door's address,
+    /// because a device is looked up only on the tailnet listener (`http.rs`), never on the loopback one.
     fn sign_in_as_device(&self, page: &mut Page) {
-        page.call("Network.setCookie", json!({"name": "fleet_owner", "value": self.device_cookie(), "url": self.url("/")}));
+        let token = self.device_cookie().split_once('=').map(|(_, token)| token.to_owned()).unwrap_or_default();
+        page.call("Network.setCookie", json!({"name": "fleet_owner", "value": token, "url": self.at(Door::Device, "/")}));
     }
 
     /// The tailnet door for a real browser: `HUB` on the console's port, every connection answered as the person's own
@@ -330,7 +335,7 @@ fn an_open_chat_page_never_holds_up_a_restart_nor_keeps_its_place_after_leaving(
     let open = || {
         let mut c = TcpStream::connect(("127.0.0.1", s.port)).unwrap();
         c.set_read_timeout(Some(STEP)).unwrap();
-        write!(c, "GET /chat/alpha?stream=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nCookie: fleet_owner={}\r\n\r\n", s.port, s.session).unwrap();
+        write!(c, "GET /chat/alpha?stream=1 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: gzip, deflate\r\nCookie: fleet_owner={}\r\n\r\n", s.port, s.session).unwrap();
         let (mut seen, mut part) = (String::new(), [0u8; 512]);
         while !seen.contains("event: hello") {
             let n = read_piece(&mut c, &mut part);
@@ -481,8 +486,11 @@ fn a_window_lasts_until_he_signs_out_and_a_new_tab_waits_for_a_press() {
     p.js("window.realFetch = fetch; window.fetch = () => Promise.reject(new TypeError('offline')); win.refresh()");
     assert_eq!(p.js("document.querySelector('#approved-window [role=status]').textContent"), json!("Could not confirm approval. Try again."));
     assert!(p.mouse("#end-window", true) && p.within(STEP, "document.querySelector('#approved-window [role=status]').textContent === 'Could not sign out. Try again, or end it on your phone.'"));
+    p.js("win.refresh()"); // a new line in the room while he reads why
+    assert_eq!(p.js("document.querySelector('#approved-window [role=status]').textContent"), json!("Could not sign out. Try again, or end it on your phone."));
     assert!(p.is("sessionStorage['fleet.approved.window'] && localStorage['fleet.approved.window'] === sessionStorage['fleet.approved.window']"));
-    p.js("window.fetch = realFetch; 0");
+    p.js("window.fetch = realFetch; win.refresh()"); // and one that the server answers
+    assert_eq!(p.js("document.querySelector('#approved-window [role=status]').textContent"), json!("Could not sign out. Try again, or end it on your phone."));
 
     // Sign out: gone from this tab, the browser and the server, at once.
     assert!(p.mouse("#end-window", true) && p.within(STEP, ASKS), "after Sign out it can ask again: {}", p.js("document.body.innerText"));
@@ -576,15 +584,12 @@ fn his_own_device_holds_the_same_conversation_over_the_tailnet() {
     p.size(1440, 900);
     p.open(&s.at(Door::Device, "/chat/alpha"));
     assert!(p.is("!document.querySelector('form[data-write] textarea')"), "before the press his device only reads");
-    assert!(p.is("!document.querySelector('#push')"), "before his press the page is no device, so the menu holds no messages line");
     assert!(p.mouse("#owner-device-sign-in", true), "the page offers Sign in on this device");
     assert!(p.within(STEP, "document.readyState === 'complete' && document.querySelector('form[data-write] textarea')"), "after the press the room has the box");
-    // His one press made the browser a signed-in device, so the menu's last line stands for it and takes a press.
-    assert!(p.within(STEP, "document.querySelector('#push[data-push-key] button')"), "a signed-in device holds the messages line");
-    // Pressed as his phone shows it: a narrow window's menu holds the line itself, once the Menu is open.
     p.size(390, 844);
-    assert!(p.mouse("#menu+label", true), "the Menu opens");
-    assert!(p.mouse("#push button", true), "the messages line is pressed");
+    p.open(&s.at(Door::Device, "/settings#messages"));
+    assert!(p.within(STEP, "document.querySelector('#messages[open] #push[data-push-key] button')"), "the address opens the line of a signed-in device");
+    assert!(p.mouse("#messages > summary", true) && p.within(STEP, "!document.querySelector('#messages').open"), "a press closes it");
     p.size(1440, 900);
     p.open(&s.url("/chat/alpha"));
     p.js(&format!("(location.href = '{}', 0)", s.at(Door::Device, "/chat/alpha")));
@@ -592,6 +597,22 @@ fn his_own_device_holds_the_same_conversation_over_the_tailnet() {
     assert!(p.is("!document.querySelector('#owner-device-sign-in')"), "opened from elsewhere, his device is still signed in");
     conversation(p, &s, Door::Device);
     assert!(s.receipts().iter().any(|r| r == &("/api/owner/chat".to_owned(), 200, "sam@example.invalid/phone".to_owned())), "every message names his device: {:?}", s.receipts());
+}
+
+#[test]
+fn the_messages_switch_takes_a_press_for_a_device_signed_in_from_the_start() {
+    // skip-vacuity-allow: as above, never in a fab job
+    let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
+    let Some(mut p) = Page::launch_with("the_messages_switch_takes_a_press_for_a_device_signed_in_from_the_start", &[&rule]) else { return };
+    let s = estate("device-from-start");
+    assert!(s.tailnet_door(), "the tailnet door opens on {HUB_AT}:{}", s.port);
+    p.size(390, 844);
+    s.sign_in_as_device(&mut p);
+    p.open(&s.at(Door::Device, "/settings#messages"));
+    assert!(p.is("!document.querySelector('#owner-device-sign-in')"), "his device is signed in from the start, with no press to make: {}", p.js("document.querySelector('main').textContent"));
+    assert!(p.within(STEP, "document.querySelector('#messages[open] #push[data-push-key] button')"), "the messages line of a signed-in device stands open: {}", p.js("document.querySelector('main').textContent"));
+    assert!(p.mouse("#messages > summary", true) && p.within(STEP, "!document.querySelector('#messages').open"), "the press closes it");
+    assert!(p.mouse("#messages > summary", true) && p.within(STEP, "document.querySelector('#messages[open]')"), "and the press again opens it");
 }
 
 /// What a person on a slow phone sees: every frame the room draws shows its newest message, also while the page is still at
@@ -854,12 +875,10 @@ fn the_signing_page_answers_on_one_screen() {
         json!({"seat": name, "box": name, "rc": rc, "begins": now - 9e5, "status": {"check": check, "entries": 40, "witnessed_seq": 40, "witnessed_at": now - 60.0},
             "digest": {"calls": calls, "results": calls, "first": 1, "last": 900, "kinds": {"command": calls}, "failed": [], "touching_secrets": [], "worth": [], "jobs": [], "newest": newest}})
     };
-    let lands: Vec<Value> = (0..60).map(|i| json!({"sha": format!("{i:040x}"), "at": now - 300.0 * i as f64, "state": "unaltered", "verdict": "PASS", "ran": 1, "selected": 1, "reds": 0})).collect();
     let facts = json!({"signing_snapshot": true,
         "seats": {"state": "ok", "proxied": 55, "read_at": now - 240.0, "rows": [
             seat("seat-with-a-rather-long-name-one", 0, "entries 1-40 self-signed only", 1_108), seat("seat-with-a-rather-long-name-two", 0, "entries 1-40 self-signed only", 2_333),
             seat("seat-with-a-rather-long-name-three", 3, "UNKNOWN: the log could not be proved within the status byte budget (notary.prefix_hash_bytes); use --audit", 0)]},
-        "lands": {"state": "ok", "capped": true, "oldest": now - 18_000.0, "rows": lands},
         "identity": {"mode": "report", "seats_enrolled": 14, "proved": 44, "refused": {}}, "transport": {"lines": ["census"], "notes": []}, "chat": {"rows": 128},
         "chain": {"state": "ok", "verified": true, "count": 0, "newest": now - 20.0 * 86_400.0, "records": []}, "events": {"state": "ok", "rows": []}});
     std::fs::create_dir_all(s.root.join("_global/.state")).unwrap();
@@ -901,7 +920,7 @@ fn a_table_sorts_by_a_press_on_its_column_and_its_heading_folds_it() {
     let s = estate("table");
     std::fs::write(s.root.join("_global/settings.json"), json!({"zz.ten": 10, "zz.nine": 9, "zz.hundred": 100}).to_string()).unwrap();
     let url = s.url("/settings?q=zz.");
-    const KEYS: &str = "[...document.querySelectorAll('table.keys td:first-child code')].map(e => e.textContent).join()";
+    const KEYS: &str = "[...document.querySelectorAll('table.keys td:nth-child(3) code')].map(e => e.textContent).join()";
     p.size(1440, 900);
     p.open(&url);
     assert!(p.within(STEP, "document.querySelector('th .ts')"), "every column with a name can be pressed: {}", p.js("document.querySelector('main').innerHTML"));
@@ -1331,7 +1350,8 @@ fn the_words_he_marks_go_into_the_box_as_a_quote() {
             mark(&mut p, words, "First", "of it.");
             assert!(p.within(STEP, SHOWN) && p.mouse("#quote", true));
             assert_eq!(p.js(BOX), json!("> The gate ran twice.\n> It is green on both boxes.\nwhich boxes?\n> First line of it.\n"), "{w} px {path}: a second quote goes below what he wrote");
-            assert_eq!(p.js("document.documentElement.scrollWidth"), json!(w), "{w} px {path}: nothing sideways");
+            // A page longer than the screen gives its scroll bar some of the width.
+            assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "{w} px {path}: nothing sideways");
             // What he leaves in a lane's box would wait there for the next width.
             p.js("document.querySelector('form[data-write] textarea').value = ''; 0");
         }
@@ -1417,7 +1437,7 @@ fn work_and_capacity_are_short_on_a_phone_whatever_they_hold() {
             p.as_wide_as_arial();
             for (i, (tab, _)) in tabs.iter().enumerate() {
                 let query = Map::from_iter([("tab".to_owned(), json!(tab))]);
-                let html = if path == "/work" { crate::work_page::draw(&work, None, &query, &ConsoleSettings::default().work_default) } else { crate::capacity_page::draw(&capacity, None, &query) };
+                let html = if path == "/work" { crate::work_page::draw(&work, None, &query, &ConsoleSettings::default(), true) } else { crate::capacity_page::draw(&capacity, None, &query, &ConsoleSettings::default(), true) };
                 let size = p.js(&format!("(() => {{ document.querySelector('main').innerHTML = {}; return [document.documentElement.scrollHeight, document.documentElement.scrollWidth]; }})()", json!(html)));
                 let (tall, wide) = (size[0].as_i64().unwrap(), size[1].as_i64().unwrap());
                 eprintln!("LENGTH {w} px {path}?tab={tab}: {tall} px");
@@ -1538,6 +1558,74 @@ fn every_page_reads_on_a_phone_and_a_tablet() {
     assert!(wrong.is_empty(), "pages that do not read on a small screen:\n{}", wrong.join("\n"));
 }
 
+#[test]
+fn a_phone_is_offered_the_home_screen_and_never_after_a_no() {
+    // skip-vacuity-allow: as above, never in a fab job
+    let Some(mut p) = Page::launch("a_phone_is_offered_the_home_screen_and_never_after_a_no") else { return };
+    let s = estate("small");
+    s.sign_in(&mut p);
+    p.size(390, 844);
+    // The browser's question, faked: a headless browser offers none. True when the card took it over.
+    const OFFER: &str = "(() => { const e = Object.assign(new Event('beforeinstallprompt', {cancelable: true}), \
+        {prompt: async () => { window.asked = (window.asked || 0) + 1; }, userChoice: Promise.resolve({outcome: 'dismissed'})}); dispatchEvent(e); return e.defaultPrevented; })()";
+    const CARD: &str = "document.getElementById('install')";
+    const NONE: &str = "!document.getElementById('install')";
+    let iphone = |browser: &str| json!({"userAgent": format!("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) {browser} Mobile/15E148 Safari/604.1")});
+    let pictures = std::env::var_os("INSTALL_PICTURES").map(PathBuf::from);
+    let picture = |p: &mut Page, name: &str| if let Some(out) = &pictures {
+        std::fs::create_dir_all(out).unwrap();
+        p.picture(&out.join(name));
+    };
+
+    // Android: nothing until the browser offers; then a button that opens its question. A no there is for good.
+    p.open(&s.url("/on-you"));
+    eprintln!("MANIFEST {} {}", p.call("Page.getAppManifest", json!({}))["errors"], p.call("Page.getInstallabilityErrors", json!({})));
+    assert!(p.is(NONE), "a card with nothing to offer");
+    assert_eq!(p.js(OFFER), json!(true));
+    assert!(p.is(CARD), "no card for the offer");
+    picture(&mut p, "android.png");
+    assert!(p.mouse("#install button", true) && p.within(STEP, &format!("window.asked === 1 && {NONE}")), "the press asks the browser once and ends the card");
+    p.open(&s.url("/"));
+    p.js(OFFER);
+    assert!(p.is(NONE), "offered again after a no to the browser");
+
+    // iPhone: where Share is, in Safari and in another browser; "No thanks" is for good.
+    p.js("localStorage.clear()");
+    p.call("Emulation.setUserAgentOverride", iphone("CriOS/130.0"));
+    p.open(&s.url("/on-you"));
+    assert!(p.is(&format!("{CARD}.textContent.includes('Open this page in Safari. Then press Share (it may be in the menu by the address bar)')")), "another browser: {}", p.js("document.body.innerText"));
+    p.call("Emulation.setUserAgentOverride", iphone("Version/18.0"));
+    p.open(&s.url("/on-you"));
+    assert!(p.is(&format!("{CARD}.textContent.includes('Press Share') && !{CARD}.textContent.includes('in Safari')")), "Safari: {}", p.js("document.body.innerText"));
+    picture(&mut p, "iphone.png");
+    p.open(&s.url("/chat"));
+    assert!(p.is(NONE), "the chat page fills the window");
+    p.open(&s.url("/seats"));
+    assert!(p.mouse("#install button", true) && p.is(NONE), "No thanks takes it away");
+    p.open(&s.url("/on-you"));
+    assert!(p.is(NONE), "back after No thanks");
+
+    // A wide window is no phone.
+    p.js("localStorage.clear()");
+    p.size(1440, 900);
+    p.open(&s.url("/on-you"));
+    assert!(p.is(NONE));
+    assert_eq!(p.js(OFFER), json!(false), "the browser's own offer is left alone");
+
+    // Run from the home screen, on either phone: no card, and the header stands as it was after a tap.
+    p.size(390, 844);
+    for installed in ["Object.defineProperty(navigator, 'standalone', {value: true})", "const media = matchMedia; matchMedia = q => q.includes('standalone') ? {matches: true} : media.call(window, q)"] {
+        let script = p.call("Page.addScriptToEvaluateOnNewDocument", json!({"source": installed}));
+        p.open(&s.url("/on-you"));
+        p.js(OFFER);
+        assert!(p.is(NONE), "a card inside the installed app: {installed}");
+        let header = p.js("document.querySelector('header').offsetHeight");
+        assert!(p.mouse("header .brand", true) && p.within(STEP, "location.pathname === '/' && document.readyState === 'complete'"));
+        assert_eq!(p.js("document.querySelector('header').offsetHeight"), header, "the header after a tap");
+        p.call("Page.removeScriptToEvaluateOnNewDocument", json!({"identifier": script["identifier"]}));
+    }
+}
+
 /// An agent with a record and one answer in its own transcript.
 fn agent(s: &Served, seat: &str, words: &str) {
     let home = s.root.join("homes").join(seat);
@@ -1595,9 +1683,11 @@ fn the_nodes_page_fits_every_width_and_its_charts_answer_the_pointer() {
     p.size(390, 844);
     p.js("localStorage.clear()"); // the boxes opened above are kept by the browser: without this the page replaces itself to open one
     p.open(&s.url("/nodes?range=24h"));
-    let ends = p.js("(() => { const t = [...document.querySelectorAll('table.boxes thead th span b')].pop(); const c = document.querySelector('table.boxes tbody tr td.chart'); return [t.getBoundingClientRect().right, c.getBoundingClientRect().right]; })()");
-    let (last_time, first_chart) = (ends[0].as_f64().unwrap(), ends[1].as_f64().unwrap());
-    assert!((last_time - first_chart).abs() <= 8.0, "390 px: the last time ends at {last_time} px but the first chart ends at {first_chart} px");
+    assert!(
+        p.is("document.documentElement.scrollWidth <= innerWidth && document.querySelectorAll('.kpis .kpi').length === 5 && [...document.querySelectorAll('table.boxes .box-row')].every(e => e.getBoundingClientRect().width > innerWidth * 0.85)"),
+        "390 px: five KPI cards and full-width box rows (>85% viewport): {}",
+        p.js("[...document.querySelectorAll('table.boxes .box-row')].map(e => Math.round(e.getBoundingClientRect().width))")
+    );
     // The bare page is one screen: all eight boxes are in sight without scrolling.
     p.size(1440, 900);
     p.js("localStorage.clear()"); // the boxes opened above are kept by the browser and would come back
@@ -1896,7 +1986,8 @@ fn a_question_in_an_agents_window_is_read_on_a_phone() {
     // On his own device the options of the plain question are buttons; a press answers it and it leaves the page.
     assert!(s.tailnet_door(), "the tailnet door opens on {HUB_AT}:{}", s.port);
     p.open(&s.at(Door::Device, "/on-you"));
-    assert!(p.mouse("#owner-device-sign-in", true) && p.within(STEP, "document.readyState === 'complete' && document.querySelector('[data-pane] button')"), "{}", p.js("document.querySelector('main').textContent"));
+    assert!(p.is("!document.querySelector('#owner-device-sign-in')"), "his device is signed in from the start, with no press to make: {}", p.js("document.querySelector('main').textContent"));
+    assert!(p.within(STEP, "document.readyState === 'complete' && document.querySelector('[data-pane] button')"), "{}", p.js("document.querySelector('main').textContent"));
     assert_eq!(p.js("[...document.querySelectorAll('[data-pane] button')].map(b => b.value).join()"), json!("Thursday (Recommended),Friday"));
     assert!(p.is("document.documentElement.scrollWidth <= innerWidth"));
     both_ways(&mut p, "window-asks");
@@ -1970,6 +2061,9 @@ fn a_press_far_down_the_list_answers_at_that_agent_in_plain_words() {
     p.size(390, 844);
     p.open(&s.url("/seats?tab=all"));
     p.js("document.querySelectorAll('main details').forEach(d => d.open = true)");
+    // Every row just opened asks for its part, and each that comes in moves the rows under it: a press aimed while one is on
+    // its way lands on what moved there.
+    assert!(p.within(STEP, "[...document.querySelectorAll('.ag-list>details')].every(d => d.querySelector(':scope>div[id]:not(:has([data-part-wait]))'))"), "every opened row has its part");
 
     // All agents opens the form that renames, and the rename answers in one line; what the verb printed is folded.
     p.size(390, 844);
@@ -2215,6 +2309,70 @@ fn why_places_stand_free_is_read_beside_the_helpers() {
         let home = home.as_str().unwrap();
         assert!(!home.contains("no task waiting") && !home.contains("held:"), "{w}: Home tells only of work that waits: {home}");
         if home.contains("worker-waits") { assert!(home.contains("6 places free, 4 tasks waiting"), "{w}: {home}"); }
+    }
+}
+
+#[test]
+fn by_place_tab_groups_machines_quiet_first_and_fits_390_and_1440() {
+    // skip-vacuity-allow: real-browser check, skipped only where no headless Chromium is installed
+    let Some(mut p) = Page::launch("by_place_tab_groups_machines_quiet_first_and_fits_390_and_1440") else { return };
+    let root = new_root("by-place");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    std::fs::create_dir_all(root.join("_global")).unwrap();
+    std::fs::create_dir_all(root.join("seats")).unwrap();
+    std::fs::write(
+        root.join("_global/capacity.json"),
+        json!({
+            "at": now,
+            "basis": "fab",
+            "nodes": [
+                {"host": "local", "executor": "local", "also": "hub-box", "state": "UP", "budget_cores": 32.0, "free": {"cores": 20.0}, "running": {"jobs": 1}, "probe": {"load": 4.0}, "online_cpus": 32.0},
+                {"host": "quiet-box", "state": "UP", "budget_cores": 16.0, "free": {"cores": 16.0}, "running": {"jobs": 0}, "probe": {"load": 0.2}, "online_cpus": 16.0},
+                {"host": "empty-builder", "state": "UP", "budget_cores": 64.0, "free": {"cores": 40.0}, "running": {"jobs": 3}, "probe": {"load": 12.0}, "online_cpus": 64.0}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let long_seat = "remote-agent-with-a-very-long-unbroken-name-for-mobile-wrap-0123456789";
+    let seats = [
+        json!({"seat": "hub-active", "face": "(o_o)", "state": "Working", "project": "fleet", "family": "claude", "updated": now}),
+        json!({"seat": "quiet-one", "face": "(-_-)", "state": "Asleep", "project": "fleet", "family": "claude", "machine": "quiet-box", "updated": now - 7200.0}),
+        json!({"seat": long_seat, "face": "(^_^)", "state": "On another computer", "project": "alpha", "family": "codex", "machine": "far-laptop", "last_turn_age": 30, "updated": now}),
+    ];
+    for rec in seats {
+        std::fs::write(root.join(format!("seats/{}.json", rec["seat"].as_str().unwrap())), rec.to_string()).unwrap();
+    }
+    let s = estate_over(root);
+    s.sign_in(&mut p);
+
+    for (w, h) in [(390, 844), (1440, 900)] {
+        p.size(w, h);
+        p.open(&s.url("/seats?show=all"));
+        assert!(p.within(STEP, "document.querySelectorAll('.ag-list>details').length === 3"), "{w}: Agents list shows 3 seats");
+        p.open(&s.url("/seats?tab=places"));
+        assert!(p.within(STEP, "document.querySelectorAll('.pl-house').length === 4"), "{w}: 4 houses rendered");
+        assert!(
+            p.is("document.documentElement.scrollWidth <= innerWidth"),
+            "{w}: horizontal overflow: scrollWidth={} innerWidth={}",
+            p.js("document.documentElement.scrollWidth"),
+            p.js("innerWidth")
+        );
+        let order = p.js("[...document.querySelectorAll('.pl-house')].map(el => el.dataset.place)");
+        let places: Vec<String> = serde_json::from_value(order).unwrap();
+        let i_quiet = places.iter().position(|n| n == "quiet-box").expect("quiet-box present");
+        let i_hub = places.iter().position(|n| n == "hub-box").expect("hub-box present");
+        let i_empty = places.iter().position(|n| n == "empty-builder").expect("empty-builder present");
+        assert!(i_quiet < i_hub && i_hub < i_empty, "{w}: quiet house precedes active hub precedes empty build box: {places:?}");
+        assert!(
+            p.is("document.querySelectorAll('.pl-a').length === 3 && document.querySelector('.pl').textContent.includes('3 build jobs running')"),
+            "{w}: exact 3-seat parity + empty box jobs shown: {}",
+            p.js("document.querySelector('.pl').textContent")
+        );
+        assert!(
+            p.is("![...document.scripts].some(s => (s.src || '').includes('village') || (s.src || '').includes('three'))"),
+            "{w}: Slice 1 loads no village JS"
+        );
     }
 }
 

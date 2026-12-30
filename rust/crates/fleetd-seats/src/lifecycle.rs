@@ -262,14 +262,24 @@ fn pid_list(rows: &[&ProcessRow]) -> String { rows.iter().map(|row| format!("pid
 
 
 
-pub fn parse_until(text: &str, now: f64) -> (Option<f64>, Option<String>) {
+pub fn owner_zone(global: &Path) -> fleetd_infra::time::Zone {
+    let map = crate::duty::settings::read_settings_map(global).unwrap_or_else(|_| serde_json::Map::new());
+    fleetd_infra::settings_until::owner_zone(&|key| {
+        map.get(key).and_then(Value::as_str).map(str::to_owned)
+    })
+}
+
+pub fn parse_until(text: &str, now: f64, zone: &fleetd_infra::time::Zone) -> (Option<f64>, Option<String>) {
     let raw = text.trim();
     let bad_fmt = || (None, Some(format!("--until is an ISO-8601 UTC instant or NNs/NNm/NNh/NNd (got '{raw}')")));
     let epoch = match parse_duration(&raw.to_ascii_lowercase()) {
         Some((count, factor)) => now + count as f64 * factor as f64,
-        None => match parse_ts_epoch(raw) {
+        None => match fleetd_infra::settings_until::until_day_end(raw, zone) {
             Some(epoch) => epoch,
-            None => return bad_fmt(),
+            None => match parse_ts_epoch(raw) {
+                Some(epoch) => epoch,
+                None => return bad_fmt(),
+            },
         },
     };
     let Some(spelled) = epoch_ts(epoch) else { return bad_fmt(); };
@@ -309,36 +319,19 @@ impl RestReading {
     }
 }
 
-/// The setting naming the directory, under the fleet global dir, that holds one rest record per seat.
-pub const REST_DIR_KEY: &str = "seats.rest_dir";
 pub const REST_DIR_DEFAULT: &str = ".state/seat-rest";
 
-/// The directory of every seat's rest record: `<global>/<seats.rest_dir>`, the live value read on each call (never
-/// cached, so a changed setting moves every reader and writer together). A caller that already holds its own cached
-/// settings (chat's wait pass, the lander) resolves the same directory with [`rest_dir_at`] instead.
+/// The directory of every seat's rest record: `<global>/.state/seat-rest`.
 pub fn rest_dir(global_dir: &Path) -> PathBuf {
-    rest_dir_at(global_dir, Some(&rest_dir_setting(global_dir)))
+    global_dir.join(REST_DIR_DEFAULT)
 }
 
-/// The rest directory for a `seats.rest_dir` value the caller has already read (`None`: the key is unset, or not
-/// text). The one resolution of the setting: a value naming no relative path under the global dir (empty, absolute,
-/// or climbing with `..`) reads as the default, the same for every caller.
+/// The rest directory for a caller-supplied relative path (`None`: default `.state/seat-rest`).
 pub fn rest_dir_at(global_dir: &Path, setting: Option<&str>) -> PathBuf {
     let raw = setting.unwrap_or(REST_DIR_DEFAULT);
     let rel = Path::new(raw);
     let under = !raw.is_empty() && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
     global_dir.join(if under { rel } else { Path::new(REST_DIR_DEFAULT) })
-}
-
-/// `seats.rest_dir` from the fleet host settings (`<global>/settings.json`), read the way every seat-domain setting is
-/// (duty.rs `read_settings_map`): a key that is absent, not text, or in a file that will not read is the default.
-/// fleetd-seats stays off the store's settings engine (duty2_naming_canon case 14: the crate stays light); the
-/// store's catalog holds the key so `fleet settings` names and validates it.
-fn rest_dir_setting(global_dir: &Path) -> String {
-    crate::duty::read_settings_cached(global_dir)
-        .ok()
-        .and_then(|map| map.get(REST_DIR_KEY).and_then(serde_json::Value::as_str).map(str::to_owned))
-        .unwrap_or_else(|| REST_DIR_DEFAULT.to_owned())
 }
 
 pub fn rest_path(global_dir: &Path, seat: &str) -> PathBuf {
@@ -703,10 +696,27 @@ mod hardening_tests {
 
     #[test]
     fn parse_until_rejects_multibyte_utf8_suffix_without_panicking() {
+        let zone = fleetd_infra::settings_until::owner_zone(&|_| None);
         for bad in ["5é", "10⏱", "é", "30μ"] {
-            let (epoch, why) = parse_until(bad, 1_700_000_000.0);
+            let (epoch, why) = parse_until(bad, 1_700_000_000.0, &zone);
             assert!(epoch.is_none(), "expected refusal for {bad:?}, got {epoch:?}");
             assert!(why.is_some(), "expected refusal message for {bad:?}");
         }
+    }
+
+    #[test]
+    fn parse_until_bare_day_ends_on_the_owner_zone_not_0000_utc() {
+        let zone = fleetd_infra::settings_until::owner_zone(&|_| None);
+        let now = 1_800_000_000.0;
+        let (epoch, why) = parse_until("2027-01-16", now, &zone);
+        assert!(why.is_none(), "a bare day parses: {why:?}");
+        assert_eq!(epoch, zone.day_end(2027, 1, 16).map(|t| t as f64), "the day's end on the owner zone");
+        let (past, past_why) = parse_until("2020-01-01", now, &zone);
+        assert!(past.is_none() && past_why.is_some(), "a bare day already over is refused: {past:?} {past_why:?}");
+        // An instant with a time or Z stays UTC, and a span stays a span.
+        let (iso, iso_why) = parse_until("2027-01-16T12:00:00Z", now, &zone);
+        assert_eq!((iso, iso_why.is_none()), (Some(1_800_100_800.0), true), "an ISO instant is unchanged");
+        let (span, _) = parse_until("2h", now, &zone);
+        assert_eq!(span, Some(now + 7200.0), "a span is unchanged");
     }
 }

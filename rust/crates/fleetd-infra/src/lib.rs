@@ -40,14 +40,26 @@ pub const TRASH_COPY_OUT_FSTYPES: &[&str] = &["tmpfs", "ramfs"];
 /// Leading text of an interrupted subagent's last user record (shared by planner, seats, and tasks).
 pub const SUBAGENT_INTERRUPT_MARKER: &str = "[Request interrupted by user";
 
-/// Width an uncapped seat's `-1` word declares when no pool meter reads (shared by planner and console).
-pub const DECLARED_UNCAPPED_WIDTH: i64 = 12;
-
 /// Relative path beneath the fleet global dir where `fleetc statusline` writes seat readings (shared by planner and seats).
 pub const STATUSLINE_DIR_REL: &str = ".state/statusline";
 
-/// Poll interval in seconds for the money-reader pass (shared by planner and seats).
-pub const MONEYREAD_INTERVAL_S: f64 = 1800.0;
+/// Each seat's newest status-line reading (`<seat>.json`) under the fleet global dir. A folder or file that does not read
+/// gives none, and every reader says what it lacks. The planner takes one for an account only where the pane host's reading
+/// is past its age limit (fleetd-planner statusreading.rs).
+pub fn statusline_readings(global: &std::path::Path) -> Vec<serde_json::Value> {
+    /// The most one seat's newest reading may weigh, and the most seats read.
+    const MAX_BYTES: u64 = 16 << 10;
+    const MAX_FILES: usize = 512;
+    let mut paths = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(global.join(STATUSLINE_DIR_REL)) { // fail-open-allow: no folder, no reading
+        paths.extend(entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")));
+    }
+    paths.sort();
+    paths.iter().take(MAX_FILES)
+        .filter(|p| std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_BYTES)) // fail-open-allow: gone since the listing
+        .filter_map(|p| json::decode::<serde_json::Value>(&std::fs::read(p).ok()?).ok()) // fail-open-allow: one seat's file
+        .collect()
+}
 
 #[cfg(unix)]
 pub mod accept;
@@ -55,6 +67,7 @@ pub mod alloc;
 #[cfg(unix)]
 pub mod account;
 pub mod argv;
+pub mod assistant;
 pub mod attribution;
 pub mod breakglass;
 pub mod calmnet;
@@ -65,7 +78,6 @@ pub mod child;
 pub mod claimsbook;
 #[cfg(unix)]
 pub mod codex_pool_policy;
-pub mod codexreset;
 pub mod computer_use;
 pub mod crypto;
 pub mod curlcfg;
@@ -110,7 +122,7 @@ pub mod ledger;
 pub mod ledger_resume;
 pub mod lines;
 pub mod localread;
-pub mod os_user;
+pub mod roommark;
 pub mod roomstatus;
 // The one wait for an event (rust/testsupport/wait.rs); `wait` is this crate's own module.
 #[cfg(test)]
@@ -144,11 +156,10 @@ pub mod oncall;
 #[cfg(unix)]
 pub mod nofile;
 #[cfg(unix)]
-pub mod notary_chain;
-#[cfg(unix)]
 pub mod notary_receipt;
 pub mod owner_wait;
 pub mod ownerwords;
+pub mod outside;
 pub mod pair_room;
 pub mod panetyped;
 pub mod parts;
@@ -167,6 +178,7 @@ pub mod regex;
 pub mod release_flips;
 pub mod revlist_cache;
 pub mod routeread;
+pub mod same_address;
 pub mod scoped_env;
 pub mod seat_exemption;
 pub mod spawnreserve;
@@ -179,7 +191,6 @@ pub mod settings_spec;
 pub mod settings_until;
 pub mod seatfamily;
 pub mod shell;
-pub mod slhdsa;
 pub mod text;
 #[cfg(unix)]
 pub mod signals;
@@ -187,6 +198,8 @@ pub mod signals;
 pub mod sockdiag;
 pub mod statusline;
 pub mod stepins;
+#[cfg(unix)]
+pub mod joblog;
 #[cfg(unix)]
 pub mod tail;
 pub mod taskid;
@@ -197,7 +210,6 @@ pub mod toolhint;
 pub mod transcript;
 pub mod treetext;
 pub mod trunk;
-pub mod twice;
 pub mod unit_census;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub mod wait;

@@ -62,7 +62,7 @@ pub struct Settings {
     pub guilty_a_red: usize,
     /// The most changes taken out in an hour. Over it the lead decides.
     pub out_an_hour: usize,
-    /// The most core time one red may cost.
+    /// The most test time one red may cost.
     pub core_ms_a_red: u64,
     /// Over this one run is stopped and has no answer.
     pub wall_ms: u64,
@@ -503,24 +503,20 @@ pub(crate) trait BisectPick: Send + Sync {
     /// What the test said on this head while it followed another search.
     fn known(&self, test: &TestId, commit: &Oid) -> Option<Proof>;
     fn pick(&self, test: &TestId, wall_ms: u64, candidates: Vec<BisectPoint>) -> Result<Vec<(usize, Proof)>, Fault>;
-    /// Asked before a further round (`paced = true`) or right before a take-out (`paced = false`), where something landed that may
-    /// have cured it.
+    /// Asked before a further round (`paced = true`) or right before a take-out (`paced = false`), where what landed may have
+    /// cured it ([AtPush]) or another change went out behind the proof.
     fn still_red(&self, red: &Red, paced: bool) -> Result<StillRed, Fault>;
     /// The same before a further round, asked while `round` asks its runs and not before them. A look that does not say red
-    /// calls off what the round has sent. `proves`: a change may go on what the round says, so the look is asked alone, for the
-    /// look right before that take-out. `round` returns true only when the look is still worth waiting for after it ends.
-    fn beside(&self, red: &Red, proves: bool, round: &mut dyn FnMut() -> bool) -> Result<StillRed, Fault>;
+    /// calls off what the round has sent, and one that is still out when the round ends is called off itself. `proves`: a change
+    /// may go on what the round says, so the look is asked alone: red there, the push is held against that newer head.
+    fn beside(&self, red: &Red, proves: bool, round: &mut dyn FnMut()) -> Result<StillRed, Fault>;
     /// Anchors at the current newest landing index `n0` and waits (bounded by the engine's type-check wall) for a
     /// confirmation head. Returns `Ok(None)` when the log has no landings yet.
     fn wait_confirm_head(&self) -> Result<Option<Confirm>, Fault>;
-    /// Bring outside landings into the log before deciding whether a fresh test is needed.
-    fn follow(&self) -> Result<(), Fault>;
     /// The newest head from this one on that has built by now. None: none has.
     fn built_since(&self, since: &Oid) -> Result<Option<Confirm>, Fault>;
     /// The last red that a look at this test alone gave, if none has seen it green since.
     fn seen_red(&self, test: &TestId) -> Option<Proof>;
-    /// The head of the last look at this test, whether it has answered or not.
-    fn asked_on(&self, test: &TestId) -> Option<Oid>;
 }
 
 /// Smallest integer `k` such that `2^k >= n` (`ceil(log2(n))`), with `0` for `n <= 1`.
@@ -594,8 +590,6 @@ struct Case<'a> {
     rounds: usize,
     /// Heads of main where it was red alone in this hunt: the proofs' own, and those of the looks.
     red_on: BTreeSet<Oid>,
-    /// Main's head when this search's last job of a proof ended.
-    proof_end: Option<Oid>,
     /// Places already proven `Said::Fail` in a solo round of this hunt (skipped if asked again).
     solo_red: BTreeSet<Oid>,
     /// By tree: the two boxes that say it does not build, or None where nobody can say so.
@@ -704,7 +698,7 @@ impl Blame<'_> {
     }
 
     fn case_with<'a>(&'a self, red: &'a Red, picker: Option<&'a dyn BisectPick>) -> Case<'a> {
-        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, red_on: BTreeSet::new(), proof_end: None, solo_red: BTreeSet::new(), unbuilt: BTreeMap::new(), says: None, green: std::sync::OnceLock::new(), green_on: None, spared: None, search_is_good: false, builds: None, overlay: None, overlay_commits: BTreeSet::new() }
+        Case { part: self, red, picker, looks: picker, alone: false, by_itself: false, between: red.between.clone(), head: None, built: BTreeSet::new(), line: BTreeMap::new(), heads: Vec::new(), gone: BTreeSet::new(), proofs: Vec::new(), rounds: 0, red_on: BTreeSet::new(), solo_red: BTreeSet::new(), unbuilt: BTreeMap::new(), says: None, green: std::sync::OnceLock::new(), green_on: None, spared: None, search_is_good: false, builds: None, overlay: None, overlay_commits: BTreeSet::new() }
     }
 
     fn green_runs(&self) -> usize {
@@ -755,21 +749,6 @@ impl Blame<'_> {
     /// Where nobody can say, it can.
     pub(crate) fn can_reach(&self, red: &Red, l: &Landed) -> bool {
         self.reach.reaches(&red.test, &l.touched) != Some(false)
-    }
-
-    /// Whether main is asked once more before the proof on the head `proof` takes anything out: what can reach the test landed
-    /// behind that head and behind `seen`, the newest one a look said red on, and not behind `end`, main's head when the proof
-    /// ended (none: now). One look at a newer head is always enough. What lands behind the end and may be the cure is the
-    /// push's to ask ([AtPush]). What takes out one of `known` counts for nothing: it was red without them.
-    pub(crate) fn owes_a_look(&self, red: &Red, rows: &[Entry], proof: &Oid, known: &BTreeSet<Oid>, seen: Option<&Oid>, end: Option<&Oid>) -> bool {
-        let undone = |c: &Oid| landed_at(rows, c).map_or_else(Vec::new, |l| undoes_of(rows, &l).map(|u| u.place.commit.clone()).collect());
-        let without: BTreeSet<Oid> = known.iter().flat_map(undone).collect();
-        landings(rows)
-            .rev()
-            .map(|(_, l)| l)
-            .take_while(|l| l.place.commit != *proof && Some(&l.place.commit) != seen)
-            .skip_while(|l| end.is_some_and(|end| l.place.commit != *end))
-            .any(|l| self.can_reach(red, l) && !without.contains(&l.place.commit))
     }
 
     /// Whether a proof on this head still holds for all that the test can reach.
@@ -913,15 +892,21 @@ pub(crate) fn same_lane_after<'a>(rows: &'a [Entry], l: &Landed, excluding: &[&L
 /// Whether main has the red still, and the head it was answered on, where one was. An end: nothing goes.
 pub(crate) type AskMain<'f> = dyn FnMut() -> Result<Option<Oid>, Stop> + 'f;
 
-/// How often one take-out is asked again at its push before it goes as ever: main moves about once in a minute and a half.
+/// How often main is asked at the push of one take-out. What may be the cure and lands after that is asked by the
+/// next search: nothing goes over it.
 pub(crate) const ASKS_AT_THE_PUSH: u8 = 2;
 
-/// The newest of what main took since the red was seen that may be its cure: of the lane of `of`, in a file of the red itself
-/// (`own`: the test's, or one the compiler names), or in a file that `of` touched.
+/// Where a change is WIDE: so many files that nearly every landing touches one of them, and one that does says
+/// nothing.
+pub(crate) const WIDE: usize = 32;
+
+/// The newest of what main took since the red was seen that may be its cure: of the lane of `of`, in a file of the
+/// red itself (`own`: the test's, or one the compiler names), or in a file that `of` touched.
 pub(crate) fn may_be_the_cure<'a>(since: &'a [Since], own: &dyn Fn(&BTreeSet<String>) -> bool, of: &Landed) -> Option<&'a Since> {
     let lane = crate::desk::branch_of(&of.change);
+    let wide = of.touched.paths.len() >= WIDE;
     since.iter().find(|s| {
-        s.change.as_ref().is_some_and(|c| crate::desk::branch_of(c) == lane) || own(&s.paths) || !s.paths.is_disjoint(&of.touched.paths)
+        s.change.as_ref().is_some_and(|c| crate::desk::branch_of(c) == lane) || own(&s.paths) || (!wide || s.author.as_deref() == Some(of.author.as_str())) && !s.paths.is_disjoint(&of.touched.paths)
     })
 }
 
@@ -935,8 +920,6 @@ pub(crate) struct AtPush<'a> {
     /// Asks main's newest head.
     ask: &'a mut AskMain<'a>,
     asks: u8,
-    /// The last ask was answered on a head newer than the one before it was.
-    newer: bool,
 }
 
 impl<'a> AtPush<'a> {
@@ -945,7 +928,7 @@ impl<'a> AtPush<'a> {
     pub(crate) fn new(test: &'a TestId, red_on: impl IntoIterator<Item = Oid>, log: &'a dyn Log, time: &'a dyn Time, ask: &'a mut AskMain<'a>) -> Result<Self, Fault> {
         let rows = log.after(0, usize::MAX)?;
         let red_on = red_on.into_iter().max_by_key(|c| landings(&rows).position(|(_, l)| l.place.commit == *c)).ok_or_else(|| Fault("a take-out for a test that was seen red nowhere".into()))?;
-        Ok(Self { test, red_on, log, time, ask, asks: 0, newer: true })
+        Ok(Self { test, red_on, log, time, ask, asks: 0 })
     }
 
     fn say(&self, did: String) -> Result<(), Fault> {
@@ -955,26 +938,20 @@ impl<'a> AtPush<'a> {
     /// One push of the take-out of `l`, which goes for the guilt of `of`. None: it was stopped, main was asked and has the red
     /// still, so it is to be pushed again.
     pub(crate) fn push(&mut self, enter: &dyn Enter, l: &Landed, of: &Landed, because: &Because, read_first: bool) -> Result<Option<Option<Entered>>, Stop> {
-        if self.asks >= ASKS_AT_THE_PUSH {
-            // Both asks spent and main answered on no newer head: what stopped the push is still unasked, and nothing goes over
-            // it. The red is open, and comes back by itself.
-            if !self.newer {
-                return Err(End::Open(format!("main was asked {ASKS_AT_THE_PUSH} times at the push of {} and answered on no newer head, so it stays for now", l.change.0)).into());
-            }
-            self.say(format!("{}: main was asked {ASKS_AT_THE_PUSH} times at the push of {}, which goes now without another look", self.test, l.change.0))?;
-            return Ok(Some(enter.undo_at_read_first(&l.change, &l.place.commit, because, read_first)?));
-        }
         let stopped = Mutex::new(None);
         let test = self.test;
         let stops = |_: &Oid, since: &[Since]| {
             let found = may_be_the_cure(since, &|paths| crate::heads::own_file(test, paths).is_some(), of);
-            if let Some(s) = found {
-                *stopped.lock().unwrap_or_else(PoisonError::into_inner) = Some(s.change.as_ref().map_or_else(|| s.commit.to_string(), |c| c.0.clone()));
-            }
+            *stopped.lock().unwrap_or_else(PoisonError::into_inner) = found.map(|s| s.change.as_ref().map_or_else(|| s.commit.to_string(), |c| c.0.clone()));
             found.is_some()
         };
         let end = enter.undo_unless(&l.change, &l.place.commit, because, read_first, &Cure { red_on: &self.red_on, stops: &stops })?;
-        let Some(which) = stopped.into_inner().unwrap_or_else(PoisonError::into_inner) else { return Ok(Some(end)) };
+        // It can have been stopped by one that never landed, and have gone after all.
+        let Some(which) = stopped.into_inner().unwrap_or_else(PoisonError::into_inner).filter(|_| end.is_none()) else { return Ok(Some(end)) };
+        if self.asks >= ASKS_AT_THE_PUSH {
+            // What stopped it is unasked, and nothing goes over that. The red is open, and comes back by itself.
+            return Err(End::Open(format!("main was asked {ASKS_AT_THE_PUSH} times at the push of {}, and {which} landed since: it stays for now", l.change.0)).into());
+        }
         self.asks += 1;
         self.say(format!("{test}: {which} landed since it was last red, so main is asked again before {} goes", l.change.0))?;
         match (self.ask)() {
@@ -984,8 +961,9 @@ impl<'a> AtPush<'a> {
                 let rows = self.log.after(0, usize::MAX)?;
                 let at = |c: &Oid| landings(&rows).position(|(_, l)| l.place.commit == *c);
                 let on = on.filter(|on| at(on) > at(&self.red_on));
-                self.newer = on.is_some();
-                self.red_on = on.unwrap_or_else(|| self.red_on.clone());
+                if let Some(on) = on {
+                    self.red_on = on;
+                }
             }
             Err(no) => {
                 if matches!(no, Stop::End(End::Cured)) {
@@ -1146,6 +1124,15 @@ impl Case<'_> {
                     return Ok(end);
                 }
                 self.by_itself = false;
+                // Nothing is known of what lies before the log, so its first row is nobody's fault here: a project brings
+                // its red tests along, and its last commit before Fleet must not go for them.
+                if landings(&rows).next().zip(self.between.first()).is_some_and(|((_, first), b)| first.place.commit == b.place.commit) {
+                    self.heads = vec![self.between.remove(0).place];
+                    self.read_heads();
+                    if self.between.is_empty() {
+                        return Ok(End::NoChange);
+                    }
+                }
             }
         }
 
@@ -1491,7 +1478,6 @@ impl Case<'_> {
                         if self.green_since(&rows, &head.commit) || is_gone(&rows, &one) {
                             return Ok(Some(End::Cured));
                         }
-                        self.look_before_out(&rows, &head.commit, &BTreeSet::new())?;
                         self.go_out(&Guilt { out, test: self.red.test.clone(), red_on: head.commit.clone() })?;
                         return Ok(Some(End::Out { changes: vec![one.change], together: Vec::new() }));
                     }
@@ -1525,6 +1511,8 @@ impl Case<'_> {
             .map(|(_, l)| l)
             .filter(|l| seen.insert(l.place.commit.clone()))
             .take_while(|l| l.place.commit != one.place.commit)
+            // The log's first row is nobody's fault, as in settle.
+            .skip(1)
             .cloned()
             .collect();
         let one_place = self.part.run.one_place();
@@ -1548,10 +1536,27 @@ impl Case<'_> {
             }
         };
         let oldest = version(*indices.last().expect("non-empty"))?.commit;
+        // A place whose test command two different runners answered is not there (exit 127) ends the walk back there:
+        // it is not asked a second time, nor is any older version. One runner's 127 can be its own box's lack of the
+        // command, so it ends nothing.
+        let mut said_127: BTreeMap<Oid, BTreeSet<String>> = BTreeMap::new();
+        for e in rows {
+            if let Event::Answered(p) = &e.event {
+                if p.answer.command_missing() && matches!(&p.check, Check::Test(t) if *t == self.red.test) {
+                    if let Some(b) = box_of(&p.runner) {
+                        said_127.entry(p.place.commit.clone()).or_default().insert(b.to_owned());
+                    }
+                }
+            }
+        }
+        let dead: BTreeSet<Oid> = said_127.into_iter().filter(|(_, runners)| runners.len() >= 2).map(|(commit, _)| commit).collect();
         let mut probes = Vec::with_capacity(indices.len());
         for &idx in &indices {
             let older = version(idx)?;
             if let Made::Place(place) = self.part.trees.with(&older, one)? {
+                if dead.contains(&place.commit) {
+                    break;
+                }
                 self.mark_overlay(&place.commit, one);
                 probes.push((idx, place));
             }
@@ -1723,17 +1728,11 @@ impl Case<'_> {
     }
 
     /// [Self::still_red] beside a round: where main has cured it, what the round said is dropped.
-    /// Once `round` ends, a look that still runs is waited for only where one is owed and its head is new enough to be that
-    /// one ([Blame::owes_a_look]).
     fn beside<T>(&mut self, proves: bool, round: impl FnOnce(&mut Self) -> Result<T, Stop>) -> Result<T, Stop> {
         let Some(looks) = self.looks else { return round(self) };
         let (red, mut round, mut came) = (self.red, Some(round), None);
         let said = looks.beside(red, proves, &mut || {
             came = round.take().map(|round| round(self));
-            let head = self.proof_head().commit;
-            let owed = |rows: &[Entry], seen: Option<Oid>| self.part.owes_a_look(red, rows, &head, &BTreeSet::new(), seen.as_ref(), self.proof_end.as_ref());
-            let decides = |rows: Vec<Entry>| owed(&rows, looks.seen_red(&red.test).map(|p| p.place.commit)) && !owed(&rows, looks.asked_on(&red.test));
-            proves && matches!(came, Some(Ok(_))) && self.part.log.after(0, usize::MAX).is_ok_and(decides)
         })?;
         self.heard_look(said)?;
         came.unwrap_or_else(|| Err(Fault("the round beside the look did not run".into()).into()))
@@ -1761,15 +1760,7 @@ impl Case<'_> {
         }
     }
 
-    /// The one look after a proof on the head `proof`, where it is owed.
-    fn look_before_out(&mut self, rows: &[Entry], proof: &Oid, known: &BTreeSet<Oid>) -> Result<(), Stop> {
-        match self.looks {
-            Some(looks) if self.part.owes_a_look(self.red, rows, proof, known, looks.seen_red(&self.red.test).map(|p| p.place.commit).as_ref(), self.proof_end.as_ref()) => self.still_red_before_out().map(drop),
-            _ => Ok(()),
-        }
-    }
-
-    /// [Blame::take_out], asking as the look right before it does.
+    /// [Blame::take_out], asking main again only where the push stops ([AtPush]).
     fn go_out(&mut self, guilt: &Guilt) -> Result<(), Stop> {
         let part = self.part;
         let red_on = self.red_on.iter().chain([&guilt.red_on]).cloned().collect();
@@ -1779,7 +1770,7 @@ impl Case<'_> {
         }
     }
 
-    /// Main may have cured it during the last round / confirmation: asked solo on the confirmation head right before take-out.
+    /// Main may have cured it since the proof: asked solo on the confirmation head right before the take-out.
     fn still_red_before_out(&mut self) -> Result<Option<Oid>, Stop> {
         let Some(looks) = self.looks else { return Ok(None) };
         let said = looks.still_red(self.red, false)?;
@@ -2191,8 +2182,7 @@ impl Case<'_> {
             let Some(guilt) = Guilt::proven(&self.red.test, out.clone(), &as_it_is, &green, &twice, self.part.run.one_place()) else {
                 return Ok(End::Open("red and green, and not proven".into()));
             };
-            // Whether others overtook the proof is found out first: a proof made again asks the newest head itself. Only what
-            // would go now, on the proof in hand, is looked at before it goes.
+            // Whether others overtook the proof is found out first: a proof made again asks the newest head itself.
             let stay = out.iter().any(|c| self.part.set.stays(c).is_some());
             let mut looked = 0;
             loop {
@@ -2221,20 +2211,16 @@ impl Case<'_> {
                     kept = moved(&behind(&gone), &behind(&going), self.part.run.one_place());
                     break;
                 }
-                if looked > 0 && !owed {
+                if !owed {
                     self.go_out(&guilt)?;
                     return Ok(end);
                 }
-                // While the first proof is looked at, nobody is told that it is leaving. What goes or sets out meanwhile is
-                // read again after it.
+                // While main is looked at for the first proof, nobody is told that it is leaving. What goes or sets out
+                // meanwhile is read again after it.
                 if again == 0 {
                     leaving = None;
                 }
-                if owed {
-                    self.still_red_before_out()?;
-                } else {
-                    self.look_before_out(&rows, &since, &known)?;
-                }
+                self.still_red_before_out()?;
                 looked += 1;
             }
             let leaving_ref = leaving.get_or_insert_with(|| self.part.going.begin(out.iter().filter(|_| !stay)));
@@ -2507,7 +2493,7 @@ impl Case<'_> {
                 }
                 let spent: u64 = self.proofs.iter().map(|p| p.core_ms).sum();
                 if spent > self.part.set.core_ms_a_red {
-                    return Err(End::Open(format!("its core time is used up: {spent} ms")).into());
+                    return Err(End::Open(format!("its test time is used up: {spent} ms")).into());
                 }
                 let check = Check::Test(self.red.test.clone());
                 let picked = self.beside(false, |case| Ok(picker.pick(&case.red.test, case.part.set.wall_ms, candidates)?))?;
@@ -2915,7 +2901,7 @@ impl Case<'_> {
     ) -> Result<Vec<Option<Proof>>, Stop> {
         let spent: u64 = self.proofs.iter().map(|p| p.core_ms).sum();
         if spent > self.part.set.core_ms_a_red {
-            return Err(End::Open(format!("its core time is used up: {spent} ms")).into());
+            return Err(End::Open(format!("its test time is used up: {spent} ms")).into());
         }
         let ask = |p: &Place| Ask {
             check: check.clone(),
@@ -2925,11 +2911,21 @@ impl Case<'_> {
             wall_ms: self.part.set.wall_ms,
         };
         let mut answers: Vec<Option<Proof>> = vec![None; places.len()];
+        // The runners that answered a place's command missing (exit 127) so far: one can be its own box's lack,
+        // so a place is dead only once two different runners said so.
+        let mut missing: Vec<BTreeSet<String>> = vec![BTreeSet::new(); places.len()];
         // A job of this red's test alone, or one that may hold other tests too.
         let shared = !solo && !self.alone && self.picker.is_some() && matches!(check, Check::Test(_));
         for round in 0..tries {
             let open: Vec<usize> = (0..if round == 0 { places.len() } else { again })
-                .filter(|&i| !matches!(&answers[i], Some(p) if !matches!(p.answer, Answer::NotAnswered(_))))
+                .filter(|&i| match &answers[i] {
+                    // A place whose test command is not there answers the same every time — but one runner's
+                    // 127 can be that box's lack, not the place's: it is not asked again only once two
+                    // different runners said so.
+                    Some(p) if p.answer.command_missing() => missing[i].len() < 2,
+                    Some(p) => matches!(p.answer, Answer::NotAnswered(_)),
+                    None => true,
+                })
                 .collect();
             if open.is_empty() {
                 break;
@@ -2974,6 +2970,13 @@ impl Case<'_> {
             });
             let (got_answers, mut round_proofs, received, decided, err) = state.into_inner().unwrap_or_else(PoisonError::into_inner);
             answers = got_answers;
+            for (i, p) in answers.iter().enumerate() {
+                if let Some(p) = p.as_ref().filter(|p| p.answer.command_missing()) {
+                    if let Some(b) = box_of(&p.runner) {
+                        missing[i].insert(b.to_owned());
+                    }
+                }
+            }
             self.rounds += 1;
             self.proofs.append(&mut round_proofs);
             if let Some(f) = err {
@@ -2985,11 +2988,6 @@ impl Case<'_> {
             if received != asks.len() {
                 return Err(Fault(format!("asked {} runs, got {} answers", asks.len(), received)).into());
             }
-        }
-        if let Some(looks) = self.looks.filter(|_| solo) {
-            // An outside push may not be in the log yet.
-            looks.follow()?;
-            self.proof_end = landings(&self.part.log.after(0, usize::MAX)?).next_back().map(|(_, l)| l.place.commit.clone());
         }
         Ok(answers)
     }
@@ -3003,6 +3001,29 @@ mod tests {
         let oid = Oid::try_from("a".repeat(40)).unwrap();
         let place = Place { commit: oid.clone(), tree: oid.clone(), parent: oid };
         Proof { check: Check::Secrets, place, answer, inputs: None, runner: runner.into(), job: "j".into(), started_ms: 0, ended_ms: 1, core_ms: 1, tests_ms: 0 }
+    }
+
+    /// A change of `files` files by `author`, and the landing of one of them by `landed_by`.
+    fn wide(files: usize, author: &str, lane: &str, landed_by: Option<&str>) -> (Landed, Since) {
+        let oid = Oid::try_from("b".repeat(40)).unwrap();
+        let at = Oid::try_from("c".repeat(40)).unwrap();
+        let touched: crate::kinds::Names = (0..files).map(|n| format!("pkg/f{n}.rs")).collect();
+        let of = Landed { change: ChangeId(lane.into()), author: author.into(), place: Place { commit: oid.clone(), tree: oid.clone(), parent: oid }, touched: Touched { paths: touched, ..Default::default() }, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None };
+        let since = Since { change: Some(ChangeId("lane/other-1230".into())), commit: at, paths: ["pkg/f3.rs".into()].into(), author: landed_by.map(String::from) };
+        (of, since)
+    }
+
+    /// danger: reached-people: a wide change asked about at its push for every landing that touched one of its files stays on main while strangers land in it.
+    #[test]
+    fn take_out_of_a_wide_change_goes_when_only_strangers_land_in_its_files() {
+        let none = &|_: &BTreeSet<String>| false;
+        let (of, stranger) = wide(107, "fleet-demomc", "lane/neon-15865-wave26c-1230", Some("fleet-demotc-qwen-2"));
+        assert!(may_be_the_cure(&[stranger], none, &of).is_none(), "a stranger's file of a wide change is no cure");
+        let (of, own_author) = wide(107, "fleet-demomc", "lane/neon-15865-wave26c-1230", Some("fleet-demomc"));
+        assert!(may_be_the_cure(&[own_author], none, &of).is_some(), "the author's own landing is still asked");
+        // The count decides where wide begins, not taste: a change of 22 files, the widest a green answer came from, stops as ever.
+        let (of, stranger_narrow) = wide(22, "fleet-demomc", "lane/neon-15865-docs-misc-1228", Some("fleet-demotc-qwen-2"));
+        assert!(may_be_the_cure(&[stranger_narrow], none, &of).is_some(), "a narrow change is stopped by a file it touched");
     }
 
     #[test]

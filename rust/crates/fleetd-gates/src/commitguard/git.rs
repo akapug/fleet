@@ -7,7 +7,6 @@ use std::time::Duration;
 pub(super) const GIT_TIMEOUT: Duration = Duration::from_secs(60);
 /// git's mode for a gitlink: it names a commit, not lines.
 pub const GITLINK: &[u8] = b"160000";
-pub const SYMLINK: &[u8] = b"120000";
 
 /// One git call's answer: rc (None when it missed the deadline), stdout, stderr.
 pub struct Out {
@@ -66,6 +65,14 @@ impl Repo {
 
     pub fn git(&self, args: &[&str]) -> Out {
         self.git_in(args, None)
+    }
+
+    /// Share the ancestry verdict, but run in the hook's Git view and keep failed reads intact.
+    pub(super) fn ancestor(&self, anc: &str, tip: &str) -> Result<bool, Out> {
+        crate::land::git::ancestor_with(anc, tip, |args| {
+            let out = self.git(args);
+            (out.rc.unwrap_or(-1), out)
+        })
     }
 
     pub fn git_in(&self, args: &[&str], stdin: Option<&[u8]>) -> Out {
@@ -268,34 +275,70 @@ pub fn commit_parents(repo: &Repo) -> Vec<String> {
     parents
 }
 
+/// [`commit_parents`], and in a merge git completes itself the merged sides it names only in the environment: git runs
+/// pre-merge-commit before it writes MERGE_HEAD (builtin/merge.c sets GITHEAD_<oid> for each side). For the private-name
+/// change rung, which credits of these parents the published trunk's lines and nothing else.
+pub fn merging_parents(repo: &Repo) -> Vec<String> {
+    let mut parents = commit_parents(repo);
+    if parents.len() == 1 {
+        let named = std::env::vars_os().map(|(k, _)| k).chain(repo.env.iter().map(|(k, _)| k.into()));
+        for key in named {
+            let Some(oid) = key.to_str().and_then(|k| k.strip_prefix("GITHEAD_")) else { continue };
+            // A side HEAD already holds is no merge of it: a word left in the environment by an earlier one.
+            let hex = (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit());
+            if hex && matches!(repo.ancestor(oid, "HEAD"), Ok(false)) && !parents.iter().any(|p| p == oid) {
+                parents.push(oid.to_owned());
+            }
+        }
+    }
+    parents
+}
+
 pub fn parents_or_head(repo: &Repo) -> Vec<String> {
     let p = commit_parents(repo);
     if p.is_empty() { vec!["HEAD".to_owned()] } else { p }
 }
 
+/// Where main stands in a repository that names no trunk of its own.
 const PUBLISHED_REFS: [&str; 2] = ["refs/remotes/origin/HEAD", "refs/remotes/origin/main"];
 
-fn published_trunk(repo: &Repo) -> Option<(String, String)> {
-    for r in PUBLISHED_REFS {
+/// The main this repository publishes, (label, oid): the tracking ref of the remote and branch it names (fab.trunkRemote,
+/// fab.trunkRef), origin's only where it names none. A named one that is not here is why, never a leftover origin, and a
+/// local branch is never one: it can hold what nobody published.
+fn published_trunk(repo: &Repo) -> Result<Option<(String, String)>, String> {
+    let named = crate::land::shared::named_trunk(&repo.root)?;
+    let refs = match &named {
+        None => PUBLISHED_REFS.map(str::to_owned).to_vec(),
+        Some((remote, branch)) if remote == "." => return Err(format!("fab.trunkRemote is ., and the local branch {branch} can hold what nobody published")),
+        Some((remote, branch)) => vec![format!("refs/remotes/{remote}/{branch}")],
+    };
+    for r in &refs {
         let o = repo.git(&["rev-parse", "--verify", "--quiet", &format!("{r}^{{commit}}")]);
         let t = o.text().trim().to_owned();
         if o.ok() && !t.is_empty() {
-            return Some((r["refs/remotes/".len()..].to_owned(), t));
+            return Ok(Some((r["refs/remotes/".len()..].to_owned(), t)));
         }
     }
-    None
+    match named {
+        Some((remote, _)) => Err(format!("looked for {}, which is not here (git fetch {remote})", refs[0])),
+        None => Ok(None),
+    }
 }
 
-pub fn trunk_credit(repo: &Repo, parents: &[String]) -> Vec<(String, String)> {
-    let Some((label, oid)) = published_trunk(repo) else { return Vec::new() };
+pub fn trunk_credit(repo: &Repo, parents: &[String]) -> (Vec<(String, String)>, Option<String>) {
+    let (label, oid) = match published_trunk(repo) {
+        Ok(Some(trunk)) => trunk,
+        Ok(None) => return (Vec::new(), None),
+        Err(why) => return (Vec::new(), Some(format!("no line is credited to main: {why}"))),
+    };
     let mut credit = Vec::new();
     for r in parents.iter().skip(1) {
-        if *r != oid && repo.git(&["merge-base", "--is-ancestor", r, &oid]).ok() {
+        if *r != oid && matches!(repo.ancestor(r, &oid), Ok(true)) {
             credit.push((r.clone(), format!("parent {}, which {label} contains", &r[..r.len().min(12)])));
         }
     }
     credit.push((oid, label));
-    credit
+    (credit, None)
 }
 
 /// The staged changes that are this commit's own. A merge stages every file its other parents bring, and a file whose blob and

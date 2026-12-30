@@ -3,7 +3,7 @@
 //! failure_debug.sh runs them and says so in the log. Only a seat's own ask gets them (own_ask): a landing, a gate, a push's
 //! tests or any program's own pass runs what it asked, whole and at once.
 
-use crate::compiler_use::split_shell_commands;
+use crate::compiler_use::{split_shell_commands, tokenize_shell};
 use crate::engine::log_says::{RedTest, MAX_RED_TESTS, RED_TESTS_KEY};
 use crate::store::{JobRecord, JobState};
 use crate::FabError;
@@ -307,7 +307,7 @@ pub(crate) fn before(rules: Rules, job: &JobRecord) -> Before {
         }
     }
     if rules.max_age_min > 0 && lane(job).is_some() && asked.iter().all(CargoTest::whole) {
-        out.say = "[fab.test.again] the same command again runs only the red tests and those of what you change; the landing runs the rest behind main".to_owned();
+        out.say = format!("[fab.test.again] the same command again runs only the red tests and those of what you change; the landing runs the rest behind main; {WHOLE} before cargo runs all of it");
     }
     out
 }
@@ -345,13 +345,26 @@ fn red_tests(job: &JobRecord) -> Vec<RedTest> {
     job.extra.get(RED_TESTS_KEY).and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default()
 }
 
+/// Whether the exit of `argv` is 0 only if every cargo test of it passed: a script holds cargo tests and `cd` alone, joined
+/// by `&&`. A pipe, `;`, `||`, a subshell, `set` or `exit` can end green past a test that is red or never ran.
+fn exit_proves(argv: &[String]) -> bool {
+    let argv = match argv { [env, whole, rest @ ..] if env == "env" && whole == WHOLE => rest, all => all };
+    let [shell, flags, script] = argv else { return true };
+    if !(matches!(shell.rsplit('/').next(), Some("sh" | "bash")) && flags.starts_with('-') && flags.ends_with('c')) { return true; }
+    let script = PLAIN_REDIRECTS.iter().fold(script.trim_end().to_owned(), |s, r| s.replace(r, " "));
+    tokenize_shell(&script).is_some_and(|tokens| {
+        tokens.iter().all(|(t, operator)| !operator || t == "&&")
+            && tokens.split(|(_, operator)| *operator).all(|c| c.first().is_none_or(|(w, _)| w == "cd" || !BESIDE.split(' ').any(|b| b == w)))
+    })
+}
+
 /// Whether `job` said of every test of `asked` whether it is red: a part did not, nor one that did not build, that a wall cut
 /// or whose own pipe kept names out of the log.
 fn answered(job: &JobRecord, asked: &[CargoTest]) -> bool {
     let Some((runs, cut)) = read(&job.command) else { return false };
     let red = red_tests(job).len();
     let ended = match job.state {
-        JobState::Succeeded => !job.extra.contains_key("reason") && job.extra.get("tests_ran").and_then(Value::as_u64).is_some_and(|n| n > 0),
+        JobState::Succeeded => exit_proves(&job.command) && !job.extra.contains_key("reason") && job.extra.get("tests_ran").and_then(Value::as_u64).is_some_and(|n| n > 0),
         _ => (1..MAX_RED_TESTS).contains(&red) && runs.len() == 1 && !cut,
     };
     ended && !job.extra.contains_key(AGAIN_KEY) && asked.iter().all(|a| runs.iter().any(|r| r.held(a)))
@@ -459,6 +472,20 @@ impl Again {
                 if path.starts_with(&format!("{dir}tests/")) { holders.entry((package.clone(), module.to_owned())).or_default().insert(module_of(path)?.to_owned()); }
             }
         }
+        let mut held: BTreeSet<(String, String)> = BTreeSet::new();
+        for (package, dir) in &folders {
+            let lines = grep("-E", r#"#\[\s*path\s*=\s*"[^"]+\.rs"\]"#, &[format!(":(glob){dir}src/**/*.rs")])?;
+            for line in lines {
+                // Each line is "file:path-attribute"; the attribute's quoted path is relative to the file that holds it.
+                let Some((at, content)) = line.split_once(':') else { continue };
+                let Some(held_path) = content.split_once('"').and_then(|(_, rest)| rest.split_once('"')).map(|(p, _)| p.to_owned()).filter(|p| p.ends_with(".rs")) else { continue };
+                let holder_dir = at.rsplit_once('/').map(|(d, _)| d.to_owned()).unwrap_or_default();
+                let resolved = normalize(&format!("{holder_dir}/{held_path}"));
+                if resolved.starts_with(&format!("{dir}tests/")) {
+                    held.insert((package.clone(), resolved));
+                }
+            }
+        }
         let mut out: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
         let (mut names, mut files) = (BTreeSet::new(), BTreeSet::new());
         for path in own {
@@ -481,10 +508,27 @@ impl Again {
         }
         if !names.is_empty() { files.extend(grep("-lE", &names.into_iter().collect::<Vec<_>>().join("|"), &[":(glob)**/tests/**/*.rs".to_owned()])?); }
         for path in &files {
-            let module = module_of(path)?;
+            // A file in an asked library's own sources is one of its modules (src/k/tests/mod.rs): it runs with --lib under
+            // the folder that holds it. A program's own (src/bin) does not.
+            if let Some((package, inside)) = folders.iter().find_map(|(p, dir)| Some((p, path.strip_prefix(&format!("{dir}src/"))?))) {
+                let top = inside.split('/').next()?;
+                if top == "bin" { return None; }
+                out.entry((package.clone(), "--lib".to_owned())).or_default().insert(format!("{}::", top.trim_end_matches(".rs")));
+                continue;
+            }
+            // Only an asked package's own tests/mod.rs leaves the part unknown; another crate's holds no test asked for.
+            let Some(module) = module_of(path) else {
+                if folders.values().any(|dir| path.starts_with(dir.as_str())) { return None; }
+                continue;
+            };
             for (package, dir) in &folders {
                 let mut at: BTreeSet<String> = holders.get(&(package.clone(), module.to_owned())).cloned().unwrap_or_default();
                 if at.is_empty() {
+                    // A file held by #[path] in src runs with --lib, not as a separate target.
+                    if held.contains(&(package.clone(), path.clone())) {
+                        out.entry((package.clone(), "--lib".to_owned())).or_default().insert(format!("{module}::"));
+                        continue;
+                    }
                     // A suite's own list says nothing of its tests.
                     let suite = holders.iter().any(|((p, _), by)| p == package && by.contains(module));
                     if !suite && *path == format!("{dir}tests/{module}.rs") { out.entry((package.clone(), format!("--test {module}"))).or_default().insert(String::new()); }
@@ -511,6 +555,19 @@ fn module_of(path: &str) -> Option<&str> {
         "mod" | "tests" => dir.rsplit('/').next().filter(|d| !matches!(*d, "src" | "tests")),
         stem => Some(stem),
     }
+}
+
+/// Resolve `.` and `..` in a path, so a `#[path = "../tests/NAME.rs"]` can be checked against the package's own folder.
+fn normalize(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => { out.pop(); }
+            other => out.push(other),
+        }
+    }
+    out.join("/")
 }
 
 #[cfg(test)]
@@ -549,10 +606,10 @@ mod tests {
         (tmp, bare, trees)
     }
 
-    const APP: &[(&str, &str)] = &[("rust/crates/app/Cargo.toml", "[package]\nname = \"app\"\n"), ("rust/crates/app/src/lib.rs", "mod node;\nmod other;\n"),
+    const APP: &[(&str, &str)] = &[("rust/crates/app/Cargo.toml", "[package]\nname = \"app\"\n"), ("rust/crates/app/src/lib.rs", "#[path = \"../tests/held.rs\"]\nmod held;\nmod node;\nmod other;\n"),
         ("rust/crates/app/src/node.rs", "// 1"), ("rust/crates/app/src/other.rs", "// 1"), ("rust/crates/app/tests/suite.rs", "mod slots;\nmod far;\nmod new;\n"),
         ("rust/crates/app/tests/slots.rs", "use app::node::Run;"), ("rust/crates/app/tests/far.rs", "use app::other;"), ("rust/crates/app/tests/new.rs", "// a node"),
-        ("rust/crates/app/tests/alone.rs", "// 1")];
+        ("rust/crates/app/tests/held.rs", "// 1"), ("rust/crates/app/tests/alone.rs", "// 1")];
 
     fn reds(tests: &[(&str, &str)]) -> Value {
         json!(tests.iter().map(|(target, test)| json!({ "runner": "cargo", "crate": "app", "target": target, "test": test })).collect::<Vec<_>>())
@@ -561,7 +618,7 @@ mod tests {
     // danger: reached-people: a part that leaves out a test the change can turn red, or stands for a run that never answered.
     #[test]
     fn a_whole_ask_again_runs_the_red_tests_and_those_of_what_changed_and_only_after_a_whole_answer() {
-        let (_tmp, bare, trees) = store(&[APP, &[("rust/crates/app/src/node.rs", "// 2"), ("rust/crates/app/tests/alone.rs", "// 2"), ("main.md", "main's")],
+        let (_tmp, bare, trees) = store(&[APP, &[("rust/crates/app/src/node.rs", "// 2"), ("rust/crates/app/tests/alone.rs", "// 2"), ("rust/crates/app/tests/held.rs", "// 2"), ("main.md", "main's")],
             &[("rust/crates/app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"2\"\n")]]);
         let whole: &[&str] = &["sh", "-c", "cd rust && cargo test -p app"];
         let part = |ask: &[&str], tree: usize, more: Value, jobs: &[JobRecord]| {
@@ -569,12 +626,10 @@ mod tests {
         };
         let red = |id: &str| job(id, whole, "FAILED", &trees[0], json!({ "red_tests": reds(&[("--test suite", "far::was_red"), ("--lib", "other::red")]) }));
         let green = |id: &str| job(id, whole, "SUCCEEDED", &trees[0], json!({ "tests_ran": 9 }));
-        // The reds by name; the changed module's own tests and those of the file that names it, not of one that says its word;
-        // a changed file no suite holds is a program of its own.
         let (script, say) = part(whole, 1, json!({}), &[red("j1")]).unwrap();
         let line = |rest: &str| format!("(cd rust && cargo test -p app {rest}) || r=$?");
         assert_eq!(script.lines().collect::<Vec<_>>(), ["r=0", &line("--test suite -- --exact far::was_red"), &line("--lib -- --exact other::red"),
-            &line("--lib -- node::"), &line("--test alone"), &line("--test suite -- slots::"), "exit $r"], "{script}");
+            &line("--lib -- held:: node::"), &line("--test alone"), &line("--test suite -- slots::"), "exit $r"], "{script}");
         // A red of a part since then is owed too, by the whole run's own answer.
         let since = job("j2", whole, "FAILED", &trees[0], json!({ "again_of": "j1", "red_tests": reds(&[("--test suite", "slots::late")]) }));
         assert!(part(whole, 1, json!({}), &[red("j1"), since]).unwrap().0.contains("--test suite -- --exact slots::late far::was_red"));
@@ -594,6 +649,36 @@ mod tests {
         // The reroute a subfolder ask is submitted through is read through, or no repeat of it is ever a part.
         let rerouted: &[&str] = &["sh", "-c", REROUTE, "_", "rust", "cargo", "test", "-p", "app", "--test", "suite"];
         assert!(part(rerouted, 1, json!({}), &[red("j1")]).unwrap().0.contains("cd rust && cargo test -p app --test suite -- slots::"));
+        let held: &[(&str, &str)] = &[("rust/crates/app/Cargo.toml", "[package]\nname = \"app\"\n"),
+            ("rust/crates/app/src/lib.rs", "#[path = \"../tests/held.rs\"]\nmod held;\n"),
+            ("rust/crates/app/tests/held.rs", "// held")];
+        let (_tmp2, bare2, trees2) = store(&[held, &[("rust/crates/app/tests/held.rs", "// held changed")]]);
+        let ask = job("new", whole, "ACCEPTED", &trees2[1], json!({}));
+        let answered = job("j1", whole, "SUCCEEDED", &trees2[0], json!({ "tests_ran": 1 }));
+        let again_result = again(rules(None).unwrap(), &ask, [answered].iter(), 60_000, &bare2);
+        assert!(again_result.is_some(), "again should find a held file");
+        let part_result = again_result.and_then(|a| a.part());
+        assert!(part_result.is_some(), "part should be Some for a held file");
+        let (script, _) = part_result.unwrap();
+        // The held file runs with --lib and the filter held::, never --test held.
+        assert!(script.contains("--lib -- held::"), "script should have --lib -- held::, got: {script}");
+        assert!(!script.contains("--test held"), "script should not have --test held, got: {script}");
+        let with_src = [APP, &[("rust/crates/app/src/k/tests/mod.rs", "use crate::node;"), ("rust/vendor/dep/src/tests/mod.rs", "use dep::node;")]].concat();
+        let (_tmp3, bare3, trees3) = store(&[&with_src, &[("rust/crates/app/src/node.rs", "// 2")]]);
+        let ask = job("new", whole, "ACCEPTED", &trees3[1], json!({}));
+        let answered = job("j1", whole, "SUCCEEDED", &trees3[0], json!({ "tests_ran": 9 }));
+        let (script, say) = again(rules(None).unwrap(), &ask, [answered].iter(), 60_000, &bare3).and_then(|a| a.part()).expect("a part");
+        assert_eq!(script.lines().collect::<Vec<_>>(), ["r=0", &line("--lib -- k:: node::"), &line("--test suite -- slots::"), "exit $r"], "{script}");
+        assert!(say.starts_with(AGAIN_LINE), "{say}");
+        // The asked package's own tests/mod.rs, or one of a program in src/bin, leaves the part unknown: the ask runs whole.
+        for path in ["rust/crates/app/tests/mod.rs", "rust/crates/app/src/bin/x/tests/mod.rs"] {
+            let with = [APP, &[(path, "use app::node;")]].concat();
+            let (_tmp4, bare4, trees4) = store(&[&with, &[("rust/crates/app/src/node.rs", "// 2")]]);
+            let ask = job("new", whole, "ACCEPTED", &trees4[1], json!({}));
+            let answered = job("j1", whole, "SUCCEEDED", &trees4[0], json!({ "tests_ran": 9 }));
+            let found = again(rules(None).unwrap(), &ask, [answered].iter(), 60_000, &bare4).expect("an answer");
+            assert!(found.part().is_none(), "{path}");
+        }
         // No whole answer to stand on, or an ask for all of it.
         for (why, jobs) in [("a part", vec![job("j1", whole, "SUCCEEDED", &trees[0], json!({ "tests_ran": 9, "again_of": "j0" }))]),
             ("it did not build", vec![job("j1", whole, "FAILED", &trees[0], json!({}))]), ("no test ran", vec![job("j1", whole, "SUCCEEDED", &trees[0], json!({ "tests_ran": 0 }))]),
@@ -616,6 +701,25 @@ mod tests {
             let mut argv = ask.command.clone();
             to_the_end(&ask, &mut argv);
             assert!(argv.iter().any(|w| w == want), "{argv:?}");
+        }
+    }
+
+    // danger: refusal: a "0 run now" for tests that the green exit of the run before does not prove.
+    #[test]
+    fn only_a_green_that_proves_its_tests_answers_a_repeat() {
+        let (_tmp, bare, trees) = store(&[APP]);
+        let answers = |ran: &[&str]| {
+            let held = [job("j1", ran, "SUCCEEDED", &trees[0], json!({ "tests_ran": 9 }))];
+            let ask = job("new", &["sh", "-c", "cargo test -p app"], "ACCEPTED", &trees[0], json!({}));
+            again(rules(None).unwrap(), &ask, held.iter(), 60_000, &bare).and_then(|a| a.part()).is_some()
+        };
+        for script in ["cargo test -p app; true", "cargo test -p app | tail -3", "set -- -e; cargo test -p app; cargo test -p two",
+            "set -e; (cargo test -p app; true) && cargo test -p two", "cargo test -p app || true", "exit 0 && cargo test -p app"] {
+            assert!(!answers(&["sh", "-c", script]), "{script}");
+        }
+        assert!(answers(&["cargo", "test", "-p", "app"]));
+        for script in ["cargo test -p app", "cd rust && cargo test -p app 2>&1", "cargo test -p app && cargo test -p two\n"] {
+            assert!(answers(&["sh", "-c", script]), "{script}");
         }
     }
 }

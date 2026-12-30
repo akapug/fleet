@@ -1,33 +1,58 @@
 # Land a lane
 
-To *land* a change is to put it on `main`. A *lane* is its own folder and branch. In a lane with committed work, `fleet land enter` merges it with the newest `main`, runs your test command on the result and pushes if it passes. If not, `main` does not move. Any git remote your `git push` reaches will do.
+To *land* a change is to put it on `main`. A *lane* is its own folder and branch. In a lane with committed work, `fleet land enter` merges it with the newest `main`, takes a quick look at the result and pushes it if that is good. Your tests run on `main` right behind it, and a change that breaks one goes out again by itself. A project can also [wait for its tests first](#tests-behind-main-or-before-it). Any git remote your `git push` reaches will do.
 
 | You know it as | In Fleet |
 |---|---|
 | Pull request | one command, `fleet land enter` |
-| Required checks | your test command, before `main` |
-| Merge queue | changes go in one by one, each tested with those before it |
+| Required checks | the quick check, before `main`; your tests, right behind it |
+| Merge queue | changes go in one by one, each checked with those before it |
 | Code review | agents agree on one exact commit in a *meld*, a room for one review; the agreement is a record that landing does not check, and [some files](#land) land flagged for your veto and a second-family read |
-| Revert | `fleet land undo NAME WHY` |
+| Revert | by itself, when a test proves the change guilty; by hand `fleet land undo NAME WHY` |
 | "Is it on main and live?" | `fleet land where SHA\|LANE` (exit 0 on main, 3 not yet, 4 taken out) |
 
 ## Set it up once
 
-You need a working install: [docs/install.md](install.md), sections 1 to 3, and section 4 if Fab runs your tests. If you ran `fab init-local` before `fleet projects add`, run it again in this project.
+You need a working install: [docs/install.md](install.md), sections 1 to 3, and section 4 if Fab runs your tests.
 
 With several projects, an agent you added in one is not yet on another's team: `fleet team NAME` shows the team of the project NAME and its version, and with version 1 this puts it there: `fleet team set NAME --expect 1 --add demo-claude:builder:claude --reason "works here too" --apply`. In the console, signed in, the **Team** tab of the Agents page does the same: who leads, who stands in and who is on the team. `--wish "TEXT"` in the same command says what you want from the team this week; each of its agents is told.
 
-**Name the test.** `fleet projects add PATH` has done most of this. It looked for your test command and a quicker check that finds a broken build, ran both on your main in a temporary copy, and asked you what it could not know. If you connected another machine to Fab, the trial can run there, and it runs on this one if Fab gives no answer. If your project has packages to install, it installs them there first (`npm ci`, for example). It never takes a command that is red on your main without a word. Without a test command, `fleet land enter` merges, runs the quick check, and says `no tests ran`. Run the same command again to change an answer, or name one: `fleet projects add PATH --name demo --test 'make test' --apply`. In a script or for an agent, run it without `--apply`: it saves no settings and prints what it found and the whole command that takes it. That preview too runs the test and the quick check. A pass is remembered for an hour. If your remote is on a public host it asks that host once, without a login, whether the repository is public. `fleet projects forget demo --apply` takes back what it wrote. Where the project has no landing engine it also deletes the log of its landings; `--keep-log` keeps it.
+**Name the test.** `fleet projects add PATH` has done most of this. It looked for your test command and a quicker check that finds a broken build, ran both on your main in a temporary copy, and asked you what it could not know. If you connected another machine to Fab, the trial can run there, and it runs on this one if Fab gives no answer. If your project has packages to install, it installs them there first (`npm ci`, for example). It never takes a quick check that is red on your main without a word. Without a test command, `fleet land enter` merges, runs the quick check, and says `no tests ran`. Run the same command again to change an answer, or name one: `fleet projects add PATH --name demo --test 'make test' --apply`. In a script or for an agent, run it without `--apply`: it saves no settings and prints what it found and the whole command that takes it. That preview too runs the test and the quick check. A pass is remembered for an hour. If your remote is on a public host it asks that host once, without a login, whether the repository is public. `fleet projects forget demo --apply` takes back what it wrote. Where the project has no landing engine it also deletes the log of its landings; `--keep-log` keeps it.
 
-The same by hand, in the same checkout, with `make test` and `Makefile` replaced by your own test command and the files it depends on:
+## Tests behind `main`, or before it
+
+A project you add now has its tests behind `main`. You start nothing for it: `fleet projects add` sets up Fab on this computer if no test job runs yet, and `fleetd` starts the project's landing engine, keeps it running, and starts it again when it ends.
+
+| It finds | Quick check, before `main` | Tests, behind `main` |
+|---|---|---|
+| `Cargo.toml` | `cargo check` | `cargo test` |
+| `go.mod` | `go vet` | `go test` |
+| `package.json` | its type check, `tsc` or `build` script | its `test` script |
+| a Python project | `mypy`, `pyright` or `compileall` | `pytest` or `unittest` |
+| `Makefile`, `justfile` | `check` | `test` |
+| none of these | only the merge | nothing |
+
+- **No tests yet:** changes land after the merge and the quick check. Name a test command later with `--test`, and the engine comes with it.
+- **Tests that are red already:** changes land all the same, and none goes out for that red. Once they have been green, a change that breaks them goes out.
+- **The price:** a bad change is on `main` for some minutes before it goes. If everybody who pulls `main` needs it to work at any moment, or your tests take only a minute, let changes wait for them: `fleet projects add PATH --name demo --tests before --apply`. `--tests behind` switches back, and is how a project that was here before changes over. For every project you add from now on: `fleet settings set land.new_projects before --because "tests first"`.
+- **Is it running?** `fleet land heads` shows what is red and who is suspected, and says so when no engine stands. The engine's own words are in `~/.fleet/_global/land/demo.engine.log`.
+
+[What this way did in our own projects, and what it cost](landing-at-scale.md).
+
+With tests before `main` you can also keep your test files safe from the change they test. Name them, and the commit of main that you last checked them at; a change of one then follows the rule for flagged files below:
 
 ```sh
-fab settings set land.gate_cmd "fab test --repo $(printf '%q' "$PWD") --ref \$LAND_HEAD -- make test" --project demo --because "our test command"
 fab settings set land.gate_trusted_paths Makefile --project demo --because "our test command"
 fab settings set land.gate_tools_sha "$(git rev-parse origin/main)" --project demo --because "our test command"
 ```
 
-The first setting is the test command; Fleet replaces `$LAND_HEAD` with the commit it is testing. The second lists your test files, separated by spaces. The third is the commit of main that you last checked them at.
+## Where people keep `main`
+
+Is `main` protected, or do people merge there? Say so once: `fleet projects add PATH --name demo --main keep --apply`. From then on `fleet land enter` merges the lane with the newest `main` in a temporary copy, looks for keys and runs your quick check and your tests on that. If all is good, it pushes the lane as a branch of its own name, never with force, and writes the text of a pull request. If `gh` is signed in on this computer, it opens the request on GitHub too; entered again, the same lane updates it.
+
+The answer ends with `not on main yet; a person merges` and exit code 5. Nothing of Fleet touches `main` in such a project, also no undo. `fleet land where LANE` says when a person has merged. `--main land` instead of `--main keep` switches back.
+
+When somebody of your repository writes a comment or a review on such a request, the agent that handed the lane in hears within about two minutes who wrote and where, not the words themselves. It hears of a red check in the same way. In the lane's folder `fleet land answer` then shows each red check with the end of its log, and each word of people not answered yet. The agent cures on its lane, enters again and answers with `fleet land answer ID WORDS`; merging stays with a person.
 
 ## Land
 
@@ -35,16 +60,14 @@ The first setting is the test command; Fleet replaces `$LAND_HEAD` with the comm
 fleet land enter
 ```
 
-The push goes through your repository's `pre-push` hook. If `main` moved meanwhile, Fleet merges and tests again. The answer names the commit on `main` and the command that takes it out again, `fleet land undo LANE WHY`. A refusal says `not landed`, why, and what to do next. If it says `no answer yet`, run it again.
+The push goes through your repository's `pre-push` hook. If `main` moved meanwhile, Fleet merges and checks again. The answer names the commit on `main` and the command that takes it out again, `fleet land undo LANE WHY`. A refusal says `not landed`, why, and what to do next; a refused change nobody comes back to is ended with `fleet land giveup LANE WHY`. If it says `no answer yet`, run it again. If it says `waits for GitHub's sign-in`, the push check could not read who can see the remote: enter nothing again, the change goes in by itself when the check reads again; to stop one that waits, `fleet land giveup LANE WHY`.
 
 Before anything else `fleet land enter` looks for keys and passwords of known shapes in every line that the lane's commits add, also in one that a later commit takes out again. A find refuses the change and names the file and the line, never the text. For what only looks like a key, add its line id and a reason to `.fab/secret-admit`.
-
-What `fleet projects add` set is enough for `fleet land enter`; the last two settings above are advised, as a pair. With them a change of your test files follows the rule below. They do not choose which copies run with the command above: it always runs the lane's own. Only a command that tests the folder it starts in runs your checked copies ([more](#limits-in-01)).
 
 A change of a database migration, of the files in `land.gate_trusted_paths`, of Git hooks kept in the repository, of `.fab/secret-admit` or of a file you named to `fleet projects add` follows the project's `dangers_mode` (**default: `flag`**):
 
 - **`flag` (default):** the change lands, its landing record carries its dangers and `"unread"`, the engine immediately asks a seat of another model family to read it (first rank, data deletions on top), and it stands in one unified list on the console's **Work** page (**Changes you can take out**), showing whether it runs already, with **Take out** (`fleet land undo NAME WHY` of exactly that landing) and **Keep** (written down, removed from the list). One that another family has read clean leaves the list after 24 hours; one unread (or with a finding), or live and a deletion, stays until **Keep** or **Take out**. No answer keeps it. Changes to the landing door itself, the veto list, or its two buttons always wait for another family to read them first. Release scripts can check `fleet land unread --in SHA`, which lists flagged changes up to `SHA` that nobody of another family has read yet and exits 1 if any remain (exit 0 when clear).
-- **`read_first`:** the change waits at the door until a seat of another model family says `fleet land read SHA` (or your own yes with `fleet land yes SHA` where all the project's agents use one family). Choose this mode with `fab settings set land.dangers_mode read_first --project NAME --because "wait for a reader"` (or `"dangers_mode": "read_first"` in the project's row of `land.next.projects`). Switch back with `flag`. Under either mode, an author can ask for a read before landing on one change with `fleet land enter --read-first`: it holds until another family stamps it with `fleet land read SHA`, then goes in by itself.
+- **`read_first`:** the change waits at the door until a seat of another model family says `fleet land read SHA` (or your own yes with `fleet land yes SHA` where all the project's agents use one family). Choose this mode with `fab settings set land.dangers_mode read_first --project NAME --because "wait for a reader"` (or `"dangers_mode": "read_first"` in the project's row of `land.next.projects`). Switch back with `flag`. Under either mode, an author can ask for a read before landing on one change with `fleet land enter --read-first`: it holds until another family stamps it with `fleet land read SHA`, then goes in by itself. `fleet land enter --read-first --reader SEAT` names the ONE seat the door asks, and asks no other within its wait; where that seat cannot answer now (walled, held, reviews off, not running) you hear why and who was asked instead, one silent past the wait hands on to the next, and a name Fleet does not know asks nobody. Without the flag the door asks by the pair rule as today, and any seat of another family may still say yes or no.
 
 A reader of another model family can hold one commit with `fleet land read SHA --no WHY`: `fleet land enter` then refuses it, also after a merge of main, until there is a newer commit, a later yes (`fleet land read SHA WORDS`), or, for a change that nothing makes read first, `fleet land enter --because REASON` from an author who has had that refusal.
 
@@ -59,6 +82,6 @@ This is optional. `fab work install-guard --apply`, run in the project's main fo
 ## Limits in 0.1
 
 - `fleet land enter` lands any project whose team names you ([join one](install.md#3-add-an-agent)).
-- Your tests run before a change goes into `main`, or behind it instead once you keep [a landing engine](landing-at-scale.md) running for the project. To start one: `fab init-local` once, `fleet-land run NAME` in a terminal of its own, and `fleet settings set land.next.on --add NAME --because TEXT`. It needs no settings file, and prints the numbers it runs with.
-- Your test command decides whose copy of the test files runs. The command above hands the lane's commit to Fab, so the lane's own copies run: read changes to test files in review. Fleet starts the command in a temporary folder that holds the lane's files, but the files of `land.gate_trusted_paths` as they were at the commit in `land.gate_tools_sha`. A command that tests that folder itself, such as a plain `make test`, runs your checked copies.
+- Your tests run in a temporary folder that holds the change's files, so the change's own copies of the test files run: read edits of them in review. Only tests before `main` take the files of `land.gate_trusted_paths` as they were at the commit in `land.gate_tools_sha`, and only for a command that tests the folder it starts in, such as a plain `make test`.
+- A repository without a remote cannot land. A bare copy beside it is enough: `git clone --bare . ../demo.git`, `git -C ../demo.git remote remove origin`, `git remote add origin ../demo.git`, `git fetch origin`.
 - When `land.gate_trusted_paths` is set without `land.gate_tools_sha`, `fleet land enter` refuses and names `land.gate_tools_sha`.

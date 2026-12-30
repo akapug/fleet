@@ -13,8 +13,16 @@ use std::io::{self, BufRead, Read, Seek, SeekFrom};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
-pub(crate) const AWAY_USAGE: &str = "usage: fleet away [off|status]   (or: fleet back)";
-pub(crate) const BACK_USAGE: &str = "usage: fleet back";
+pub(crate) const AWAY_USAGE: &str = concat!(
+    "usage: fleet away [off|status]   (or: fleet back)\n",
+    "Tells every agent that the owner is away: they go on by themselves. off ends it, status only reads it.\n",
+    "example: fleet away",
+);
+pub(crate) const BACK_USAGE: &str = concat!(
+    "usage: fleet back\n",
+    "Ends away and prints the report of that time: what landed, what is open, who stayed quiet.\n",
+    "example: fleet back",
+);
 pub(crate) const WHOAMI_USAGE: &str =
     "usage: fleet whoami\n       fleet whoami note <text...> [--topic T] [--supersedes <note-name>]";
 const NOTE_USAGE: &str =
@@ -1176,5 +1184,23 @@ mod hardening_w3_tests {
         std::fs::write(&packed, b"corrupt-zst").unwrap();
         assert_eq!(posture.narration(&packed, 0.0, 2e9), None, "corrupt zst must return None");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod help_pages {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_away_and_back_says_what_they_do() {
+        for (page, first, example) in [
+            (AWAY_USAGE, "usage: fleet away [off|status]   (or: fleet back)", "example: fleet away"),
+            (BACK_USAGE, "usage: fleet back", "example: fleet back"),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

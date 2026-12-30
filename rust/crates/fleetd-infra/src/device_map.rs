@@ -22,6 +22,12 @@ pub fn pairs(words: Option<&Value>) -> Option<BTreeMap<&str, &str>> {
     Some(pairs)
 }
 
+/// The list as shipped, empty, where nobody set it: every reader that admits or keeps an owner's device refuses a list
+/// that does not read, and on a fresh install none is written. A list that stands stays as it is.
+pub fn state_shipped(settings: &mut serde_json::Map<String, Value>) {
+    settings.entry(KEY).or_insert_with(|| Value::Array(Vec::new()));
+}
+
 /// A worker's own short name, as the network names a device: the first label, lowercase.
 pub fn short_name(alias: &str) -> String {
     alias.split('.').next().unwrap_or(alias).to_ascii_lowercase()

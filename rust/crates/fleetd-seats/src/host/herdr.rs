@@ -15,8 +15,9 @@
 //! label and, once the foreground is a proven shell, sends the launch line into that pane.
 
 use super::{
-    claude_box, claude_box_live, dedupe_panes, failed, orca, run_capped, shlex_quote, sleep_short, stderr_or, which,
-    Draft, DraftState, HostError, Pane, PaneHost, Settings, Slots, Start, Stopped,
+    claude_box, claude_box_live, dedupe_panes, failed, line_file, orca, run_capped, shlex_quote, sleep_short,
+    state_root_word, stderr_or, which, Draft, DraftState, HostError, Pane, PaneHost, Settings, Slots, Start, Stopped,
+    TYPED_LINE_MAX,
 };
 use fleetd_infra::crypto::base64_decode;
 use serde_json::Value;
@@ -36,6 +37,8 @@ const FIRST_LINE: &str = r#""$@" | { head -n 1; kill -s KILL 0; }"#;
 pub struct Herdr {
     exe: String,
     host_timeout_s: f64,
+    /// Where a start line too long to type is kept ([`line_file`]).
+    state_root: Option<std::path::PathBuf>,
 }
 
 impl Herdr {
@@ -53,6 +56,7 @@ impl Herdr {
         Ok(Self {
             exe,
             host_timeout_s: settings.number("seats.host_timeout_s")?,
+            state_root: state_root_word(settings, |key| std::env::var(key).ok()).map(Into::into),
         })
     }
 
@@ -77,11 +81,9 @@ impl Herdr {
         Ok(name)
     }
 
-    fn launch_line(start: &Start, pane_cwd: Option<&str>) -> String {
+    /// `command` behind a `cd` into the seat's folder when the pane stands elsewhere.
+    fn in_cwd(command: String, start: &Start, pane_cwd: Option<&str>) -> String {
         let same = pane_cwd.is_some_and(|c| c.trim_end_matches('/') == start.cwd.trim_end_matches('/'));
-        // Start::line uses `exec env`. Run it in a child so the pane's session leader
-        // remains a shell, ready for the next launch when the foreground program ends.
-        let command = format!("/bin/sh -c {}", shlex_quote(&start.line));
         if same || start.cwd.trim().is_empty() {
             command
         } else {
@@ -271,8 +273,21 @@ impl Herdr {
                 pane.handle
             )));
         }
-        let cmd = Self::launch_line(start, pane.cwd.as_deref());
-        self.send(&pane.handle, &cmd, true)?;
+        // Start::line uses `exec env`. Run it in a child so the pane's session leader
+        // remains a shell, ready for the next launch when the foreground program ends.
+        let mut cmd = Self::in_cwd(format!("/bin/sh -c {}", shlex_quote(&start.line)), start, pane.cwd.as_deref());
+        let mut kept = None;
+        if cmd.len() > TYPED_LINE_MAX {
+            let file = line_file(self.state_root.as_deref(), &start.line)?;
+            cmd = Self::in_cwd(format!("/bin/sh {}", shlex_quote(&file.to_string_lossy())), start, pane.cwd.as_deref());
+            kept = Some(file);
+        }
+        if let Err(e) = self.send(&pane.handle, &cmd, true) {
+            if let Some(file) = kept {
+                let _ = std::fs::remove_file(file);
+            }
+            return Err(e);
+        }
         Ok(pane.handle.clone())
     }
 }

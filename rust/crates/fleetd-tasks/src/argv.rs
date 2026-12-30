@@ -80,8 +80,8 @@ const TASK_SPEC: FlagSpec = FlagSpec {
 };
 
 pub const SUBVERB_FLAGS: &[(&str, FlagSpec)] = &[
-    ("show", FlagSpec { switches: &["--json", "--comments"], valued: &["--ledger", "--project", "--limit", "--repo"], rest: &[] }),
-    ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json", "--evidence", "--comments"], valued: &["--owner", "--project", "--limit"], rest: &[] }),
+    ("show", FlagSpec { switches: &["--json", "--comments", "--all"], valued: &["--ledger", "--project", "--limit", "--repo"], rest: &[] }),
+    ("list", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--moved", "--json", "--evidence", "--comments"], valued: &["--owner", "--project", "--limit", "--since"], rest: &[] }),
     ("history", FlagSpec { switches: &["--json"], valued: &[], rest: &[] }),
     ("priorities", FlagSpec { switches: &["--all", "--all-projects", "--mine", "--json"], valued: &["--owner", "--project", "--limit"], rest: &[] }),
     ("health", FlagSpec { switches: &["--all-projects", "--json"], valued: &["--project"], rest: &[] }),
@@ -263,13 +263,14 @@ pub enum Arity {
     Many,
 }
 
-pub const TASK_FLAGS: [Flag; 35] = [
+pub const TASK_FLAGS: [Flag; 36] = [
     Flag("--json", "json", Arity::Switch),
     Flag("--comments", "comments", Arity::Switch),
     Flag("--limit", "limit", Arity::Value),
     Flag("--all", "all", Arity::Switch),
     Flag("--owner", "owner", Arity::Value),
     Flag("--mine", "mine", Arity::Switch),
+    Flag("--moved", "moved", Arity::Switch),
     Flag("--project", "project", Arity::Value),
     Flag("--because", "because", Arity::Value),
     Flag("--force", "force", Arity::Switch),

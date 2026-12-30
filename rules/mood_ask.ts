@@ -12,19 +12,29 @@
 // Held to Python's safe direction: a setting this rule cannot read as the catalog types it (`alive.mood` a bool,
 // `mood.ask_every_s` an int) defers rather than guess how Python's fold would cast it, and so does a lane row whose
 // `lane` is not text (`str()` of another value is Python's spelling).
-import type { Facts, Host, Json, MoodCheckin, RungDescriptor, Verdict } from "../host.d.ts";
+import type { Effect, Facts, Host, Json, LeadSentenceDue, MoodCheckin, RungDescriptor, Verdict } from "../host.d.ts";
 
 export const descriptor: RungDescriptor = {
   id: "mood-ask",
   events: ["UserPromptSubmit"],
   phase: "judge",
   cost: "cheap",
-  facts: ["payload:agent_id", "setting:alive.mood", "setting:mood.ask_every_s", "seat.of", "mood.checkin", "mood.asked"],
-  effects: ["mood_ask_mark"],
+  facts: [
+    "payload:agent_id",
+    "setting:alive.mood",
+    "setting:mood.ask_every_s",
+    "seat.of",
+    "mood.checkin",
+    "mood.asked",
+    "mood.lead_sentence",
+  ],
+  effects: ["mood_ask_mark", "lead_sentence_mark"],
 };
 
 const ABSTAIN: Verdict = { kind: "abstain" };
 const EVERY_KEY = "mood.ask_every_s";
+const REASK_S = 1800;
+const REASK_MAX_UNANSWERED = 2;
 /** Any character Python's str.isspace() is false for: a string with none is what str.strip() empties. */
 const NOT_BLANK = /[^\t-\r\x1c-\x20\x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]/u;
 /** `mood._WORD`: a check-in's word (WORD_MAX 24). */
@@ -57,6 +67,21 @@ function line(latest: Reading | null, now: number): string {
   return LINE_HEAD + said + LINE_TAIL;
 }
 
+function sentenceLine(due: LeadSentenceDue): string {
+  const what = due.landings === 1 ? "1 change landed" : due.landings + " changes landed";
+  return (
+    "The owner may ask how " +
+    due.project +
+    " is; your sentence is " +
+    due.hours +
+    " hours old and " +
+    what +
+    " since: fleet projects say " +
+    due.project +
+    " 'what works now that did not, and what is in the way' (at most 25 words)"
+  );
+}
+
 function defer(why: string): Verdict {
   return { kind: "cannot_decide", why: "not_moved:mood-ask." + why };
 }
@@ -79,29 +104,61 @@ export function judge(_facts: Facts, host: Host): Verdict {
   if (typeof agent === "string" && NOT_BLANK.test(agent)) return ABSTAIN;
   const on = host.fact("setting", "alive.mood"); // recorded-literal: alive_toggles.REGISTRY["mood"]'s key, read by the rung through alive_toggles.on
   if (typeof on !== "boolean") return defer("setting");
-  if (!on) return ABSTAIN;
-  const every = host.fact("setting", EVERY_KEY);
-  if (typeof every !== "number" || !Number.isInteger(every)) return defer("setting");
-  if (every <= 0) return ABSTAIN;
+  const every = on ? host.fact("setting", EVERY_KEY) : 0;
+  if (on && (typeof every !== "number" || !Number.isInteger(every))) return defer("setting");
   const of = host.fact("seat.of");
   if ("not_moved" in of || !of.seat) return ABSTAIN;
   const seat = of.seat;
-  const read = host.fact("mood.checkin", seat);
-  if ("not_moved" in read) return { kind: "cannot_decide", why: "not_moved:" + read.not_moved };
-  const { now, own: file, last: row, state_dir: stateDir } = read as MoodCheckin;
-  const own = file === null ? null : reading(file.word, file.at);
-  let latest = own;
-  if (row !== null && truthy(row.lane)) {
-    if (typeof row.lane !== "string") return defer("lane");
-    if (LANE.test(row.lane) && (own === null || row.at >= Math.trunc(own.at))) latest = reading(row.word, row.at) ?? own;
+
+  const lines: string[] = [];
+  const effects: Effect[] = [];
+
+  if (on && typeof every === "number" && every > 0) {
+    const read = host.fact("mood.checkin", seat);
+    if ("not_moved" in read) return { kind: "cannot_decide", why: "not_moved:" + read.not_moved };
+    const { now, own: file, last: row, state_dir: stateDir } = read as MoodCheckin;
+    const own = file === null ? null : reading(file.word, file.at);
+    let latest = own;
+    if (row !== null && truthy(row.lane)) {
+      if (typeof row.lane !== "string") return defer("lane");
+      if (LANE.test(row.lane) && (own === null || row.at >= Math.trunc(own.at))) latest = reading(row.word, row.at) ?? own;
+    }
+    if (latest === null || now - latest.at >= every) {
+      const askedFact = host.fact("mood.asked", seat);
+      const asked = askedFact.at;
+      let unanswered = 0;
+      if (Array.isArray(askedFact.asks)) {
+        for (const t of askedFact.asks) {
+          if (typeof t === "number" && (latest === null || t > latest.at)) unanswered += 1;
+        }
+      } else if (asked !== null && (latest === null || asked > latest.at)) {
+        unanswered = 1;
+      }
+      const cooldown = unanswered > 0 && unanswered <= REASK_MAX_UNANSWERED ? Math.min(every, REASK_S) : every;
+      if (asked === null || now - asked >= cooldown) {
+        if (typeof stateDir !== "string" || stateDir === "") return defer("mark-asked"); // recorded-literal: its own deferral code
+        lines.push(line(latest, now));
+        effects.push({ op: "mood_ask_mark", args: { state_dir: stateDir, seat, now } });
+      }
+    }
   }
-  if (latest !== null && now - latest.at < every) return ABSTAIN;
-  const asked = host.fact("mood.asked", seat).at;
-  if (asked !== null && now - asked < every) return ABSTAIN;
-  if (typeof stateDir !== "string" || stateDir === "") return defer("mark-asked"); // recorded-literal: its own deferral code
-  return {
-    kind: "note",
-    text: line(latest, now),
-    effects: [{ op: "mood_ask_mark", args: { state_dir: stateDir, seat, now } }],
-  };
+
+  const due = host.fact("mood.lead_sentence", seat);
+  if (due !== null && typeof due.state_dir === "string" && due.state_dir !== "") {
+    lines.push(sentenceLine(due));
+    effects.push({
+      op: "lead_sentence_mark",
+      args: {
+        state_dir: due.state_dir,
+        seat,
+        project: due.project,
+        said_ts: due.said_ts,
+        said_text: due.said_text,
+        now: due.now,
+      },
+    });
+  }
+
+  if (lines.length === 0) return ABSTAIN;
+  return { kind: "note", text: lines.join("\n"), effects };
 }

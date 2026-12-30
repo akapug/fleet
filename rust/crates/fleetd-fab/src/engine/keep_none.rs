@@ -51,7 +51,8 @@ impl JobEngine {
                 .map(|j| samples.get(&j.job_id).filter(|s| self.read_lately(s, now)).and_then(|s| grant_release::window_rate(grant_release::node_readings(s))).unwrap_or(f64::from(j.allocated_cores))).sum();
             (100.0 - idle) / 100.0 * threads - ours
         });
-        let booked: u64 = snap.bookings.holding(&node.host, now).filter(|b| !job_draws_booking(b, job)).filter_map(NodeBooking::booked_cores).sum();
+        let g = self.config.fleet_global_dir();
+        let booked: u64 = snap.bookings.holding(&node.host, now).filter(|b| !job_draws_booking_in(g, b, job)).filter_map(NodeBooking::booked_cores).sum();
         let others = outside.max(booked as f64 + f64::from(self.wanted_cores(&node.host, now)));
         let more = if past_floor { self.live_or(snap, OVERCOMMIT_MAX, self.config.admit_overcommit_max).max(1.0) } else { 1.0 };
         (threads - own.max(floor) - others) * more + 1e-9 >= f64::from(least)
@@ -60,18 +61,17 @@ impl JobEngine {
     /// Whether `job` is a landing's own work.
     pub(super) fn lands(&self, job: &JobRecord) -> bool { job.land_priority || self.job_class(job) != "bulk" }
 
-    /// The node's threads its own work keeps now: the scheduler's plus the part of the inventory's disk-load guard
+    /// The node's threads its own work keeps now: the part of the inventory's disk-load guard
     /// (`reserve.threads`) not lent while the node's I/O stall reads calm (same rule as admission and `reserve_yield_round`).
     pub(super) fn own_threads_held(&self, snap: &StoreSnapshot, node: &NodeRecord, policy: &crate::reserves::Policy) -> u32 {
-        let sched = if self.config.effective_scheduler_host() == Some(node.host.as_str()) { self.config.effective_scheduler_reserve().min(node.total_cores) } else { 0 };
         let node_reserve = Self::node_reserve_threads(node).min(node.total_cores);
         let stall_bar = self.stall_bar(snap);
         let disk_calm = node.io_pressure_full_pct.is_some_and(|p| p.is_finite() && p <= stall_bar);
         let threads_lent = if disk_calm { crate::reserves::lendable(node_reserve, 0.0, policy.share(crate::reserves::Kind::Threads)) } else { 0 };
-        node_reserve.saturating_sub(threads_lent).saturating_add(sched).min(node.total_cores)
+        node_reserve.saturating_sub(threads_lent).min(node.total_cores)
     }
 
-    /// Claim capacity after the inventory and scheduler reserves, before bookings and running jobs.
+    /// Claim capacity after the inventory reserve, before bookings and running jobs.
     pub(super) fn unbooked_capacity(&self, snap: &StoreSnapshot, node: &NodeRecord) -> u32 {
         node.total_cores.saturating_sub(self.own_threads_held(snap, node, &self.reserves_policy(snap)))
     }
@@ -105,8 +105,9 @@ impl JobEngine {
     /// Whether `node` has the memory `job` needs free now, beside what the jobs there still grow to.
     pub(super) fn memory_seats(&self, snap: &StoreSnapshot, node: &NodeRecord, job: &JobRecord, now: u64) -> bool {
         if node.memory_available_bytes == 0 { return true; }
+        let g = self.config.fleet_global_dir();
         let free = node.memory_available_bytes
-            .saturating_sub(Self::booked_memory(snap, node, snap.bookings.holding(&node.host, now).filter(|b| !job_draws_booking(b, job)), true).unheld(node));
+            .saturating_sub(self.booked_memory(snap, node, snap.bookings.holding(&node.host, now).filter(|b| !job_draws_booking_in(g, b, job)), true).unheld(node));
         // fail-open-allow: with the claims unread the pin's own admission refuses it; the hold only keeps cores for it.
         self.memory_claims_now(snap, node).is_ok_and(|c| c.check_memory_admission(&node.host, &job.job_id, Self::memory_need_of(job), free, None).is_ok())
     }

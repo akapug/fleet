@@ -266,10 +266,13 @@ impl Enter for SinceBroken<'_> {
         let stops = |_: &Oid, since: &[Since]| {
             let own = |paths: &BTreeSet<String>| names_a_file_of(&self.words, paths);
             let found = self.guilty.iter().any(|of| may_be_the_cure(since, &own, of).is_some());
-            self.stopped.fetch_or(found, Ordering::SeqCst);
+            self.stopped.store(found, Ordering::SeqCst);
             found
         };
-        self.enter.undo_unless(change, commit, because, read_first, &Cure { red_on: self.red_on, stops: &stops })
+        let end = self.enter.undo_unless(change, commit, because, read_first, &Cure { red_on: self.red_on, stops: &stops });
+        // It can have been stopped by one that never landed, and have gone after all, or have failed by itself.
+        self.stopped.fetch_and(matches!(end, Ok(None)), Ordering::SeqCst);
+        end
     }
     fn reenter(&self, change: &ChangeId, commit: &Oid) -> Result<Option<Entered>, Fault> {
         self.enter.reenter(change, commit)

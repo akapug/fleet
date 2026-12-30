@@ -6,6 +6,7 @@ use crate::store_model::{
     expired, load_all_rows, recency, slug, split_gate, StoreEntry, STATUS_CANDIDATE, STATUS_LIVE,
     STATUS_PROVISIONAL, TYPE_ORDER,
 };
+use crate::store_retag::kw_list;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::path::Path;
@@ -184,7 +185,7 @@ fn hooktext_from_store_id(eid: &str) -> Option<String> {
         ),
         "owner-directives" => concat!(
             "An open directive is his own ask typed at this seat that no close line answers; it is said every prompt until ",
-            "one does, and a passive headline names its [slug] once it is owner_directives.headline_after_min minutes old. ",
+            "one does, and a passive headline names its [slug] only when its state changed since the last headline, else . stands. ",
             "Close it with what closed it: fleet chat ack <id> done --sha S|--task T|--reply TEXT (<id> is the full id, or a ",
             "prefix naming one row; fleet chat ack <id> reopen undoes a close by a second line). Name the work: fleet chat ack ",
             "<id> slug <word> renames it. Every prompt lists the open ones."
@@ -852,29 +853,17 @@ pub(crate) fn cmd_events(state_root: &Path, ns: &ParsedArgs) -> (String, String,
     (out, String::new(), 0)
 }
 
-pub(crate) fn kw_list(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = BTreeSet::new();
-    for part in raw.split(',') {
-        let k = part.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !k.is_empty() && seen.insert(k.to_ascii_lowercase()) {
-            out.push(k);
-        }
-    }
-    out
-}
-
 /// Deduplicate CSV cells while preserving case-insensitive uniqueness and declaring cells.
 pub(crate) fn merge_csv(current: &str, add: Option<&str>, remove: Option<&str>, replace: Option<&str>) -> String {
     let mut items: Vec<String> = kw_list(replace.unwrap_or(current));
     if let Some(rem) = remove {
-        let drop: BTreeSet<String> = kw_list(rem).into_iter().map(|s| s.to_ascii_lowercase()).collect();
-        items.retain(|s| !drop.contains(&s.to_ascii_lowercase()));
+        let drop: BTreeSet<String> = kw_list(rem).into_iter().map(|s| s.to_lowercase()).collect();
+        items.retain(|s| !drop.contains(&s.to_lowercase()));
     }
     if let Some(to_add) = add {
-        let mut seen: BTreeSet<String> = items.iter().map(|s| s.to_ascii_lowercase()).collect();
+        let mut seen: BTreeSet<String> = items.iter().map(|s| s.to_lowercase()).collect();
         for k in kw_list(to_add) {
-            if seen.insert(k.to_ascii_lowercase()) {
+            if seen.insert(k.to_lowercase()) {
                 items.push(k);
             }
         }

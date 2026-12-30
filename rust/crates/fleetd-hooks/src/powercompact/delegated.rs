@@ -41,12 +41,10 @@ pub const DEFAULT_TAIL_CACHE_BYTES: usize = 24 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum Keep { Chat, Tasks, Jobs }
 
-/// An ack row: `collect_chat` reads its actor, state, time, evidence (reply/sha/task) and note, and `ack_ids` its ids.
-const ACK_FIELDS: &[&str] = &["ack", "acks", "ackstate", "evidence", "from", "text", "ts"];
 /// An `ask-close` notice: its target, what it closes and when.
 const CLOSE_FIELDS: &[&str] = &["closes", "dm", "from", "rfrom", "ts"];
 /// A row that may be an ask: what `collect_chat`, `pending::recipients` and `pending::is_ask` (with `tags::form`) read.
-const ASK_FIELDS: &[&str] = &["ambient", "dm", "dm_display", "from", "id", "react", "redacted", "rfrom", TAGS_FIELD, "text", "ts"];
+const ASK_FIELDS: &[&str] = &["ambient", "dm", "dm_display", "foreign", "from", "id", "react", "redacted", "rfrom", TAGS_FIELD, "text", "ts"];
 const TASK_FIELDS: &[&str] = &[
     "asked_by", "asker", "at", "by", "closed", "created", "created_by", "ev", "id", "landed", "note", "owner", "refs", "state",
     "summary", "text", "title",
@@ -62,17 +60,14 @@ fn take_fields(obj: &mut Row, fields: &[&str]) -> Row {
 }
 
 /// The row as its reader keeps it, or `None` for a row that reader can never use whatever the seat. A chat row that is
-/// not an ack and not an `ask-close` matters only as an ask, and `pending::is_ask` refuses any row without a text, a
+/// not an `ask-close` matters only as an ask, and `pending::is_ask` refuses any row without a text, a
 /// paged ask or a declared act before it looks at a seat; `collect_chat` also skips react, ambient and id-less rows.
 fn project(keep: Keep, mut obj: Row) -> Option<Row> {
     let non_empty = |obj: &Row, k: &str| obj.get(k).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
     match keep {
         Keep::Chat => {
-            if chat_truthy(obj.get("ack")) {
-                let mut out = take_fields(&mut obj, ACK_FIELDS);
-                if let Some(Value::Object(ev)) = out.get_mut("evidence") { ev.retain(|k, _| matches!(k.as_str(), "reply" | "sha" | "task")); }
-                return Some(out);
-            }
+            // A row with `ack` is not a message: acks are read from the ack ledger alone.
+            if chat_truthy(obj.get("ack")) { return None; }
             if obj.get("from").and_then(Value::as_str).unwrap_or("").eq_ignore_ascii_case(ASK_CLOSE) {
                 return Some(take_fields(&mut obj, CLOSE_FIELDS));
             }
@@ -124,6 +119,9 @@ fn stat_settled(mtime_ns: i128, ctime_ns: i128, now_wall: f64) -> bool {
     now_wall - latest >= TAIL_RACY_S
 }
 /// The tail cache: least recently used first out once its entries' estimated bytes pass the budget.
+/// Not StatCache: the byte cap is passed in per call (`shrink(cap, extra)`) and the key carries a
+/// per-entry `Keep` mode, so eviction is byte-budget driven against a caller-chosen cap, not a fixed
+/// construction-time byte budget with a single stamp.
 #[derive(Default)]
 struct TailCache { tick: u64, bytes: usize, map: HashMap<TailKey, TailEntry> }
 static TAILS: OnceLock<Mutex<TailCache>> = OnceLock::new();
@@ -526,10 +524,8 @@ fn collect_chat(
     let (mut asks, mut machine_closes, mut acks, mut withdrawn) = (BTreeMap::<String, AskRow>::new(), BTreeMap::<(String, String), ChatClose>::new(), BTreeMap::<(String, String), ChatClose>::new(), BTreeSet::<String>::new());
     for room in &lanes {
         let rows = tails.rows(&store.room_path(room), MAX_FILE_TAIL_BYTES, Keep::Chat);
-        let mut inline_acts: Vec<Arc<Row>> = Vec::new();
         let mut room_has_seat_work = false;
         for row in rows.iter() {
-            if chat_truthy(row.get("ack")) { inline_acts.push(Arc::clone(row)); continue; }
             let from = row.get("from").and_then(Value::as_str).unwrap_or("");
             if from.eq_ignore_ascii_case(ASK_CLOSE) {
                 if let Some(c) = row.get("closes").and_then(Value::as_object) {
@@ -563,8 +559,7 @@ fn collect_chat(
         } else {
             None
         };
-        let sidecar_iter = sidecar_acts.as_deref().into_iter().flat_map(|v| v.iter());
-        for act in sidecar_iter.chain(inline_acts.iter().map(Arc::as_ref)) {
+        for act in sidecar_acts.iter().flatten() {
             let actor = act.get("from").and_then(Value::as_str).unwrap_or("").trim();
             if actor.is_empty() { continue; }
             let actor_cf = canonical(actor).unwrap_or_else(|| actor.to_ascii_lowercase());
@@ -757,16 +752,18 @@ fn fab_state_rows(path: &Path) -> TailRows {
 }
 
 fn collect_fab_jobs(
-    tails: &Tails<'_>, global_dir: &Path, fab_home: &Path, environ: &BTreeMap<String, String>, seat: &str, seat_cf: &str, out: &mut Vec<Entry>,
+    tails: &Tails<'_>, global_dir: &Path, fab_home: &Path, environ: &BTreeMap<String, String>, seat: &str, _seat_cf: &str, out: &mut Vec<Entry>,
 ) {
     let mut bases = vec![fab_home.to_path_buf(), fab_home.join("fabd"), global_dir.join("fab"), global_dir.join(".state/fab"), global_dir.join("fabd")];
     if let Some(dir) = environ.get("FABD_STATE_DIR").filter(|s| !s.is_empty()) { bases.push(PathBuf::from(dir)); }
     bases.sort();
     bases.dedup();
+    let front = global_dir.join("fleetd-front");
+    let seats = fleetd_seats::record::SameSeats::new(global_dir, &front);
     let mut jobs: BTreeMap<String, (f64, Arc<Row>)> = BTreeMap::new();
     let mut take = |obj: Arc<Row>| {
         let Some(jid) = obj.get("job_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string) else { return };
-        if !job_owned_by(&obj, seat_cf) { return; }
+        if !job_owned_by(&seats, &obj, seat) { return; }
         let stamp = job_ts_s(&obj);
         if jobs.get(&jid).is_none_or(|(prev, _)| *prev <= stamp) { jobs.insert(jid, (stamp, obj)); }
     };
@@ -782,9 +779,10 @@ fn collect_fab_jobs(
     }
 }
 
-fn job_owned_by(obj: &Map<String, Value>, seat_cf: &str) -> bool {
-    ["submitted_by", "seat", "asker", "owner"].iter().any(|k| obj.get(*k).and_then(Value::as_str).is_some_and(|v| matches_seat(v, seat_cf)))
-        || obj.get("env").and_then(Value::as_object).is_some_and(|env| ["FLEET_CHAT_NAME", "FLEET_SEAT", "MELD_CHAT_NAME"].iter().any(|k| env.get(*k).and_then(Value::as_str).is_some_and(|v| matches_seat(v, seat_cf))))
+fn job_owned_by(seats: &fleetd_seats::record::SameSeats, obj: &Map<String, Value>, seat: &str) -> bool {
+    let matches = |v: &str| seats.same(v, seat);
+    ["submitted_by", "seat", "asker", "owner"].iter().any(|k| obj.get(*k).and_then(Value::as_str).is_some_and(matches))
+        || obj.get("env").and_then(Value::as_object).is_some_and(|env| JOB_ENV_FIELDS.iter().any(|k| env.get(*k).and_then(Value::as_str).is_some_and(matches)))
 }
 
 fn job_ts_s(obj: &Map<String, Value>) -> f64 {
@@ -1009,12 +1007,13 @@ mod tests {
                 let who = ["seat-a", "seat-b", "seat-c"][i % 3];
                 let row = match i % 10 {
                     3 => serde_json::json!({"id": format!("a{room:03}-{i:02}"), "from": "seat-a", "ts": ts, "text": format!("[ACT] @seat-b check module {room}/{i} {chatter}")}),
-                    6 => serde_json::json!({"id": format!("k{room:03}-{i:02}"), "from": "seat-b", "ts": ts, "ack": format!("a{room:03}-{:02}", i - 3), "ackstate": "done", "evidence": {"reply": format!("r{room}"), "blob": chatter}, "text": format!("done {chatter}")}),
                     8 => serde_json::json!({"id": format!("c{room:03}-{i:02}"), "from": "seat-c", "ts": ts, "text": format!("[ACT] @seat-a review {room}/{i} {chatter}")}),
                     _ => serde_json::json!({"id": format!("m{room:03}-{i:02}"), "from": who, "ts": ts, "text": format!("{chatter} {room}/{i}"), "meta": {"pad": chatter}}),
                 };
                 writeln!(f, "{row}").unwrap();
             }
+            let asks = [3usize, 13, 23, 33].map(|i| format!("a{room:03}-{i:02}"));
+            fleetd_chat::pending::record(&ChatStore::new(&chat, &global), &format!("room-{room:03}"), &fleetd_chat::pending::Act { seat: "seat-b", keys: &asks, state: "done", session: None, note: None, evidence: None }).unwrap();
             raw += std::fs::metadata(&path).unwrap().len();
         }
         let cap = 256 * 1024usize;
@@ -1163,7 +1162,7 @@ mod tests {
                 writeln!(
                     f,
                     "{}",
-                    serde_json::json!({"id": format!("r-{i}"), "from": "seat-a", "ack": true, "acks": [format!("a-{i}")], "text": &pad, "ts": "2026-12-18T12:00:00Z"})
+                    serde_json::json!({"id": format!("r-{i}"), "from": "seat-a", "text": format!("[ACT] {pad}"), "ts": "2026-12-18T12:00:00Z"})
                 )
                 .unwrap();
             }
@@ -1196,7 +1195,7 @@ mod tests {
             writeln!(
                 f,
                 "{}",
-                serde_json::json!({"id": "r-new", "from": "seat-a", "ack": true, "acks": ["a-new"], "text": "newly appended", "ts": "2026-12-18T12:01:00Z"})
+                serde_json::json!({"id": "r-new", "from": "seat-a", "text": "[ACT] newly appended", "ts": "2026-12-18T12:01:00Z"})
             )
             .unwrap();
         }
@@ -1212,13 +1211,73 @@ mod tests {
         // Truncate/rewrite: cache must invalidate and reload fresh rows.
         std::fs::write(
             &log,
-            "{\"id\":\"r-reset\",\"from\":\"seat-a\",\"ack\":true,\"acks\":[\"a-reset\"],\"text\":\"reset\",\"ts\":\"2026-12-18T12:02:00Z\"}\n",
+            "{\"id\":\"r-reset\",\"from\":\"seat-a\",\"text\":\"[ACT] reset\",\"ts\":\"2026-12-18T12:02:00Z\"}\n",
         )
         .unwrap();
         let shrunk = tails.rows(&log, MAX_FILE_TAIL_BYTES, Keep::Chat);
         assert_eq!(shrunk.len(), 1);
-        assert_eq!(shrunk[0].get("text").and_then(Value::as_str), Some("reset"));
+        assert_eq!(shrunk[0].get("text").and_then(Value::as_str), Some("[ACT] reset"));
 
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn small_and_zero_budgets_have_complete_recovery_routes_or_no_fragment() {
+        let td = std::env::temp_dir().join(format!("fleetd-delegated-budget-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let chat = td.join("chat");
+        let fab = td.join("fab");
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::write(
+            td.join("follow.jsonl"),
+            serde_json::json!({"id": "task/9007", "state": "open", "ev": "add", "by": "heron", "owner": "worker-a", "title": "review"}).to_string() + "\n",
+        )
+        .unwrap();
+        let env = BTreeMap::from([
+            ("FLEET_CHAT_DIR".into(), chat.to_string_lossy().into_owned()),
+            ("FAB_HOME".into(), fab.to_string_lossy().into_owned()),
+        ]);
+        assert!(render_for_seat(&td, &chat, &fab, &BTreeMap::new(), &env, &Map::new(), "heron", 0).is_none());
+        let section = render_for_seat(&td, &chat, &fab, &BTreeMap::new(), &env, &Map::new(), "heron", 90)
+            .expect("a complete compact pointer fits in 90 bytes");
+        let line = section.lines().next().unwrap();
+        assert!(line.len() <= 90 && line.contains("1 omitted") && line.contains("fab task list") && line.contains("fab status"), "{line}");
+        assert!(
+            render_for_seat(&td, &chat, &fab, &BTreeMap::new(), &env, &Map::new(), "heron", 24).is_none(),
+            "budget too small for an actionable pointer must not emit a chopped header"
+        );
+        let _ = std::fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn renamed_agent_delegated_recognises_fab_jobs_under_old_name() {
+        let td = std::env::temp_dir().join(format!("fleetd-delegated-renamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&td);
+        let chat = td.join("chat");
+        let fab = td.join("fab");
+        std::fs::create_dir_all(td.join(".state")).unwrap();
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(&fab).unwrap();
+        std::fs::write(
+            td.join(".state/actors.json"),
+            r#"{"by_name":{"old-heron":"a1"},"actors":{"a1":{"canonical_name":"new-heron"}}}"#,
+        ).unwrap();
+        std::fs::write(
+            fab.join("jobs.jsonl"),
+            format!(
+                "{}\n{}\n",
+                serde_json::json!({"job_id": "job_old_sub", "submitted_by": "old-heron", "state": "FAILED", "exit_code": 1, "finished_ms": 1_800_000_000_000.0}),
+                serde_json::json!({"job_id": "job_old_env", "env": {"FLEET_CHAT_NAME": "old-heron"}, "state": "SUCCEEDED", "exit_code": 0, "finished_ms": 1_800_000_001_000.0}),
+            ),
+        ).unwrap();
+        let env = BTreeMap::from([
+            ("FLEET_CHAT_DIR".into(), chat.to_string_lossy().into_owned()),
+            ("FAB_HOME".into(), fab.to_string_lossy().into_owned()),
+        ]);
+        let section = render_for_seat(&td, &chat, &fab, &BTreeMap::new(), &env, &Map::new(), "new-heron", 4096)
+            .expect("renamed seat must see its delegated fab jobs");
+        assert!(section.contains("job_old_sub") && section.contains("job_old_env"), "missing old-name jobs: {section}");
         let _ = std::fs::remove_dir_all(&td);
     }
 }

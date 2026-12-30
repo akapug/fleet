@@ -32,7 +32,7 @@ pub mod cuts;
 #[path = "../nodedoor.rs"]
 mod nodedoor;
 #[path = "../seatset.rs"]
-mod seatset;
+pub(crate) mod seatset;
 #[path = "../handoff.rs"]
 pub(crate) mod handoff;
 
@@ -40,6 +40,7 @@ pub(crate) mod handoff;
 mod runtime_seam;
 
 mod addfill;
+pub use addfill::agent_programs;
 mod enrolment;
 mod best;
 mod chart;
@@ -52,7 +53,9 @@ mod ownrecord;
 mod silentdrop;
 mod folding;
 mod guestdoor;
+mod turndoor;
 mod identity_admin;
+mod key_renew;
 mod lifecycle;
 mod observations;
 mod pane_typing;
@@ -72,6 +75,7 @@ pub(crate) mod seattable;
 pub(crate) mod settings;
 mod start;
 pub(crate) use start::{folder_gone, FolderPassCache};
+pub use start::{off_own_account, signed_in_home, Stands};
 mod teams;
 mod tiergroup;
 mod waitingnote;
@@ -96,6 +100,7 @@ use enrolment::seat_add;
 #[cfg(test)]
 use folding::switch_resume;
 pub use guestdoor::{is_guest, STARTED as GUEST_STARTED};
+pub use turndoor::RUNS as TURN_RUNS;
 pub(crate) use guestdoor::{gate_node, elsewhere, guest_of, SESSIONS_KEY as GUEST_SESSIONS_KEY};
 pub use folding::{HostOf, seat_fold_undo_on};
 pub use composers::seat_composers_on;
@@ -105,18 +110,18 @@ use folding::{handoff_recover, seat_autocompact, seat_fold, seat_fold_undo};
 pub use identity_admin::may_act_on_seat;
 use identity_admin::{add_may_act, may_act, seat_identity_status, seat_key, seat_promote};
 pub(crate) use identity_admin::{may_promote, name_gain, require_manage};
-pub use lifecycle::{AfterRest, RestEndOutcome, RestEnded, ROWS_TO_DEFAULT, ROWS_TO_KEY, SUPERVISE_FLAGS};
+pub use lifecycle::{AfterRest, OwnReads, OwnTimers, RestEndOutcome, RestEnded, ROWS_TO_DEFAULT, ROWS_TO_KEY, SUPERVISE_FLAGS};
 use lifecycle::{
     BEACONLESS_GRACE_DEFAULT_S, end_seat_pane, live_panes_from_host, seat_archive, seat_close, seat_freeze, seat_helpers, seat_rebind, seat_rest, seat_rerender, seat_state, seat_stop, seat_supervise, seat_thaw, skills_verb
 };
 #[cfg(test)]
 use observations::fact_pane;
-pub use observations::{BeaconFacts, BeaconFactsPass, PANE_LIST_MAX_AGE_KEY, VerdictPass, apply_interrupted_tail};
+pub use observations::{BeaconFacts, BeaconFactsPass, VerdictPass, apply_interrupted_tail};
 pub use start::claude_harness;
 use observations::{SeatView, holder_liveness_facts_with_proc, launch_tree_root, named_seat_facts, views};
 pub use settings::{fabd_follows, live_estate_root, live_release_commit};
 pub use pane_typing::{
-    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, process_of, may_answer, seat_prompt_answer, seat_type_as, seat_type_past_rest, seat_type_on, type_as, type_line_for
+    AnswerKey, FENCE_DIR, FENCE_SPENT, FenceWindow, FenceWrite, Fenced, PaneBinding, PaneSight, HOLDS_TEXT, TYPE_BUDGET_S, caller_seat, controls, holds_text_fallback, process_of, may_answer, seat_prompt_answer, seat_type_as, seat_type_first, seat_type_past_rest, seat_type_on, type_as, type_line_for
 };
 pub use pane_typing::FENCE_PRESENT;
 use pane_typing::{DrainHolds, DrainRest, DutyHolds, seat_gate, seat_type, seat_type_line, type_line};
@@ -132,22 +137,28 @@ use roster::{
 pub use settings::{account_question_off, role_trait_rows, converge_harness_keys, harness_drift, converge_hook_homes, converge_seat_config, pane_census};
 pub(crate) use observations::{FactPass, is_remote_node, proven_ended};
 pub use expertwake::{open_for_alarm, sleep_ended_experts, OPEN_UNTIL};
-pub(crate) use settings::{DutyHostSettings, FileSettings, expert_knobs, fleet_setting, own_setting, read_settings_cached, read_settings_map, shipped_defaults, start_settings_map};
+pub(crate) use settings::{DutyHostSettings, FileSettings, TimedHostSettings, expert_knobs, fleet_setting, own_setting, read_settings_cached, read_settings_map, shipped_defaults, start_settings_map};
 pub(crate) use settings::hook_settings;
 use settings::{
-    fab_setting, pane_host_setting, positive_int_val, read_setting, read_settings_file, seat_env_words, setting_words
+    fab_setting, pane_host_setting, positive_int_val, read_setting, read_settings_file, seat_env_words, setting_words, setting_words_of
 };
 pub(crate) use settings::skills_hub_dir;
 pub use start::{
     ALREADY_LIVE, FIRST_TURN_LINES, RESTART_FIRST_TURN_DEFAULT, SPAWN_FIRST_TURN_DEFAULT, HelperTarget, SeatEffort, owed_session_title, resolve_seat_effort, start_writes,
     launch_headless_helper, READING_ROW, HeadlessHelper, HeadlessSnapshot, headless_helper_alive, headless_helper_owners, headless_helpers, headless_helpers_of,
-    ROW_INELIGIBLE_NOT_STARTING, SEAT_HELD_NOT_STARTING, helper_lane, helper_row, helper_worked, helper_brought, project_repo_from_global, room_changed_at, room_changed_at_kept
+    ROW_INELIGIBLE_NOT_STARTING, SEAT_HELD_NOT_STARTING, helper_claim_args, helper_lane, helper_row, helper_worked, helper_brought, project_repo_from_global, room_changed_at, room_changed_at_kept
 };
 pub(crate) use start::{GuideRender, project_mcp, render_guide_with};
-pub use start::project_key_from_global;
+pub use start::{project_key_from_global, TRUST_STOP};
+pub use chart::plain as right_in_plain_words;
 use start::{
-    DutyRecipeSettings, HomePrep, StartAsker, StartMode, StartReq, account_at_start, build_start, catalog_record, confirm_start, fab_home, homeless_claude, into_its_pane, paid_start_refusal, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
+    DutyRecipeSettings, HomePrep, StartAsker, StartMode, StartReq, account_at_start, build_start, catalog_record, confirm_and_record, fab_home, homeless_claude, into_its_pane, paid_start_refusal, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
 };
+/// The end `fleet stop` gives one agent: `fleet seat stop`'s own, with no row for whoever opened it, as a start is owed.
+pub(crate) fn end_for_stop(duty: &SeatsDuty, seat: &str, record: &serde_json::Map<String, serde_json::Value>) -> Result<Option<Vec<String>>, String> {
+    end_seat_pane(duty, seat, record, "stop", &|| Ok(()), true)
+}
+
 pub use teams::{leads, project_lead, team_of_record, wish_of_seat, wish_of_seat_after, LeadLookup};
 pub(crate) use teams::{role_told, wish_of_record};
 pub(crate) use teams::authored_teams;
@@ -277,7 +288,7 @@ fn cached_cfg_release_shas(path: &Path, prefixes: &[String], max_bytes: u64) -> 
 
 pub const LIST_OP: &str = "seats.list";
 
-pub const VERBS: [&str; 36] = [
+pub const VERBS: &[&str] = &[
     "identity free-slots",
     "seat", "seat add", "seat catalog", "seat check", "seat face", "seat list", "seat where", "seat who", "seat state", "seat names",
     "seat recipe", "seat launch", "seat spawn", "seat resume", "seat rest",
@@ -306,9 +317,19 @@ pub type CapacityFoldFn = std::sync::Arc<dyn Fn() -> (Vec<String>, Option<String
 /// The route ops duty 2 answers: [`LIST_OP`] (`seats.list`, the roster read op), the identity ops on the store
 /// (`seatauth.py` `build` and `Gate.handlers` `identity.stats`) and `team.read`'s staging-gate refusals.
 /// `session.open` is retired and answers `not_implemented` (crate::identity::STORE_GATED).
-pub const OPS: [&str; 10] = [LIST_OP, "identity.add", "identity.grant", "identity.reconcile", "identity.revoke", "identity.stats", "team.read", restorelaunch::OP, scope::ISSUE, scope::RETIRE];
+pub const OPS: &[&str] = &[LIST_OP, "identity.add", "identity.grant", "identity.reconcile", "identity.revoke", "identity.stats", "team.read", restorelaunch::OP, scope::ISSUE, scope::RETIRE, crate::optional_programs::PROGRAMS_LIST_OP];
 
 type BoundRecord = (String, Map<String, Value>);
+
+type SharedRecords = BTreeMap<String, Arc<Map<String, Value>>>;
+
+/// One stack look, including registered names whose records failed to read. No lifetime beyond this pass.
+pub struct StackSeats {
+    pub rows: BTreeMap<String, Vec<Value>>,
+    pub records: SharedRecords,
+    pub registered: BTreeSet<String>,
+    pub census: crate::census::Census,
+}
 
 /// One seat as [`SeatsDuty::seat_reads`] reads it: its record, verdict and facts, or why they did not read.
 pub struct SeatReading {
@@ -318,6 +339,8 @@ pub struct SeatReading {
 pub type ProxyEnsureFn = std::sync::Arc<dyn Fn(&Map<String, Value>) -> Result<PathBuf, String> + Send + Sync>;
 /// [`crate::home::ProxyPlanner`], held.
 pub type ProxyPlanFn = std::sync::Arc<dyn Fn(&Map<String, Value>, &dyn Fn(String) -> String) -> Result<Vec<String>, String> + Send + Sync>;
+/// Whether the secret of this name reads now, or why not; never its value.
+pub type SecretReadsFn = std::sync::Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
 pub type QuotaRunFn = std::sync::Arc<dyn Fn(&[String]) -> Result<(), String> + Send + Sync>;
 pub type GrantsCardFn = std::sync::Arc<dyn Fn(&Path, &BTreeMap<String, Value>, &str) -> String + Send + Sync>;
 /// In-place refresh of a seat's published compaction carry files after `fleet seat settled add|set|drop`
@@ -347,6 +370,17 @@ type ExpertChatCell = std::sync::Arc<std::sync::OnceLock<(crate::experts::Expert
 
 /// The seat's open task rows: `seat -> its open rows`, native and routed alike, or why they did not read.
 pub type OpenRowsFn = std::sync::Arc<dyn Fn(&str) -> Result<Vec<serde_json::Value>, String> + Send + Sync>;
+/// A message that waits for a seat's answer: when it was written, and whether the seat had read it. `room`: None for its DM.
+pub struct WaitingAsk {
+    pub id: String,
+    pub room: Option<String>,
+    pub from: String,
+    pub at: i64,
+    pub seen: bool,
+}
+/// The messages that wait for a seat's answer, from duty 9's record, which sits above this crate: a restart's first turn
+/// names them in `{waiting}`.
+pub type WaitingAsksFn = std::sync::Arc<dyn Fn(&str) -> Result<Vec<WaitingAsk>, String> + Send + Sync>;
 /// The cards the console's On You page shows as needing the owner now, or why they did not read. The front binds the page's own reader ([`waitingnote`] counts them).
 pub type WaitingRead = std::sync::Arc<dyn Fn() -> Result<Vec<WaitingCard>, String> + Send + Sync>;
 /// One waiting card: (the page's project of it, the seat that asked).
@@ -408,9 +442,22 @@ pub struct DutyTimings {
     pub relaunch_now_exit_s: Option<f64>,
     pub relaunch_now_look_s: Option<f64>,
     pub wall_continue_retry_s: Option<i64>,
+    pub blocking_prompt_watch_s: Option<f64>,
+    pub desk_wait_tell_s: Option<i64>,
+    pub relaunch_drain_s: Option<f64>,
+    pub version_restart_days: Option<f64>,
+    pub wall_cover_after_s: Option<f64>,
+    pub guest_retry_s: Option<f64>,
+    pub pane_tail_ttl_s: Option<f64>,
+    pub pane_list_max_age_s: Option<f64>,
+    pub rest_quiet_s: Option<f64>,
+    pub submit_settle_s: Option<f64>,
+    pub census_ttl_s: Option<f64>,
 }
 
 pub struct SeatsDuty {
+    // Installed once both duties exist. Background starts share this binding with the front.
+    start_join: Arc<std::sync::OnceLock<StartJoin>>,
     /// Per-duty timing overrides (all `None` in production -> shipped defaults).
     pub timings: DutyTimings,
     global_dir: PathBuf,
@@ -426,6 +473,9 @@ pub struct SeatsDuty {
     proxy_aside: std::sync::Mutex<crate::home::ProxyFollowLatch>,
     proxy_ensure: Option<ProxyEnsureFn>,
     proxy_plan: Option<ProxyPlanFn>,
+    /// Whether a stored secret reads, by its name (the vault's reader sits above this crate, so the front binds it). Unbound, a
+    /// project on an API key of its own starts nothing.
+    secret_reads: Option<SecretReadsFn>,
     /// Every seat's dots as the Agents page draws them ([`crate::seatdots`]); the evaluator sits above this crate (fleetd-console
     /// seat_card), so the front binds it. Unbound, the dots pass looks at nothing.
     dots: Option<crate::seatdots::DotsFn>,
@@ -453,7 +503,9 @@ pub struct SeatsDuty {
     pane_of: std::sync::OnceLock<PaneOf>,
     /// Short-TTL bounded cache of read-only `/proc` process census walks shared across standing passes.
     census_cache: Arc<std::sync::Mutex<crate::census_cache::CensusCache>>,
-    /// Short-TTL bounded cache of read-only per-seat verdicts (`SeatsDuty::verdicts`), sharing `seats.census_ttl_s`
+    /// A start went in: the seat waker writes the live set at its next look, not at its cadence.
+    pub(crate) live_set_due: Arc<std::sync::atomic::AtomicBool>,
+    /// Short-TTL bounded cache of read-only per-seat verdicts (`SeatsDuty::verdicts`), sharing `CENSUS_CACHE_TTL` (30 s)
     /// and cleared alongside `census_cache` so standing readers (`native-capacity-writer`, `rulehost-world`,
     /// `capacity-board`) reuse verdicts across the same census window instead of re-reading rest/hook/pane files.
     verdict_cache: Arc<std::sync::Mutex<VerdictCache>>,
@@ -502,6 +554,7 @@ pub struct SeatsDuty {
     /// The seat's open task rows for a first turn's carry ([`OpenRowsFn`]), bound by the front; unbound, `{held}` stays
     /// `?` and no rows are named.
     open_rows: OpenRowsCell,
+    waiting_asks: std::sync::Arc<std::sync::OnceLock<WaitingAsksFn>>,
     /// The On You page's waiting cards ([`WaitingRead`]), bound by the front; unbound, no note is written.
     waiting: std::sync::Arc<std::sync::OnceLock<WaitingRead>>,
     /// A test's `systemctl` recorder for the pane CPU quota (production runs [`crate::panequota::systemctl`]).
@@ -544,6 +597,9 @@ pub type LaneRows = Arc<dyn Fn(&str) -> (Vec<serde_json::Value>, Option<String>)
 /// Each mass crash seat-health raised and the seat waker has not taken: its onset and seats.
 type MassCrashes = Arc<std::sync::Mutex<Vec<(f64, Vec<String>)>>>;
 
+/// The front proves the launch key under the configured directory before joining chat.
+pub type StartJoin = Arc<dyn Fn(&str, &crate::recipe::Start, &Path) -> Result<(), String> + Send + Sync>;
+
 /// Builds the pane host a seat's record names (its `pane_host`, or `None` for the detected one).
 type HostFn = std::sync::Arc<dyn Fn(Option<&str>) -> Result<Box<dyn crate::host::PaneHost>, String> + Send + Sync>;
 
@@ -562,7 +618,9 @@ impl SeatsDuty {
             proxy_aside: std::sync::Mutex::new(crate::home::ProxyFollowLatch::default()),
             proxy_ensure: None,
             proxy_plan: None,
+            secret_reads: None,
             dots: None,
+            start_join: Default::default(),
             console_dots: Arc::new(std::sync::OnceLock::new()),
             keeper: Arc::default(),
             ask_close: Arc::default(),
@@ -578,6 +636,7 @@ impl SeatsDuty {
             named_env: std::sync::Mutex::default(),
             pane_of: std::sync::OnceLock::default(),
             census_cache: Arc::default(),
+            live_set_due: Arc::default(),
             verdict_cache: Arc::default(),
             pane_tails: std::sync::Mutex::default(),
             default_grants: None,
@@ -598,6 +657,7 @@ impl SeatsDuty {
             seeds: std::sync::Arc::new(std::sync::OnceLock::new()),
             expert_chat: std::sync::Arc::new(std::sync::OnceLock::new()),
             open_rows: std::sync::Arc::new(std::sync::OnceLock::new()),
+            waiting_asks: Arc::default(),
             waiting: std::sync::Arc::new(std::sync::OnceLock::new()),
             panequota_run: None,
             background_census: None,
@@ -634,7 +694,7 @@ impl SeatsDuty {
     pub fn with_background_census(mut self, censuses: crate::foldswitch::Censuses) -> Self { self.background_census = Some(censuses); self }
     /// The bound alive and settle censuses, None when unbound.
     pub fn background_census(&self) -> Option<&crate::foldswitch::Censuses> { self.background_census.as_ref() }
-    fn sibling(&self) -> SeatsDuty {
+    pub(crate) fn sibling(&self) -> SeatsDuty {
         SeatsDuty {
             timings: self.timings,
             global_dir: self.global_dir.clone(),
@@ -648,7 +708,9 @@ impl SeatsDuty {
             proxy_aside: std::sync::Mutex::default(),
             proxy_ensure: self.proxy_ensure.clone(),
             proxy_plan: self.proxy_plan.clone(),
+            secret_reads: self.secret_reads.clone(),
             dots: self.dots.clone(),
+            start_join: self.start_join.clone(),
             console_dots: Arc::clone(&self.console_dots),
             keeper: Arc::clone(&self.keeper),
             ask_close: Arc::clone(&self.ask_close),
@@ -662,6 +724,7 @@ impl SeatsDuty {
             named_env: std::sync::Mutex::default(),
             pane_of: std::sync::OnceLock::default(),
             census_cache: Arc::clone(&self.census_cache),
+            live_set_due: Arc::clone(&self.live_set_due),
             verdict_cache: Arc::clone(&self.verdict_cache),
             pane_tails: std::sync::Mutex::default(),
             default_grants: self.default_grants.clone(),
@@ -684,6 +747,7 @@ impl SeatsDuty {
             seeds: Arc::clone(&self.seeds),
             expert_chat: Arc::clone(&self.expert_chat),
             open_rows: Arc::clone(&self.open_rows),
+            waiting_asks: Arc::clone(&self.waiting_asks),
             waiting: Arc::clone(&self.waiting),
             background_census: self.background_census.clone(),
             watches: Arc::clone(&self.watches),
@@ -764,6 +828,26 @@ impl SeatsDuty {
 
     pub fn with_rename_seams(mut self, seams: crate::rename::RenameSeams) -> Self { self.seams = seams; self }
     pub fn with_proxy_ensure(mut self, ensure: ProxyEnsureFn) -> Self { self.proxy_ensure = Some(ensure); self }
+    pub fn with_secret_reads(mut self, reads: SecretReadsFn) -> Self { self.secret_reads = Some(reads); self }
+
+    /// The name of the API key that `seat` may be handed for `project`: its own record names that project, it starts on that
+    /// project's account folder, and Claude Code itself asks (`pid`, the asking process as the kernel names it). Never the key.
+    pub fn account_key_name(&self, seat: &str, project: &str, pid: Option<i32>) -> Result<String, String> {
+        let record = self.register().get_map(seat).map_err(|err| err.to_string())?.ok_or("only an agent of the project is handed its key")?;
+        let own = crate::ownaccount::of(&self.global_dir, record.get("project").and_then(Value::as_str).unwrap_or_default())?;
+        // By the name its own key command says; an earlier name of the project leads on to it.
+        let own = own.filter(|own| own.project == project || crate::ownaccount::of(&self.global_dir, project).is_ok_and(|asked| asked.as_ref() == Some(own))).ok_or_else(|| format!("{seat} is no agent of {project}, or {project} has no key of its own"))?;
+        if !record.get("config_home").and_then(Value::as_str).is_some_and(|h| crate::rehome::same_dir(Path::new(h), &own.home)) {
+            return Err(format!("{seat} does not start on the account of {project}"));
+        }
+        let real = crate::census::RealProc { root: self.proc_root.clone() };
+        let proc: &dyn crate::census::ProcFs = self.proc_fs.as_deref().map_or(&real, |p| p);
+        if !pid.is_some_and(|pid| crate::ownaccount::asked_by_claude(proc, pid)) {
+            return Err("only Claude Code itself is handed the key, for its own requests; it is never shown".into());
+        }
+        own.key.ok_or_else(|| format!("{project} is signed in, not on a key"))
+    }
+
     pub fn with_proxy_plan(mut self, plan: ProxyPlanFn) -> Self { self.proxy_plan = Some(plan); self }
     pub(crate) fn proxy_plan_ref(&self) -> Option<crate::home::ProxyPlanner<'_>> { self.proxy_plan.as_deref() }
     pub fn with_dots(mut self, dots: crate::seatdots::DotsFn) -> Self { self.dots = Some(dots); self }
@@ -772,6 +856,9 @@ impl SeatsDuty {
     pub(crate) fn keeper(&self) -> Option<&crate::seatdots::KeeperFn> { self.keeper.get() }
     pub fn bind_ask_close(&self, close: crate::seatdots::CloseAsks) { let _ = self.ask_close.set(close); }
     pub(crate) fn ask_close(&self) -> Option<&crate::seatdots::CloseAsks> { self.ask_close.get() }
+    /// Bind the front’s SessionStart writer after chat is mounted.
+    pub fn bind_start_join(&self, join: StartJoin) { let _ = self.start_join.set(join); }
+
     /// Bind the console's whole-read dots reader on a duty already composed (beside [`Self::bind_seat_check`]). First binding wins.
     pub fn bind_dots(&self, dots: crate::seatdots::DotsFn) { let _ = self.console_dots.set(dots); }
     pub fn dots_reader(&self) -> Option<crate::seatdots::DotsFn> {
@@ -830,6 +917,8 @@ impl SeatsDuty {
     pub fn bind_open_rows(&self, rows: OpenRowsFn) {
         let _ = self.open_rows.set(rows);
     }
+    /// Bind the messages that wait for a seat's answer: first binding wins.
+    pub fn bind_waiting_asks(&self, asks: WaitingAsksFn) { let _ = self.waiting_asks.set(asks); }
     /// Bind the On You page's waiting cards: first binding wins.
     pub fn bind_waiting(&self, read: WaitingRead) { let _ = self.waiting.set(read); }
 
@@ -908,7 +997,7 @@ impl SeatsDuty {
     pub fn walk_census(&self) -> crate::census::Census {
         self.by_current_names(self.census_fn.as_ref().map_or_else(|| crate::census::walk(&crate::census::RealProc { root: self.proc_root.clone() }, &self.walk_options()), |f| f(&self.state_root)))
     }
-    /// Cached process census walk (held `seats.census_ttl_s`) for periodic read-only callers; always bypassed when a
+    /// Cached process census walk (held `CENSUS_CACHE_TTL`, 30 s) for periodic read-only callers; always bypassed when a
     /// custom `census_fn` is bound.
     pub fn walk_census_cached(&self) -> crate::census::Census {
         if self.census_fn.is_some() {
@@ -917,13 +1006,13 @@ impl SeatsDuty {
         let opts = self.walk_options();
         self.walk_census_cached_with_options(&opts)
     }
-    /// Cached process census walk (held `seats.census_ttl_s`) reusing caller-computed `WalkOptions`.
+    /// Cached process census walk (held `CENSUS_CACHE_TTL`, 30 s) reusing caller-computed `WalkOptions`.
     /// Uses the process-global `/proc` cache when `proc_root == /proc` so separate `SeatsDuty` / console
     /// readers on the same estate share one walk per hold, and uses the duty's own bounded cache otherwise.
     pub fn walk_census_cached_with_options(&self, opts: &crate::census::WalkOptions) -> crate::census::Census {
         self.walk_census_cached_at(&self.proc_root, opts)
     }
-    /// Cached process census walk over `proc_root` (held `seats.census_ttl_s`), returning `(census, age)`
+    /// Cached process census walk over `proc_root` (held `CENSUS_CACHE_TTL`, 30 s), returning `(census, age)`
     /// (`Duration::ZERO` when freshly walked).
     pub fn walk_census_cached_at_with_age(
         &self,
@@ -943,7 +1032,7 @@ impl SeatsDuty {
         });
         (self.by_current_names(raw), age)
     }
-    /// Cached process census walk over `proc_root` (held `seats.census_ttl_s`) sharing the process-global
+    /// Cached process census walk over `proc_root` (held `CENSUS_CACHE_TTL`, 30 s) sharing the process-global
     /// `/proc` cache when `proc_root == /proc` and this duty's bounded `census_cache` otherwise.
     pub fn walk_census_cached_at(&self, proc_root: &Path, opts: &crate::census::WalkOptions) -> crate::census::Census {
         self.walk_census_cached_at_with_age(proc_root, opts).0
@@ -981,14 +1070,11 @@ impl SeatsDuty {
         }
     }
     pub(crate) fn census_ttl(&self) -> std::time::Duration {
-        use crate::host::Settings as _;
-        DutyHostSettings { global: &self.global_dir, state_root: &self.state_root }
-            .get("seats.census_ttl_s")
-            .ok()
-            .and_then(|v| v.as_f64())
+        self.timings
+            .census_ttl_s
             .map_or(crate::census_cache::CENSUS_CACHE_TTL, fleetd_infra::time::safe_duration_secs)
     }
-    /// Cached process census walk (held `seats.census_ttl_s`) reusing already-read seat records for `vendor_comms`.
+    /// Cached process census walk (held `CENSUS_CACHE_TTL`, 30 s) reusing already-read seat records for `vendor_comms`.
     pub fn walk_census_cached_with_records(&self, records: &BTreeMap<String, serde_json::Map<String, Value>>) -> crate::census::Census {
         if self.census_fn.is_some() {
             return self.walk_census();
@@ -997,7 +1083,7 @@ impl SeatsDuty {
         self.walk_census_cached_with_options(&opts)
     }
 
-    /// Cached process census walk (held `seats.census_ttl_s`) reusing `Arc`-shared seat records with zero deep clones.
+    /// Cached process census walk (held `CENSUS_CACHE_TTL`, 30 s) reusing `Arc`-shared seat records with zero deep clones.
     pub(crate) fn walk_census_cached_with_shared_records(
         &self,
         records: &BTreeMap<String, Arc<serde_json::Map<String, Value>>>,
@@ -1192,85 +1278,31 @@ impl SeatsDuty {
         let census = self.walk_census_cached_with_shared_records(&records);
         let read = matches!(census.seats(), crate::census::Seats::Known(_))
             && census.sources.get(&crate::census::Source::Environ).is_none_or(crate::census::SourceState::answered);
-        read.then(|| {
-            let (provider_families, native_family) = self.capacity_fold();
-            let identity = crate::who::Identity {
-                records,
-                provider_families,
-                native_family: native_family.or_else(|| Some("claude".to_owned())),
-                proc_root: Some(self.proc_root.clone()),
-            };
-            Self::rows_of(&census, Some(&identity))
-        })
+        read.then(|| self.provider_rows(&census, records).0)
     }
 
-    /// [`Self::live_rows_read`] returning `Arc`-shared seat records AND the full registered name set
-    /// in ONE register walk with zero deep `Map` clones (used by `stack-fab`'s `tokens` layer).
-    #[allow(clippy::type_complexity)]
-    pub fn live_rows_and_shared_records_read(
-        &self,
-    ) -> Result<
-        Option<(
-            BTreeMap<String, Vec<Value>>,
-            BTreeMap<String, Arc<serde_json::Map<String, Value>>>,
-            BTreeSet<String>,
-        )>,
-        String,
-    > {
+    fn provider_rows(&self, census: &crate::census::Census, records: SharedRecords) -> (BTreeMap<String, Vec<Value>>, SharedRecords) {
+        let (provider_families, native_family) = self.capacity_fold();
+        let identity = crate::who::Identity {
+            records,
+            provider_families,
+            native_family: native_family.or_else(|| Some("claude".to_owned())),
+            proc_root: Some(self.proc_root.clone()),
+        };
+        (Self::rows_of(census, Some(&identity)), identity.records)
+    }
+
+    /// All five stack readers judge the same set of processes, or all report the same unread census.
+    pub fn stack_seats(&self) -> Result<StackSeats, String> {
         let (records, registered) = self.records_and_names_shared()?;
         let census = self.walk_census_cached_with_shared_records(&records);
-        let read = matches!(census.seats(), crate::census::Seats::Known(_))
-            && census.sources.get(&crate::census::Source::Environ).is_none_or(crate::census::SourceState::answered);
-        Ok(read.then(|| {
-            let (provider_families, native_family) = self.capacity_fold();
-            let identity = crate::who::Identity {
-                records,
-                provider_families,
-                native_family: native_family.or_else(|| Some("claude".to_owned())),
-                proc_root: Some(self.proc_root.clone()),
-            };
-            let rows = Self::rows_of(&census, Some(&identity));
-            (rows, identity.records, registered)
-        }))
-    }
-
-    /// Live non-child seat processes (`(pid, starttime, cli)`) alongside `Arc`-shared seat records,
-    /// skipping both per-row provider attribution (`who::provider`) and deep `Map` clones for read-only
-    /// standing passes (`stack-fab` seat releases, comms seat list, and session sizes).
-    #[allow(clippy::type_complexity)]
-    pub fn live_seat_pids_and_shared_records(
-        &self,
-    ) -> Result<
-        Option<(
-            BTreeMap<String, Vec<(i64, Option<u64>, Option<String>)>>,
-            BTreeMap<String, Arc<serde_json::Map<String, Value>>>,
-        )>,
-        String,
-    > {
-        let records = self.records_shared()?;
-        let census = self.walk_census_cached_with_shared_records(&records);
-        let read = matches!(census.seats(), crate::census::Seats::Known(_))
-            && census
-                .sources
-                .get(&crate::census::Source::Environ)
-                .is_none_or(crate::census::SourceState::answered);
-        if !read {
-            return Ok(None);
+        if !matches!(census.seats(), crate::census::Seats::Known(_))
+            || census.sources.get(&crate::census::Source::Environ).is_some_and(|s| !s.answered())
+        {
+            return Err("the process census did not read complete".into());
         }
-        let by_seat = census
-            .by_seat
-            .iter()
-            .map(|(seat, pids)| {
-                let rows = census
-                    .rows
-                    .iter()
-                    .filter(|r| pids.contains(&r.pid) && !r.child)
-                    .map(|r| (i64::from(r.pid), Some(r.starttime), Some(r.cli.to_owned())))
-                    .collect();
-                (seat.clone(), rows)
-            })
-            .collect();
-        Ok(Some((by_seat, records)))
+        let (rows, records) = self.provider_rows(&census, records);
+        Ok(StackSeats { rows, records, registered, census })
     }
 
     /// The releases one live seat runs fleet code from now (crate::record::seat_release_surfaces), read for `fleet q stack`
@@ -1572,8 +1604,8 @@ impl Duty for SeatsDuty {
 
     /// [`OPS`]: `seats.list`, the identity writes, `team.read` and `seat.restore`; every other route op duty 2 owns is
     /// still `serve: not_implemented`.
-    fn ops(&self) -> &[&'static str] { &OPS }
-    fn verbs(&self) -> &[&'static str] { &VERBS }
+    fn ops(&self) -> &[&'static str] { OPS }
+    fn verbs(&self) -> &[&'static str] { VERBS }
     /// The concrete duty, so the front can bind `seat check`'s console roster reader into it once the console exists
     /// (fleetd-console depends on this crate, never the reverse — the `seat rename` seams' own shape).
     fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
@@ -1611,6 +1643,15 @@ impl Duty for SeatsDuty {
         if call.op == "team.read" { return team_read(self, call); }
         if call.op == "identity.stats" { return self.identity_stats(); }
         if call.op == restorelaunch::OP { return restorelaunch::serve_op(self, call.request); }
+        if call.op == crate::optional_programs::PROGRAMS_LIST_OP {
+            let map = settings::read_settings_cached(&self.global_dir).unwrap_or_default();
+            let programs = if call.request.get("fresh").and_then(Value::as_bool) == Some(true) {
+                crate::optional_programs::list(&self.global_dir, &map)
+            } else {
+                crate::optional_programs::list_cached(&self.global_dir, &map)
+            };
+            return Ok(json!({ "programs": programs }));
+        }
         if call.op != LIST_OP && OPS.contains(&call.op) { return self.identity_op(call); }
         if call.op != WORDS_OP { return Err(Refusal::new("unsupported_operation")); }
         let _ = self.deny_gate()?;
@@ -1666,6 +1707,7 @@ fn seat_writes(request: &Map<String, Value>) -> bool {
         (Some("seat"), Some("add")) => !asks_help(&words) && !words.iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("agent-mint")) => !asks_help(&words[2..]) && !words[2..].iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("drain" | "return")) => nodedoor::writes(&words[2..]),
+        (Some("seat"), Some("key-renew")) => !asks_help(&words[2..]) && words[2..].iter().any(|w| w == "--apply") && !words[2..].iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("rename")) => words.iter().any(|w| w == "--apply") && !words.iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("refresh")) => !asks_help(&words[2..]) && !words[2..].iter().any(|w| w == "--dry-run"),
         (Some("seat"), Some("rerender")) => !asks_help(&words[2..]) && words[2..].iter().any(|w| w == "--apply") && !words[2..].iter().any(|w| w == "--dry-run"),
@@ -1715,13 +1757,12 @@ fn carries_power_compact(global: &Path, seat: &str) -> bool {
     carries_power_compact_for(global, seat, crate::carryoptin::record_harness(None, global, seat).as_deref())
 }
 
-fn precompute_opted_in(seat: &str, family: Option<&str>, proxy: bool, settings: &Map<String, Value>) -> bool {
-    let w = |k: &str, def: &[&str]| settings.get(k).and_then(Value::as_array)
-        .map_or_else(|| def.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(), |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
-    let (seats, proxy_seats, excl) = (w("precompute.seats", &["all"]), w("precompute.proxy_seats", &["all"]), w("precompute.exclude_seats", &["none"]));
-    if seat.is_empty() || excl.iter().any(|x| x == seat) || family.is_some_and(|f| !f.is_empty() && excl.iter().any(|x| x == f)) { return false; }
-    seats.iter().any(|x| x == seat) || (!proxy && seats.iter().any(|x| x == "all"))
-        || (proxy && (proxy_seats.iter().any(|x| x == "all" || x == seat) || family.is_some_and(|f| !f.is_empty() && proxy_seats.iter().any(|x| x == f))))
+fn precompute_opted_in(seat: &str, _family: Option<&str>, proxy: bool, settings: &Map<String, Value>) -> bool {
+    if seat.is_empty() { return false; }
+    if proxy { return true; }
+    let seats: Vec<String> = settings.get("precompute.seats").and_then(Value::as_array)
+        .map_or_else(|| vec!["all".to_owned()], |a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect());
+    seats.iter().any(|x| x == seat || x == "all")
 }
 
 pub(crate) fn as_help(words: &[String], answer: CliAnswer) -> CliAnswer { answer.as_help(words) }
@@ -1922,7 +1963,11 @@ fn resolve_host(duty: &SeatsDuty, name: Option<&str>, verb: &str) -> Result<Box<
     if let Some(build) = &duty.host_fn {
         return build(name).map_err(|e| format!("fleet seat {verb}: pane host: {e}"));
     }
-    let hs = DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root };
+    let hs = TimedHostSettings {
+        inner: DutyHostSettings { global: &duty.global_dir, state_root: &duty.state_root },
+        pane_tail_ttl_s: duty.timings.pane_tail_ttl_s,
+        submit_settle_s: duty.timings.submit_settle_s,
+    };
     match name.filter(|s| !s.is_empty()) {
         Some(n) => crate::host::host_of(&hs, n).map_err(|e| format!("fleet seat {verb}: pane host {n}: {e}")),
         None => match crate::host::detect(&hs) {
@@ -2040,9 +2085,9 @@ mod vendor_cli_dismiss_defaults {
         std::fs::create_dir_all(&global).expect("temp global");
         let settings = DutyRecipeSettings { global: &global };
         assert_eq!(
-            settings.setting("seats.vendor_reset_zone"),
-            Lookup::Value(serde_json::json!(["zai=Asia/Shanghai", "opencode=local"])),
-            "an unset seats.vendor_reset_zone must read exactly the shipped default"
+            settings.setting("seat_availability.cgroup_root"),
+            Lookup::Value(serde_json::json!("/sys/fs/cgroup")),
+            "an unset shipped key must read exactly the shipped default"
         );
         let _ = std::fs::remove_dir_all(&global);
     }
@@ -2054,13 +2099,13 @@ mod vendor_cli_dismiss_defaults {
         std::fs::create_dir_all(&global).expect("temp global");
         std::fs::write(
             global.join("settings.json"),
-            r#"{"seats.vendor_reset_zone":["opencode=UTC"]}"#,
+            r#"{"seat_availability.cgroup_root":"/mnt/cgroup"}"#,
         )
         .expect("write settings.json");
         let settings = DutyRecipeSettings { global: &global };
         assert_eq!(
-            settings.setting("seats.vendor_reset_zone"),
-            Lookup::Value(serde_json::json!(["zai=Asia/Shanghai", "opencode=UTC"]))
+            settings.setting("seat_availability.cgroup_root"),
+            Lookup::Value(serde_json::json!("/mnt/cgroup"))
         );
         let _ = std::fs::remove_dir_all(&global);
     }
@@ -2172,6 +2217,8 @@ mod relaunch_tests {
         dialog_on_exit: Option<String>,
         /// Screen replacement applied when `draft` is read (simulates the pane changing during presence settle).
         screen_on_draft: Option<String>,
+        /// The host reads its windows as a screen and not the box (tmux, herdr).
+        screen_only: bool,
         /// The pane is too narrow to read: `Fits(page)` shows `page` once it is fitted, `Stays` is narrow whatever is asked.
         narrow: Option<Narrow>,
     }
@@ -2265,6 +2312,9 @@ mod relaunch_tests {
             if let Some(act) = &seen.on_start { act(); }
             self.cv.notify_all();
             Ok("pane-new".into())
+        }
+        fn reads_composer(&self) -> bool {
+            !self.seen.lock().unwrap().screen_only
         }
         fn tail(&self, _handle: &str, lines: usize) -> Result<String, HostError> {
             Ok(last_lines(&self.seen.lock().unwrap().screen, lines))
@@ -2458,6 +2508,7 @@ mod relaunch_tests {
                 relaunch_now_exit_s: Some(1.0),
                 relaunch_now_look_s: Some(0.1),
                 wall_continue_retry_s: None,
+                ..Default::default()
             };
             duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()) as Box<dyn PaneHost>)));
             Env { root, duty, host, census, panes }
@@ -2544,8 +2595,67 @@ mod relaunch_tests {
         events.iter().position(|e| e.starts_with(want))
     }
 
+    // danger: lost-data: a person's half line must not leave the composer with the automatic Enter.
+    #[test]
+    fn go_on_never_submits_a_persons_draft_after_escape() {
+        #[derive(Clone, Default)]
+        struct BoxHost {
+            freeze: Arc<Mutex<Option<PathBuf>>>,
+            reads: Arc<Mutex<std::collections::VecDeque<Option<Draft>>>>,
+            sent: Arc<Mutex<Vec<(String, bool)>>>,
+        }
+        impl PaneHost for BoxHost {
+            fn name(&self) -> &str { "double" }
+            fn present(&self) -> bool { true }
+            fn list(&self, _: Option<f64>) -> Result<Vec<Pane>, HostError> { Ok(vec![]) }
+            fn start(&self, _: &Start) -> Result<String, HostError> { unreachable!() }
+            fn stop(&self, _: &str) -> Result<(), HostError> { unreachable!() }
+            fn tail(&self, _: &str, _: usize) -> Result<String, HostError> { unreachable!() }
+            fn draft(&self, _: &str) -> Option<Draft> {
+                if let Some(path) = self.freeze.lock().unwrap().take() {
+                    fs::write(path, json!({"seat":"me", "handle":"pane-1", "frozen":true}).to_string()).unwrap();
+                }
+                self.reads.lock().unwrap().pop_front().unwrap()
+            }
+            fn send(&self, _: &str, line: &str, enter: bool) -> Result<(), HostError> {
+                self.sent.lock().unwrap().push((line.into(), enter));
+                Ok(())
+            }
+        }
+        let mut env = Env::new("go-on", "", false, false, json!({}));
+        let host = BoxHost::default();
+        let built = host.clone();
+        env.duty.host_fn = Some(Arc::new(move |_| Ok(Box::new(built.clone()))));
+        let text = |s: &str| Some(Ok((s.to_owned(), DraftState::String)));
+        let empty = || text("");
+        for reads in [
+            [empty(), text("please also"), empty()],
+            [text("please also"), empty(), empty()],
+            [empty(), empty(), text(" ")],
+            [empty(), None, empty()],
+            [Some(Ok((String::new(), DraftState::Unknown))), empty(), empty()],
+            [empty(), empty(), Some(Err(HostError::unreadable("lost pane")))],
+        ] {
+            *host.reads.lock().unwrap() = reads.clone().into();
+            let told = env.duty.tell_go_on("me");
+            assert!(host.sent.lock().unwrap().is_empty(), "sent over {reads:?}");
+            assert_eq!(told, Ok(false));
+        }
+        *host.reads.lock().unwrap() = [empty(), empty(), empty()].into();
+        assert_eq!(env.duty.tell_go_on("me"), Ok(true));
+        assert_eq!(*host.sent.lock().unwrap(), [(crate::foldresume::CONTINUE_LINE.to_owned(), true)]);
+        // A hold arriving during the presence window stops the line, and next time stops even the first read.
+        *host.freeze.lock().unwrap() = Some(env.duty.state_root.join("seats/me.json"));
+        *host.reads.lock().unwrap() = [empty(), empty(), empty()].into();
+        assert_eq!(env.duty.tell_go_on("me"), Ok(false));
+        host.reads.lock().unwrap().clear();
+        assert_eq!(env.duty.tell_go_on("me"), Ok(false));
+        assert_eq!(host.sent.lock().unwrap().len(), 1);
+    }
+
     mod namesake_tests;
     mod pending_move_tests;
+    mod move_link_tests;
     mod helper_door_tests;
     mod unread_fact_tests;
     mod desk_release_tests;
@@ -2553,6 +2663,7 @@ mod relaunch_tests {
     mod opening_tests;
     mod lead_acts_tests;
     mod said_before_tests;
+    mod alone_cure_tests;
 
     // The hub-drain drill resumes a stopped seat from a different project's checkout.
     fn stopped(tag: &str) -> Env {
@@ -2623,6 +2734,39 @@ mod relaunch_tests {
         let (rc, text) = env.seat(&["start", "me"]);
         assert_eq!(rc, 0, "{text}");
         assert!(env.host.seen.lock().unwrap().starts.iter().any(|s| s.seat == "me"), "unarchived: {:?}", env.events());
+    }
+
+    #[test]
+    fn a_start_whose_process_a_live_look_bound_first_is_recorded_and_told_as_started() {
+        for words in [&["start", "me"][..], &["relaunch", "me", "--no-drain"][..]] {
+            let mut env = stopped("bound-between");
+            let dir = env.root.join("proc/999");
+            fs::create_dir_all(&dir).unwrap();
+            let mut stat = vec!["S".to_owned(), "1".to_owned()];
+            stat.extend((0..17).map(|_| "0".to_owned()));
+            stat.extend(["77".to_owned(), "0".to_owned(), "0".to_owned()]);
+            fs::write(dir.join("stat"), format!("999 (devin) {}", stat.join(" "))).unwrap();
+            let mut live = Census::default();
+            live.rows.push(Row {
+                pid: 999, ppid: LEADER, starttime: 77, comm: "devin".into(), kind: Kind::Vendor, cli: "vendor",
+                seat: Some("me".into()), home: None, session: Some(SID.into()), session_via: None, attribution: "env", family_env: None, session_shared: false, harness_pid: None,
+                cwd: None, pane: Some("pane-new".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
+            });
+            live.by_seat.insert("me".into(), vec![999]);
+            // The start's own look comes too early and sees nothing; the live look binds the process before the start writes.
+            let (register, proc_root, seen, looks) = (env.duty.register(), env.duty.proc_root.clone(), Arc::clone(&env.host.seen), std::sync::atomic::AtomicUsize::new(0));
+            env.duty.census_fn = Some(Arc::new(move |_| {
+                if seen.lock().unwrap().starts.is_empty() { return Census::default(); }
+                if looks.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0 { return live.clone(); }
+                crate::wake::rebind::refresh_process(&register, "me", &live, &proc_root).unwrap();
+                assert_eq!(register.get_map("me").unwrap().unwrap().get("session_pid"), Some(&json!(999)), "the live look binds it first");
+                Census::default()
+            }));
+            let (rc, text) = env.seat(words);
+            assert!(rc == 0 && !text.contains("did not"), "{words:?}: {rc} {text}");
+            let rec = env.duty.register().get_map("me").unwrap().unwrap();
+            assert_eq!((rec.get("session_pid"), rec.get("handle"), rec.get("started_by")), (Some(&json!(999)), Some(&json!("pane-new")), Some(&json!(words[0]))), "{rec:?}");
+        }
     }
 
     /// THE MCP LAUNCH PROJECTION RIDES EVERY PANE START.
@@ -3065,7 +3209,7 @@ mod relaunch_tests {
             fn now(&self) -> f64 { 0.0 }
             fn sleep(&self, _: f64) {}
         }
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim().to_owned();
+        let boot = crate::waketick::host_boot_id().unwrap();
         let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let name = match case {
             SessionStop::Reboot => "session-stop-reboot",
@@ -3074,8 +3218,8 @@ mod relaunch_tests {
             SessionStop::DuringPass => "session-stop-mid-wave",
         };
         let mut env = Env::new(name, "", false, true, json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true,
-            "fleet_wake.resume_tries_per_boot": if twice { 1 } else { 2 }, "seats.live_set_every_s": 1, "seats.reattach_orphans": false, "fleet_wake.boot_settle_s": 1, "fleet_wake.proxy_wait_s": 0.1,
-            "seats.proxy_exe": "/opt/proxy", "servicetier.slice": "fleet.slice"}));
+            "seats.live_set_every_s": 1, "seats.reattach_orphans": false, "fleet_wake.boot_settle_s": 1,
+            "seats.proxy_exe": "/opt/proxy"}));
         let manager_said = Arc::new(Manager::default());
         env.duty.proxy_units = Some(manager_said.clone());
         let panes_up = Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -3330,7 +3474,7 @@ mod relaunch_tests {
     /// fresh chat beat held it Unknown), and the pass skipped it. The pending crash holds both until its pass acts.
     #[test]
     fn a_crashed_seat_the_settle_drops_from_the_census_is_still_resumed_by_the_waker() {
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim().to_owned();
+        let boot = crate::waketick::host_boot_id().unwrap();
         for (tag, beat) in [("crash-settle", false), ("crash-settle-beat", true)] {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
             let mut env = Env::new(tag, "", false, true, json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true, "fleet_wake.boot_settle_s": 3,
@@ -3401,11 +3545,21 @@ mod relaunch_tests {
     /// runtime file anew with that crash, as each of its starts does (None: no runtime file is set). -> what seat-health and
     /// the seat waker say, and each start, in order.
     fn crash_after_the_boot_pass(tag: &str, dies: usize, orca_started: Option<bool>) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let (health, wake, started, _) = crash_in_a_window(tag, dies, orca_started, "double", false, false);
+        (health, wake, started)
+    }
+
+    /// The same with those seats in a `window` of that pane host; `again`: each start of one ends at once; `stopped`: the
+    /// death was `fleet seat stop`. -> also each row told to a lead.
+    fn crash_in_a_window(tag: &str, dies: usize, orca_started: Option<bool>, window: &str, again: bool, stopped: bool) -> (Vec<String>, Vec<String>, Vec<String>, Vec<String>) {
         use std::sync::atomic::AtomicBool;
-        let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id").unwrap().trim().to_owned();
+        let boot = crate::waketick::host_boot_id().unwrap();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
         let mut env = Env::new(tag, "", false, true, json!({"bones.seathealth.look_s": 1, "bones.seat_wake.look_s": 1,
-            "fleet_wake.boot_settle_s": 2}));
+            "fleet_wake.boot_settle_s": 2, "seats.integrator_seat": "the-lead", "seats.supervise_hosts": ["tmux"]}));
+        let told: Arc<Mutex<Vec<String>>> = Arc::default();
+        let tells = Arc::clone(&told);
+        env.duty.seat_tell = Some(Arc::new(move |to: &str, text: &str, key: &str| { tells.lock().unwrap().push(format!("{to}|{key}|{text}")); Ok(()) }));
         let runtime = env.root.join("orca-runtime.json");
         let write_runtime = |age_s: u64| {
             let file = fs::File::create(&runtime).unwrap();
@@ -3430,7 +3584,7 @@ mod relaunch_tests {
         let mut live_set = Map::new();
         for (i, seat) in seats.iter().enumerate() {
             fs::write(transcripts.join(format!("{}.jsonl", sid(i))), "{}\n").unwrap();
-            let rec = json!({"seat": seat, "harness": "claude-native", "pane_host": "double", "handle": format!("pane-{seat}"), "worktree": work.to_string_lossy(),
+            let rec = json!({"seat": seat, "harness": "claude-native", "pane_host": window, "handle": format!("pane-{seat}"), "worktree": work.to_string_lossy(),
                              "config_home": cfg.to_string_lossy(), "session": sid(i), "session_pid": OLD_PID, "session_pid_identity": "proc:50"});
             fs::write(global.join(format!("fleetd-front/seats/{seat}.json")), serde_json::to_vec(&rec).unwrap()).unwrap();
             live_set.insert((*seat).to_owned(), json!({"session": sid(i), "via": "live", "last_live": crate::wake::rest::epoch_ts(now - 60.0)}));
@@ -3461,7 +3615,7 @@ mod relaunch_tests {
             let mut census = Census::default();
             for (i, seat) in seats.iter().enumerate() {
                 // The double starts every seat into `pane-new`.
-                let (pid, pane) = if started.iter().any(|s| s == seat) { (901 + i as i32, "pane-new".to_owned()) }
+                let (pid, pane) = if again && i < dies && died.load(Ordering::SeqCst) { continue } else if started.iter().any(|s| s == seat) { (901 + i as i32, "pane-new".to_owned()) }
                     else if i < dies && died.load(Ordering::SeqCst) { continue } else { (801 + i as i32, format!("pane-{seat}")) };
                 census.rows.push(row(i, pid, pane));
                 census.by_seat.insert((*seat).into(), vec![pid]);
@@ -3485,19 +3639,44 @@ mod relaunch_tests {
         crate::testwait::until("seat-health's first look", || looks(crate::healthtick::TICK) >= 1);
         // The pane host dies: each of those seats' processes is gone at once.
         if orca_started == Some(true) { write_runtime(0); }
+        if stopped {
+            let at = global.join("fleetd-front/seats/crash-a.json");
+            let mut rec: Value = serde_json::from_slice(&fs::read(&at).unwrap()).unwrap();
+            rec[crate::wake::rest::STOPPED] = json!({"by": "the-lead", "at": crate::wake::rest::epoch_ts(now)});
+            fs::write(&at, rec.to_string()).unwrap();
+        }
         host_died.store(true, Ordering::SeqCst);
         let (health, wake) = if orca_started.is_none() {
             (ask(crate::healthtick::PROJECTION, "MASS CRASH"), ask(crate::waketick::PROJECTION, "crashed together; the pass resumed"))
         } else {
             // Eight looks: the crash read, the settle, the pass, and more at the same Orca start.
             let seen = looks(crate::waketick::TICK);
-            crate::testwait::until("the waker's looks", || looks(crate::waketick::TICK) >= seen + 8);
+            crate::testwait::until("the waker's looks", || looks(crate::waketick::TICK) >= seen + if window == "tmux" { 24 } else { 8 });
             (Vec::new(), ask(crate::waketick::PROJECTION, "seat"))
         };
         bones.stop();
         let started: Vec<String> = env.host.seen.lock().unwrap().starts.iter().map(|s| s.seat.clone()).collect();
         let _ = fs::remove_dir_all(&env.root);
-        (health, wake, started)
+        let told = told.lock().unwrap().clone();
+        (health, wake, started, told)
+    }
+
+    /// On a pane host of `seats.supervise_hosts` it comes back by itself; one that was stopped stays down; one that
+    /// ends each time is started up to the cap, and its lead is told once. The living are never started; elsewhere a
+    /// lone death starts nothing ([`an_agent_that_ended_with_a_later_orca_start_is_started_once_and_the_living_never`],
+    /// the same setting on).
+    // danger: reached-people: an agent that dies stays down in a box nobody looks at; or one stopped on purpose comes back
+    #[test]
+    fn an_agent_that_dies_alone_on_a_supervised_host_comes_back_and_a_stopped_or_dying_one_does_not() {
+        let (_, wake, started, told) = crash_in_a_window("alone", 1, Some(false), "tmux", false, false);
+        assert_eq!(started, ["crash-a"], "once, and no other: {wake:?}");
+        assert!(told.is_empty(), "{told:?}");
+        let (_, wake, started, told) = crash_in_a_window("alone-stopped", 1, Some(false), "tmux", false, true);
+        assert!(started.is_empty() && told.is_empty(), "stopped on purpose: {started:?} {told:?} {wake:?}");
+        let (_, wake, started, told) = crash_in_a_window("alone-again", 1, Some(false), "tmux", true, false);
+        assert_eq!(started, ["crash-a", "crash-a"], "fleet_wake.resume_tries_per_boot is 2: {wake:?}");
+        assert_eq!(told.len(), 1, "its lead, once: {told:?} {wake:?}");
+        assert!(told[0].starts_with("the-lead|seats/stays-down/crash-a@") && told[0].contains("fleet seat resume crash-a"), "{told:?}");
     }
 
     // danger: reached-people: an agent that ended with an Orca update stays down and nobody is told
@@ -3903,7 +4082,6 @@ mod relaunch_tests {
         fs::set_permissions(&cv, fs::Permissions::from_mode(0o755)).unwrap();
         let mut settings: Value = serde_json::from_slice(&fs::read(global.join("settings.json")).unwrap()).unwrap();
         settings["sessions.cv_exe"] = json!(cv.to_string_lossy());
-        settings["fleetd.stat_racy_s"] = json!(0);
         fs::write(global.join("settings.json"), settings.to_string()).unwrap();
         let path = global.join("fleetd-front/seats/me.json");
         let mut seat: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -3970,7 +4148,6 @@ mod relaunch_tests {
         fs::set_permissions(&cv, fs::Permissions::from_mode(0o755)).unwrap();
         let mut settings: Value = serde_json::from_slice(&fs::read(global.join("settings.json")).unwrap()).unwrap();
         settings["sessions.cv_exe"] = json!(cv.to_string_lossy());
-        settings["fleetd.stat_racy_s"] = json!(0);
         fs::write(global.join("settings.json"), settings.to_string()).unwrap();
         let path = global.join("fleetd-front/seats/me.json");
         let mut seat: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -4452,8 +4629,8 @@ mod relaunch_tests {
     #[test]
     fn the_last_stop_check_reads_past_a_hookless_seats_cached_quiet_pane() {
         use std::os::unix::fs::PermissionsExt;
-        let env = Env::new("quiet-cache-at-stop", "", false, true, json!({"seats.pane_list_max_age_s": 300,
-            "fleetd.request_spawn": false}));
+        let mut env = Env::new("quiet-cache-at-stop", "", false, true, json!({"fleetd.request_spawn": false}));
+        env.duty.timings.pane_list_max_age_s = Some(300.0);
         let global = env.root.join("_global");
         let (exe, listed) = (env.root.join("orca"), env.root.join("listed"));
         let screen = env.root.join("screen");
@@ -4495,7 +4672,7 @@ mod relaunch_tests {
         let (rc, text) = env.relaunch(&[]);
         let ev = env.events();
         assert_eq!(rc, 0, "{text} {ev:?}");
-        assert!(text.contains("queued") && text.contains("nothing was typed") && text.contains("seats.relaunch_drain_s"), "{text}");
+        assert!(text.contains("queued") && text.contains("nothing was typed") && text.contains("600s"), "{text}");
         assert!(ev.is_empty(), "nothing typed, stopped or started: {ev:?}");
         assert!(env.old_alive());
         let doc = crate::relaunchqueue::read(&env.root.join("_global/fleetd-front/seats"), "me").expect("the drain is queued");
@@ -4679,7 +4856,8 @@ mod relaunch_tests {
 
     #[test]
     fn a_queued_vendor_drain_past_its_bound_stays_queued_naming_its_surviving_pid_until_a_real_restart() {
-        let env = Env::new("drain-bound", "", true, false, json!({"seats.relaunch_drain_s": 0}));
+        let mut env = Env::new("drain-bound", "", true, false, json!({}));
+        env.duty.timings.relaunch_drain_s = Some(0.0);
         let (rc, text) = env.relaunch(&[]);
         assert_eq!(rc, 0, "{text}");
         let records = env.root.join("_global/fleetd-front/seats");
@@ -4894,12 +5072,12 @@ mod relaunch_tests {
         }
         // One restart, one beginning and one asker: the intent carries the typed queue's.
         let resident = crate::wake::relaunch::current_resident(&env.duty.proc_root);
-        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demobd-expert", "t", "h", "/exit", &Default::default(), false);
+        let mut doc = crate::relaunchqueue::record("me", &[], "fleet-demogd-expert", "t", "h", "/exit", &Default::default(), false);
         doc.insert(crate::relaunchqueue::TYPED_AT.into(), json!(now - 65.0));
         crate::relaunchqueue::write(&records, "me", &doc).unwrap();
         let intent = crate::wake::relaunch::write_intent(&records, "me", &[], "seat-wake", false, &resident).unwrap();
         crate::relaunchqueue::remove(&records, "me");
-        let first = format!("it is restarting since {}, asked by fleet-demobd-expert", crate::record::epoch_ts(now - 65.0).unwrap());
+        let first = format!("it is restarting since {}, asked by fleet-demogd-expert", crate::record::epoch_ts(now - 65.0).unwrap());
         let (rc, text) = env.seat(&["state", "me"]);
         assert!(rc == 0 && text.contains(&first), "{first}: {text}");
         // The start is made and took both away (8:12:49 to 8:12:58 PM: Unknown, "seen in chat 101 s ago"): until the new
@@ -4920,7 +5098,7 @@ mod relaunch_tests {
         ] {
             env.duty.register().update_map("me", |rec| {
                 rec.insert("started_at".into(), json!(now - ago));
-                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demobd-expert", "started": now - ago}));
+                rec.insert(crate::wake::relaunch::RESTARTED.into(), json!({"since": now - asked, "by": "fleet-demogd-expert", "started": now - ago}));
                 if answers {
                     rec.insert("harness".into(), json!("claude-native"));
                     rec.insert("config_home".into(), json!(home.to_str().unwrap()));
@@ -5095,17 +5273,34 @@ mod relaunch_tests {
         assert_eq!(verdict.state, crate::state::LISTENING, "{:?}", facts.details);
     }
 
+/// TOOTH: the box read right after a typed first turn was still empty and read as "taken", the Enter was lost, and
+/// the line stood there; the next line fleet typed went in glued to it, and where no line followed the agent never
+/// began.
+    #[test]
+    fn a_first_turn_left_standing_in_its_box_gets_its_enter_again() {
+        let mut env = pi("pi-lost-enter", json!({"beacons.rearm_verify_s": 20}));
+        env.duty.timings.pane_busy_s = Some(0.2);
+        turn_ended(&env);
+        let line = "read your room and answer what is asked of you there";
+        let (rc, text) = env.relaunch(&["--now", "--first-turn", line]);
+        assert_eq!(rc, 0, "{text} {:?}", env.events());
+        assert!(env.wait_seen(Duration::from_secs(15), |s| s.events.iter().any(|e| e.contains(line))), "never typed: {:?}", env.events());
+        env.host.seen.lock().unwrap().screen = format!("────────\n❯ {line}\n────────\n");
+        assert!(env.wait_seen(Duration::from_secs(10), |s| s.events.iter().any(|e| e == "send \"\" enter=true")),
+            "its Enter was not typed again: {:?}", env.events());
+    }
+
     #[test]
     fn a_start_answers_its_clis_resume_directory_question_once() {
         let asks = " Resume this session from which directory?\n \u{276d} 1 Session's original directory\n   2 Use current directory once\n   3 Remember current directory\n \u{2191}\u{2193} select \u{b7} \u{21b5} confirm \u{b7} esc cancel\n";
-        let knobs = json!({"seats.blocking_prompt_watch_s": 0.2,
-                           "seats.blocking_prompts": ["Resume this session from which directory? => 3 enter"]});
+        let knobs = json!({"seats.blocking_prompts": ["Resume this session from which directory? => 3 enter"]});
         for (words, screen, answered) in [
             (&["resume", "me", "--no-first-turn"][..], asks, true),
             (&["relaunch", "me", "--no-drain", "--no-first-turn"][..], asks, true),
             (&["resume", "me", "--no-first-turn"][..], "devin> ready\n", false),
         ] {
             let mut env = Env::new("cli-prompt", "", false, true, knobs.clone());
+            env.duty.timings.blocking_prompt_watch_s = Some(0.2);
             env.duty.timings.pane_busy_s = Some(0.05);
             fs::remove_dir_all(&env.host.old_proc).unwrap();
             *env.census.lock().unwrap() = Census::default();
@@ -5122,7 +5317,7 @@ mod relaunch_tests {
                     env.events()
                 );
             }
-            let want_log = if answered { "answered `3 enter`" } else { "no known CLI prompt showed" };
+            let want_log = if answered { "answered `3 enter`" } else { "no known question of its own" };
             let mut log = String::new();
             let _ = crate::testwait::seen(|| {
                 log = fs::read_to_string(&log_path).unwrap_or_default();
@@ -5134,7 +5329,7 @@ mod relaunch_tests {
                 assert_eq!(env.host.seen.lock().unwrap().sent_to.last().map(String::as_str), Some("pane-new"), "answered in the new pane");
                 assert!(log.contains("answered `3 enter`"), "{words:?}: its outcome is logged: {log}");
             } else {
-                assert!(log.contains("no known CLI prompt showed"), "{words:?}: prompt watch must finish cleanly: {log}");
+                assert!(log.contains("no known question of its own"), "{words:?}: prompt watch must finish cleanly: {log}");
             }
         }
     }
@@ -5145,7 +5340,7 @@ mod relaunch_tests {
     fn a_start_after_a_rehome_answers_claude_codes_account_question() {
         let page = " This session belongs to another account\n\n Started as    another account\n Logged in as  seat-x@example.com\n\n \u{276f} Exit Claude Code\n   Change login\n   Copy to seat-x@example.com and continue\n\n enter to confirm \u{b7} esc to exit\n";
         let drifted: &str = &page.replace("Copy to seat-x@example.com and continue", "Share with seat-x@example.com");
-        let knobs = |never: &Value, order: &[&str], row: &str| json!({"seats.blocking_prompt_watch_s": 0.2, "autoswitch.account_copy_never": never,
+        let knobs = |never: &Value, order: &[&str], row: &str| json!({"autoswitch.account_copy_never": never,
             "switchrule.fallback_order": order, "seats.blocking_prompts": [row]});
         let both: &[&str] = &["seat-a@example.com", "seat-x@example.com"];
         let named = "This session belongs to another account";
@@ -5162,6 +5357,7 @@ mod relaunch_tests {
             (&["resume", "me", "--no-first-turn"][..], false, json!([]), both, named, page, "no home a rehome moved it from"),
         ] {
             let mut env = Env::new("account-copy", "", false, true, knobs(&never, order, row));
+            env.duty.timings.blocking_prompt_watch_s = Some(0.2);
             env.duty.timings.pane_busy_s = Some(0.05);
             fs::remove_dir_all(&env.host.old_proc).unwrap();
             *env.census.lock().unwrap() = Census::default();
@@ -5198,7 +5394,6 @@ mod relaunch_tests {
     }
 
 
-    const DIALOG: &str = "Exit and stop tasks";
     /// The page a typed `/exit` opens while background work runs (a `seats.blocking_prompts` row, named only).
     use crate::cliprompt::tests::CLAUDE_EXIT_DIALOG as EXIT_DIALOG;
 
@@ -5512,12 +5707,16 @@ mod relaunch_tests {
     impl Env {
         /// `me` as a claude seat whose session transcript holds `transcript`, its turn running (its exit does not end it).
         fn claude(tag: &str, transcript: &str) -> Env {
-            let mut env = Env::new(tag, "", false, false, json!({"seats.relaunch_now_dialog": DIALOG, "seats.submit_settle_s": 0}));
+            let mut env = Env::new(tag, "", false, false, json!({}));
             // Over the guarded host every production typer gets (crate::host::Typing): a plain send into a pane at a
             // seats.blocking_prompts question is refused, so only the key door's answer types there.
             let (built, global) = (env.host.clone(), env.root.join("_global"));
             env.duty.host_fn = Some(Arc::new(move |_| {
-                let settings = super::DutyHostSettings { global: &global, state_root: &global.join("fleetd-front") };
+                let settings = super::TimedHostSettings {
+                    inner: super::DutyHostSettings { global: &global, state_root: &global.join("fleetd-front") },
+                    pane_tail_ttl_s: None,
+                    submit_settle_s: Some(0.0),
+                };
                 Ok(Box::new(crate::host::Typing::over(Box::new(built.clone()), global.clone(), &settings)) as Box<dyn PaneHost>)
             }));
             let cfg = env.root.join("cfg");
@@ -5850,6 +6049,79 @@ mod relaunch_tests {
         let _ = fs::remove_dir_all(&env.root);
     }
 
+    /// Fault 4: `armed_now` must not report pre-`/exit` session timers armed/carried before `record["started_at"]`,
+    /// while keeping timers armed or carried at/after `started_at` and still ending fired one-shots.
+    #[test]
+    fn armed_now_ignores_pre_restart_timers_and_keeps_current_process_timers() {
+        use fleetd_infra::time::{UtcTimestamp, Zone};
+        let (now, zone) = (UtcTimestamp::now().map_or(0, |t| t.as_unix_f64() as i64), Zone::local());
+        let stamp = |s: i64| UtcTimestamp::from_unix_parts(s, 0).unwrap().format_utc_seconds();
+        let at_cron = |s: i64| {
+            let (_, month, day) = zone.date_at(s);
+            let of_day = s.saturating_add(zone.offset_at(s)).rem_euclid(86_400);
+            format!("{} {} {day} {month} *", of_day / 60 % 60, of_day / 3_600)
+        };
+        let cron_call = |tid: &str, jid: &str, cron: &str, prompt: &str, recurring: bool, s: i64| {
+            let ts = stamp(s);
+            tline(json!({"type": "assistant", "timestamp": ts, "message": {"content": [{"type": "tool_use", "id": tid, "name": "CronCreate", "input": {"cron": cron, "prompt": prompt, "recurring": recurring}}]}}))
+                + &tline(json!({"type": "user", "timestamp": ts, "message": {"content": [{"type": "tool_result", "tool_use_id": tid, "content": format!("Created job {jid}")}]}, "toolUseResult": {"id": jid, "recurring": recurring}}))
+        };
+        let pre_carry = tline(json!({
+            "type": "attachment", "timestamp": stamp(now - 600),
+            "attachment": {"type": "session_cron_carry", "tasks": [
+                {"id": "j_pre", "cron": "*/15 * * * *", "prompt": "PRE-EXIT-CRON", "recurring": true, "createdAt": (now - 3600) * 1000}
+            ]}
+        }));
+        let post_carry = tline(json!({
+            "type": "attachment", "timestamp": stamp(now - 30),
+            "attachment": {"type": "session_cron_carry", "tasks": [
+                {"id": "j_carried", "cron": "0 * * * *", "prompt": "CARRIED-POST-START", "recurring": true, "createdAt": (now - 3600) * 1000},
+                {"id": "j_post", "cron": "*/5 * * * *", "prompt": "POST-RESTART-CRON", "recurring": true, "createdAt": (now - 120) * 1000}
+            ]}
+        }));
+        let history = cron_call("tu_pre", "j_pre", "*/15 * * * *", "PRE-EXIT-CRON", true, now - 3600)
+            + &pre_carry
+            + &cron_call("tu_post", "j_post", "*/5 * * * *", "POST-RESTART-CRON", true, now - 120)
+            + &cron_call("tu_fire", "j_fire", &at_cron(now + 86_400), "POST-RESTART-FIRED", false, now - 100)
+            + &tline(json!({"type": "system", "subtype": "scheduled_task_fire", "timestamp": stamp(now - 60), "taskId": "j_fire"}))
+            + &cron_call("tu_fire2", "j_fire2", &at_cron(now + 86_400), "POST-RESTART-FIRED-NOTS", false, now - 90)
+            + &tline(json!({"type": "system", "subtype": "scheduled_task_fire", "taskId": "j_fire2"}));
+        let env = Env::claude("armed-now-relaunch", &history);
+        let record = json!({
+            "harness": "claude-native",
+            "session": SID,
+            "config_home": env.root.join("cfg"),
+            "started_at": (now - 300) as f64
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let got = super::relaunch::armed_now(&record).expect("armed_now reads");
+        let prompts: Vec<&str> = got.armed.iter().map(|(t, _)| t.prompt.as_str()).collect();
+        assert!(!prompts.contains(&"PRE-EXIT-CRON"), "pre-/exit timer leaked as armed: {prompts:?}");
+        assert!(prompts.contains(&"POST-RESTART-CRON"), "post-restart timer missing: {prompts:?}");
+        assert!(!prompts.contains(&"POST-RESTART-FIRED"), "fired one-shot still listed: {prompts:?}");
+        assert!(!prompts.contains(&"POST-RESTART-FIRED-NOTS"), "untimestamped fired one-shot still listed: {prompts:?}");
+        // A post-restart carry (e.g., compaction after SIGTERM resume) still keeps timers it names even if createdAt < started_at.
+        let env2 = Env::claude("armed-now-carry", &(history + &post_carry));
+        let record2 = json!({
+            "harness": "claude-native",
+            "session": SID,
+            "config_home": env2.root.join("cfg"),
+            "started_at": (now - 300) as f64
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let got2 = super::relaunch::armed_now(&record2).expect("armed_now reads with post-start carry");
+        let prompts2: Vec<&str> = got2.armed.iter().map(|(t, _)| t.prompt.as_str()).collect();
+        assert!(prompts2.contains(&"CARRIED-POST-START"), "post-restart carried timer missing: {prompts2:?}");
+        assert!(prompts2.contains(&"POST-RESTART-CRON"), "post-restart timer missing after carry: {prompts2:?}");
+        assert!(!prompts2.contains(&"PRE-EXIT-CRON"), "pre-/exit timer leaked after carry: {prompts2:?}");
+        let _ = fs::remove_dir_all(&env.root);
+        let _ = fs::remove_dir_all(&env2.root);
+    }
+
     /// /exit ends every in-process background agent, so a live one (by the transcript, or its row under the pane's
     /// footer) never has the exit typed over it: the relaunch is ACCEPTED and queued with nothing typed, does not fire
     /// while the work runs, and fires (types the exit) at the first look that reads the seat between turns with none
@@ -6071,7 +6343,7 @@ mod relaunch_tests {
         let mut env = Env::claude("dialog-stale", &(quiet_session() + &stale));
         let started = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64() - 3600.0;
         env.duty.background_census = Some(crate::foldswitch::Censuses {
-            // Its transcript is past subagent_cap.live_max_age_s: the census reads it not running.
+            // Its transcript is past DEFAULT_LIVE_MAX_AGE_S (4 h): the census reads it not running.
             alive: Arc::new(|_, _| Some(false)),
             settle: Arc::new(|_, _| Some(Vec::new())),
             started: Arc::new(move |_| Some(started)),
@@ -6744,7 +7016,7 @@ mod relaunch_tests {
             let mut r = rec("sleeping");
             // The sleeping expert: its goal ended and its seat was stopped on purpose.
             r["expert"] = json!({"topic": "fleetd front", "sid": SID, "until": now - 3600.0});
-            r["stopped"] = json!({"by": "fleet-demobd-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
+            r["stopped"] = json!({"by": "fleet-demogd-expert", "at": crate::wake::rest::epoch_ts(now - 3600.0)});
             r
         });
         let proc_of = |pid: i32, comm: &str| {
@@ -6877,6 +7149,48 @@ mod relaunch_tests {
         // A competing start that moved the record in between is never rolled back.
         let err = record_start(&env.duty.register(), "me", &prior, &launch, None).unwrap_err();
         assert!(err.contains("changed"), "{err}");
+    }
+
+    /// A stop and at once a start: the waker's look clears the ended process between the start's read of the record and its
+    /// write, or binds the new one where the start proved none, as under a host whose panes no process names. The start is still
+    /// the record's; a process on another talk refuses it.
+    #[test]
+    fn a_start_is_recorded_though_the_live_set_look_cleared_the_ended_process_meanwhile() {
+        use crate::wake::rebind::{record_start, Launch};
+        let own = || Some(crate::wake::rebind::Proven { pid: 999, identity: "proc:77".into(), session: None });
+        for (now, proven, goes) in [
+            (json!([null, null, "s-1"]), None, Some(json!(null))), (json!([4242, "proc:7", "s-1"]), None, Some(json!(4242))), (json!([4242, "proc:7", "s-2"]), None, None),
+            (json!([4242, "proc:7", "s-1"]), own(), Some(json!(999))),
+        ] {
+            let env = Env::claude("rebind-cleared-pid", &quiet_session());
+            let register = env.duty.register();
+            let set = |row: &Value| register.update_map("me", |r| { for (at, k) in ["session_pid", "session_pid_identity", "session"].iter().enumerate() { r.insert((*k).into(), row[at].clone()); } true }).unwrap();
+            assert!(set(&json!([133062, "proc:1", "s-0"])));
+            let prior = register.get_map("me").unwrap().unwrap();
+            assert!(set(&now));
+            let launch = Launch { handle: "pane-1", pane_key: None, by: "spawn", asked_by: None, session: Some("s-1"), role: None, started: None };
+            let said = record_start(&register, "me", &prior, &launch, proven);
+            assert_eq!(said.is_ok(), goes.is_some(), "{now}: {said:?}");
+            let after = register.get_map("me").unwrap().unwrap();
+            assert_eq!(after.get("started_by") == Some(&json!("spawn")), goes.is_some(), "{after:?}");
+            assert!(goes.is_none_or(|pid| after["session_pid"] == pid && after["session"] == json!("s-1")), "{after:?}");
+        }
+    }
+
+    /// A start that comes while a stop still ends the process is told of the stop, never that the agent runs.
+    #[test]
+    fn a_start_during_a_stop_is_told_that_the_seat_is_being_stopped() {
+        let env = Env::claude("start-in-stop", &quiet_session());
+        let held = env.duty.hold_start("me", &format!("{}admin", super::start::STOPS)).unwrap();
+        for verb in ["spawn", "stop"] {
+            let (rc, text) = env.seat(&[verb, "me"]);
+            assert!(rc == 1 && text.contains("me is being stopped, asked by admin at ") && !text.contains("still running"), "{verb}: {text}");
+        }
+        drop(held);
+        let held = env.duty.hold_start("me", "admin").unwrap();
+        let (_, text) = env.seat(&["spawn", "me"]);
+        assert!(text.contains("a start or relaunch of me that admin at ") && text.contains("asked is still running"), "{text}");
+        drop(held);
     }
 
     #[test]
@@ -7212,6 +7526,60 @@ mod relaunch_tests {
         assert!(line.contains(&format!("--session {id}")), "the line resumes the id the record names ({id}): {line}");
     }
 
+    /// The start enters its own seat, with no look at all, and leaves every other member as it stood.
+    #[test]
+    fn a_start_enters_its_seat_into_the_live_set_itself() {
+        let env = Env::new("oc-live-by-start", "", false, true, json!({}));
+        opencode_seat(&env, "oc", None);
+        let sets = env.root.join("_global/.state/resume-live-set");
+        fs::create_dir_all(&sets).unwrap();
+        let path = sets.join(format!("{}.json", crate::waketick::host_boot_id().unwrap()));
+        let other = json!({"session": "s-1", "via": "live", "last_live": crate::wake::rest::epoch_ts(crate::record::now_epoch() - 60.0)});
+        fs::write(&path, json!({"v": 1, "seats": {"other": other}}).to_string()).unwrap();
+        let (rc, text) = env.seat(&["spawn", "oc", "--no-first-turn"]);
+        assert_eq!(rc, 0, "{text}");
+        let set: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(set["seats"]["oc"]["via"], "live", "{set}");
+        assert_eq!(set["seats"]["other"], other, "{set}");
+    }
+
+    /// A machine or box that stops soon after a start still brings the seat back: the next boot reads the live set, so a
+    /// start has it written at the waker's next look, not one `seats.live_set_every_s` later.
+    #[test]
+    fn a_started_seat_stands_in_the_live_set_at_the_wakers_next_look() {
+        let mut env = Env::new("oc-live-at-start", "", false, true, json!({"bones.seat_wake.look_s": 1, "seats.seat_wake": true, "fleet_wake.boot_settle_s": 3600}));
+        opencode_seat(&env, "oc", None);
+        let seen = env.host.seen.clone();
+        env.duty.census_fn = Some(Arc::new(move |_| {
+            let mut census = Census::default();
+            if !seen.lock().unwrap().starts.is_empty() {
+                census.rows.push(Row {
+                    pid: 901, ppid: LEADER, starttime: 77, comm: "opencode".into(), kind: Kind::Anthropic, cli: "opencode",
+                    seat: Some("oc".into()), home: None, session: None, session_via: None, attribution: "env", family_env: None, session_shared: false, harness_pid: None,
+                    cwd: None, pane: Some("pane-1".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
+                });
+                census.by_seat.insert("oc".into(), vec![901]);
+            }
+            census
+        }));
+        let global = env.root.join("_global");
+        let duty = Arc::new(std::mem::replace(&mut env.duty, SeatsDuty::new(&global, &global.join("fleetd-front"), None)));
+        let bones = fleetd_bones::Bones::start(&global).unwrap();
+        crate::waketick::mount(&bones, Arc::clone(&duty)).unwrap();
+        crate::testwait::until("the waker's first look", || bones.job(crate::waketick::TICK).is_some_and(|j| j.runs >= 1));
+        let req = json!({"op": WORDS_OP, "words": ["seat", "spawn", "oc", "--no-first-turn"]});
+        let caller = json!({"name": "lead", "capabilities": ["seats.manage"]});
+        let call = Call { op: WORDS_OP, request: req.as_object().unwrap(), caller: Some(&caller), roster: &NoRoster, deadline: Instant::now() + Duration::from_secs(60) };
+        let ans = duty.call(&call).unwrap();
+        assert_eq!(ans["rc"], 0, "{ans}");
+        let path = global.join(".state").join("resume-live-set").join(format!("{}.json", crate::waketick::host_boot_id().unwrap()));
+        crate::testwait::until("the started seat in this boot's live set", || {
+            let _ = bones.ask(crate::waketick::TICK);
+            fs::read_to_string(&path).is_ok_and(|t| t.contains("\"oc\""))
+        });
+        bones.stop();
+    }
+
     #[test]
     fn a_start_puts_the_seat_on_its_team_and_then_says_nothing() {
         let env = Env::new("oc-team", "", false, true, json!({}));
@@ -7254,22 +7622,116 @@ mod relaunch_tests {
         assert_eq!(recorded_session(&env, "oc").as_deref(), Some(id.as_str()), "the record keeps the one id");
     }
 
-    /// TOOTH: a resumed opencode seat's first turn stood unsent in its input box, so it never armed and nothing woke
-    /// it. A fresh start still carries the turn on its line; a resume leaves it off and types it.
+    /// TOOTH: an opencode seat's first turn on its line can stand unsent in its input box, and then every wake is held
+    /// back. Both leave it off the line and type it, and a second start takes the line of the first over.
     #[test]
-    fn opencode_a_resumed_seats_first_turn_is_typed_and_never_left_in_its_box() {
+    fn opencode_a_seats_first_turn_is_typed_and_never_left_in_its_box() {
+        let typed = "first turn: typed into pane pane-new once it reads between turns";
         let env = Env::new("oc-turn", "", false, true, json!({}));
         *env.census.lock().unwrap() = Census::default();
         opencode_seat(&env, "oc", None);
-        let (rc, text) = env.seat(&["spawn", "oc", "--first-turn", "say hello"]);
+        let (rc, text) = env.seat(&["spawn", "oc", "--no-first-turn"]);
         assert_eq!(rc, 0, "{text}");
         let id = recorded_session(&env, "oc").expect("the first start recorded its minted session");
         let (rc, text) = env.seat(&["resume", "oc"]);
+        assert_eq!((rc, text.matches(typed).count()), (0, 1), "{text}");
+        let fresh = Env::new("oc-turn-fresh", "", false, true, json!({}));
+        *fresh.census.lock().unwrap() = Census::default();
+        opencode_seat(&fresh, "oc", None);
+        let (rc, text) = fresh.seat(&["spawn", "oc", "--first-turn", "say hello"]);
+        assert_eq!((rc, text.matches(typed).count()), (0, 1), "{text}");
+        // The toy host reuses pane-new. Resume publishes a new launch, not a second
+        // observer of the spawn. Only another observer of that resume is a duplicate.
+        let (rc, text) = fresh.seat(&["resume", "oc"]);
+        assert_eq!((rc, text.matches(typed).count()), (0, 1), "the start after a killed one types its own: {text}");
+        let duplicate = super::arm_typed_turn(&fresh.duty, "oc", "pane-new", "duplicate");
+        assert!(duplicate.contains("a line for this pane is already queued") && !duplicate.contains(typed), "{duplicate}");
+        // A wake that comes in before it waits: it is held, and asked again by the next pass.
+        let wake = super::seat_type_as(&fresh.duty, "oc", "beacons", "read room box");
+        assert!(matches!(&wake, super::TypeAs::Held(why) if why.contains("first turn")), "{wake:?}");
+        let lines = [start_lines(&env), start_lines(&fresh)].concat();
+        assert!(lines.len() == 4 && lines[1].contains(&format!("--session {id}")), "{lines:?}");
+        assert!(lines.iter().all(|l| !l.contains("--prompt") && !l.contains("say hello")), "{lines:?}");
+    }
+
+    /// A start slower than the 10 s a still window takes to read between turns: its first turn went into a window with no box and was lost.
+    #[test]
+    fn opencode_a_first_turn_waits_for_the_box_of_a_slow_start() {
+        // danger: never-works-again: the agent is told nothing, and its log says it was
+        let mut env = Env::new("oc-slow", "", false, true, json!({}));
+        env.duty.timings.pane_busy_s = Some(0.05);
+        opencode_seat(&env, "oc", None);
+        let (rc, text) = env.seat(&["spawn", "oc", "--no-first-turn"]);
         assert_eq!(rc, 0, "{text}");
-        assert!(text.contains("first turn: typed into pane pane-new once it reads between turns"), "{text}");
-        let lines = start_lines(&env);
-        assert!(lines[0].contains("--prompt") && lines[0].contains("say hello"), "a fresh start carries its turn: {}", lines[0]);
-        assert!(lines[1].contains(&format!("--session {id}")) && !lines[1].contains("--prompt"), "a resume leaves it off its line: {}", lines[1]);
+        process(&env, 999, 1, 999, &["/opt/bin/opencode", "--standalone"], "/dev/pts/9");
+        *env.census.lock().unwrap() = {
+            let mut census = Census::default();
+            census.rows.push(Row {
+                pid: 999, ppid: 1, starttime: 50, comm: "opencode".into(), kind: Kind::Vendor, cli: "vendor",
+                seat: Some("oc".into()), home: None, session: None, session_via: None, attribution: "env", family_env: None, session_shared: false, harness_pid: None,
+                cwd: None, pane: Some("pane-new".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
+            });
+            census.by_seat.insert("oc".into(), vec![999]);
+            census
+        };
+        {
+            let mut seen = env.host.seen.lock().unwrap();
+            (seen.screen_only, seen.screen) = (true, "\n\n".to_owned());
+        }
+        // The double's window is no turn reader's, so its hook record says what a still window does: between turns.
+        let hooks = env.root.join("_global/.state/reflex-state").join(recorded_session(&env, "oc").unwrap());
+        fs::create_dir_all(&hooks).unwrap();
+        let now = crate::record::now_epoch();
+        fs::write(hooks.join("counters.json"), json!({"call-at": now - 50.0, "turn-opened-at": now - 60.0, "turn-ended-at": now - 20.0}).to_string()).unwrap();
+        let said = super::arm_typed_turn(&env.duty, "oc", "pane-new", "hello agent");
+        assert!(said.contains("first turn: typed into pane pane-new once"), "{said}");
+        let hello = |s: &Seen| s.events.iter().filter(|e| e.contains("hello agent")).count();
+        assert!(!env.wait_seen(Duration::from_secs(2), |s| hello(s) > 0), "typed into a window with no box: {:?}", env.events());
+        env.host.seen.lock().unwrap().screen = crate::cliprompt::tests::OPENCODE_251_IDLE.to_owned();
+        assert!(env.wait_seen(crate::testwait::HANG, |s| hello(s) == 1), "it goes in once the box is there: {:?}", env.events());
+    }
+
+    /// A generic `harness: "vendor-cli"` seat with an unlisted `cli` has no known box grammar,
+    /// so `arm_typed_turn` must not lock its first turn behind `Gated::unread_box` (`known == false`).
+    #[test]
+    fn generic_vendor_cli_first_turn_is_not_blocked_by_unread_box() {
+        let mut env = Env::new("vendor-unlisted", "", false, true, json!({}));
+        env.duty.timings.pane_busy_s = Some(0.05);
+        let global = env.root.join("_global");
+        fs::create_dir_all(global.join("seats")).unwrap();
+        fs::create_dir_all(global.join("keys")).unwrap();
+        fs::write(global.join("keys/vc.json"), "{\"public_key_hex\":\"0011223344556677\"}\n").unwrap();
+        let work = env.root.join("repo");
+        let rec = json!({
+            "v": 2, "seat": "vc", "harness": "vendor-cli", "cli": "unlisted-custom-cli",
+            "pane_host": "double", "handle": "pane-vc", "worktree": work.to_string_lossy(),
+            "agent_cmd": format!("cd {} && exec unlisted-custom-cli", work.display()),
+            "session": "vc-session-1", "started_at": crate::record::now_epoch() - 120.0
+        });
+        fs::write(global.join("fleetd-front/seats/vc.json"), rec.to_string()).unwrap();
+        process(&env, 998, 1, 998, &["/opt/bin/unlisted-custom-cli"], "/dev/pts/8");
+        *env.census.lock().unwrap() = {
+            let mut census = Census::default();
+            census.rows.push(Row {
+                pid: 998, ppid: 1, starttime: 50, comm: "unlisted-custom-cli".into(), kind: Kind::Vendor, cli: "vendor",
+                seat: Some("vc".into()), home: None, session: None, session_via: None, attribution: "env", family_env: None, session_shared: false, harness_pid: None,
+                cwd: None, pane: Some("pane-vc".into()), leader: Some(LEADER), parent_pid: None, headless: false, child: false,
+            });
+            census.by_seat.insert("vc".into(), vec![998]);
+            census
+        };
+        {
+            let mut seen = env.host.seen.lock().unwrap();
+            (seen.screen_only, seen.screen) = (true, "\n\n".to_owned());
+        }
+        let hooks = env.root.join("_global/.state/reflex-state/vc-session-1");
+        fs::create_dir_all(&hooks).unwrap();
+        let now = crate::record::now_epoch();
+        fs::write(hooks.join("counters.json"), json!({"call-at": now - 50.0, "turn-opened-at": now - 60.0, "turn-ended-at": now - 20.0}).to_string()).unwrap();
+        let said = super::arm_typed_turn(&env.duty, "vc", "pane-vc", "hello generic vendor");
+        assert!(said.contains("first turn typed into pane pane-vc") || said.contains("first turn: typed into pane pane-vc once"), "{said}");
+        let hello = |s: &Seen| s.events.iter().filter(|e| e.contains("hello generic vendor")).count();
+        assert!(env.wait_seen(Duration::from_secs(2), |s| hello(s) == 1), "generic vendor-cli should not block on unread_box: {:?}", env.events());
     }
 
     /// The mint is row data: only the opencode row names a shape. A family that names none (devin here) gets
@@ -7584,6 +8046,8 @@ mod relaunch_tests {
         assert_eq!((census.by_seat.get("oc"), census.by_seat.get("oc-before")), (Some(&vec![OLD_PID]), None), "the census files it under the seat's current name: {:?}", census.rows);
         let (rc, text) = env.words(&["seat", "relaunch", "oc", "--no-drain", "--no-first-turn"]);
         assert_eq!((rc, env.events()), (0, vec!["stop pane-1".to_owned(), "start old_alive=false".to_owned()]), "{text}");
+        let (rc, text) = env.words(&["seat", "status", "oc-before"]);
+        assert!(rc == 0 && text.lines().any(|l| l.starts_with("oc ")), "the former name reads the seat it is now: {text}");
     }
 
     /// A relaunch intent its resident left behind, for `seat`: the resident is gone, so the replay reads it lost.
@@ -7652,11 +8116,8 @@ mod relaunch_tests {
     /// Every answer names the form that works for the family, and a family with an exit text is still told `--now`.
     #[test]
     fn every_answer_names_the_relaunch_its_family_takes() {
-        let env = opencode_on_a_real_walk("oc-advice");
-        let path = env.root.join("_global/settings.json");
-        let mut settings: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
-        settings["seats.relaunch_drain_s"] = json!(0);
-        fs::write(&path, settings.to_string()).unwrap();
+        let mut env = opencode_on_a_real_walk("oc-advice");
+        env.duty.timings.relaunch_drain_s = Some(0.0);
         process(&env, OLD_PID, 1, OLD_PID, &["/opt/bin/opencode2", "--standalone"], "/dev/pts/9");
         let works = "fleet seat relaunch oc --no-drain";
         let (rc, queued) = env.words(&["seat", "relaunch", "oc", "--no-first-turn"]);
@@ -7866,23 +8327,37 @@ mod relaunch_tests {
     // danger: reached-people: a seat left running in two windows, two agents under one name.
     #[test]
     fn a_fold_onto_another_session_ends_the_seats_old_window_or_says_it_stands() {
-        for (proven, counted) in [(true, true), (false, true), (true, false)] {
+        let mut failures = Vec::new();
+        for (flag, proven, count) in [
+            (None, true, Some(0)), (None, false, Some(0)), (None, true, None), (None, true, Some(1)),
+            (Some("--force"), true, Some(0)), (Some("--force"), true, Some(1)), (Some("--force"), true, None),
+            (Some("--no-drain"), true, Some(0)), (Some("--no-drain"), true, Some(1)), (Some("--no-drain"), true, None),
+        ] {
             let mut env = Env::new("fold-old-window", "", true, true, json!({}));
             env.duty.helper_census = Some(crate::atrest::HelperCensus { claude_rows: Arc::new(|_| Ok(Vec::new())), devin_sessions: Arc::new(|_, _, _| Ok(Default::default())),
-                seat_helpers: Arc::new(move |_, _, _| if counted { Ok(0) } else { Err("its sessions did not read".to_owned()) }) });
+                seat_helpers: Arc::new(move |_, _, _| count.ok_or_else(|| "its sessions did not read".to_owned())) });
             shows_in_its_new_pane(&env);
             // Another process leads the pane the host lists: nothing proves it is the seat's.
             if !proven { env.host.seen.lock().unwrap().pane = Some(Pane { handle: "pane-1".into(), alive: true, leader: Some(555), ..Pane::default() }); }
-            let (rc, text) = env.relaunch(&["--session", OTHER, "--no-first-turn"]);
-            assert_eq!(rc, 0, "{text}");
+            let mut args = vec!["--session", OTHER, "--no-first-turn"];
+            args.extend(flag);
+            let (rc, text) = env.relaunch(&args);
             let log = fs::read_to_string(env.root.join("_global/fleetd-front/seats/me.relaunch.log")).unwrap();
-            let ends = proven && counted;
-            let says = if ends { "its old window was ended" } else if counted { "ITS OLD WINDOW STILL STANDS" } else { "its helpers could not be counted" };
-            assert!(text.contains(says) && log.contains(says), "{text}\n{log}");
+            let ends = proven && count == Some(0);
+            let says = match count {
+                Some(0) if proven => "its old window was ended",
+                Some(0) => "ITS OLD WINDOW STILL STANDS",
+                Some(_) => "1 helper(s) of it run",
+                None => "its helpers could not be counted",
+            };
             let stops = env.events().iter().filter(|e| e.starts_with("stop ")).cloned().collect::<Vec<_>>();
-            assert_eq!(stops, if ends { vec!["stop pane-1".to_owned()] } else { Vec::new() }, "{text}");
-            assert_eq!(env.old_alive(), !ends, "{text}");
+            let expected = if ends { vec!["stop pane-1"] } else { Vec::new() };
+            let alive = env.old_alive();
+            if rc != 0 || !text.contains(says) || !log.contains(says) || stops != expected || alive == ends {
+                failures.push(format!("{flag:?} proven={proven} count={count:?}: expected {says}, rc={rc} stops={stops:?} alive={alive}\n{text}\n{log}"));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -8133,8 +8608,8 @@ mod settings_cache_rchar_tests {
 
         let pad = "a".repeat(45_000);
         let initial = json!({
-            "seats.hook_recent_s": 300,
-            "seats.beaconless_grace_s": 180,
+            "seats.turn_stall_s": 1200,
+            "seats.host_timeout_s": 15,
             "seats.vendor_cli_model": ["agy=gemini-pro"],
             "_pad": pad,
         });
@@ -8223,7 +8698,7 @@ mod settings_cache_rchar_tests {
         fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o000)).unwrap();
         assert!(read_settings_map(&root).is_err(), "chmod 0000 settings.json must error, not return stale cache");
         assert!(
-            (DutyHostSettings { global: &root, state_root: &root }).get("seats.beaconless_grace_s").is_err(),
+            (DutyHostSettings { global: &root, state_root: &root }).get("seats.host_timeout_s").is_err(),
             "DutyHostSettings must error on chmod 0000 settings.json"
         );
         assert!(
@@ -8237,15 +8712,15 @@ mod settings_cache_rchar_tests {
         // Restore permissions and edit settings.json: new values must be visible immediately.
         fs::set_permissions(&settings_path, fs::Permissions::from_mode(0o600)).unwrap();
         let updated = json!({
-            "seats.hook_recent_s": 777,
-            "seats.beaconless_grace_s": 99,
+            "seats.turn_stall_s": 777,
+            "seats.host_timeout_s": 99,
             "seats.vendor_cli_model": ["agy=gemini-next"],
             "_pad": pad,
         });
         fs::write(&settings_path, serde_json::to_vec(&updated).unwrap()).unwrap();
-        assert_eq!(read_setting(&root, "seats.hook_recent_s"), Some(json!(777)));
+        assert_eq!(read_setting(&root, "seats.turn_stall_s"), Some(json!(777)));
         assert_eq!(
-            (DutyHostSettings { global: &root, state_root: &root }).get("seats.beaconless_grace_s").unwrap(),
+            (DutyHostSettings { global: &root, state_root: &root }).get("seats.host_timeout_s").unwrap(),
             json!(99)
         );
         // The new word, merged by word over the shipped list: the other CLIs keep theirs.
@@ -8444,10 +8919,10 @@ mod fact_pane_tests {
 
 #[cfg(test)]
 mod orca_screen_cache_on_the_duty_path {
-    /// Duty 2's own settings (DutyHostSettings) left `seats.pane_tail_ttl_s` unset, so every adapter a tick built read
-    /// its TTL as 0 and every look read its pane anew. Four hang-sensor looks at one pane, each through a new adapter
-    /// as `host_for` builds it, start ONE `terminal read`. The list reads and names no lastOutputAt for the pane: that
-    /// is the look the screen cache answers (a list that does not read reads now).
+    /// Duty 2's own settings (DutyHostSettings) used to leave the pane tail TTL unset, so every adapter a tick built
+    /// read its TTL as 0 and every look read its pane anew. Four hang-sensor looks at one pane, each through a new
+    /// adapter as `host_for` builds it, start ONE `terminal read`. The list reads and names no lastOutputAt for the
+    /// pane: that is the look the screen cache answers (a list that does not read reads now).
     #[test]
     fn four_looks_through_four_adapters_read_the_pane_once() {
         use std::os::unix::fs::PermissionsExt;
@@ -8476,12 +8951,12 @@ mod orca_screen_cache_on_the_duty_path {
             assert_eq!(duty.pane_tail(record, 1, crate::record::now_epoch(), false), (Some("held-9".to_owned()), None));
         }
         let reads = std::fs::read_to_string(&calls).unwrap_or_default().lines().filter(|l| l.starts_with("terminal read")).count();
-        assert_eq!(reads, 1, "four looks inside seats.pane_tail_ttl_s through four adapters read the pane once");
+        assert_eq!(reads, 1, "four looks inside PANE_TAIL_TTL_DEFAULT_S through four adapters read the pane once");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The pane-tail memory (crate::panetail) keeps a tail under the pane's last output, so a quiet pane is never read
-    /// again; the process's Orca screen cache answers a look from a screen up to `seats.pane_tail_ttl_s` old. Composed, a
+    /// again; the process's Orca screen cache answers a look from a screen up to `PANE_TAIL_TTL_DEFAULT_S` (60 s) old. Composed, a
     /// screen held from BEFORE the pane's output was the look's answer and was kept under that output, so the pane's newest
     /// screen (a wall banner, a dialog) went unread for as long as the pane then stayed quiet. A pane that wrote is read,
     /// and that read answers the process's other looks.
@@ -8502,7 +8977,6 @@ mod orca_screen_cache_on_the_duty_path {
         std::fs::write(global.join("settings.json"), serde_json::json!({
             "seats.orca_exe": exe.to_string_lossy(),
             "seats.orca_user_data": root.join("no-orca").to_string_lossy(),
-            "seats.pane_list_max_age_s": 0,
             "fleetd.request_spawn": false,
         }).to_string()).unwrap();
         let wrote = |at_s: f64, text: &str| {
@@ -8513,20 +8987,21 @@ mod orca_screen_cache_on_the_duty_path {
         let reads = || std::fs::read_to_string(&calls).unwrap_or_default().lines().filter(|l| l.starts_with("terminal read")).count();
         let record = serde_json::json!({"seat": "s", "pane_host": "orca", "handle": "p-kept"});
         let record = record.as_object().unwrap();
-        let duty = crate::SeatsDuty::new(&global, &state_root, None);
+        let mut duty = crate::SeatsDuty::new(&global, &state_root, None);
+        duty.timings.pane_list_max_age_s = Some(0.0);
         let look = |duty: &crate::SeatsDuty| duty.pane_tail(record, 1, crate::record::now_epoch(), false);
 
         wrote(crate::record::now_epoch() - 100.0, "screen-1");
         assert_eq!(look(&duty), (Some("screen-1".to_owned()), None));
         assert_eq!(reads(), 1);
-        // The pane writes after that read, well inside seats.pane_tail_ttl_s (60 s).
+        // The pane writes after that read, well inside PANE_TAIL_TTL_DEFAULT_S (60 s).
         wrote(crate::record::now_epoch(), "screen-2");
         assert_eq!(look(&duty), (Some("screen-2".to_owned()), None), "a pane that wrote was answered with its screen from before");
         assert_eq!(reads(), 2);
         // Quiet since: the memory answers, no read.
         assert_eq!(look(&duty), (Some("screen-2".to_owned()), None));
         assert_eq!(reads(), 2, "a quiet pane's kept tail answers without a read");
-        // The memory's read is the process's: another reader's look inside seats.pane_tail_ttl_s reads nothing.
+        // The memory's read is the process's: another reader's look inside PANE_TAIL_TTL_DEFAULT_S reads nothing.
         let settings = super::DutyHostSettings { global: &global, state_root: &state_root };
         let host = crate::host::host_of(&settings, "orca").unwrap();
         assert_eq!(host.tail_held("p-kept", 1).unwrap(), "screen-2");

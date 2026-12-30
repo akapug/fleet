@@ -483,6 +483,8 @@ pub struct RemoteAnswer {
     /// `slot_idle_read` and `slot_idle <repo key>.<n> BYTES`: each unleased warm slot as its last exit left it, read after
     /// its free space (SlotNow::idle); None when the answer read no slots.
     pub slot_idle_bytes: Option<BTreeMap<String, u64>>,
+    /// `slot_base_read` and `slot_base <repo key>.<n> BYTES`: each shared folder (ci.shared_base), which jobs read and none leases.
+    pub slot_base_bytes: Option<BTreeMap<String, u64>>,
     /// `slot_held <repo key>.<n> ATT`: the running attempt that leases each warm slot (SlotNow::held).
     pub slot_held: BTreeMap<String, String>,
     /// `hot_io`: the hot filesystem's block device, and the node's uptime.
@@ -766,7 +768,7 @@ pub fn remote_outcome(reply: Option<&Result<SshOutput, FabError>>, elapsed_ms: u
                 host_io_full_pct: tagged_pct(&tags, "io_psi_full_avg60"),
                 book_holds: tags.iter().filter_map(|l| l.strip_prefix("book_hold ")?.split_once(' ')).map(|(k, c)| (k.to_owned(), c.to_owned())).collect(),
                 outside_mem: tags.iter().filter_map(|l| l.strip_prefix("outside_mem ")?.split_once(' ')).filter_map(|(b, path)| Some((path.to_owned(), b.parse().ok()?))).collect(),
-                slot_now_bytes: slot_now_lines(&tags), slot_idle_bytes: slot_idle_lines(&tags), slot_held: slot_held_lines(&tags), hot_io: hot_io(&tags, boot),
+                slot_now_bytes: slot_now_lines(&tags), slot_idle_bytes: slot_idle_lines(&tags), slot_base_bytes: idle_lines(&tags, "slot_base"), slot_held: slot_held_lines(&tags), hot_io: hot_io(&tags, boot),
                 hot_io_memory: matches!(tagged(&tags, "hot_io_memory").as_deref(), Some(["1"]))
                     && !tags.iter().any(|line| line.starts_with("hot_io ")),
                 cpu_idle_pct: tagged_pct(&tags, "cpu_idle_pct"), at_ms: now_ms(),
@@ -973,6 +975,8 @@ pub struct SlotNow {
     /// after the free space: the node drops that reading before a lease or a gc removal touches the slot, so it holds
     /// across a fabd restart (engine scratch_by_host). None: the answer read no slots.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub idle: Option<BTreeMap<String, u64>>,
+    /// Each shared folder by the same names (`slot_base`): in none of the other maps, for no job can lease it.
+    #[serde(default, skip_serializing_if = "Option::is_none")] pub base: Option<BTreeMap<String, u64>>,
     /// The running attempt that leases each warm slot, by the slot's name (`slot_held`), read in the same answer. A slot in
     /// neither map is not known to be leased: removed, changed since its reading, unread, or read before the probe said this.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub held: BTreeMap<String, String>,
@@ -1139,7 +1143,7 @@ pub fn apply_probe_outcome(node: &mut NodeRecord, outcome: &ProbeOutcome) {
                     node.extra.remove(DISK_UNREAD_KEY);
                     // df runs before the rest of the probe. Its reply time cannot order it after a concurrent room read.
                     let at_ms = answer.disk_probe_started_ms.unwrap_or(answer.at_ms).min(answer.at_ms);
-                    let now = SlotNow { total_bytes: size, used_bytes: size - avail, at_ms, slots: answer.slot_now_bytes.clone(), idle: answer.slot_idle_bytes.clone(), held: answer.slot_held.clone() };
+                    let now = SlotNow { total_bytes: size, used_bytes: size - avail, at_ms, slots: answer.slot_now_bytes.clone(), idle: answer.slot_idle_bytes.clone(), base: answer.slot_base_bytes.clone(), held: answer.slot_held.clone() };
                     node.extra.insert(SLOT_NOW_KEY.to_owned(), json!(now));
                 }
                 None => { node.extra.insert(DISK_UNREAD_KEY.to_owned(), json!(true)); node.extra.remove(SLOT_NOW_KEY); }
@@ -2818,12 +2822,16 @@ mod remote_probe_tests {
         fs::File::options().write(true).open(lease.join("prj-rep.2.bytes")).unwrap().set_modified(old).unwrap();
         fs::write(lease.join("prj-rep.4.bytes"), "11
 ").unwrap();
+        // Slot 5 is a shared folder (ci.shared_base): read by many, leased by none.
+        fs::create_dir_all(target.join("prj-rep.5")).unwrap();
+        for (tail, text) in [("bytes", "13000\n"), ("base", "fab-base 1 n 1 c\n")] { fs::write(lease.join(format!("prj-rep.5.{tail}")), text).unwrap(); }
         let out = std::process::Command::new("bash").arg("-uc").arg(format!("CS=fab.slice\n{}", crate::node_runner::PROBE_SH))
             .env("R", &r).env("HOME", &home).env("FABD_PROBE_CPU_WINDOW_S", "0").output().unwrap();
         assert!(out.status.success(), "{out:?}");
         let out = String::from_utf8(out.stdout).unwrap();
         let tags: Vec<&str> = out.lines().collect();
         assert_eq!(slot_idle_lines(&tags), Some(BTreeMap::from([("prj-rep.0".to_owned(), 5000)])), "{out}");
+        assert_eq!(idle_lines(&tags, "slot_base"), Some(BTreeMap::from([("prj-rep.5".to_owned(), 13000)])), "{out}");
         assert!(out.find("hot_disk_kb").unwrap() < out.find("slot_idle_read").unwrap(), "the free space first: {out}");
         let _ = fs::remove_dir_all(&dir);
         // An answer with no read line read no slots; a repeated name is absent.
@@ -3696,6 +3704,37 @@ mod remote_probe_tests {
         }
     }
 
+    #[test]
+    fn capability_probes_a_slow_tool_costs_its_name_never_the_box() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("fleetd-capprobe-slow-{}-{}", std::process::id(), now_ms()));
+        let home = dir.join("login");
+        let bin = home.join(".local/bin");
+        fs::create_dir_all(&bin).unwrap();
+        let program = |name: &str, body: &str| {
+            let p = bin.join(name);
+            fs::write(&p, format!("#!/bin/sh\n{body}")).unwrap();
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let asked = dir.join("asked-version");
+        program("fakevm", &format!("[ \"$1\" = --version ] && {{ echo 'fakevm 2.0.0-3'; exit 0; }}\n: >'{}'\nsleep 30\n", asked.display()));
+        program("fakehung", "sleep 30\n");
+        let mut cfg = FabConfig::for_dir(dir.join("state"));
+        cfg.extra.insert(requirements::CAPABILITY_PROBES_SETTING.to_owned(), json!({
+            "vm": {"versions": ["fakevm@2.0.0-2", "fakevm@2.0.0-3"]},
+            "hung": {"versions": ["fakehung@1.0"]},
+        }));
+        let (script, _) = crate::node_runner::placement_probe_script(&crate::node_runner::NodeRunnerConfig::from_fab_config(&cfg), 0.0, Duration::from_secs(5), "");
+        let stdout = run_login_probe(&script, &dir, &home);
+        let held = match remote_outcome(Some(&Ok(ssh_ok(&stdout))), 10, 5000, 0.0) {
+            ProbeOutcome::Answered(a) => a.probes,
+            other => panic!("expected Answered: {other:?}\n{stdout}"),
+        };
+        assert_eq!(held, Some(vec!["slow_tool.fakehung".to_owned(), "vm".to_owned()]), "{stdout}");
+        assert!(!asked.exists(), "a program that printed a version for --version is not asked `version`");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// node.capability_probes `versions` (requirements::CAPABILITY_PROBES_SETTING): a name holds only where every listed
     /// program reports the exact version, so a release package job places on a box that has the compilers scripts/
     /// package-release builds with, never on one that merely has a program of that name.
@@ -3722,12 +3761,15 @@ mod remote_probe_tests {
             "release-pack": {"versions": ["fakecc@1.2.3", "fakezig@0.14.1", "fakerustc@1.100.0"]},
             "release-pack-near": {"versions": ["fakecc@1.2.30"]},
             "release-pack-absent": {"versions": ["no-such-compiler-capprobe@1.0.0"]},
+            "two-either": {"versions": ["fakecc@1.2.2", "fakecc@1.2.3"]},
+            "two-neither": {"versions": ["fakecc@1.2.1", "fakecc@1.2.2"]},
+            "two-and-absent": {"versions": ["fakecc@1.2.2", "fakecc@1.2.3", "fakezig@9.9.9"]},
         });
         let mut cfg = FabConfig::for_dir(dir.join("state"));
         cfg.extra.insert(requirements::CAPABILITY_PROBES_SETTING.to_owned(), setting);
         let held = login_probe_answer(&dir, &home, &cfg);
         // Positive control: release-pack holds, so the reading is real and not an empty probe.
-        assert_eq!(held.probes, Some(vec!["release-pack".to_owned()]), "only the exact versions hold");
+        assert_eq!(held.probes, Some(vec!["release-pack".to_owned(), "two-either".to_owned()]), "only the exact versions hold");
 
         // The setting is judged at load: a path or a program with no version refuses.
         for bad in [json!({"x": {"versions": ["/usr/bin/fakecc@1.2.3"]}}), json!({"x": {"versions": ["fakecc"]}}),

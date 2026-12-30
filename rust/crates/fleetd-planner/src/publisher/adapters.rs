@@ -53,6 +53,7 @@ pub(crate) fn pool_member(cfg: &Cfg, row: &Value) -> Option<bool> {
 pub fn window_rate(cfg: &Cfg, points: &[Point], now: f64, breaks: &[f64]) -> (Option<f64>, Option<String>) {
     let got = super::fold::window_pace(
         points, now, &cfg.dry_window.0, cfg.dry_window.1, cfg.reset_tolerance_s, cfg.reset_drop_pct, breaks,
+        super::fold::settled_s(&cfg.settings),
     );
     (n(&got["pct_per_h"]), got["why"].as_str().map(str::to_owned))
 }
@@ -343,9 +344,9 @@ fn quota_read_issue(why: &Value, age_s: Option<f64>) -> Value {
 }
 
 /// Use the same latest-answer and display-only last-good interpretation as the usage reader.
-pub fn orca_readings(cfg: &Cfg, rec: &Value, now: f64) -> BTreeMap<String, Value> {
+pub fn orca_readings(cfg: &Cfg, rec: &Value, lines: &[Value], now: f64) -> BTreeMap<String, Value> {
     let asked = 3600.0_f64.max(cfg.orca_max_age_s);
-    orcaread::account_readings(Some(rec), &cfg.settings, now).into_iter().map(|(address, mut reading)| {
+    orcaread::account_readings(Some(rec), lines, &cfg.settings, now).into_iter().map(|(address, mut reading)| {
         let age = n(&reading["age_s"]);
         // An idle pane's event dependency is not a failed read while the host is still asking.
         let pane_idle = reading["active"] == false && orcaread::pane_event(reading.get("why"))

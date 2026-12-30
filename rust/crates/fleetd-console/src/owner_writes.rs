@@ -5,10 +5,10 @@
 
 use crate::decisions::DecisionStore;
 use crate::owner_reads::{
-    burn_family_names, config_backups_dir, find_codex_member, format_utc_min,
+    burn_family_names, cap_day_end, cap_day_moment, config_backups_dir, find_codex_member, format_utc_min,
     has_parent_dir, inspect_home_auth, is_project_modules_json, load_accounts_doc, load_accounts_state,
     now_epoch, read_config_backups, read_friction_dial, read_json_opt, read_regular,
-    read_settings_map, resolve_estate_config_path, sorted_json_paths, valid_word_token,
+    resolve_estate_config_path, sorted_json_paths, valid_word_token,
     ACCOUNT_FIELDS, DIAL_KEY, DIAL_MAX, DIAL_MIN,
 };
 use crate::settings::DEFAULT_MOOD_STICKERS;
@@ -141,7 +141,8 @@ pub(crate) fn settings_product(store: &DecisionStore) -> Result<Product, (u16, V
 pub(crate) fn owner_admit(product: &Product) -> impl Fn(&str) -> Result<(), String> + '_ {
     move |key: &str| match product.cat.authority_of(key).and_then(|a| a.get("write")).and_then(val::Value::as_str) {
         None | Some("identity.add" | "settings.set") => Ok(()),
-        Some(_) if key == "hooks.owner_turn_pass_kinds" => Ok(()),
+        // The guard kinds a turn he opened passes, what a guest's turn may do, the machines agents administer, and cross-repo task grant scope are set by his own page alone (Guards).
+        Some(_) if matches!(key, crate::guards_page::TURN_KEY | crate::guards_page::GUEST_KEY | crate::guards_page::HOSTS_KEY | crate::guards_page::GRANT_SCOPE_KEY) => Ok(()),
         Some("seats.manage") if product.cat.entry(key).is_some_and(|e| e.get("choice").is_some()) => Ok(()),
         Some(grant) => Err(format!("{key} needs the {grant} grant: set it with `fleet settings set`")),
     }
@@ -287,11 +288,12 @@ fn post_burn_declare(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
     let now = now_epoch();
     let until_s = now + dur_s;
     let path = store.global_dir().join(".state/burn-declarations.json");
+    let zone = store.owner_zone();
     edit_json_obj(store, &path, |doc| {
         let fams = doc.entry("families").or_insert_with(|| json!({}));
         if !fams.is_object() { *fams = json!({}); }
         fams.as_object_mut().unwrap().insert(family.to_owned(), json!({"colour": colour, "until": until_s, "declared_at": now, "why": reason, "lighten": true}));
-        Ok(json!({"ok": true, "said": format!("Declared {family} {colour} until {}.", format_utc_min(until_s))}))
+        Ok(json!({"ok": true, "said": format!("Declared {family} {colour} until {}.", format_utc_min(until_s, &zone))}))
     })
 }
 
@@ -316,8 +318,9 @@ fn post_capacity_set(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
         if !(d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-' && UtcTimestamp::parse_iso_utc(d).is_some()) {
             return Err(e400(format!("--until {d:?} is no YYYY-MM-DD calendar day")));
         }
-        // A limit holds to the end of its day: one already over would be saved as "set" and do nothing.
-        if UtcTimestamp::parse_iso_utc(d).is_some_and(|t| t.unix_parts().0 + 86_400 <= now_epoch()) {
+        // A limit holds to the end of its day on his clock (`cap_day_end`, the moment `read_cap_word` lifts it at):
+        // one already over would be saved as "set" and do nothing.
+        if cap_day_end(store, d).is_some_and(|end| end <= now_epoch()) {
             return Err(e400("That day is past. Pick today or a later day."));
         }
     }
@@ -338,7 +341,7 @@ fn post_capacity_set(store: &DecisionStore, payload: &Map<String, Value>) -> Wri
             if let Some(d) = until { w.push_str(&format!(":valid_until={d}")); }
             if let Some(p) = premise { w.push_str(&format!(":premise={p}")); }
             words.push(w);
-            let ends = until.map_or_else(String::new, |d| format!(", until {}", crate::look::moment((UtcTimestamp::parse_iso_utc(d).map_or(0, |t| t.unix_parts().0) + 86_400) as f64)));
+            let ends = until.map_or_else(String::new, |d| cap_day_moment(store, d).map_or_else(String::new, |moment| format!(", until {moment}")));
             match n {
                 -1 => format!("No limit is set for {name} now{ends}."),
                 1 => format!("{name}'s limit is now 1 helper at once{ends}."),
@@ -365,7 +368,7 @@ fn post_codex_reset(store: &DecisionStore, payload: &Map<String, Value>) -> Writ
         return Err(e400("this pooled Codex member is not available for an owner reset"));
     }
     Err(e409(
-        "no vendor reset caller is wired in this build: this page did NOT ask OpenAI, changed no count and redeemed nothing; use Orca's own Redeem button for this account until the reset port lands",
+        "Nothing was used: fleet cannot use a reset yet. Open Orca and press Redeem for this account.",
         "refused",
     ))
 }
@@ -639,13 +642,8 @@ fn post_kudos(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     let seat = trim_s(payload.get("seat"));
     if !valid_word_token(seat) { return Err(e400("seat is a seat name")); }
     let word = trim_s(payload.get("sticker")).to_ascii_lowercase();
-    let settings = read_settings_map(store).map_err(e503)?;
-    let catalog: Vec<String> = match settings.get("mood.stickers").and_then(Value::as_array) {
-        Some(arr) => arr.iter().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect(),
-        None => DEFAULT_MOOD_STICKERS.iter().map(|s| (*s).to_owned()).collect(),
-    };
-    if word.is_empty() || !catalog.iter().any(|c| c == &word) {
-        return Err(e400(format!("{word:?} is not a sticker: the catalog holds {}", catalog.join(", "))));
+    if word.is_empty() || !DEFAULT_MOOD_STICKERS.iter().any(|c| *c == word) {
+        return Err(e400(format!("{word:?} is not a sticker: the catalog holds {}", DEFAULT_MOOD_STICKERS.join(", "))));
     }
     let id = rand_hex6();
     let mut row = json!({"v": 1, "kind": "kudos", "seat": seat, "from": store.owner_name(), "sticker": word, "ts": now_iso(), "id": id});

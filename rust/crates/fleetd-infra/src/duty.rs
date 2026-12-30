@@ -100,6 +100,11 @@ pub trait Duty: Send + Sync {
     fn warm(&self) -> bool {
         true
     }
+    /// The places the front's wait pool should hold for this waiting call; the front takes its own floor when that is
+    /// more. The default asks for none beyond the floor.
+    fn wait_places(&self, _call: &Call<'_>) -> usize {
+        0
+    }
     /// The concrete duty, for a composition that binds one duty's own reader into another surface: the console's Work
     /// page reads duty 8's one task record through it, never a second fold of the same ledger. None lends nothing.
     fn as_any(&self) -> Option<&dyn std::any::Any> {

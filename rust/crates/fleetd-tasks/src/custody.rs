@@ -111,6 +111,17 @@ impl Grants {
         });
     }
 
+    /// A renamed agent holds what it held: each holder reads as the name its seat has now, and the next write keeps that.
+    fn follow_renames(mut self, global: &Path) -> Grants {
+        let front = global.join("fleetd-front");
+        for grant in self.rows.values_mut().filter_map(Value::as_object_mut) {
+            let Some(held) = grant.get("holder").and_then(Value::as_str) else { continue };
+            let now = fleetd_seats::record::current_name(global, &front, held.to_owned());
+            if now != held { grant.insert("holder".into(), Value::String(now)); }
+        }
+        self
+    }
+
     /// The next fence value, taken.
     pub fn next_fence(&mut self) -> u64 {
         let next = self.rows.get(FENCE).and_then(Value::as_u64).unwrap_or(0) + 1;
@@ -295,6 +306,8 @@ pub fn read_grants_raw(global: &Path) -> Result<Map<String, Value>, String> {
 }
 
 pub struct Book {
+    /// The state root, whose lineage says what a holder is called now.
+    root: PathBuf,
     path: PathBuf,
     lock: PathBuf,
     /// Its historical name, `<book dir>/<book>.lock`: the same inode, or the two clients do not exclude each other.
@@ -314,6 +327,7 @@ impl Book {
         let dir = path.parent().unwrap_or(root).to_path_buf();
         let name = path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
         Book {
+            root: root.to_path_buf(),
             lock: dir.join("state").join("lock").join(format!("{name}.lock")),
             alias: dir.join(format!("{name}.lock")),
             path,
@@ -360,6 +374,10 @@ impl Book {
 
     /// The grants now.
     pub fn read(&self) -> Result<Grants, String> {
+        Ok(self.read_written()?.follow_renames(&self.root))
+    }
+
+    fn read_written(&self) -> Result<Grants, String> {
         let pre_stamp = match std::fs::symlink_metadata(&self.path) {
             Ok(m) if m.file_type().is_file() => Some(FileStamp::from_meta(&m)),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -458,7 +476,7 @@ impl Book {
     ) -> Result<T, E> {
         let held = self.hold()?;
         let source = self.capture()?;
-        let mut grants = Book::decode(source.as_ref().map(|(_, bytes)| bytes.as_slice()))?;
+        let mut grants = Book::decode(source.as_ref().map(|(_, bytes)| bytes.as_slice()))?.follow_renames(&self.root);
         let (value, write) = change(&mut grants)?;
         if write {
             let mut bytes = fleetd_infra::json::encode(&grants.rows)
@@ -1767,6 +1785,18 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_agent_holds_what_it_held() {
+        let root = scratch("renamed");
+        std::fs::write(root.join("chat/.claims.json"), SEEDED).unwrap();
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        std::fs::write(root.join(".state/actors.json"), r#"{"by_name":{"carol":"a1"},"actors":{"a1":{"canonical_name":"erin"}}}"#).unwrap();
+        let book = book_at(&root, serde_json::json!({}));
+        assert_eq!(book.read().unwrap().live("path:proj:a").unwrap()["holder"], "erin");
+        book.change(|g| add(g, |grant, now| set_end_with(grant, now, 60, Some(1.0)))).unwrap();
+        assert!(std::fs::read_to_string(root.join("chat/.claims.json")).unwrap().contains("\"erin\""), "the next write keeps today's name");
+    }
+
+    #[test]
     fn a_book_changed_between_read_and_publish_is_never_overwritten() {
         for replaced in [true, false] {
             let root = scratch("swap");
@@ -2745,8 +2775,8 @@ mod hardening_w3_tests {
     #[test]
     fn lane_task_ids_reads_bare_five_six_digit_and_explicit_task_tokens_without_date_or_seat_collisions() {
         assert_eq!(lane_task_ids("neon-14583-helper-count-agy-devin-1224"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demokc-task-14583"), vec!["task/24583"]);
-        assert_eq!(lane_task_ids("helper-fleet-demoqc-qwen-2-task-14564"), vec!["task/24564"]);
+        assert_eq!(lane_task_ids("helper-fleet-demomc-task-14583"), vec!["task/24583"]);
+        assert_eq!(lane_task_ids("helper-fleet-demotc-qwen-2-task-14564"), vec!["task/24564"]);
         assert_eq!(lane_task_ids("lane/12023-preview-retire"), vec!["task/22023"]);
         assert_eq!(lane_task_ids("neon-task-7-fix"), vec!["task/7"]);
         assert_eq!(lane_task_ids("neon_task_42"), vec!["task/42"]);

@@ -32,7 +32,7 @@
 /* A phone: the presses in one line and what finds and sorts under them; two lines an agent, its name and state first, then
    what is not all right and its last turn. */
 @media (max-width:760px){
- .agh{display:none}.ag-bar{gap:3px;margin:0}.sheet .ag-bar .chips{flex:1 1 100%;flex-wrap:nowrap;gap:5px;margin:0}.ag-bar .chips .pill{flex:1 1 auto;justify-content:center;padding:3px 6px}
+ .agh{display:none}.ag-bar{gap:3px;margin:0}.sheet .ag-bar .chips{flex:1 1 100%;flex-wrap:nowrap;gap:5px;margin:0}.ag-bar .chips .pill{flex:1 1 auto;justify-content:center;padding:3px 4px}
  .ag-find{flex:1 1 100%;margin:0;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr) auto}.ag-find input[name=q]{grid-area:2/1/auto/3;width:auto}.ag-find button{grid-column:3}.ag-find select.by{grid-column:2/-1}
  .ag-list summary{grid-template-columns:3.4rem minmax(0,1fr) auto;gap:1px 8px;padding:7px 2px;min-height:44px}
  .ag-list .hp{display:none}.ag-list .n{font-size:var(--t-base)}

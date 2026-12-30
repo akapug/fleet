@@ -779,12 +779,12 @@ fn live_str_off_if_unread(ctx: &LiveFactContext, key: &str) -> String {
 /// Maximum warm task folds held per process (`follow_goal_cache`'s bound of eight).
 const TASKS_CACHE_MAX: usize = 8;
 
-type TasksCache = HashMap<(PathBuf, String), Arc<Tasks>>;
+type TasksCache = HashMap<PathBuf, Arc<Tasks>>;
 
 static TASKS_CACHE: OnceLock<Mutex<TasksCache>> = OnceLock::new();
 
 /// Duty 8's task fold for this call: the resident's own, or, on a context none is bound to over this root, one warm fold
-/// per state root and ledger file (a changed `follow.ledger_file` opens a fresh one), so a repeated read never re-reads
+/// per state root, so a repeated read never re-reads
 /// `follow.jsonl` from byte 0. A fold that does not read is not kept.
 pub(super) fn tasks_of(ctx: &LiveFactContext) -> Result<Arc<Tasks>, String> {
     let root = &ctx.global_dir;
@@ -792,7 +792,7 @@ pub(super) fn tasks_of(ctx: &LiveFactContext) -> Result<Arc<Tasks>, String> {
         return Ok(Arc::clone(tasks));
     }
     let settings = fleetd_tasks::settings::Settings::load(root)?;
-    let key = (root.clone(), settings.ledger_file.clone());
+    let key = root.clone();
     let mut held = TASKS_CACHE.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
     if let Some(tasks) = held.get(&key) {
         return Ok(Arc::clone(tasks));

@@ -100,10 +100,8 @@ impl Estate {
                 .is_ok_and(|s| s.success())
         };
         let git = git(&["init", "-q", "-b", "main"]) && git(&["commit", "-q", "--allow-empty", "-m", "feat: axolotl"]);
-        let repos: Vec<String> = if git { vec![root.join("repo").to_string_lossy().into_owned()] } else { Vec::new() };
         let settings = serde_json::json!({
             "map.doc_roots": [root.join("docs").display().to_string()],
-            "map.commits_repos": repos,
         })
         .to_string();
         fs::write(root.join("home/_global/settings.json"), settings).unwrap();
@@ -123,7 +121,7 @@ impl Estate {
         Arc::new(MapIndex::new(
             self.root.join("home/_global"),
             Some(self.root.join("chat")),
-            None,
+            self.git.then(|| self.root.join("repo")),
             None,
             Some(self.root.join("state/.state/map")),
         ))

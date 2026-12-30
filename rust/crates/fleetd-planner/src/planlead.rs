@@ -9,11 +9,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const PASS_ID: &str = "timer:kernel:tick:plan-lead-tick";
-pub const PASS_DOC: &str = "the lead's hourly row: up to 5 (free seat, waiting row) pairs, the seats' helper places, each pool's room and pace, and the custody proposals awaiting apply, told per project group — runnext.tick_seat or the plan project's lead for its own group, each other project's lead for its own; a lead is also told of an always-on seat that has had free places and no row for an hour; with neither a pair nor such a seat it says nothing";
+pub const PASS_DOC: &str = "the lead's hourly row: up to 5 (free seat, waiting row) pairs, the seats' helper places, each pool's room and pace, and the custody proposals awaiting apply, told per project group — runnext.tick_seat or the plan project's lead for its own group, each other project's lead for its own — at most one such row an hour; a seat is named in a pair only once a place of it has stood empty for 30 minutes beside a ready row, and a lead is also told of an always-on seat that has had free places and no row for an hour; a brief owed is told to who owes it; with none of these it says nothing. Beside it, one row a day to the own lead of a project whose own account is about to lose its week, and one to the plan project's lead when none of it was used";
 
 pub type Pull = Arc<dyn Fn(usize) -> Value + Send + Sync>;
 pub type Digest = Arc<dyn Fn() -> Value + Send + Sync>;
 pub type LeadOf = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
+
+pub type Forgotten = Arc<dyn Fn(&str) -> Result<bool, String> + Send + Sync>;
 /// Duty 8's held rows the tick matches (the board's own `select` over `capacity.held_statuses`).
 pub type Rows = crate::board::TaskReader;
 /// The seats' room rows (`reading::shared_read`'s `seats_room`): each fresh free-slots memo's running helpers, free
@@ -25,8 +27,9 @@ pub struct Cited {
     pub at: String,
     pub present: BTreeSet<String>,
 }
-/// One read of the measured checkout's trunk for every path this fire's offered rows cite, or why it did not read.
-pub type Trunk = Arc<dyn Fn(&[String]) -> Result<Cited, String> + Send + Sync>;
+/// One read of a project's trunk for every path its offered rows cite, or why it did not read. No project named: the
+/// plan project's, the measured checkout.
+pub type Trunk = Arc<dyn Fn(Option<&str>, &[String]) -> Result<Cited, String> + Send + Sync>;
 
 pub type Carried = Arc<dyn Fn(&str) -> Result<BTreeSet<String>, String> + Send + Sync>;
 
@@ -56,6 +59,7 @@ pub struct Reads {
     pub full_rows: Option<crate::board::FullRowReader>,
     pub lands: Option<crate::board::LandsReader>,
     pub carried: Option<Carried>,
+    pub forgotten: Option<Forgotten>,
 }
 
 /// One seat's room row as `seats_room.seats` carries it (crate::reading `seat_row`): the fresh free-slots memo's own
@@ -139,11 +143,13 @@ pub struct Match {
     pub pairs: Vec<Pair>,
     pub look_pairs: Vec<LookPair>,
     pub handoffs: Vec<(Option<String>, String)>,
-    /// Looks already asked of a seat that no seat not yet asked has a free place for: told to the lead as "nobody free".
+    /// Looks no seat not yet asked has a free place for this pass; which of them the lead hears of is [`Tick`]'s word.
     pub nobody_free: BTreeSet<String>,
 }
 
 pub struct Group {
+    /// The row's kind: a direct row's delivery key carries it (`look`, `brief`), a group's row is `tick`.
+    pub what: &'static str,
     pub project: Option<String>,
     /// When set, deliver this DM directly to this seat (e.g. paired looks to `pair.seat`) instead of a project lead.
     pub direct_seat: Option<String>,
@@ -192,14 +198,23 @@ struct LookTry {
     escalated: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct OwnTold {
+    at: f64,
+    left_pct: f64,
+    refill_at: f64,
+    idle_said: bool,
+}
+
 /// What the tick keeps across restarts.
 #[derive(Default)]
 struct Kept {
     last_sent: Option<f64>,
     /// When each row was last offered in a row that went out: not offered again inside `runnext.pair_repeat_s`.
     offered: BTreeMap<String, f64>,
-    /// Since when each always-on seat has had free places and no row to take.
     starved: BTreeMap<String, f64>,
+    /// When each lead's row (by project group) and each `brief:SEAT` row last went out.
+    rows_told: BTreeMap<String, f64>,
     /// When a lead was last told of each such seat: not again inside `runnext.starved_again_s`.
     asked: BTreeMap<String, f64>,
     /// The rows this tick moved to a seat with room, and when a lead last heard how many.
@@ -208,6 +223,7 @@ struct Kept {
     /// Donor rows the last mover look left with their holder because they waited on settle time or a live lane.
     move_waited: Vec<crate::rowmove::Waited>,
     look_tries: BTreeMap<String, LookTry>,
+    own: BTreeMap<String, OwnTold>,
     held_lanes: BTreeMap<String, String>,
 }
 
@@ -246,11 +262,17 @@ fn read_state(root: &Path) -> Result<Kept, String> {
         last_sent: doc.get("last_sent").and_then(Value::as_f64).filter(|v| v.is_finite()),
         offered: times("offered"),
         starved: times("starved"),
+        rows_told: times("rows_told"),
         asked: times("asked"),
         moved: crate::rowmove::read_moves(&doc),
         moved_told: doc["moved_told"].as_f64().unwrap_or_default(),
         move_waited: crate::rowmove::read_waited(&doc),
         look_tries,
+        own: doc["own"].as_object().into_iter().flatten().filter_map(|(pool, t)| {
+            let num = |k: &str| t[k].as_f64().filter(|v| v.is_finite());
+            Some((pool.clone(), OwnTold { at: num("at")?, left_pct: num("left_pct")?, refill_at: num("refill_at")?,
+                                          idle_said: t["idle_said"] == true }))
+        }).collect(),
         held_lanes: strings("held_lanes"),
     })
 }
@@ -263,8 +285,11 @@ fn write_state(root: &Path, kept: &Kept) {
     let look_tries: Map<String, Value> = kept.look_tries.iter().map(|(id, t)| {
         (id.clone(), json!({"last_at": t.last_at, "seats": t.seats, "escalated": t.escalated}))
     }).collect();
-    let doc = json!({"v": 1, "last_sent": kept.last_sent, "offered": kept.offered, "starved": kept.starved, "asked": kept.asked,
-                     "moved": crate::rowmove::moves_doc(&kept.moved), "moved_told": kept.moved_told,
+    let own: Map<String, Value> = kept.own.iter().map(|(pool, t)| {
+        (pool.clone(), json!({"at": t.at, "left_pct": t.left_pct, "refill_at": t.refill_at, "idle_said": t.idle_said}))
+    }).collect();
+    let doc = json!({"v": 1, "own": own, "last_sent": kept.last_sent, "offered": kept.offered, "starved": kept.starved, "asked": kept.asked,
+                     "rows_told": kept.rows_told, "moved": crate::rowmove::moves_doc(&kept.moved), "moved_told": kept.moved_told,
                      "move_waited": crate::rowmove::waited_doc(&kept.move_waited),
                      "look_tries": look_tries, "held_lanes": kept.held_lanes});
     let _ = fleetd_infra::fs::replace_atomic(&path, doc.to_string().as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o600 });
@@ -290,7 +315,7 @@ pub fn match_pairs_with_looks(
     seat_aliases: &BTreeMap<String, String>,
     carried: &CarriedMap,
 ) -> Match {
-    match_pairs_with_looks_and_tries(seats, held, queued, look_owed, s, clear, n, now, recent, recent, &BTreeMap::new(), None, seat_aliases, carried)
+    match_pairs_with_looks_and_tries(seats, held, queued, look_owed, s, clear, n, now, recent, recent, &BTreeMap::new(), None, seat_aliases, carried, None)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -467,6 +492,23 @@ fn look_knobs(_s: &Settings) -> (usize, f64, usize) {
     (3, 10_800.0, 2)
 }
 
+fn look_waits(t: &LookTry, seats: &[SeatRoom], clear: Option<&crate::rowmove::Clear>, now: f64, repeat_s: f64, aliases: &BTreeMap<String, String>) -> bool {
+    let Some(holder) = t.seats.last() else { return false };
+    let recent = now - t.last_at < repeat_s;
+    let Some(seat) = seats.iter().find(|seat| fleetd_bones::seat_passes::lifecycle::same_seat(holder, &seat.name, aliases)) else {
+        return recent;
+    };
+    if seat.live == Some(false) || seat.cap.is_some_and(|cap| cap <= 0) {
+        return false;
+    }
+    use fleetd_tasks::resident::offer::SeatHold;
+    match clear.and_then(|c| c.seat_hold(&seat.name, now)) {
+        Some((SeatHold::Drain | SeatHold::Restart, _)) => true,
+        Some((SeatHold::Test | SeatHold::Expert, _)) => false,
+        None => recent,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn match_pairs_with_looks_and_tries(
     seats: &[SeatRoom],
@@ -483,10 +525,11 @@ fn match_pairs_with_looks_and_tries(
     register: Option<&BTreeMap<String, crate::capacity::Seat>>,
     seat_aliases: &BTreeMap<String, String>,
     carried: &CarriedMap,
+    may_pair: Option<&BTreeSet<String>>,
 ) -> Match {
     let th = crate::board::thresholds(s);
     let work_default = s.text("tasks.work_default");
-    let cite_suffixes = s.words("runnext.stale_target_suffixes");
+    let cite_suffixes: Vec<String> = fleetd_tasks::commitproof::STALE_TARGET_SUFFIXES.iter().map(|w| (*w).to_owned()).collect();
     const STALE_TARGET_MAX_PATHS: usize = 8;
     let cite_max = STALE_TARGET_MAX_PATHS;
     let offerable = |row: &Value| !row_id(row).is_empty()
@@ -549,7 +592,7 @@ fn match_pairs_with_looks_and_tries(
             && clear.seat_held_why(&seat.name, now).is_none() {
             seat.room.unwrap_or_default().clamp(0, PER_SEAT as i64)
         } else { 0 };
-        if places > 0 { free.push(seat); }
+        if places > 0 && may_pair.is_none_or(|due| due.contains(&seat.name)) { free.push(seat); }
         let held_n = held.map(|_| held_count.get(seat.name.as_str()).copied().unwrap_or(0));
         // Raw custody first: the startable rows are some of the held ones, so a seat with no raw excess has none.
         let mut excess = crate::board::handoff_rows(seat.running, seat.room, held_n, None, &th, seat.cap.is_none(), seat.posture);
@@ -691,6 +734,21 @@ fn match_pairs_with_looks_and_tries(
             }
         }
     }
+    let plan_name = s.text("runnext.plan_project");
+    let plan_pkey = if plan_name.trim().is_empty() {
+        String::new()
+    } else {
+        fleetd_tasks::health::known(clear.root(), plan_name.trim())
+    };
+    let mut responders: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if !plan_pkey.is_empty() {
+        let team = fleetd_seats::team::home_policy(clear.root()).ok()
+            .and_then(|policy| fleetd_seats::team::team_of(clear.root(), &plan_pkey, &policy).ok().flatten());
+        if let Some(team) = team {
+            let names = team.members.iter().filter(|m| m["role"] == "reviewer").filter_map(|m| m["seat"].as_str().map(str::to_owned)).collect();
+            responders.insert(plan_pkey, names);
+        }
+    }
     let look_free: Vec<(&SeatRoom, String, LookTier, Option<&Option<fleetd_seats::realms::Claim>>)> = seats.iter().filter_map(|seat| {
         if seat.live != Some(true) || seat_unread(&seat.name) || clear.seat_held_why(&seat.name, now).is_some() {
             return None;
@@ -727,7 +785,10 @@ fn match_pairs_with_looks_and_tries(
                 return None;
             }
             if let Some(t) = look_tries.get(id) {
-                if t.escalated || t.seats.len() >= look_max_tries || (!t.seats.is_empty() && now - t.last_at < look_repeat_s) {
+                if t.escalated || t.seats.len() >= look_max_tries {
+                    return None;
+                }
+                if look_waits(t, seats, Some(clear), now, look_repeat_s, seat_aliases) {
                     return None;
                 }
             }
@@ -745,7 +806,8 @@ fn match_pairs_with_looks_and_tries(
     let mut used_looks: BTreeSet<String> = BTreeSet::new();
     let mut held_by_seat: BTreeMap<&str, usize> = BTreeMap::new();
     for t in look_tries.values() {
-        if t.escalated {
+        // An agent's places are the looks it was just asked (or keeps through a hold): an older unanswered one holds none.
+        if t.escalated || !look_waits(t, seats, Some(clear), now, look_repeat_s, seat_aliases) {
             continue;
         }
         let Some(holder) = t.seats.last() else { continue };
@@ -829,6 +891,22 @@ fn match_pairs_with_looks_and_tries(
                 if used_looks.contains(id) || !base_eligible(seat, seat_pkey, *seat_tier, *exp, item) {
                     return false;
                 }
+                if item.3 && item.0.as_object().is_some_and(|map| !fleetd_tasks::close_proposal::is_restricted_look(map, owners)) {
+                    let first = responders.get(item.1.as_str()).into_iter().flatten().find(|name| {
+                        look_free.iter().any(|(other, opkey, otier, oexp)| {
+                            fleetd_bones::seat_passes::lifecycle::same_seat(&other.name, name, seat_aliases)
+                                && other.family.as_deref().is_some_and(|f| !f.trim().eq_ignore_ascii_case(fleetd_infra::seatfamily::UNKNOWN_WORD) && f.trim() != "?")
+                                && sent_this_pass.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
+                                && held_by_seat.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
+                                && !already_tried(&other.name, id)
+                                && base_eligible(other, opkey, *otier, *oexp, item)
+                        })
+                    });
+                    if let Some(name) = first {
+                        return fleetd_bones::seat_passes::lifecycle::same_seat(&seat.name, name, seat_aliases)
+                            && seat_held < looks_per_seat && !already_tried(&seat.name, id);
+                    }
+                }
                 if item.3 {
                     let wants_expert = exp.is_none();
                     let wants_area = exp.is_some() && !area_matches(*exp, item.0);
@@ -846,7 +924,12 @@ fn match_pairs_with_looks_and_tries(
                         }
                     }
                 }
-                seat_held < looks_per_seat && !already_tried(&seat.name, id)
+                seat_held < looks_per_seat && (!already_tried(&seat.name, id) || !item.2 && !look_free.iter().any(|(other, opkey, otier, oexp)| {
+                    !already_tried(&other.name, id)
+                        && sent_this_pass.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
+                        && held_by_seat.get(other.name.as_str()).copied().unwrap_or(0) < looks_per_seat
+                        && base_eligible(other, opkey, *otier, *oexp, item)
+                }))
             };
             let peer_cmd_open = matches!(seat_tier, LookTier::FirstRank)
                 && look_free.iter().any(|(other, opkey, otier, _)| {
@@ -887,7 +970,7 @@ fn match_pairs_with_looks_and_tries(
                 seat: seat.name.clone(),
                 project: seat.project.clone(),
                 id,
-                closer,
+                closer: now_named(seat_aliases, &closer),
                 claimed_seen,
                 command: info.command.clone(),
                 event,
@@ -908,6 +991,11 @@ fn match_pairs_with_looks_and_tries(
     out
 }
 
+/// A name a row or a look try holds, as its agent is called today (the rename lineage, `record::current_names`).
+fn now_named(renamed: &BTreeMap<String, String>, name: &str) -> String {
+    renamed.get(&name.to_lowercase()).map_or_else(|| name.to_owned(), Clone::clone)
+}
+
 const TEAMMATE_FAMILIES: [&str; 3] = ["savant", "qwen4", "devin"];
 
 fn teammate_families() -> Vec<String> {
@@ -922,7 +1010,7 @@ fn always_on(tier: &[String], seat: &SeatRoom) -> bool {
 
 /// Why this seat can neither take work nor answer an ask for it: a wall park, a rest (an answers-only one too),
 /// a standing freeze, an archive, a retirement/desired-down flag, or an unreadable record of any of them.
-fn held_off(root: &Path, s: &Settings, register: &BTreeMap<String, crate::capacity::Seat>, seat: &str, now: f64) -> bool {
+fn held_off(root: &Path, _s: &Settings, register: &BTreeMap<String, crate::capacity::Seat>, seat: &str, now: f64) -> bool {
     match register.get(seat) {
         Some(entry) if entry.gone.is_some() => return true,
         Some(entry) => match entry.record.as_ref().and_then(Value::as_object) {
@@ -932,10 +1020,8 @@ fn held_off(root: &Path, s: &Settings, register: &BTreeMap<String, crate::capaci
         },
         None => {}
     }
-    let freeze = s.text("proxy.freeze_record_dir");
-    let freeze_dir = if freeze.trim().is_empty() { fleetd_seats::lifecycle::FREEZE_RECORD_DIR } else { freeze.as_str() };
     let records = fleetd_seats::walldoor::Records {
-        freeze_dir: Some(freeze_dir),
+        freeze_dir: Some(fleetd_seats::lifecycle::FREEZE_RECORD_DIR),
         ..fleetd_seats::walldoor::Records::global(root)
     };
     if !matches!(
@@ -1186,6 +1272,10 @@ struct GroupLines {
 
 /// How a told group's ids mark a starved seat, apart from row ids.
 const STARVED_ID: &str = "starved:";
+/// How they mark a row that went out for a lead's group or for one who owes briefs: its clock starts.
+const ROW_ID: &str = "row:";
+/// How the kept places clock marks a seat that holds a ready row.
+const READY: &str = "ready:";
 /// How they mark a moved row the group's line counted.
 const MOVED_ID: &str = "moved:";
 const FINISHED_ROW_MIN: usize = 5;
@@ -1250,11 +1340,14 @@ pub struct Tick {
     root: PathBuf,
     reads: Reads,
     start: Option<f64>,
+    /// Next unfiltered check, including startup minutes and quiet passes that have no saved send.
+    next_check: Option<f64>,
     sent: bool,
     kept: Kept,
     pub first_tick_s: f64,
     pub pair_repeat_s: f64,
     pub starved_after_s: f64,
+    pub pair_empty_s: f64,
     pub move_rows: usize,
     /// Non-None when `.state/planlead.json` exists but could not be read or parsed (fail closed: send none, write none).
     state_err: Option<String>,
@@ -1265,12 +1358,14 @@ pub struct Tick {
     pub move_waited: Vec<crate::rowmove::Waited>,
     pub last_cases: (u64, u64),
     pub last: Option<(bool, String)>,
+    forgotten_noted: bool,
 }
 
 impl Tick {
     const TICK_FIRST_S: f64 = 600.0;
     const PAIR_REPEAT_S: f64 = 43_200.0;
     const STARVED_AFTER_S: f64 = 3600.0;
+    const PAIR_EMPTY_S: f64 = 1800.0;
 
     pub fn new(root: &Path, reads: Reads) -> Tick {
         // The saved timestamp guards against duplicate sends in poll. It is not a fire on
@@ -1280,10 +1375,10 @@ impl Tick {
             Err(why) => (Kept::default(), Some(why)),
         };
         let move_waited = kept.move_waited.clone();
-        Tick { root: root.to_path_buf(), reads, start: None, sent: false, kept, first_tick_s: Self::TICK_FIRST_S,
+        Tick { root: root.to_path_buf(), reads, start: None, next_check: None, sent: false, kept, first_tick_s: Self::TICK_FIRST_S,
                pair_repeat_s: Self::PAIR_REPEAT_S, starved_after_s: Self::STARVED_AFTER_S,
-               move_rows: crate::rowmove::MOVE_ROWS_DEFAULT, state_err, skipped_unset_said: false, quiet: false,
-               quiet_why: None, move_unheard: Vec::new(), move_waited, last_cases: (0, 0), last: None }
+               pair_empty_s: Self::PAIR_EMPTY_S, move_rows: crate::rowmove::MOVE_ROWS_DEFAULT, state_err, skipped_unset_said: false, quiet: false,
+               quiet_why: None, move_unheard: Vec::new(), move_waited, last_cases: (0, 0), last: None, forgotten_noted: false }
     }
 
     fn check_state(&mut self) -> Result<(), String> {
@@ -1304,9 +1399,21 @@ impl Tick {
         }
     }
 
+    // The saved send and the clock must agree on when the next full pass is eligible.
+    fn period_s(s: &Settings) -> f64 {
+        let every = s.number("runnext.tick_s").unwrap_or(3600.0);
+        if every.is_finite() { every.clamp(60.0, 86_400.0) } else { 3600.0 }
+    }
+
+    fn cooldown(&self, s: &Settings, at: f64) -> Option<(f64, f64)> {
+        let last = self.kept.last_sent?;
+        let due = last + Self::period_s(s);
+        (at < due).then_some((last, due))
+    }
+
     pub fn every_s(&self, s: &Settings) -> f64 {
         if self.sent || self.skipped_unset_said || self.quiet {
-            s.number("runnext.tick_s").unwrap_or(3600.0).max(60.0)
+            Self::period_s(s)
         } else {
             60.0
         }
@@ -1322,6 +1429,7 @@ impl Tick {
 
     fn fire(&mut self, s: &Settings, at: f64) -> Option<bool> {
         self.last_cases = (0, 0);
+        self.forgotten_noted = false;
         let start = *self.start.get_or_insert(at);
         let project = s.text("runnext.plan_project");
         let tick_seat = s.text("runnext.tick_seat");
@@ -1345,7 +1453,7 @@ impl Tick {
                 self.quiet_why = Some(why.clone());
             }
             (true, (false, format!("{why}; sending no looks or rows")))
-        } else if let Some(last) = self.kept.last_sent.filter(|last| at - *last < s.number("runnext.tick_s").unwrap_or(3600.0).max(60.0)) {
+        } else if let Some((last, _)) = self.cooldown(s, at) {
             self.skipped_unset_said = false;
             (false, (false, format!("last row sent at {}; next at tick_s after it", last as i64)))
         } else {
@@ -1355,11 +1463,12 @@ impl Tick {
             let recent: BTreeSet<String> = self.kept.offered.keys().cloned().collect();
             let waited_before = self.kept.move_waited.clone();
             let held_lanes_before = self.kept.held_lanes.clone();
-            let (move_look, reused) = self.move_rows(s, at);
+            let (move_look, reused) = self.move_rows(s, at, None);
             self.check_tier_brief_floor(s, at);
             if !move_look.moved.is_empty() || self.kept.move_waited != waited_before || self.kept.held_lanes != held_lanes_before {
                 write_state(&self.root, &self.kept);
             }
+            self.tell_own_accounts(s, at);
             let starved_before = self.kept.starved.clone();
             let look_tries_before = self.kept.look_tries.clone();
             let mut wrote = false;
@@ -1368,9 +1477,10 @@ impl Tick {
                     self.sent = true;
                     self.quiet = false;
                     self.quiet_why = None;
-                    let (told, attempted, delivered, sent) = self.send(s, &rows, at);
+                    let (told, attempted, delivered, sent, forgotten_only) = self.send(s, &rows, at);
                     self.last_cases.0 = self.last_cases.0.saturating_add(attempted);
                     self.last_cases.1 = self.last_cases.1.saturating_add(delivered);
+                    self.forgotten_noted = forgotten_only;
                     if sent.0 {
                         self.kept.last_sent = Some(at);
                         self.record_told(told, at, repeat_s);
@@ -1405,6 +1515,80 @@ impl Tick {
         due.then_some(sent)
     }
 
+    fn tell_own_accounts(&mut self, s: &Settings, at: f64) {
+        const DAY_S: f64 = 86_400.0;
+        const LAST_LOOK_S: f64 = 6.0 * SECS_PER_HOUR;
+        const USED_PCT: f64 = 3.0;
+        let inputs = crate::capacity::Inputs::load(&self.root, at);
+        if inputs.own_losses.is_empty() {
+            return;
+        }
+        let room = crate::reading::Room::load(&self.root, &inputs.settings, at);
+        let modes = crate::reading::look_modes(&inputs, &room, at).unwrap_or_default();
+        for own in &inputs.own_losses {
+            let lead = match self.recipient(s, Some(&own.project), at) {
+                Ok(lead) => lead,
+                Err(why) => {
+                    eprintln!("planlead: {why}");
+                    continue;
+                }
+            };
+            let told = self.kept.own.get(&own.pool).copied().filter(|t| (t.refill_at - own.refill_at).abs() < DAY_S);
+            let renews = inputs.clock.day_said(own.refill_at);
+            let mut keep = told;
+            if let Some(t) = told.filter(|t| !t.idle_said) {
+                let last_look = own.refill_at - LAST_LOOK_S;
+                let used = t.left_pct - own.left_pct;
+                if (at - t.at >= DAY_S || (t.at < last_look && at >= last_look)) && used < USED_PCT {
+                    let used = used.max(0.0);
+                    let row = format!(
+                        "[ACT] {}'s own account {}: {used:.0} point{} used since {lead} was told. {:.0} % left, renews {renews}, \
+                         at this pace {:.0} % would be lost.",
+                        own.project, own.pool, if format!("{used:.0}") == "1" { "" } else { "s" }, own.left_pct, own.lost_pct);
+                    if self.tell_own(self.recipient(s, None, at), &row, &format!("plan-lead-account-idle@{}#{}", at as i64, own.pool)) {
+                        keep = Some(OwnTold { idle_said: true, ..t });
+                    }
+                }
+            }
+            if told.is_none_or(|t| at - t.at >= DAY_S) {
+                // Only a measured or a named rate of one helper is a pace; the shipped guess is none.
+                let paced = modes.values().find(|m| m.pool == own.pool && (m.basis.starts_with("measured") || m.basis.starts_with("word:")))
+                    .and_then(|m| crate::reading::waste_lanes(own.points, own.refill_at, at, Some(own.capacity_pct), m.per_lane));
+                let helpers = |n: i64| format!("{n} helper{}", if n == 1 { "" } else { "s" });
+                let k = match paced {
+                    Some(n) => helpers(n),
+                    None => {
+                        let allowed = inputs.limit(&lead).ok().and_then(|c| c.lanes()).unwrap_or(crate::facts::OWN_LOSS_LANES);
+                        format!("Up to {}", helpers(allowed.clamp(1, crate::facts::OWN_LOSS_LANES) as i64))
+                    }
+                };
+                let row = format!(
+                    "[ACT] your account {}: {:.0} % left, renews {renews}, at this pace {:.0} % would be lost. {k} at once would \
+                     use it; at least one always. Which work is yours to choose.",
+                    own.pool, own.left_pct, own.lost_pct);
+                if self.tell_own(Ok(lead), &row, &format!("plan-lead-account@{}#{}", at as i64, own.pool)) {
+                    keep = Some(OwnTold { at, left_pct: own.left_pct, refill_at: own.refill_at,
+                                          idle_said: keep.is_some_and(|t| t.idle_said) });
+                }
+            }
+            if let Some(now_told) = keep {
+                self.kept.own.insert(own.pool.clone(), now_told);
+                write_state(&self.root, &self.kept);
+            }
+        }
+    }
+
+    /// One own-account row to `to`, and whether it went; a refusal is said and the row is tried again at the next tick.
+    fn tell_own(&mut self, to: Result<String, String>, row: &str, key: &str) -> bool {
+        self.last_cases.0 = self.last_cases.0.saturating_add(1);
+        let sent = to.and_then(|to| self.reads.tell.as_ref().ok_or_else(|| "no delivery is bound".to_owned())?(&to, row, key));
+        match sent {
+            Ok(()) => self.last_cases.1 = self.last_cases.1.saturating_add(1),
+            Err(ref why) => eprintln!("planlead: the own-account row did not go: {why}"),
+        }
+        sent.is_ok()
+    }
+
     fn record_told(&mut self, told: Vec<String>, at: f64, repeat_s: f64) {
         for id in told {
             if let Some(row) = id.strip_prefix(MOVED_ID) {
@@ -1412,6 +1596,8 @@ impl Tick {
                 if let Some(m) = self.kept.moved.get_mut(row) {
                     m.told = true;
                 }
+            } else if let Some(group) = id.strip_prefix(ROW_ID) {
+                self.kept.rows_told.insert(group.to_owned(), at);
             } else if let Some(seat) = id.strip_prefix(STARVED_ID) {
                 self.kept.asked.insert(seat.to_owned(), at);
             } else if let Some(rest) = id.strip_prefix(LOOK_SENT_ID) {
@@ -1432,6 +1618,7 @@ impl Tick {
 
     fn poll_event(&mut self, s: &Settings, at: f64, freed: &std::collections::BTreeSet<String>) -> Option<bool> {
         self.last_cases = (0, 0);
+        self.forgotten_noted = false;
         let start = *self.start.get_or_insert(at);
         let project = s.text("runnext.plan_project");
         let tick_seat = s.text("runnext.tick_seat");
@@ -1462,7 +1649,7 @@ impl Tick {
         let held_lanes_before = self.kept.held_lanes.clone();
 
         // Read all rows but filter to only the freed ones for the move judgment.
-        let (move_look, reused) = self.move_rows_filtered(s, at, freed);
+        let (move_look, reused) = self.move_rows(s, at, Some(freed));
         self.check_tier_brief_floor(s, at);
         if !move_look.moved.is_empty() || self.kept.move_waited != waited_before || self.kept.held_lanes != held_lanes_before {
             write_state(&self.root, &self.kept);
@@ -1476,9 +1663,10 @@ impl Tick {
                 self.sent = true;
                 self.quiet = false;
                 self.quiet_why = None;
-                let (told, attempted, delivered, sent) = self.send(s, &rows, at);
+                let (told, attempted, delivered, sent, forgotten_only) = self.send(s, &rows, at);
                 self.last_cases.0 = self.last_cases.0.saturating_add(attempted);
                 self.last_cases.1 = self.last_cases.1.saturating_add(delivered);
+                self.forgotten_noted = forgotten_only;
                 if sent.0 {
                     // Do NOT set kept.last_sent: the clock for all other rows stays where it stood.
                     self.record_told(told, at, repeat_s);
@@ -1613,59 +1801,7 @@ impl Tick {
         &mut self,
         s: &Settings,
         at: f64,
-    ) -> (crate::rowmove::Look, Option<MoveReuse>) {
-        if s.words("runnext.move_seats").is_empty() && s.words(crate::lend::LEND_PROJECTS_KEY).is_empty() {
-            self.move_unheard.clear();
-            self.move_waited.clear();
-            self.kept.move_waited.clear();
-            self.kept.held_lanes.clear();
-            return (crate::rowmove::Look::default(), None);
-        }
-        let (Some(read), Some(fill), Some(hand)) = (&self.reads.rows, &self.reads.fill, &self.reads.hand) else {
-            self.move_unheard.clear();
-            self.move_waited.clear();
-            self.kept.move_waited.clear();
-            self.kept.held_lanes.clear();
-            return (crate::rowmove::Look::default(), None);
-        };
-        let (Ok((seats, register)), Ok(rows)) = (self.rooms(s, at), read(&|pick| pick(&crate::board::open_status))) else {
-            self.move_unheard.clear();
-            self.move_waited.clear();
-            self.kept.move_waited.clear();
-            return (crate::rowmove::Look::default(), None);
-        };
-        let unheard: Vec<String> = s.words("runnext.move_seats").into_iter()
-            .filter(|w| w != crate::rowmove::MEASURED_WORD && !seats.iter().any(|x| x.name == *w) && !register.contains_key(w))
-            .collect();
-        if unheard != self.move_unheard {
-            if !unheard.is_empty() {
-                eprintln!("planlead: runnext.move_seats names nobody: {} (it reads bare seat names; `fleet seat list` has them)", unheard.join(", "));
-            }
-            self.move_unheard = unheard;
-        }
-        let doors = crate::rowmove::Doors { root: &self.root, fill, hand, move_rows: self.move_rows };
-        let look = crate::rowmove::look_report_with(
-            &doors,
-            s,
-            &seats,
-            &rows,
-            &mut self.kept.moved,
-            at,
-            Some(&register),
-            self.reads.lead_of.as_ref(),
-        );
-        self.move_waited = look.waited.clone();
-        self.kept.move_waited = look.waited.clone();
-        self.last_cases = self.mover_cases(&look, None);
-        let reused_rows = look.moved.is_empty().then_some(rows);
-        (look, Some((seats, register, reused_rows)))
-    }
-
-    fn move_rows_filtered(
-        &mut self,
-        s: &Settings,
-        at: f64,
-        freed: &std::collections::BTreeSet<String>,
+        freed: Option<&std::collections::BTreeSet<String>>,
     ) -> (crate::rowmove::Look, Option<MoveReuse>) {
         if s.words("runnext.move_seats").is_empty() && s.words(crate::lend::LEND_PROJECTS_KEY).is_empty() {
             self.move_unheard.clear();
@@ -1687,13 +1823,12 @@ impl Tick {
             self.kept.move_waited.clear();
             return (crate::rowmove::Look::default(), None);
         };
-
-        // Filter to only the freed rows.
-        let rows: Vec<Value> = all_rows.iter()
-            .filter(|r| r.get("id").and_then(|v| v.as_str()).is_some_and(|id| freed.contains(id)))
+        // Judge a filtered copy of the freed rows, else the rows themselves. The reused rows stay ALL rows.
+        let freed_rows: Option<Vec<Value>> = freed.map(|ids| all_rows.iter()
+            .filter(|r| r.get("id").and_then(|v| v.as_str()).is_some_and(|id| ids.contains(id)))
             .cloned()
-            .collect();
-
+            .collect());
+        let judged: &[Value] = freed_rows.as_deref().unwrap_or(&all_rows);
         let unheard: Vec<String> = s.words("runnext.move_seats").into_iter()
             .filter(|w| w != crate::rowmove::MEASURED_WORD && !seats.iter().any(|x| x.name == *w) && !register.contains_key(w))
             .collect();
@@ -1708,7 +1843,7 @@ impl Tick {
             &doors,
             s,
             &seats,
-            &rows,
+            judged,
             &mut self.kept.moved,
             at,
             Some(&register),
@@ -1716,7 +1851,7 @@ impl Tick {
         );
         self.move_waited = look.waited.clone();
         self.kept.move_waited = look.waited.clone();
-        self.last_cases = self.mover_cases(&look, Some(freed));
+        self.last_cases = self.mover_cases(&look, freed);
         let reused_rows = look.moved.is_empty().then_some(all_rows);
         (look, Some((seats, register, reused_rows)))
     }
@@ -1812,9 +1947,12 @@ impl Tick {
         let n = TICK_PAIRS;
         let seat_aliases = fleetd_seats::record::current_names(&self.root);
         let asks = close_asks(held.as_deref().unwrap_or_default(), &self.root, &seat_aliases);
-        let plan_project = s.text("runnext.plan_project");
+        let root = self.root.clone();
+        let names = std::cell::RefCell::new(BTreeMap::<String, String>::new());
+        let known = |p: &str| names.borrow_mut().entry(p.to_owned()).or_insert_with(|| fleetd_tasks::health::known(&root, p)).clone();
+        let plan_project = known(s.text("runnext.plan_project").trim());
         let key = |project: Option<&str>| -> Option<String> {
-            project.map(str::trim).filter(|p| !p.is_empty() && *p != plan_project.trim()).map(str::to_owned)
+            project.map(str::trim).filter(|p| !p.is_empty()).map(known).filter(|p| *p != plan_project)
         };
         let finished = held.as_deref().map(|rows| {
             fleetd_tasks::finished::Finished::of(&self.root,
@@ -1853,9 +1991,10 @@ impl Tick {
                 unread.push(format!("{seat}'s carried rows unread ({why})"));
             }
         }
-        let idle = match (held.as_deref(), queued.as_deref(), &register, &clear) {
-            (Some(held), Some(queued), Some(register), Some(clear)) => self.idle_lines(s, at, (&seats, register), clear, held, queued, &closing, &seat_aliases, &carried),
-            _ => Vec::new(),
+        // Unread rows or register: no seat's places are read against a row, so none is named.
+        let (idle, may_pair) = match (held.as_deref(), &register, &clear) {
+            (Some(held), Some(register), Some(clear)) => self.place_clock(s, at, (&seats, register), clear, held, queued.as_deref(), &closing, &seat_aliases, &carried),
+            _ => Default::default(),
         };
         let (looks_per_seat, look_repeat_s, look_max_tries) = look_knobs(s);
         let mut look_owed = self.reads.rows.as_ref()
@@ -1886,7 +2025,10 @@ impl Tick {
                     return None;
                 }
                 if let Some(t) = self.kept.look_tries.get(id) {
-                    if t.escalated || t.seats.len() >= look_max_tries || (!t.seats.is_empty() && at - t.last_at < look_repeat_s) {
+                    if t.escalated || t.seats.len() >= look_max_tries {
+                        return None;
+                    }
+                    if look_waits(t, &seats, clear.as_ref(), at, look_repeat_s, &seat_aliases) {
                         return None;
                     }
                 }
@@ -1932,7 +2074,7 @@ impl Tick {
         let m = clear.as_ref().map_or_else(Match::default, |clear| {
             match_pairs_with_looks_and_tries(
                 &seats, held.as_deref(), queued.as_deref(), &look_owed, s, clear, n, at,
-                &skip, &no_look_recent, &self.kept.look_tries, register.as_ref(), &seat_aliases, &carried,
+                &skip, &no_look_recent, &self.kept.look_tries, register.as_ref(), &seat_aliases, &carried, Some(&may_pair),
             )
         });
         let paused = fleetd_tasks::health::paused_projects(&self.root).ok();
@@ -1942,11 +2084,14 @@ impl Tick {
                 let id = row_id(r);
                 let Some(map) = r.as_object() else { continue };
                 let is_proposal = !fleetd_tasks::record::closed(map) && map.get("close_proposal").is_some_and(Value::is_object);
-                let nobody = m.nobody_free.contains(id);
+                let nobody = m.nobody_free.contains(id)
+                    && (is_proposal || clear.as_ref().is_some_and(|c| fleetd_tasks::close_proposal::is_restricted_look(map, c.owner_names())));
                 let tried = self.kept.look_tries.get(id);
                 match tried {
                     Some(t) => {
-                        if t.escalated || (t.seats.len() < look_max_tries && !nobody) || at - t.last_at < look_repeat_s {
+                        if t.escalated || (t.seats.len() < look_max_tries && !nobody) || at - t.last_at < look_repeat_s
+                            || look_waits(t, &seats, clear.as_ref(), at, look_repeat_s, &seat_aliases)
+                        {
                             continue;
                         }
                     }
@@ -1974,12 +2119,13 @@ impl Tick {
                         .or_else(|| r.get("closed").and_then(|c| c.get("by")).and_then(Value::as_str))
                         .unwrap_or("another seat")
                 };
+                let closer = now_named(&seat_aliases, closer);
                 let line = match tried {
                     Some(t) => {
                         let tries_n = t.seats.len();
                         let try_noun = if tries_n == 1 { "try" } else { "tries" };
                         let said = if nobody { "nobody free" } else { "unanswered" };
-                        format!("{id} ({} by {closer}; {said} after {tries_n} {try_noun}: {})", if is_proposal { "proposed" } else { "ended" }, t.seats.join(", "))
+                        format!("{id} ({} by {closer}; {said} after {tries_n} {try_noun}: {})", if is_proposal { "proposed" } else { "ended" }, t.seats.iter().map(|s| now_named(&seat_aliases, s)).collect::<Vec<_>>().join(", "))
                     }
                     None => format!("{id} (proposed by {closer}; nobody free after 0 tries)"),
                 };
@@ -2031,12 +2177,29 @@ impl Tick {
             group.idle.push(line);
             group.ids.push(format!("{STARVED_ID}{seat}"));
         }
-        for (id, project, line) in briefs {
-            let group = groups.entry(key(project.as_deref())).or_default();
-            if group.briefs.len() < 5 {
-                group.briefs.push(line);
+        // A brief goes to who owes it; the lead's row keeps what the lead owes, and what nobody else can take now.
+        // A line past the fifth is not marked told: it goes into the next row.
+        let mut owed_rows: BTreeMap<String, (Vec<String>, Vec<String>)> = BTreeMap::new();
+        for (id, project, owed, line) in briefs {
+            let lead = self.recipient(s, key(project.as_deref()).as_deref(), at).ok();
+            let writer = seats.iter()
+                .find(|x| x.name.eq_ignore_ascii_case(&owed) && x.live != Some(false))
+                .filter(|x| lead.as_deref() != Some(x.name.as_str()))
+                .filter(|x| register.as_ref().is_some_and(|r| !held_off(&self.root, s, r, &x.name, at)));
+            let (lines, ids) = match writer {
+                Some(writer) => {
+                    let entry = owed_rows.entry(writer.name.clone()).or_default();
+                    (&mut entry.0, &mut entry.1)
+                }
+                None => {
+                    let group = groups.entry(key(project.as_deref())).or_default();
+                    (&mut group.briefs, &mut group.ids)
+                }
+            };
+            if lines.len() < 5 {
+                lines.push(line);
+                ids.push(format!("{BRIEF_ID}{id}"));
             }
-            group.ids.push(format!("{BRIEF_ID}{id}"));
         }
         for (id, project, line) in escalated_looks {
             let group = groups.entry(key(project.as_deref())).or_default();
@@ -2102,9 +2265,21 @@ impl Tick {
                 lines.join("\n")
             );
             let ids = items.iter().map(|lp| format!("{LOOK_SENT_ID}{seat}:{}", lp.id)).collect();
-            Group { project: None, direct_seat: Some(seat), row, ids }
+            Group { what: "look", project: None, direct_seat: Some(seat), row, ids }
         }).collect();
-        let rows_out: Vec<Group> = groups.into_iter().map(|(project, GroupLines { pairs, hands, idle, briefs, escalated_looks, ids, moved })| {
+        // One row for a lead, or for one who owes briefs, in `runnext.tick_s` and never under an hour.
+        let every = s.number("runnext.tick_s").unwrap_or(3600.0).max(SECS_PER_HOUR);
+        self.kept.rows_told.retain(|_, when| at - *when < every);
+        let brief_rows: Vec<Group> = owed_rows.into_iter().filter_map(|(seat, (lines, mut ids))| {
+            let marker = format!("{BRIEF_ID}{seat}");
+            if self.kept.rows_told.contains_key(&marker) {
+                return None;
+            }
+            ids.push(format!("{ROW_ID}{marker}"));
+            let row = format!("[ACT] briefs you owe ({}): {}. Write each on its row.", lines.len(), lines.join("; "));
+            Some(Group { what: "brief", project: None, direct_seat: Some(seat), row, ids })
+        }).collect();
+        let rows_out: Vec<Group> = groups.into_iter().filter_map(|(project, GroupLines { pairs, hands, idle, briefs, escalated_looks, mut ids, moved })| {
             // A single trunk read can fail for several offers. Only their leads need the reason, once per DM.
             let trunk_error = ids.iter().find_map(|id| stale.get(id)?.as_ref().err());
             let reasons: Vec<_> = unread.iter().chain(trunk_error).map(String::as_str).collect();
@@ -2131,6 +2306,19 @@ impl Tick {
             let escalated_clause = if escalated_looks.is_empty() { String::new() } else {
                 format!(" Looks now yours ({}): {}. Record each look: fab task comment ID 'SEEN: I ran <what you typed>, it said \"<what came back>\"'.", escalated_looks.len(), escalated_looks.join("; "))
             };
+            let marker = project.clone().unwrap_or_default();
+            let due = !self.kept.rows_told.contains_key(&marker)
+                && !(pairs.is_empty() && hand.is_empty() && idle.is_empty() && briefs_clause.is_empty() && fin.is_empty());
+            if !due {
+                // A look that fell to the lead waits for no clock and takes nothing else with it.
+                if escalated_clause.is_empty() {
+                    return None;
+                }
+                ids.retain(|id| id.starts_with(LOOK_ESCALATED_ID));
+                let row = format!("[ACT]{escalated_clause}{unknown}");
+                return Some(Group { what: "tick", project, direct_seat: None, row, ids });
+            }
+            ids.push(format!("{ROW_ID}{marker}"));
             let only_idle = pairs.is_empty() && hand.is_empty();
             let idle = if idle.is_empty() { String::new() } else {
                 format!(" Free helper places and no row to take: {}. Name 2 or 3 rows for it; test cuts, reads and sweeps fit it.", idle.join("; "))
@@ -2140,8 +2328,11 @@ impl Tick {
             } else {
                 format!("[ACT] run next (hourly):{fin}{pairs} {helpers}.{hand}{idle}{briefs_clause}{escalated_clause}{moved}{unknown} Read `fleet plan`.{pool_tail}")
             };
-            Group { project, direct_seat: None, row, ids }
-        }).chain(look_groups).collect();
+            Some(Group { what: "tick", project, direct_seat: None, row, ids })
+        }).chain(brief_rows).chain(look_groups).collect();
+        if rows_out.is_empty() {
+            return Err(quiet(&unread));
+        }
         Ok(rows_out)
     }
 
@@ -2155,7 +2346,7 @@ impl Tick {
         held: &[Value],
         recent: &BTreeSet<String>,
         finished: &fleetd_tasks::finished::Finished,
-    ) -> Vec<(String, Option<String>, String)> {
+    ) -> Vec<(String, Option<String>, String, String)> {
         let tier_words = s.words(fleetd_tasks::brief::TIER_BRIEFS_KEY);
         if tier_words.is_empty() {
             return Vec::new();
@@ -2218,6 +2409,9 @@ impl Tick {
                 fleetd_tasks::brief::GateVerdict::Stop { missing, age_s }
                 | fleetd_tasks::brief::GateVerdict::Grace { missing, age_s, .. } => (missing, age_s),
             };
+            if age_s < fleetd_tasks::brief::BRIEF_LIST_MIN_AGE_S {
+                continue;
+            }
             ids.push(id.to_owned());
             candidates.push(BriefNeed { map, owner: who, age_s, missing, self_brief_ignored: check.self_brief_ignored });
         }
@@ -2248,46 +2442,63 @@ impl Tick {
                     ""
                 };
                 let line = format!("{id} ({who}, owed by {owed}, {age}; missing: {}){self_note}", missing.join(", "));
-                (id, project, line)
+                (id, project, owed, line)
             })
             .collect()
     }
 
-    /// (seat, its project, the line) for each always-on seat whose lead is due to be told it has free places and no row
-    /// of its project to take. It keeps since when each has been so.
+    /// The one clock of empty places (`kept.starved`): since when a place of each live seat has stood empty beside a
+    /// ready row, or, for an always-on seat, with none. -> (the line for each always-on seat whose lead is due to be
+    /// told it has free places and no row of its project, the seats a pair may name). A seat whose places or carried
+    /// rows do not read is in neither.
     #[allow(clippy::too_many_arguments)] // the clock, the seats and their register, the judge, the two reads, what to leave out and the lineage
-    fn idle_lines(&mut self, s: &Settings, at: f64, (seats, register): (&[SeatRoom], &BTreeMap<String, crate::capacity::Seat>),
-                  clear: &crate::rowmove::Clear, held: &[Value], queued: &[Value],
-                  closing: &BTreeSet<String>, aliases: &BTreeMap<String, String>, carried: &CarriedMap) -> Vec<(String, String, String)> {
+    fn place_clock(&mut self, s: &Settings, at: f64, (seats, register): (&[SeatRoom], &BTreeMap<String, crate::capacity::Seat>),
+                   clear: &crate::rowmove::Clear, held: &[Value], queued: Option<&[Value]>,
+                   closing: &BTreeSet<String>, aliases: &BTreeMap<String, String>, carried: &CarriedMap)
+                   -> (Vec<(String, String, String)>, BTreeSet<String>) {
         let after = self.starved_after_s;
-        if after <= 0.0 {
-            self.kept.starved.clear();
-            return Vec::new();
-        }
         let again = 21_600.0_f64;
         self.kept.asked.retain(|_, when| at - *when < again);
         let tier = teammate_families();
         let projects = s.words("runnext.projects");
-        // No row of its own: the seat alone, against every row, is paired with nothing (no peer's hand-off counted).
-        let idle: Vec<&SeatRoom> = seats.iter().filter(|seat| {
-            let project = seat.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
-            seat.live == Some(true) && seat.room.unwrap_or_default() > 0
-                && project.is_some_and(|p| projects.is_empty() || projects.iter().any(|w| w == p))
-                && !project.is_some_and(|p| fleetd_tasks::health::quiet(&self.root, p, at))
-                && always_on(&tier, seat) && !seat.no_offers
-                && match_pairs(std::slice::from_ref(*seat), Some(held), Some(queued), s, clear, 1, at, closing, aliases, carried).pairs.is_empty()
-        }).collect();
-        if idle.is_empty() {
-            self.kept.starved.clear();
-            return Vec::new();
-        }
         let plan = s.text("runnext.plan_project");
-        let mut now_starved = BTreeMap::new();
+        // Who a pair would name with no cap on how many go in one row, a peer's hand-off counted.
+        let paired: BTreeSet<String> = match_pairs(seats, Some(held), queued, s, clear, usize::MAX, at, closing, aliases, carried)
+            .pairs.into_iter().map(|p| p.seat).collect();
+        let mut clock = BTreeMap::new();
+        let mut may_pair = BTreeSet::new();
         let mut due = Vec::new();
-        for seat in idle {
+        for seat in seats {
+            if seat.live != Some(true) || seat.no_offers || seat.room.unwrap_or_default() <= 0
+                || matches!(carried.get(&seat.name), Some(CarriedRead::Unread(_))) {
+                continue;
+            }
+            // Asked alone too: another seat may have taken the last shared row above.
+            let holds_ready = paired.contains(&seat.name)
+                || !match_pairs(std::slice::from_ref(seat), Some(held), queued, s, clear, 1, at, closing, aliases, carried).pairs.is_empty();
+            if holds_ready {
+                let mark = format!("{READY}{}", seat.name);
+                let since = self.kept.starved.get(&mark).copied().unwrap_or(at);
+                clock.insert(mark, since);
+                if at - since >= self.pair_empty_s {
+                    may_pair.insert(seat.name.clone());
+                }
+                continue;
+            }
+            let project = seat.project.as_deref().map(str::trim).filter(|p| !p.is_empty());
+            let idle = after > 0.0 && project.is_some_and(|p| projects.is_empty() || projects.iter().any(|w| w == p))
+                && !project.is_some_and(|p| fleetd_tasks::health::quiet(&self.root, p, at))
+                && always_on(&tier, seat);
+            let Some(project) = project.filter(|_| idle) else { continue };
+            // The queued rows unread: no seat is newly called empty-handed, and no clock is lost.
+            if queued.is_none() {
+                if let Some(since) = self.kept.starved.get(&seat.name) {
+                    clock.insert(seat.name.clone(), *since);
+                }
+                continue;
+            }
             let since = self.kept.starved.get(&seat.name).copied().unwrap_or(at);
-            now_starved.insert(seat.name.clone(), since);
-            let Some(project) = seat.project.as_deref().map(str::trim).filter(|p| !p.is_empty()) else { continue };
+            clock.insert(seat.name.clone(), since);
             if at - since < after || self.kept.asked.contains_key(&seat.name) {
                 continue;
             }
@@ -2297,19 +2508,20 @@ impl Tick {
                 due.push(Starved { seat: seat.name.clone(), project: project.to_owned(), places: seat.room.unwrap_or_default(), since });
             }
         }
-        self.kept.starved = now_starved;
+        self.kept.starved = clock;
         if due.is_empty() {
-            return Vec::new();
+            return (Vec::new(), may_pair);
         }
         let finished = self.last_finished(&due);
-        due.into_iter().map(|d| {
+        let lines = due.into_iter().map(|d| {
             let since = fleetd_infra::time::UtcTimestamp::from_unix_parts(d.since as i64, 0)
                 .map_or_else(|| "unread".to_owned(), |t| t.format_utc_seconds());
             let last = finished.get(&d.seat).map_or_else(String::new, |(_, row)| format!("; last finished {row}"));
             let line = format!("{} has {} helper places free and no ready row of {} since {since} ({:.0} min){last}",
                                d.seat, d.places, d.project, (at - d.since) / 60.0);
             (d.seat, d.project, line)
-        }).collect()
+        }).collect();
+        (lines, may_pair)
     }
 
     /// Each due seat's latest closed row, as (closed at, "id title"); empty when the rows do not read.
@@ -2349,49 +2561,66 @@ impl Tick {
         }
     }
 
-    /// Row id to stale flag or read error, only for citations in `runnext.plan_project` and
-    /// `runnext.stale_target_projects`. Other projects name paths in their own repositories.
+    /// Row id to stale flag or read error: each project's cited paths are read against its own trunk, once a project.
     fn stale_targets(&self, s: &Settings, pairs: &[Pair]) -> BTreeMap<String, Result<String, String>> {
         let plan = s.text("runnext.plan_project");
-        let projects = s.words("runnext.stale_target_projects");
-        let read: Vec<&Pair> = pairs.iter().filter(|p| !p.cites.is_empty() && p.project.as_deref().is_some_and(|project| {
-            (!plan.trim().is_empty() && project == plan.trim()) || projects.iter().any(|w| w == project)
-        })).collect();
-        if read.is_empty() {
-            return BTreeMap::new();
+        let mut by_project: BTreeMap<Option<&str>, Vec<&Pair>> = BTreeMap::new();
+        for pair in pairs.iter().filter(|p| !p.cites.is_empty()) {
+            let Some(project) = pair.project.as_deref() else { continue };
+            by_project.entry((project != plan.trim()).then_some(project)).or_default().push(pair);
         }
-        let paths: Vec<String> = read.iter().flat_map(|p| p.cites.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
-        let cited = match self.reads.trunk.as_ref().map(|t| fleetd_bones::clock::note_spent("trunk", || t(&paths)))
-            .unwrap_or_else(|| Err("no trunk read is bound".to_owned())) {
-            Ok(cited) => cited,
-            Err(why) => return read.into_iter().map(|p| (p.id.clone(), Err(format!("cited paths UNKNOWN ({why})")))).collect(),
-        };
-        read.into_iter().filter_map(|p| {
-            let absent = p.cites.iter().filter(|c| !cited.present.contains(*c)).count();
-            let noun = if p.cites.len() == 1 { "cited path" } else { "cited paths" };
-            (absent > 0).then(|| (p.id.clone(), Ok(format!("stale target: {absent} of {} {noun} absent at {}", p.cites.len(), cited.at))))
-        }).collect()
+        let mut out = BTreeMap::new();
+        for (project, read) in by_project {
+            let paths: Vec<String> = read.iter().flat_map(|p| p.cites.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect();
+            let cited = match self.reads.trunk.as_ref().map(|t| fleetd_bones::clock::note_spent("trunk", || t(project, &paths)))
+                .unwrap_or_else(|| Err("no trunk read is bound".to_owned())) {
+                Ok(cited) => cited,
+                Err(why) => {
+                    out.extend(read.into_iter().map(|p| (p.id.clone(), Err(format!("cited paths UNKNOWN ({why})")))));
+                    continue;
+                }
+            };
+            out.extend(read.into_iter().filter_map(|p| {
+                let absent = p.cites.iter().filter(|c| !cited.present.contains(*c)).count();
+                let noun = if p.cites.len() == 1 { "cited path" } else { "cited paths" };
+                (absent > 0).then(|| (p.id.clone(), Ok(format!("stale target: {absent} of {} {noun} absent at {}", p.cites.len(), cited.at))))
+            }));
+        }
+        out
     }
 
-    fn send(&self, s: &Settings, groups: &[Group], at: f64) -> (Vec<String>, u64, u64, (bool, String)) {
+    fn send(&self, s: &Settings, groups: &[Group], at: f64) -> (Vec<String>, u64, u64, (bool, String), bool) {
         let mut said: Vec<String> = Vec::new();
         let mut sent_any = false;
         let mut told: Vec<String> = Vec::new();
         let mut attempted = 0u64;
         let mut delivered = 0u64;
+        let mut dropped = 0u64;
+        let mut forgotten_dropped = 0u64;
+        let mut refused = 0u64;
         for group in groups {
             let seat = match &group.direct_seat {
                 Some(seat) => seat.clone(),
                 None => match self.recipient(s, group.project.as_deref(), at) {
                     Ok(seat) => seat,
                     Err(why) => {
-                        said.push(why);
+                        dropped += 1;
+                        let kept = group.project.as_deref()
+                            .and_then(|p| self.reads.forgotten.as_ref().map(|f| f(p)))
+                            .and_then(|r| r.ok());
+                        if kept == Some(true) {
+                            forgotten_dropped += 1;
+                            let p = group.project.as_deref().unwrap_or_default();
+                            said.push(format!("{why}; {p} is in the registry only as forgotten, its rows stay owed to whoever ends them"));
+                        } else {
+                            said.push(why);
+                        }
                         continue;
                     }
                 },
             };
             let key = match (&group.direct_seat, &group.project) {
-                (Some(s_name), _) => format!("plan-lead-look@{}#{s_name}", at as i64),
+                (Some(s_name), _) => format!("plan-lead-{}@{}#{s_name}", group.what, at as i64),
                 (None, Some(p)) => format!("plan-lead-tick@{}:{p}", at as i64),
                 (None, None) => format!("plan-lead-tick@{}", at as i64),
             };
@@ -2403,10 +2632,14 @@ impl Tick {
                     told.extend(group.ids.iter().cloned());
                     said.push(format!("told {seat}"));
                 }
-                Err(e) => said.push(format!("the DM to {seat} was refused: {e}")),
+                Err(e) => {
+                    refused += 1;
+                    said.push(format!("the DM to {seat} was refused: {e}"));
+                }
             }
         }
-        (told, attempted, delivered, (sent_any, said.join("; ")))
+        let forgotten_only = !sent_any && refused == 0 && dropped > 0 && dropped == forgotten_dropped;
+        (told, attempted, delivered, (sent_any, said.join("; ")), forgotten_only)
     }
 }
 
@@ -2425,29 +2658,31 @@ impl Body for Tick {
         };
         let now = ctx.now.duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
 
-        self.last_cases = (0, 0);
-        let woken = ctx.trigger.starts_with("event:");
-        if woken {
-            let freed: std::collections::BTreeSet<String> = ctx.events().iter().map(|e| e.key.clone()).collect();
-            let polled = fleetd_tasks::resident::lanefill::with_pass_scope(|| self.poll_event(&s, now, &freed));
-            ctx.cases(self.last_cases.0, self.last_cases.1);
-            let every = self.every_s(&s);
-            let clamped = if every.is_finite() { every.clamp(60.0, 86_400.0) } else { 3600.0 };
-            ctx.wake_in(fleetd_infra::time::safe_duration_secs(clamped));
-            return match polled {
-                Some(true) => Outcome::Changed,
-                Some(false) => Outcome::Unchanged,
-                None => Outcome::Unchanged,
-            };
-        }
-
-        let polled = self.poll(&s, now);
+        // wake_in replaces the one deadline. An early task.freed borrows only the time left;
+        // a coincident event must do the full check unless the saved send still bars it.
+        let cooldown = self.cooldown(&s, now).map(|(_, due)| due);
+        let pending = self.next_check.filter(|due| *due > now);
+        let filtered = ctx.trigger.starts_with("event:") && (pending.is_some() || cooldown.is_some());
+        let polled = if filtered {
+            let freed: BTreeSet<String> = ctx.events().iter().map(|e| e.key.clone()).collect();
+            fleetd_tasks::resident::lanefill::with_pass_scope(|| self.poll_event(&s, now, &freed))
+        } else {
+            self.poll(&s, now)
+        };
         ctx.cases(self.last_cases.0, self.last_cases.1);
-        let every = self.every_s(&s);
-        let clamped = if every.is_finite() { every.clamp(60.0, 86_400.0) } else { 3600.0 };
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(clamped));
+        // A filtered send can set `sent` during restart cooldown. Keep checking by the minute
+        // until the saved deadline, not a whole period after that filtered send.
+        let due = pending.filter(|_| filtered).unwrap_or_else(|| {
+            cooldown.map_or_else(|| now + self.every_s(&s), |end| end.min(now + 60.0))
+        });
+        self.next_check = Some(due);
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs((due - now).min(86_400.0)));
+        if filtered {
+            return if polled == Some(true) { Outcome::Changed } else { Outcome::Unchanged };
+        }
         match (polled, &self.last) {
             (Some(true), _) => Outcome::Changed,
+            (Some(false), Some((_, why))) if self.forgotten_noted => Outcome::Unchanged,
             (Some(false), Some((_, why))) => Outcome::Failed(why.clone()),
             _ => Outcome::Unchanged,
         }
@@ -2485,6 +2720,7 @@ mod hardening_w3_tests {
             ..Reads::default()
         });
         tick.first_tick_s = 0.0;
+        tick.pair_empty_s = 0.0;
         assert_eq!(tick.poll(&s, 1000.0), None, "unset plan_project must skip cleanly (not fail)");
         assert!(tick.skipped_unset_said);
         assert!(tick.last.as_ref().unwrap().1.contains("runnext.plan_project"));
@@ -2552,6 +2788,7 @@ mod hardening_w3_tests {
         };
         let mut tick = Tick::new(&dir, reads(&told, &fail_beta));
         tick.first_tick_s = 0.0;
+        tick.pair_empty_s = 0.0;
         assert_eq!(tick.poll(&s, 1000.0), Some(true));
         {
             let dms = told.lock().unwrap();
@@ -2567,6 +2804,7 @@ mod hardening_w3_tests {
         let _ = std::fs::remove_file(dir.join(".state/planlead.json"));
         let mut tick = Tick::new(&dir, reads(&told, &fail_beta));
         tick.first_tick_s = 0.0;
+        tick.pair_empty_s = 0.0;
         let before = told.lock().unwrap().len();
         assert_eq!(tick.poll(&s, 2000.0), Some(true), "alpha's group still goes out");
         {
@@ -2578,6 +2816,38 @@ mod hardening_w3_tests {
         }
         let last = tick.last.as_ref().unwrap().1.clone();
         assert!(last.contains("beta") && last.contains("no authored team"), "the drop's why is in last: {last}");
+        let beta_only = |forgotten: Forgotten| -> Reads {
+            Reads {
+                lead_of: Some(Arc::new(|project: &str| Err(format!("project {project} is not in the registry")))),
+                tell: Some(Arc::new(|_seat, _row, _key| Ok(()))),
+                seats: Some(Arc::new(|_| json!({"state": "ok", "seats": [
+                    {"name": "b1", "project": "beta", "room": 2, "running": 0, "cap": 2, "live": true}]}))),
+                rows: Some(Arc::new(|select: &fleetd_tasks::Select<'_>| {
+                    Ok(select(&|keep: &fleetd_tasks::Keep<'_>| {
+                        [json!({"id": "task/2", "owner": "b1", "status": "open", "title": "beta held", "project": "beta"})]
+                            .into_iter().filter(|r| r.as_object().is_some_and(keep)).collect()
+                    }))
+                })),
+                forgotten: Some(forgotten),
+                ..Reads::default()
+            }
+        };
+        let forgotten_true: Forgotten = Arc::new(|p| Ok(p == "beta"));
+        let _ = std::fs::remove_file(dir.join(".state/planlead.json"));
+        let mut kept_tick = Tick::new(&dir, beta_only(Arc::clone(&forgotten_true)));
+        kept_tick.first_tick_s = 0.0;
+        kept_tick.pair_empty_s = 0.0;
+        assert_eq!(kept_tick.poll(&s, 3000.0), Some(false), "a forgotten project's drop sends no row");
+        let note = kept_tick.last.as_ref().unwrap().1.clone();
+        assert!(note.contains("beta") && note.contains("is in the registry only as forgotten"), "the forgotten drop is a note: {note}");
+        assert!(kept_tick.forgotten_noted, "the pass is a note, not a failure");
+        let forgotten_false: Forgotten = Arc::new(|_| Ok(false));
+        let mut unknown_tick = Tick::new(&dir, beta_only(forgotten_false));
+        unknown_tick.first_tick_s = 0.0;
+        unknown_tick.pair_empty_s = 0.0;
+        let _ = std::fs::remove_file(dir.join(".state/planlead.json"));
+        assert_eq!(unknown_tick.poll(&s, 4000.0), Some(false));
+        assert!(!unknown_tick.forgotten_noted, "a project neither listed nor forgotten stays a failure as before");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2598,7 +2868,7 @@ mod hardening_w3_tests {
         let unbriefed = json!({
             "id": "task/9201", "kind": "task", "state": "open", "project": "project-a",
             "title": "Unbriefed job", "next": "fix it", "criteria": ["done"], "refs": ["rust/crates/foo/src/a.rs"],
-            "created": now, "due": now + 3600.0
+            "created": now - 600.0, "due": now + 3600.0
         });
         let briefed = json!({
             "id": "task/9202", "kind": "task", "state": "open", "project": "project-a",
@@ -2717,7 +2987,7 @@ mod hardening_w3_tests {
         let m_info = extract_look_info(&moment);
         assert!(m_info.command.as_deref() == Some("`fleet q idle-seat` (must hold \"seat idle now\")"), "{:?}", m_info.command);
         let mut by_name = moment.clone();
-        by_name["look_must"] = json!("fleet-demoqc-qwen-2");
+        by_name["look_must"] = json!("fleet-demotc-qwen-2");
         assert!(extract_look_info(&by_name).command.is_none(), "a must that is a seat's name proves the clock, not the work");
         // (2)(3)(4)(5)(6) Per-seat cap, single-seat retry/escalation, fail-closed full_rows & state, look settings.
         std::fs::write(dir.join(crate::settings::OVERRIDES), json!({"runnext.plan_project": "project-a"}).to_string()).unwrap();
@@ -2725,9 +2995,18 @@ mod hardening_w3_tests {
         let t1 = BTreeMap::from([("task/9301".into(), LookTry { last_at: now - 10.0, seats: vec!["rev-claude".into()], escalated: false })]);
         let f = std::slice::from_ref(&other_fam);
         let (e, b) = (BTreeSet::new(), BTreeMap::new());
-        assert!(match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now, &e, &e, &t1, None, &b, &Default::default()).look_pairs.is_empty());
-        let again = match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now + 10_800.0, &e, &e, &t1, None, &b, &Default::default());
-        assert!(again.look_pairs.iter().all(|p| p.id != "task/9301") && again.nobody_free.contains("task/9301"), "never the same seat twice");
+        assert!(match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now, &e, &e, &t1, None, &b, &Default::default(), None).look_pairs.is_empty());
+        let again = match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now + 10_800.0, &e, &e, &t1, None, &b, &Default::default(), None);
+        let asked = |m: &Match| m.look_pairs.iter().map(|p| (p.seat.clone(), p.id.clone())).collect::<Vec<_>>();
+        assert_eq!(asked(&again), [("rev-claude".into(), "task/9301".into())], "a try with no answer does not use up the only agent");
+        let two = [other_fam.clone(), SeatRoom { name: "peer-claude".into(), ..other_fam.clone() }];
+        let next = match_pairs_with_looks_and_tries(&two, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now + 10_800.0, &e, &e, &t1, None, &b, &Default::default(), None);
+        assert_eq!(asked(&next), [("peer-claude".into(), "task/9301".into())], "another agent comes first");
+        // Three looks left unanswered past the repeat time do not shut the agent's door: with one try no longer the end, they would forever.
+        let stale: BTreeMap<String, LookTry> = ["task/1", "task/2", "task/3"].into_iter()
+            .map(|id| (id.into(), LookTry { last_at: now - 11_000.0, seats: vec!["rev-claude".into()], escalated: false })).collect();
+        let fresh = match_pairs_with_looks_and_tries(f, Some(&[]), Some(&[]), &looks[1..], &sl, &clear, 2, now, &e, &e, &stale, None, &b, &Default::default(), None);
+        assert_eq!(fresh.look_pairs.len(), 1, "an unanswered look past the repeat time holds no place");
         let told = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
         let tc = Arc::clone(&told);
         let mut tk = Tick::new(&dir, Reads {
@@ -2739,11 +3018,35 @@ mod hardening_w3_tests {
             ..Reads::default()
         });
         tk.first_tick_s = 0.0;
+        tk.pair_empty_s = 0.0;
         assert!(tk.poll(&sl, now).is_none() && told.lock().unwrap().is_empty() && tk.last.as_ref().unwrap().1.contains("look full rows UNKNOWN"));
         tk.kept.look_tries.insert("task/9301".into(), LookTry { last_at: now - 11_000.0, seats: vec!["rev-claude".into()], escalated: false });
         let row = mk_owed("task/9301", now - 500.0);
         tk.reads.full_rows = Some(Arc::new(move |_| Ok([("task/9301".to_owned(), row.clone())].into_iter().collect())));
-        assert!(tk.poll(&sl, now + 10.0) == Some(true) && told.lock().unwrap().iter().any(|(to, r)| to == "lead-a" && r.contains("task/9301 (ended by") && r.contains("nobody free after 1 try") && !r.contains("unanswered")));
+        let free = tk.reads.seats.replace(Arc::new(|_| json!({"state": "ok", "seats": [{"name": "rev-claude", "project": "project-a", "room": 0, "running": 2, "cap": 2, "live": true, "family": "claude"}]})));
+        assert!(tk.poll(&sl, now + 5.0) != Some(true) && told.lock().unwrap().is_empty(), "one try does not end the search: {:?}", told.lock().unwrap());
+        tk.reads.seats = free;
+        assert!(tk.poll(&sl, now + 10.0) == Some(true) && told.lock().unwrap().iter().all(|(to, _)| to == "rev-claude"), "the agent is asked again, the lead not yet: {:?}", told.lock().unwrap());
+        assert_eq!(tk.kept.look_tries["task/9301"].seats, ["rev-claude", "rev-claude"]);
+        assert!(tk.poll(&sl, now + 11_000.0) == Some(true) && told.lock().unwrap().iter().any(|(to, r)| to == "lead-a" && r.contains("task/9301 (ended by") && r.contains("unanswered after 2 tries: rev-claude, rev-claude")));
+        // On money (and logins, deletes, the owner's asks) the lead still hears after one try.
+        let mut money = mk_owed("task/9301", now - 500.0);
+        money["title"] = json!("the money page");
+        tk.reads.full_rows = Some(Arc::new(move |_| Ok([("task/9301".to_owned(), money.clone())].into_iter().collect())));
+        tk.kept.look_tries.insert("task/9301".into(), LookTry { last_at: now + 19_000.0, seats: vec!["rev-claude".into()], escalated: false });
+        assert!(tk.poll(&sl, now + 30_000.0) == Some(true) && told.lock().unwrap().iter().any(|(to, r)| to == "lead-a" && r.contains("nobody free after 1 try")));
+        std::fs::create_dir_all(dir.join(".state")).unwrap();
+        std::fs::write(dir.join(".state/actors.json"), json!({"by_name": {"gem-old": "g", "claude-old": "c"},
+            "actors": {"g": {"canonical_name": "seat-gem"}, "c": {"canonical_name": "rev-claude"}}}).to_string()).unwrap();
+        let mut renamed = mk_owed("task/9301", now - 500.0);
+        renamed["title"] = json!("the money page");
+        renamed["closed"]["look"]["by"] = json!("gem-old");
+        tk.reads.full_rows = Some(Arc::new(move |_| Ok([("task/9301".to_owned(), renamed.clone())].into_iter().collect())));
+        tk.kept.look_tries.insert("task/9301".into(), LookTry { last_at: now + 49_000.0, seats: vec!["claude-old".into()], escalated: false });
+        told.lock().unwrap().clear();
+        assert_eq!(tk.poll(&sl, now + 60_000.0), Some(true));
+        let said = told.lock().unwrap().iter().map(|(_, r)| r.clone()).collect::<Vec<_>>().join("\n");
+        assert!(said.contains("task/9301 (ended by seat-gem; nobody free after 1 try: rev-claude)") && !said.contains("-old"), "{said}");
         let non_owner_prop = json!({
             "id": "task/9320", "kind": "task", "state": "open", "owner": "seat-qwen", "project": "project-a",
             "title": "non-owner prop", "ev": "comment", "by": "seat-qwen",
@@ -2767,7 +3070,7 @@ mod hardening_w3_tests {
             room: Some(2), running: Some(0), parked: None, cap: Some(2),
             live: Some(true), family: Some("gemini".into()), no_offers: false, posture: crate::board::LoadPosture::open(),
         };
-        let m_prop = match_pairs_with_looks_and_tries(&[gem_worker, other_fam.clone()], Some(&[]), Some(&[]), std::slice::from_ref(&claude_prop), &sl, &clear, 2, now, &e, &e, &BTreeMap::new(), None, &b, &Default::default());
+        let m_prop = match_pairs_with_looks_and_tries(&[gem_worker, other_fam.clone()], Some(&[]), Some(&[]), std::slice::from_ref(&claude_prop), &sl, &clear, 2, now, &e, &e, &BTreeMap::new(), None, &b, &Default::default(), None);
         assert_eq!(m_prop.look_pairs.len(), 1, "claude proposal must route to cross-family FirstRank seat when no non-claude expert exists: {:?}", m_prop.look_pairs);
         assert_eq!((m_prop.look_pairs[0].seat.as_str(), m_prop.look_pairs[0].id.as_str()), ("peer-gem", "task/9322"));
         let cp = claude_prop.clone();
@@ -2781,6 +3084,7 @@ mod hardening_w3_tests {
         std::fs::write(dir.join(".state/planlead.json"), "{cut").unwrap();
         let mut bad = Tick::new(&dir, Reads { tell: Some(Arc::new(|_, _, _| panic!("no send"))), ..Reads::default() });
         bad.first_tick_s = 0.0;
+        bad.pair_empty_s = 0.0;
         assert!(read_state(&dir).is_err() && bad.poll(&sl, now) == Some(false) && std::fs::read_to_string(dir.join(".state/planlead.json")).unwrap() == "{cut");
         let _ = std::fs::remove_dir_all(&dir);
     }

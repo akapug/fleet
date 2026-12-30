@@ -9,6 +9,7 @@
 //! ([`crate::expert_fork`]), never on the session itself. Refused by name with nothing written (rc 2): `open --at` (the
 //! elder door), `open --apply` on the Claude --bg host, and a cross-family `ask`.
 
+use crate::expert_sources::{self, Keeper};
 use crate::pytext::{clip, epoch_ts, py_repr, truthy};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::filecache::{hold_newest, touch, FileStamp};
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 pub const FILE: &str = "session-experts.json";
 pub const BUSY_RC: i32 = 75;
 
-pub const USAGE: &str = "usage: fleet expert list [--json]\n       fleet expert ask <topic|session>[,TOPIC[,TOPIC]] <question...> [--wait] [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--wait] [--json]\n       fleet expert open <topic> [--repo PATH] [--family FAMILY] [--at SHA] [--apply] [--json]\n       fleet expert open <topic> --goal TEXT [--apply] [--dry-run] [--thin WHY]\n       fleet expert build <topic> [--words W1,W2] [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]\n       fleet expert who <path|words...> [--json]\n       fleet expert for-files <path...> [--json]\n       fleet expert expire [--topic TOPIC] [--apply] [--json]\n       fleet expert rebuild <topic> [--repo PATH] [--dry-run] [--json]";
+pub const USAGE: &str = "usage: fleet expert list [--json]\n       fleet expert ask <topic|session>[,TOPIC[,TOPIC]] <question...> [--wait] [--repo PATH] [--family FAMILY] [--cold] [--dry-run] [--json]\n       fleet expert ask --status <ask_id> [--wait] [--json]\n       fleet expert open <topic> [--repo PATH] [--family FAMILY] [--at SHA] [--apply] [--json]\n       fleet expert open <topic> --goal TEXT [--apply] [--dry-run] [--thin WHY]\n       fleet expert build <topic> [--tasks T1,T2] [--words W1,W2] [--session AGENT|SID] [--rows R1,R2] [--files F1,F2] [--repo PATH] [--seat NAME] [--limit N] [--dry-run] [--json]\n       fleet expert who <path|words...> [--json]\n       fleet expert for-files <path...> [--json]\n       fleet expert expire [--topic TOPIC] [--apply] [--json]\n       fleet expert rebuild <topic> [--repo PATH] [--dry-run] [--json]";
 pub const SESSION_USAGE: &str = "usage: fleet session experts [--register <sid> --domain D [--note N] [--face G]] [--refresh <sid>] [--retire <sid> [--to <sid2>]] [--drift-apply '<row json>']";
 pub const SESSION_WRITES: [&str; 4] = ["--register", "--refresh", "--retire", "--drift-apply"];
 
@@ -91,7 +92,7 @@ pub struct Knobs {
     pub cv_tmpdir: Option<String>,
     pub(crate) ask_model: String,
     pub(crate) ask_timeout_s: f64,
-    /// `experts.awake_max_s`: the longest an expert woken for a goal runs.
+    /// Longest an expert woken for a goal runs (3600 s).
     pub(crate) awake_max_s: f64,
     /// `experts.build_receipt_wait_s`: how long `fleet expert build` packs before it answers its number. A pack not
     /// over in this time runs on under its record, and the build answers its build_id instead.
@@ -111,6 +112,8 @@ pub struct Knobs {
     pub(crate) ask_code_age_gap_days: i64,
     /// `door.hook_homes`: the Claude config homes a session id's transcript is looked up under.
     pub(crate) hook_homes: Vec<String>,
+    /// `compaction.fold_journal_dirs`: the folders whose pages a build reads when a row names one.
+    pub(crate) journal_dirs: Vec<String>,
 }
 
 impl Knobs {
@@ -137,7 +140,7 @@ impl Knobs {
         let ask_timeout_s = 180.0;
         let ask_warm_ttl_s = 3600.0;
         let ask_max_tokens = 350_000_i64;
-        let awake_max_s = num("experts.awake_max_s")?.max(60.0);
+        let awake_max_s = 3600.0;
         let build_receipt_wait_s = 5.0;
         let claude_exe = match get("seats.claude_exe") {
             Ok(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
@@ -160,11 +163,14 @@ impl Knobs {
         let agy_step_max_bytes = 180_000_usize;
         let window_tokens = tokens_or("seatconfig.auto_compact_window", 1_000_000)?.max(1);
         let ask_code_age_gap_days = 2;
-        let hook_homes = match get("door.hook_homes") {
-            Ok(Value::Array(words)) => words.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
-            Ok(Value::String(s)) => s.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).map(str::to_owned).collect(),
-            _ => Vec::new(),
+        let list = |key: &str| -> Vec<String> {
+            match get(key) {
+                Ok(Value::Array(words)) => words.iter().filter_map(Value::as_str).map(str::to_owned).collect(),
+                Ok(Value::String(s)) => s.split(|c: char| c == ',' || c.is_whitespace()).filter(|w| !w.is_empty()).map(str::to_owned).collect(),
+                _ => Vec::new(),
+            }
         };
+        let (hook_homes, journal_dirs) = (list("door.hook_homes"), list(crate::fold::JOURNAL_DIRS_SETTING));
         Ok(Knobs {
             expiry: Expiry {
                 idle_s: IDLE_EXPIRE_S,
@@ -194,13 +200,14 @@ impl Knobs {
             ask_allowed_tools,
             ask_stream_keep_kib,
             hook_homes,
+            journal_dirs,
         })
     }
 }
 
 impl Knobs {
     /// The cv program, or the one line why no session can be packed or looked up: nothing is started without it.
-    fn cv(&self) -> Result<String, String> {
+    pub(crate) fn cv(&self) -> Result<String, String> {
         match crate::sessions::cv_here(&self.cv_exe) {
             Ok(read) => read,
             Err(_) => Err(format!("{}, so no expert session is packed or looked up; nothing ran", crate::sessions::NO_CV_HERE)),
@@ -652,7 +659,7 @@ pub fn diff_since_commit(repo: &str, since: &str, files: &[String], max_chars: u
 }
 
 /// Whether `text` holds a secret's shape, each line also read without a diff's mark.
-fn holds_secret(text: &str) -> bool {
+pub(crate) fn holds_secret(text: &str) -> bool {
     let bare: Vec<&str> = text.lines().map(|l| l.strip_prefix(['+', '-', ' ']).unwrap_or(l)).collect();
     let bare = bare.join("\n");
     fleetd_infra::regex::secret_patterns_default().iter().any(|(_, shape)| shape.is_match(text) || shape.is_match(&bare))
@@ -902,7 +909,7 @@ pub(crate) fn pack_text(transcript: &Path) -> Result<Option<String>, String> {
         return Ok(None);
     }
     let bytes = fleetd_infra::fs::read_regular(transcript).map_err(|e| format!("{} did not read: {e}", transcript.display()))?;
-    let (mut packed, mut has_render, mut parts) = (false, false, Vec::new());
+    let (mut packed, mut has_render, mut parts, mut named) = (false, false, Vec::new(), Vec::new());
     for line in String::from_utf8_lossy(&bytes).lines().filter(|l| !l.trim().is_empty()) {
         // A line that does not read may be the pack itself, so what the memory holds is unknown.
         let row: Value = serde_json::from_str(line).map_err(|e| format!("{} has a line that does not read ({e}), so what its memory holds is unknown", transcript.display()))?;
@@ -913,13 +920,15 @@ pub(crate) fn pack_text(transcript: &Path) -> Result<Option<String>, String> {
                 parts.push(text.to_owned());
             }
         } else if row.get("type").and_then(Value::as_str) == Some("user") {
-            parts.extend(row.pointer("/message/content").and_then(Value::as_str).map(str::to_owned));
+            named.extend(row.pointer("/message/content").and_then(Value::as_str).map(str::to_owned));
         }
     }
     if packed && !has_render {
         return Err(format!("{} has a pack with no rendered text, so what its memory holds is unknown", transcript.display()));
     }
-    Ok(packed.then(|| parts.join("\n\n")))
+    // What a build named comes first: its head names the lines below it. The word search only filled the rest.
+    named.extend(parts);
+    Ok(packed.then(|| named.join("\n\n")))
 }
 
 /// The files a build was given, as texts for the memory, and the ones left out with why.
@@ -973,22 +982,36 @@ struct Filled {
     recall: Value,
 }
 
-/// The pack of as many of the found conversations as bring the memory to `experts.seed_target_tokens`, less what the
-/// files take. Where cv holds nothing about the words the memory says so and nothing is packed.
-#[allow(clippy::too_many_arguments)]
+/// The folder a memory's conversation belongs to: `repo` as it really lies, else the one this program runs in.
+fn folder_of(repo: Option<&str>) -> String {
+    repo.map(|r| std::fs::canonicalize(r).map_or_else(|_| r.to_owned(), |p| p.display().to_string()))
+        .unwrap_or_else(|| std::env::current_dir().map_or_else(|_| ".".to_owned(), |p| p.display().to_string()))
+}
+
+/// A memory that begins with one line and no excerpt: what the build named is appended to it. It lies in the folder
+/// Claude Code looks for a conversation of `repo` in, or nobody could ask it.
 // writes: fleet's own
-fn fill(k: &Knobs, topic: &str, words: &[String], repo: Option<&str>, out_dir: &Path, harness: &str, taken_bytes: usize, most: Option<i64>) -> Result<Filled, String> {
+fn bare_pack(repo: Option<&str>, out_dir: &Path, said: &str) -> Result<(String, Option<String>, i64), String> {
+    let sid = crate::fold::uuid4();
+    let cwd = folder_of(repo);
+    let out_dir = &out_dir.join(crate::facts::munge(&cwd));
+    let path = out_dir.join(format!("{sid}.jsonl"));
+    let row = json!({"type": "attachment", "sessionId": sid, "cwd": cwd, "attachment": {"type": "injected_context"}, "rendered": [{"content": said}]});
+    std::fs::create_dir_all(out_dir).and_then(|()| std::fs::write(&path, format!("{row}\n"))).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok((sid, Some(path.display().to_string()), 0))
+}
+
+/// The pack of as many of the found conversations as make `want` bytes. Where cv holds nothing about the words the
+/// memory says so and nothing is packed.
+// writes: fleet's own
+fn fill(k: &Knobs, topic: &str, words: &[String], repo: Option<&str>, out_dir: &Path, harness: &str, want: usize, most: Option<i64>) -> Result<Filled, String> {
     let found = recall(k, words)?;
     if found.is_empty() {
-        let sid = crate::fold::uuid4();
-        let path = out_dir.join(format!("{sid}.jsonl"));
-        let said = format!("cv holds no earlier conversation about {}.", words.join(", "));
-        let row = json!({"type": "attachment", "sessionId": sid, "cwd": repo, "attachment": {"type": "injected_context"}, "rendered": [{"content": said}]});
-        std::fs::create_dir_all(out_dir).and_then(|()| std::fs::write(&path, format!("{row}\n"))).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(Filled { packed: (sid, Some(path.display().to_string()), 0), recall: json!({"words": words, "found": 0, "taken": 0}) });
+        let packed = bare_pack(repo, out_dir, &format!("cv holds no earlier conversation about {}.", words.join(", ")))?;
+        return Ok(Filled { packed, recall: json!({"words": words, "found": 0, "taken": 0}) });
     }
     let all = most.map_or(found.len(), |m| found.len().min(m.max(1) as usize));
-    let want = (k.seed_target_tokens.max(0) as usize).saturating_mul(4).saturating_sub(taken_bytes).max(1);
+    let want = want.max(1);
     let mut n = want.div_ceil(SEED_SESSION_BYTES).clamp(1, all);
     let mut round = 1;
     let (packed, bytes) = loop {
@@ -1015,20 +1038,27 @@ fn fill(k: &Knobs, topic: &str, words: &[String], repo: Option<&str>, out_dir: &
 }
 
 /// What a build says about the memory it made.
-fn memory_words(k: &Knobs, recall: Option<&Value>, tokens: i64, left_files: &[String]) -> String {
+fn memory_words(k: &Knobs, recall: Option<&Value>, tokens: i64, left_out: &[String]) -> String {
     let count = |key: &str| recall.and_then(|r| r.get(key)).and_then(Value::as_i64);
     let day = |key: &str| recall.and_then(|r| r.get(key)).and_then(Value::as_str).unwrap_or("unknown");
-    let mut said = match (count("found"), count("taken")) {
-        (Some(0), _) => "  cv holds nothing about these words".to_owned(),
-        (Some(found), Some(taken)) => format!("  {taken} conversations of {found} found, from {} to {}", day("from"), day("to")),
-        _ => "  one conversation".to_owned(),
-    };
+    let mut made = Vec::new();
+    if let Some(of) = recall.and_then(|r| r.get("sources")).filter(|s| s.is_object()) {
+        let n = |key: &str| of[key].as_i64().unwrap_or(0);
+        made.push(format!("{} of the owner's messages, {} rows, {} helpers' reports, {} pages, {} commits", n("owner_words"), n("rows"), n("reports"), n("pages"), n("commits")));
+        if let Some(keeper) = of["keeper"].as_str().filter(|k| !k.is_empty()) { made.push(format!("{} lines of {keeper}", n("keeper_lines"))); }
+    }
+    match (count("found"), count("taken")) {
+        (Some(0), _) => made.push("cv holds nothing about these words".to_owned()),
+        (Some(found), Some(taken)) => made.push(format!("{taken} conversations of {found} found, from {} to {}", day("from"), day("to"))),
+        _ => {}
+    }
+    let mut said = format!("  {}", made.join("; "));
     said.push_str(&format!("; memory {} tokens, {}% of the {} token window", tokens, tokens.saturating_mul(100) / k.window_tokens, k.window_tokens));
     let mut left = Vec::new();
     if let (Some(found), Some(taken)) = (count("found"), count("taken")) {
         if found > taken { left.push(format!("{} conversations past the size wanted", found - taken)); }
     }
-    left.extend(left_files.iter().cloned());
+    left.extend(left_out.iter().cloned());
     said.push_str(&format!("; left out: {}", if left.is_empty() { "nothing".to_owned() } else { left.join(", ") }));
     said
 }
@@ -1167,6 +1197,8 @@ pub struct SeedRow {
     pub text: String,
 }
 
+/// One resolved task row: `{id, title, status, next, by, since}` (the first two are what the registry row stamps), and
+/// its text with every comment.
 pub struct SeedTask {
     pub value: Value,
     pub text: String,
@@ -1349,9 +1381,10 @@ pub fn rebuild_expert(global: &Path, k: &Knobs, sid: &str, row: &Map<String, Val
     }
     let shelf = Shelf::read(session_cwd.as_deref(), &files_of(row), (k.seed_target_tokens.max(0) as usize).saturating_mul(4));
     let pack_h = if is_agy_harness(harness) { DEFAULT_HARNESS } else { harness };
-    let filled = fill(k, &topic, &words, session_cwd.as_deref(), &session_out_dir(global), pack_h, shelf.bytes(), None)?;
+    let want = (k.seed_target_tokens.max(0) as usize).saturating_mul(4).saturating_sub(shelf.bytes());
+    let filled = fill(k, &topic, &words, session_cwd.as_deref(), &session_out_dir(global), pack_h, want, None)?;
     let (mut new_sid, mut transcript, mut tokens) = filled.packed;
-    append_seeds(transcript.as_deref(), &new_sid, Vec::new(), Vec::new(), &shelf.texts, session_cwd.as_deref(), now)?;
+    append_seeds(transcript.as_deref(), &new_sid, &shelf.texts, session_cwd.as_deref(), now)?;
     tokens += (shelf.bytes() / 4) as i64;
     let mut pack_file = None;
     let mut new_cfg = claude_config_dir_for(global, transcript.as_deref()).or(config_home.clone());
@@ -1769,7 +1802,7 @@ fn rebuild(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     }
 }
 
-const BUILD_USAGE: &str = "usage: fleet expert build <topic> [--words W1,W2] [--session SID] [--repo PATH] [--files F1,F2] [--rows R1,R2] [--tasks T1,T2] [--seat NAME] [--limit N] [--dry-run] [--json]";
+const BUILD_USAGE: &str = "usage: fleet expert build <topic> [--tasks T1,T2] [--words W1,W2] [--session AGENT|SID] [--rows R1,R2] [--files F1,F2] [--repo PATH] [--seat NAME] [--limit N] [--dry-run] [--json]";
 
 fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     // `fleet expert build --status ID` reads the record a build that outlived its receipt wait left. It is a read:
@@ -1816,15 +1849,19 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     };
     let rows = csv(a.multi.get("--rows"));
     let tasks = csv(a.multi.get("--tasks"));
-    // --session: the source session the pack folds into the new expert, read-only. The pack mints a fresh session, and
-    // the source is never registered as the expert.
+    // --session: an agent by name, or one conversation. What it kept over its own summaries joins the memory, read-only;
+    // it never narrows the memory to that one conversation.
     let source = a.val("--session");
+    let keeper = match source.map(|who| expert_sources::Words::read(ctx.global).and_then(|w| Keeper::of(&w, ctx.state_root, who))).transpose() {
+        Ok(keeper) => keeper,
+        Err(why) => return refused(1, format!("fleet expert build: {why}")),
+    };
     // The pack and the row are two halves of one build: a build that runs on carries these to the thread that ends it.
     let mut words = csv(a.multi.get("--words"));
     if words.is_empty() {
         words.push(topic.clone());
     }
-    let pack = Pack { repo: repo.clone(), files: files.clone(), seat: seat.clone(), harness: harness.clone(), source: source.map(str::to_owned), words: words.clone() };
+    let pack = Pack { repo: repo.clone(), files: files.clone(), seat: seat.clone(), harness: harness.clone(), keeper: keeper.clone(), words: words.clone() };
     let (seeds, task_seeds) = if rows.is_empty() && tasks.is_empty() {
         (Vec::new(), Vec::new())
     } else {
@@ -1838,13 +1875,12 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
         let payload = json!({"topic": topic, "mode": "cv-pack-session", "harness": harness, "limit": limit, "out_dir": out_dir.display().to_string(),
             "words": words, "seed_target_tokens": k.seed_target_tokens, "repo": repo, "files": files, "seed_rows": rows.len(), "seed_tasks": tasks.len(), "source_session": source});
         return if a.flag("--json") { json_answer(&payload) } else {
-            let from = source.map(|s| format!(" --session {s}")).unwrap_or_default();
-            let how = match source {
-                Some(_) => String::new(),
-                None => format!(", filled to {} tokens from cv search {}", k.seed_target_tokens, words.join(", ")),
-            };
-            CliAnswer::out(0, vec![format!("fleet expert build (dry-run): cv pack --format session --harness {harness} --out {}{from} --json {}{how} ({} rows, {} tasks)",
-                out_dir.display(), py_repr(topic), rows.len(), tasks.len())])
+            let named = keeper.is_some() || !rows.is_empty() || !tasks.is_empty();
+            let from = keeper.as_ref().map(|k| format!(", {}", k.said())).unwrap_or_default();
+            let how = if named { format!("their agents' helpers, commits and the owner's words{from}; cv search {} only up to {} tokens", words.join(", "), k.seed_floor_tokens) }
+                else { format!("filled to {} tokens from cv search {}", k.seed_target_tokens, words.join(", ")) };
+            CliAnswer::out(0, vec![format!("fleet expert build (dry-run): {} --harness {harness} --out {}: {how} ({} rows, {} tasks)",
+                py_repr(topic), out_dir.display(), rows.len(), tasks.len())])
         };
     }
     if let Some((_, ref store)) = agy_target {
@@ -1852,7 +1888,7 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
             return refused(1, format!("fleet expert build: {why}; nothing ran"));
         }
     }
-    let build_id = build_key(topic, repo.as_deref(), source, &harness, limit, &[words.join(","), files.join(",")].join("|"));
+    let build_id = build_key(topic, repo.as_deref(), source, &harness, limit, &[words.join(","), files.join(","), rows.join(","), tasks.join(",")].join("|"));
     let record = build_record_path(ctx.global, &build_id);
     let running = json!({"build_id": build_id, "topic": topic, "source_session": source, "status": "running",
         "started_at": epoch_ts(ctx.now), "owner_pid": std::process::id(),
@@ -1877,7 +1913,7 @@ fn build(ctx: &Ctx<'_>, k: &Knobs, rest: &[String]) -> CliAnswer {
     // it: a pack over inside that wait answers its row on this thread exactly as a short build always has, and a pack
     // still going answers its number and the line that reads its end.
     let run = Run { knobs: k.clone(), id: build_id.clone(), record: record.clone(), worker, out_dir: out_dir.clone(), now: ctx.now,
-        agy_target, proc_root, plan: Plan { topic: topic.to_owned(), limit, seeds, task_seeds, pack } };
+        agy_target, proc_root, state_root: ctx.state_root.map(Path::to_path_buf), plan: Plan { topic: topic.to_owned(), limit, seeds, task_seeds, pack } };
     let (answer_tx, answer_rx) = std::sync::mpsc::sync_channel::<CliAnswer>(1);
     let started = spawn_build(ctx.global.to_path_buf(), run, answer_tx);
     match started {
@@ -1905,6 +1941,7 @@ struct Run {
     now: f64,
     agy_target: Option<(PathBuf, PathBuf)>,
     proc_root: PathBuf,
+    state_root: Option<PathBuf>,
     plan: Plan,
 }
 
@@ -1937,7 +1974,8 @@ struct Pack {
     files: Vec<String>,
     seat: Option<String>,
     harness: String,
-    source: Option<String>,
+    /// `--session`: whose own conversations join the rows'.
+    keeper: Option<Keeper>,
     words: Vec<String>,
 }
 
@@ -1945,24 +1983,42 @@ struct Pack {
 /// back, so a caller that hears "done" reads a record that already says done; the answer itself goes back only when the
 /// pack ends inside the receipt wait, and a caller that waits past it answers the build's number instead.
 fn spawn_build(global: PathBuf, run: Run, answer_tx: std::sync::mpsc::SyncSender<CliAnswer>) -> std::io::Result<std::thread::JoinHandle<()>> {
-    let Run { knobs, id, record, worker, out_dir, now, agy_target, proc_root, plan } = run;
+    let Run { knobs, id, record, worker, out_dir, now, agy_target, proc_root, state_root, plan } = run;
     let duty_name = format!("expert-build-{}", clip(&id, 8));
     let started = std::thread::Builder::new().name(duty_name).spawn(move || {
         let _worker = worker;
         let ctx = Ctx { global: &global, knobs: Ok(knobs.clone()), cwd: None, now, state_root: None, proc_root: Some(&proc_root), seed_rows: None,
             seed_tasks: None, expert_post: None, expert_reply: None, session_home: None, whose: None, asker: Asker::default() };
-        let (topic, repo, harness, source) = (plan.topic.clone(), plan.pack.repo.clone(), plan.pack.harness.clone(), plan.pack.source.clone());
+        let (topic, repo, harness) = (plan.topic.clone(), plan.pack.repo.clone(), plan.pack.harness.clone());
         let pack_h = if is_agy_harness(&harness) { DEFAULT_HARNESS.to_owned() } else { harness.clone() };
-        let shelf = Shelf::read(repo.as_deref(), &plan.pack.files, (knobs.seed_target_tokens.max(0) as usize).saturating_mul(4));
-        let packed = match source {
-            // A build from one session folds that session alone, as it always has.
-            Some(src) => build_topic_session(&knobs, &topic, repo.as_deref(), &out_dir, plan.limit.unwrap_or(8), &pack_h, &[src])
-                .map(|packed| (packed, None)),
-            None => fill(&knobs, &topic, &plan.pack.words, repo.as_deref(), &out_dir, &pack_h, shelf.bytes(), plan.limit)
-                .map(|filled| (filled.packed, Some(filled.recall))),
-        };
+        let bytes_of = |tokens: i64| (tokens.max(0) as usize).saturating_mul(4);
+        let target = bytes_of(knobs.seed_target_tokens);
+        let mut shelf = Shelf::read(repo.as_deref(), &plan.pack.files, target);
+        let packed = expert_sources::Words::read(&global).and_then(|his| {
+            let got = expert_sources::gather(&expert_sources::Sources { global: &global, state_root: state_root.as_deref(), k: &knobs, topic: &topic,
+                repo: repo.as_deref(), words: &plan.pack.words, rows: &plan.seeds, tasks: &plan.task_seeds, keeper: plan.pack.keeper.as_ref(), now,
+                room: (knobs.seed_target_tokens.max(0) as usize * 5 / 2).saturating_sub(shelf.bytes()) }, &his);
+            let named = !got.text.is_empty();
+            if named { shelf.texts.insert(0, got.text); }
+            shelf.left.extend(got.left);
+            // A word search finds the loudest conversations: beside named sources it only fills what the floor still lacks.
+            let want = (if named { bytes_of(knobs.seed_floor_tokens) } else { target }).saturating_sub(shelf.bytes());
+            let words = &plan.pack.words;
+            let bare = || bare_pack(repo.as_deref(), &out_dir, &format!("The memory of the expert for {topic}."))
+                .map(|packed| Filled { packed, recall: json!({"words": words}) });
+            let filled = if named && want == 0 && pack_h == DEFAULT_HARNESS { bare() } else {
+                fill(&knobs, &topic, words, repo.as_deref(), &out_dir, &pack_h, want, plan.limit).or_else(|why| {
+                    if !named || pack_h != DEFAULT_HARNESS { return Err(why); }
+                    shelf.left.push(format!("the word search ({why})"));
+                    bare()
+                })
+            }?;
+            let Filled { packed, mut recall } = filled;
+            if named { recall["sources"] = got.counts; }
+            Ok((packed, recall))
+        });
         let (done, registered_sid) = match packed {
-            Ok((packed, recall)) => build_answer(&ctx, &knobs, false, &id, packed, plan, recall, shelf, agy_target.as_ref(), now),
+            Ok((packed, recall)) => build_answer(&ctx, &knobs, false, &id, packed, plan, Some(recall), shelf, agy_target.as_ref(), now),
             Err(why) => {
                 let _ = write_build_record(&record, &json!({"build_id": id, "topic": topic, "status": "error", "error": why}));
                 (refused(1, format!("fleet expert build: {why}")), None)
@@ -1970,7 +2026,7 @@ fn spawn_build(global: PathBuf, run: Run, answer_tx: std::sync::mpsc::SyncSender
         };
         // Even if the replacement fails, dropping the worker lock tells --status this build ended.
         let end = match (&done.rc, &registered_sid) {
-            (0, Some(sid)) => json!({"build_id": id, "topic": topic, "status": "done", "sid": sid}),
+            (0, Some(sid)) => json!({"build_id": id, "topic": topic, "status": "done", "sid": sid, "memory": done.lines.get(1).map(|l| l.trim())}),
             _ => json!({"build_id": id, "topic": topic, "status": "error", "error": done.notes.join(" ")}),
         };
         if let Err(why) = write_build_record(&record, &end) {
@@ -2003,17 +2059,21 @@ fn build_status(ctx: &Ctx<'_>, id: &str, a_json: bool) -> CliAnswer {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => refused(1, format!("fleet expert build --status: unknown build_id {}", py_repr(id))),
         Err(e) => refused(1, format!("fleet expert build --status: unreadable record {id}: {e}")),
         Ok(mut rec) => {
-            // The worker holds the running inode through its terminal replacement. If it let that inode go, the build
-            // ended without writing its end: say so by name rather than report a build that never finishes.
-            if rec["status"] == json!("running") && LockGuard::try_existing(&path).is_err() {
-                rec["status"] = json!("lost");
+            // The worker holds the running inode through its terminal replacement. If it let that inode go, the end is
+            // written, or the build ended without one: say so by name rather than report a build that never finishes.
+            if rec["status"] == json!("running") && LockGuard::try_existing(&path).is_ok() {
+                rec = read_build_record(&path).unwrap_or(rec);
+                if rec["status"] == json!("running") { rec["status"] = json!("lost"); }
             }
             if a_json {
                 return json_answer(&rec);
             }
             let mut lines = vec![format!("fleet expert build {}: {} (topic={})", field_str(&rec, "build_id"), field_str(&rec, "status"), field_str(&rec, "topic"))];
             match rec["status"].as_str() {
-                Some("done") => lines.push(format!("  sid {}", s_of(&rec, "sid"))),
+                Some("done") => {
+                    lines.push(format!("  sid {}", s_of(&rec, "sid")));
+                    lines.extend(rec["memory"].as_str().map(|m| format!("  {m}")));
+                }
                 Some("error") => lines.push(format!("  {}", field_str(&rec, "error"))),
                 _ => lines.push(format!("  `fleet expert build --status {}` reads its end", field_str(&rec, "build_id"))),
             }
@@ -2066,20 +2126,23 @@ fn field_str(rec: &Value, key: &str) -> String {
 /// ends here: on this thread when the pack is over inside the receipt wait, on the thread [`spawn_build`] hands it to
 #[allow(clippy::too_many_arguments)]
 fn build_answer(ctx: &Ctx<'_>, k: &Knobs, flag_json: bool, build_id: &str,
-    packed: (String, Option<String>, i64), plan: Plan, recall: Option<Value>, shelf: Shelf,
+    packed: (String, Option<String>, i64), plan: Plan, recall: Option<Value>, mut shelf: Shelf,
     agy_target: Option<&(PathBuf, PathBuf)>, now: f64) -> (CliAnswer, Option<String>) {
     let record = build_record_path(ctx.global, build_id);
     let Plan { topic, seeds, task_seeds, pack, .. } = plan;
-    let Pack { repo, files, seat, harness, source, words: _ } = pack;
+    let Pack { repo, files, seat, harness, keeper, words: _ } = pack;
+    let source = keeper.and_then(|k| k.sessions.into_iter().next());
     let (mut sid, mut transcript, mut tokens) = packed;
-    let seed_tokens = seed_tokens(&seeds, &task_seeds);
-    let (seed_rows, seed_tasks) = match append_seeds(transcript.as_deref(), &sid, seeds, task_seeds, &shelf.texts, repo.as_deref(), now) {
-        Ok(seeds) => seeds,
-        Err(why) => {
-            let _ = write_build_record(&record, &json!({"build_id": build_id, "status": "error", "error": why}));
-            return (refused(1, format!("fleet expert build: {why}")), None);
-        }
-    };
+    let (seed_rows, seed_tasks) = seed_texts(&seeds, &task_seeds);
+    // What was gathered and the files become one user record at the end of the transcript, so the session it resumes
+    // carries them, and the row never claims fewer tokens than the text now holds.
+    if let Err(why) = append_seeds(transcript.as_deref(), &sid, &shelf.texts, repo.as_deref(), now) {
+        let _ = write_build_record(&record, &json!({"build_id": build_id, "status": "error", "error": why}));
+        return (refused(1, format!("fleet expert build: {why}")), None);
+    }
+    // The memory is a file beside the conversation: what the agent reads again after each summary of its own.
+    let memory = transcript.as_deref().and_then(|t| pack_text(Path::new(t)).ok().flatten());
+    if let Some(Err(why)) = memory.as_deref().map(|m| crate::expert_demotb::keep(ctx.global, &topic, m)) { shelf.left.push(why); }
     let mut config_home = None;
     let mut pack_file = None;
     if is_agy_harness(&harness) {
@@ -2109,8 +2172,7 @@ fn build_answer(ctx: &Ctx<'_>, k: &Knobs, flag_json: bool, build_id: &str,
         }
     } else {
         // The row's size is the memory as it stands now: pack, seeds and files.
-        let memory = transcript.as_deref().and_then(|t| pack_text(Path::new(t)).ok().flatten());
-        tokens = memory.map_or_else(|| tokens.max(seed_tokens) + (shelf.bytes() / 4) as i64, |m| (m.len() / 4) as i64);
+        tokens = memory.map_or_else(|| tokens + (shelf.bytes() / 4) as i64, |m| (m.len() / 4) as i64);
     }
     let said = memory_words(k, recall.as_ref(), tokens, &shelf.left);
     let n_rows = seed_rows.len();
@@ -2244,7 +2306,7 @@ fn extract_pack_text(transcript: &Path, topic: &str) -> Result<String, String> {
     Ok(if parts.is_empty() { format!("Expert memory for topic {topic}.") } else { parts.join("\n\n") })
 }
 
-fn floor_char(s: &str, mut at: usize) -> usize {
+pub(crate) fn floor_char(s: &str, mut at: usize) -> usize {
     at = at.min(s.len());
     while at > 0 && !s.is_char_boundary(at) { at -= 1; }
     at
@@ -2411,23 +2473,12 @@ fn normalize_row_id(token: &str) -> Option<String> {
 }
 
 // writes: fleet's own
-fn append_seeds(transcript: Option<&str>, sid: &str, seeds: Vec<SeedRow>, task_seeds: Vec<SeedTask>, files: &[String], repo: Option<&str>, now: f64) -> Result<(Vec<Value>, Vec<Value>), String> {
-    let (seed_rows, seed_tasks) = seed_texts(&seeds, &task_seeds);
-    let texts: Vec<String> = seeds
-        .iter()
-        .map(|s| s.text.clone())
-        .chain(task_seeds.iter().map(|s| s.text.clone()))
-        .chain(files.iter().cloned())
-        .collect();
-    if texts.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let Some(path) = transcript.map(Path::new) else { return Ok((seed_rows, seed_tasks)) };
+fn append_seeds(transcript: Option<&str>, sid: &str, texts: &[String], repo: Option<&str>, now: f64) -> Result<(), String> {
+    let Some(path) = transcript.map(Path::new).filter(|_| !texts.is_empty()) else { return Ok(()) };
     if path.extension().and_then(|e| e.to_str()) == Some("db") {
         return Err(format!("{} is a SQLite conversation store, not a JSONL transcript; seeds must be appended before porting", path.display()));
     }
-    let scwd = repo.map(|r| std::fs::canonicalize(r).map_or_else(|_| r.to_owned(), |p| p.display().to_string()))
-        .unwrap_or_else(|| std::env::current_dir().map_or_else(|_| ".".to_owned(), |p| p.display().to_string()));
+    let scwd = folder_of(repo);
     // The transcript reads through the no-follow door, never a raw `read_to_string` (fail-open-reads): a final link in
     // its name is refused rather than followed, as carry.rs reads every transcript it folds.
     let bytes = fleetd_infra::fs::read_regular(path).map_err(|e| format!("the transcript {} did not read: {e}", path.display()))?;
@@ -2448,15 +2499,7 @@ fn append_seeds(transcript: Option<&str>, sid: &str, seeds: Vec<SeedRow>, task_s
     }
     out.push_str(&serde_json::to_string(&payload).map_err(|e| format!("the seed record did not encode: {e}"))?);
     out.push('\n');
-    std::fs::write(path, out.as_bytes()).map_err(|e| format!("the seed record did not reach {}: {e}", path.display()))?;
-    Ok((seed_rows, seed_tasks))
-}
-
-/// The seed texts' token estimate, four bytes to a token (the same estimate [`build_topic_session`] takes when cv
-/// names none), so the appended seeds cannot leave the row claiming fewer tokens than it holds.
-fn seed_tokens(seeds: &[SeedRow], task_seeds: &[SeedTask]) -> i64 {
-    let bytes: usize = seeds.iter().map(|s| s.text.len()).sum::<usize>() + task_seeds.iter().map(|s| s.text.len()).sum::<usize>();
-    (bytes / 4) as i64
+    std::fs::write(path, out.as_bytes()).map_err(|e| format!("the seed record did not reach {}: {e}", path.display()))
 }
 
 fn ask_record_path(global: &Path, ask_id: &str) -> Option<PathBuf> {
@@ -2976,10 +3019,8 @@ pub(crate) fn seat_hold_notice(global: &Path, seat: &str, record: &Map<String, V
         let ts = epoch_ts(end);
         return Some((format!("{seat} is walled until {ts}"), Some(ts)));
     }
-    let settings = crate::duty::read_settings_map(global).unwrap_or_default();
-    let freeze_dir = settings.get(crate::gather::keys::FREEZE_DIR).and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(crate::lifecycle::FREEZE_RECORD_DIR);
     let passes = |r: &crate::wake::rest::RestRecord| crate::wake::rest::answers_only(r);
-    let records = crate::walldoor::Records { freeze_dir: Some(freeze_dir), passes: Some(&passes), ..crate::walldoor::Records::global(global) };
+    let records = crate::walldoor::Records { freeze_dir: Some(crate::lifecycle::FREEZE_RECORD_DIR), passes: Some(&passes), ..crate::walldoor::Records::global(global) };
     match crate::walldoor::wall_state(&records, seat, now) {
         Err(why) => Some((format!("{seat} is held ({why})"), None)),
         Ok(crate::walldoor::WallState::Open { resume_at, hold: crate::walldoor::Hold::Rest(r) }) => {
@@ -3933,17 +3974,80 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
     }
 
     #[test]
-    fn build_session_packs_from_that_session_and_the_fold_is_kept() {
+    fn a_build_with_rows_gathers_what_was_concluded_about_them() {
+        let global = scratch("sources");
+        let home = global.parent().unwrap().join("home");
+        let put = |path: PathBuf, rows: &[Value]| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, rows.iter().map(|r| format!("{r}\n")).collect::<String>()).unwrap();
+        };
+        let said = |id: &str, text: &str| json!({"at": "2026-12-29T10:00:00Z", "id": format!("{id}-0000"), "seat": "keeper", "session": "5e551011-aa", "text": text});
+        put(global.join(".state/owner-words.jsonl"), &[
+            said("aaaa1111", "a box comes back by itself <pasted_content>a long pasted log</pasted_content> always"),
+            said("bbbb2222", "taken back again"), said("cccc3333", "buy more coffee"),
+        ]);
+        put(global.join(".state/owner-words.withdrawn.jsonl"), &[json!({"act": "withdraw", "id": "bbbb2222-0000"})]);
+        let helper = |name: &str, brief: &str, report: &str| put(home.join(format!("projects/p/5e551011-aa/subagents/agent-{name}.jsonl")), &[
+            json!({"type": "user", "message": {"role": "user", "content": brief}}),
+            json!({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "content": "what a tool printed"}]}}),
+            json!({"type": "assistant", "timestamp": "2026-12-29T11:00:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": report}]}}),
+        ]);
+        helper("h1", "KIND: build\nTASK: task/7001 the box", "The boot id was the host's, so no start was seen; the cure adds the start time of process 1 to it (job_1).");
+        put(global.join("journal/day/12-plan.md"), &[json!("the pack opens on any computer")]);
+        put(global.join("journal/day/13-other.md"), &[json!("nobody named this page")]);
+        helper("h2", "TASK: task/70010 another area", "The kettle is mended.");
+        let repo = global.parent().unwrap().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        for args in [&["init", "-q"][..], &["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "fix: a restarted box is seen (task/7001)"]] {
+            assert!(Command::new("git").args(args).current_dir(&repo).env("GIT_CONFIG_GLOBAL", "/dev/null").status().unwrap().success());
+        }
+        let cv = fake_cv(&global);
+        let show = "#!/bin/sh\nif [ \"$1\" = show ]; then printf '%s\\n' '[{\"summary\":\"- the snapshot way for 7001 was dropped, it opens nowhere else but there\\n- lunch was good and there is nothing more to say of it\"}]'; exit 0; fi\n";
+        std::fs::write(&cv, std::fs::read_to_string(&cv).unwrap().replacen("#!/bin/sh\n", show, 1)).unwrap();
+        let tasks: SeedTaskReader = Arc::new(|ids: &[String]| ids.iter().map(|id| Ok(SeedTask {
+            value: json!({"id": id, "title": "The box", "status": "open", "by": ["keeper", "keeper/helper/h1"]}),
+            text: "Title: The box\nRefs: owner-words:aaaa1111, owner-words:bbbb2222\n  - [keeper] seen green after a kill, page old/journal/day/12-plan.md.".to_owned(),
+        })).collect());
+        let mut c = ctx_over(&global, &global, Some(&cv), 1_800_000_000.0, None, Some(tasks));
+        let k = c.knobs.as_mut().unwrap();
+        (k.hook_homes, k.seed_floor_tokens) = (vec!["{fleet_home}/ho*".to_owned()], 10);
+        k.journal_dirs = vec![global.join("journal").display().to_string()];
+        let built = serve(&c, &words(&["build", "box", "--tasks", "7001", "--words", "nothing-says-this", "--repo", repo.to_str().unwrap()]));
+        assert_eq!(built.rc, 0, "{built:?}");
+        let t = table(&global);
+        let transcript = Path::new(t.values().next().unwrap()["transcript"].as_str().unwrap());
+        let folder = crate::facts::munge(repo.canonicalize().unwrap().to_str().unwrap());
+        assert_eq!(transcript.parent().unwrap().file_name().unwrap().to_str(), Some(folder.as_str()), "Claude Code finds it nowhere else");
+        let memory = std::fs::read_to_string(transcript).unwrap();
+        for part in ["a box comes back by itself [pasted text] always", "seen green after a kill", "the pack opens on any computer", "The boot id was the host's", "a restarted box is seen", "the snapshot way for 7001 was dropped"] {
+            assert!(memory.contains(part), "missing {part:?}: {memory}");
+        }
+        // The same memory lies beside it under its topic, and what was dropped is in the part read after every summary.
+        let kept = std::fs::read_to_string(crate::expert_demotb::path(&global, "box")).unwrap();
+        let head = kept.split("=== END OF THE HEAD").next().unwrap();
+        assert!(kept.lines().next().unwrap().starts_with("What the fleet learned about box") && head.contains("the snapshot way for 7001 was dropped"), "{kept}");
+        for part in ["taken back", "coffee", "a long pasted log", "what a tool printed", "kettle", "lunch", "nobody named this page"] {
+            assert!(!memory.contains(part), "took in {part:?}: {memory}");
+        }
+        assert!(!t.contains_key("s-built") && built.lines[1].contains("1 of the owner's messages, 1 rows, 1 helpers' reports, 1 pages, 1 commits; 1 lines of 1 conversation(s) of keeper"), "{built:?}");
+        let _ = std::fs::remove_dir_all(global.parent().unwrap());
+    }
+
+    #[test]
+    fn a_build_from_a_session_says_whose_it_is_and_is_never_that_conversation_alone() {
         let global = scratch("buildsession");
         let cv = fake_cv(&global);
-        let script = std::fs::read_to_string(&cv).unwrap() + "printf '%s\\n' \"$@\" > \"$out/argv.txt\"\n";
-        std::fs::write(&cv, script).unwrap();
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::write(global.join(".state/owner-words.jsonl"), r#"{"id":"w1","at":"2026-12-29T10:00:00Z","seat":"keeper","session":"abc123-1","text":"go"}"#).unwrap();
         let c = ctx(&global, Some(&cv), 1_800_000_000.0);
         let built = serve(&c, &words(&["build", "x", "--session", "abc123", "--repo", "/nowhere"]));
         assert_eq!(built.rc, 0, "{built:?}");
-        let argv = std::fs::read_to_string(session_out_dir(&global).join("argv.txt")).unwrap();
-        assert!(argv.lines().any(|l| l == "--session=abc123"), "{argv}");
+        assert!(built.lines[1].contains("of keeper, the newest abc123") && built.lines[1].contains("1 conversations of 1 found"), "{built:?}");
         assert_eq!(table(&global)["s-built"]["source_session"], json!("abc123"));
+        let named = serve(&c, &words(&["build", "x", "--session", "keeper", "--dry-run"]));
+        assert!(named.lines[0].contains("the newest abc123-1"), "{named:?}");
+        let nobody = serve(&c, &words(&["build", "x", "--session", "nobody"]));
+        assert!(nobody.rc == 1 && nobody.notes[0].contains("neither an agent"), "{nobody:?}");
         // The repacking verb would pack by topic alone and retire this one.
         let again: Vec<&str> = "fleet expert rebuild x".split_whitespace().skip(2).collect();
         let refused = serve(&c, &words(&again));
@@ -3959,7 +4063,7 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         let cv = fake_cv(&global);
         let (packs, open) = (global.join("packs"), global.join("open"));
         // Each pack is counted, and works until the test opens it (or 20 s went by).
-        let gate = format!("#!/bin/sh\necho one >> '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 1000 ]; do n=$((n+1)); sleep 0.02; done\n", packs.display(), open.display());
+        let gate = format!("#!/bin/sh\necho \"$1\" >> '{}'\nn=0\nwhile [ ! -e '{}' ] && [ $n -lt 1000 ]; do n=$((n+1)); sleep 0.02; done\n", packs.display(), open.display());
         let script = std::fs::read_to_string(&cv).unwrap().replacen("#!/bin/sh\n", &gate, 1);
         std::fs::write(&cv, script).unwrap();
         let mut c = ctx(&global, Some(&cv), 1_800_000_000.0);
@@ -3973,11 +4077,14 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         let id = first["build_id"].as_str().unwrap_or_else(|| panic!("the build held its caller to the end and names no number: {first}")).to_owned();
         let second = ask(&["build", "history", "--session", "abc123", "--json"]);
         assert_eq!((first["status"].as_str(), second["build_id"].as_str()), (Some("running"), Some(id.as_str())), "{first} {second}");
+        // A build of 4 minutes read as lost while it worked, and its end never said what the memory holds.
+        assert_eq!(ask(&["build", "--status", &id, "--json"])["status"], "running");
         std::fs::write(&open, "").unwrap();
         join_build(&id);
         crate::testwait::until("the build's end", || ask(&["build", "--status", &id, "--json"])["status"] == "done");
-        assert_eq!(ask(&["build", "--status", &id, "--json"])["sid"], "s-built");
-        assert_eq!(std::fs::read_to_string(&packs).unwrap().lines().count(), 1, "one build, one pack");
+        let end = ask(&["build", "--status", &id, "--json"]);
+        assert!(end["sid"] == "s-built" && end["memory"].as_str().is_some_and(|m| m.contains("tokens")), "{end}");
+        assert_eq!(std::fs::read_to_string(&packs).unwrap().lines().filter(|l| *l == "pack").count(), 1, "one build, one pack");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
     }
 
@@ -4083,12 +4190,13 @@ printf '{"session_id":"s-built","path":"%s/slug/s-built.jsonl","tokens":91234}\n
         let row = t["s-built"].as_object().unwrap();
         assert_eq!(row["seed_rows"], json!([{"id": "aabbccddee", "room": "room-a", "from": "lead", "ts": "2027-01-15T07:00:00Z"}]));
         assert_eq!(row["seed_tasks"], json!([{"id": "task/23144", "title": "Folded roles"}]));
-        // The seed texts are appended to the transcript cv wrote, as one user record keyed to the last record's uuid.
+        // What was named is appended to the transcript cv wrote, as one user record keyed to the last record's uuid.
         let transcript = std::fs::read_to_string(row["transcript"].as_str().unwrap()).unwrap();
         let last: Value = serde_json::from_str(transcript.lines().last().unwrap()).unwrap();
         assert_eq!(last["type"], "user");
         assert_eq!(last["sessionId"], "s-built");
-        assert_eq!(last["message"]["content"], "the first row\n\nthe first task");
+        let memory = last["message"]["content"].as_str().unwrap();
+        assert!(memory.contains("### message aabbccddee\nthe first row") && memory.contains("### task/23144\nthe first task"), "{memory}");
         // The seeds are part of the digest: a row whose seeds change is not the digest of the one before.
         assert_eq!(row["sources_digest"].as_str().unwrap().len(), 16);
 
@@ -5214,8 +5322,8 @@ cat <<'STREAM'
         std::fs::create_dir_all(state_root.join("seats")).unwrap();
         let sid = "c0de0000-0000-4000-8000-000000000001";
         let (_, _, last) = author_session_with_model(&global, sid, "gpt-6.3-astra");
-        std::fs::write(state_root.join("seats/fleet-demoxb-codex.json"), json!({"seat": "fleet-demoxb-codex", "harness": "claude-proxy", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
-        std::fs::write(registry_path(&global), json!({(sid): {"domain": "codex-land", "topic": "codex-land", "state": "warm", "harness": "codex", "seat": "fleet-demoxb-codex"}}).to_string()).unwrap();
+        std::fs::write(state_root.join("seats/fleet-demobc-codex.json"), json!({"seat": "fleet-demobc-codex", "harness": "claude-proxy", "family": "codex", "model": "gpt-6.3-astra", "session": sid}).to_string()).unwrap();
+        std::fs::write(registry_path(&global), json!({(sid): {"domain": "codex-land", "topic": "codex-land", "state": "warm", "harness": "codex", "seat": "fleet-demobc-codex"}}).to_string()).unwrap();
 
         let sent: Arc<Mutex<Vec<String>>> = Arc::default();
         let reply_slot: Arc<Mutex<Option<ExpertReply>>> = Arc::default();
@@ -5229,26 +5337,26 @@ cat <<'STREAM'
             Ok(reply_ref.lock().unwrap().clone())
         });
         let mut c = ctx_over(&global, &state_root, None, last + 60.0, None, None);
-        (c.expert_post, c.expert_reply, c.asker.name) = (Some(&poster), Some(&reader), Some("fleet-demokc".into()));
+        (c.expert_post, c.expert_reply, c.asker.name) = (Some(&poster), Some(&reader), Some("fleet-demomc".into()));
 
         let asked = serve(&c, &words(&["ask", "codex-land", "what holds the queue?", "--json"]));
         assert_eq!(asked.rc, 0, "{asked:?}");
         let doc: Value = serde_json::from_str(&asked.lines.join("\n")).unwrap();
         let ask_id = doc["ask_id"].as_str().unwrap().to_owned();
-        assert_eq!((&doc["mode"], &doc["seat"], &doc["row_id"], &doc["room"], &doc["status"]), (&json!("chat-row"), &json!("fleet-demoxb-codex"), &json!("aa11bb22cc33"), &json!("dm-fleet-demoxb-codex"), &json!("running")));
-        assert!(sent.lock().unwrap().len() == 1 && sent.lock().unwrap()[0].starts_with("[ACT] @fleet-demoxb-codex ") && sent.lock().unwrap()[0].contains(&ask_id));
+        assert_eq!((&doc["mode"], &doc["seat"], &doc["row_id"], &doc["room"], &doc["status"]), (&json!("chat-row"), &json!("fleet-demobc-codex"), &json!("aa11bb22cc33"), &json!("dm-fleet-demobc-codex"), &json!("running")));
+        assert!(sent.lock().unwrap().len() == 1 && sent.lock().unwrap()[0].starts_with("[ACT] @fleet-demobc-codex ") && sent.lock().unwrap()[0].contains(&ask_id));
         assert_eq!(status_of(&c, &ask_id)["status"], json!("running"));
 
         let mut third = ctx_over(&global, &state_root, None, last + 70.0, None, None);
         (third.expert_reply, third.asker.name) = (Some(&reader), Some("other-agent".into()));
         assert_eq!(serve(&third, &words(&["ask", "--status", &ask_id])).rc, 1);
 
-        *reply_slot.lock().unwrap() = Some(ExpertReply { row_id: "dd44ee55ff66".into(), from: "fleet-demoxb-codex".into(), ts: epoch_ts(last + 90.0), text: format!("[expert-ask {ask_id}] lock on lane-7 holds it") });
+        *reply_slot.lock().unwrap() = Some(ExpertReply { row_id: "dd44ee55ff66".into(), from: "fleet-demobc-codex".into(), ts: epoch_ts(last + 90.0), text: format!("[expert-ask {ask_id}] lock on lane-7 holds it") });
         let done = serve(&c, &words(&["ask", "--status", &ask_id]));
         assert!(done.rc == 0 && done.lines.iter().any(|l| l.contains("lock on lane-7 holds it")) && status_of(&c, &ask_id)["status"] == json!("done"), "{done:?}");
 
         let rest_until = last + 3600.0;
-        crate::wake::rest::mark(&global, "fleet-demoxb-codex", "quiet window", "owner", "owner", Some(rest_until), last + 60.0).unwrap();
+        crate::wake::rest::mark(&global, "fleet-demobc-codex", "quiet window", "owner", "owner", Some(rest_until), last + 60.0).unwrap();
         let rested = serve(&c, &words(&["ask", "codex-land", "still there?"]));
         assert!(rested.rc == 0 && rested.lines.iter().any(|l| l.contains("row waits") && l.contains(&epoch_ts(rest_until))), "{rested:?}");
         let _ = std::fs::remove_dir_all(global.parent().unwrap());
@@ -5452,6 +5560,7 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
             ask_code_age_gap_days: 2,
             claude_exe: "claude".into(),
             hook_homes: Vec::new(),
+            journal_dirs: Vec::new(),
         };
         let (sid, _, _) = build_topic_session(&knobs, "--evil-flag", None, &out_dir, 4, DEFAULT_HARNESS, &[]).unwrap();
         assert_eq!(sid, "s-opt");
@@ -5478,13 +5587,12 @@ printf '{"session_id":"s-opt","path":"%s/slug/s-opt.jsonl","tokens":10}\n' "$out
                     "sessions.expert_stale_d" => json!(7),
                     "face.max_chars" => json!(48),
                     "experts.ask_model" => json!("claude-opus-5-5"),
-                    "experts.awake_max_s" => json!(3600),
                     other => return Err(format!("unexpected key {other}")),
                 })
             }
         };
-        assert!(Knobs::read(&get_with("experts.awake_max_s", "NaN")).is_err());
-        assert!(Knobs::read(&get_with("experts.awake_max_s", "inf")).is_err());
+        assert!(Knobs::read(&get_with("seatconfig.auto_compact_window", "NaN")).is_err());
+        assert!(Knobs::read(&get_with("seatconfig.auto_compact_window", "inf")).is_err());
         let base = get_with("", "");
         let mut custom = Knobs::read(&base).expect("read shipped ask knobs");
         assert_eq!(custom.ask_model, "claude-opus-5-5");

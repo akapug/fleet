@@ -110,9 +110,9 @@ func serveWebRead(args []string, call routeCall) routeOutcome {
 	switch {
 	case err != nil:
 		return end(webNotHere, "fleet web read: computer.use could not be read: "+strings.Join(strings.Fields(err.Error()), " "))
-	case word != "" && word != "none" && word != "ours":
+	case word != "" && word != "none" && word != "auto" && word != "ours":
 		return end(2, "computer.use names another program; fleet web read speaks only with ours")
-	case here && word != "ours": // Without the reader no setting turns it on: a public copy holds it back.
+	case here && (word == "" || word == "none"): // Without the reader no setting turns it on: a public copy holds it back.
 		return end(webNotHere, "fleet web read: off, because computer.use is none; `fleet settings set computer.use ours --because WHY` turns it on, and computer.model_urls names the model it asks")
 	case here:
 		// The lowest free descriptor is 0, so this open is the reader's stdin.

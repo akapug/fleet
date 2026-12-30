@@ -1,8 +1,7 @@
 
-/// Python's `str.isspace` (and so `\s` in a str pattern): Unicode whitespace plus the four ASCII separators.
-pub fn py_space(c: char) -> bool {
-    crate::meld::block::is_py_space(c)
-}
+/// Python's `str.isspace` (and so `\s` in a str pattern): Unicode whitespace plus the four ASCII separators —
+/// the one copy is `fleetd_infra::shell::is_py_space`.
+pub use fleetd_infra::shell::is_py_space as py_space;
 
 /// Python's `\w` in a str pattern.
 pub fn py_word(c: char) -> bool {
@@ -228,8 +227,6 @@ pub fn addressed_tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// `broadcast(row)` with lead-only matching on: a broadcast token in a line's address lead. The
-/// owner's own rail row (`machine.owner_rail`) keeps the token-anywhere reading; `owner` says whether this row is one.
 pub fn broadcast(text: &str, lead_only: bool, owner: bool) -> bool {
     let clean = strip_code_spans(text);
     if !broadcast_token(&clean) {

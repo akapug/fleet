@@ -11,7 +11,6 @@
 use crate::cursor::{self, Anchor};
 use crate::deliverable::{self, Scope};
 use crate::error::Result;
-use crate::names::names_match;
 use crate::render::{py_str, truthy, Row};
 use crate::settings::Settings;
 use crate::store::{canonical_json_bytes, seat_key, ChatStore};
@@ -275,6 +274,21 @@ pub fn record_room_deliveries(
     if entries.is_empty() || seat.is_empty() {
         return;
     }
+    let settings = store.settings();
+    if fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key)) {
+        let rooms: BTreeSet<&String> = entries.iter().map(|(room, _)| room).collect();
+        for room in rooms {
+            let ids: Vec<String> = entries.iter().filter(|(r, _)| r == room).map(|(_, id)| id.clone()).collect();
+            let mut rows = Vec::new();
+            if let Err(why) = crate::span_index::visit_receipt(&crate::shared_rooms::effective_room_path(store, &settings, room), &ids, |_, row| rows.push(row.clone())) {
+                // One from outside may be among them.
+                eprintln!("fleetd: the rows of {room} handed to {seat} did not read ({why}); its turn counts as asked from outside");
+                let _ = fleetd_infra::outside::hand(store.fleet_global(), seat, fleetd_infra::outside::unknown(room, path == "wait"), false);
+            }
+            hand_outside(store, &settings, seat, room, &rows, path == "wait", false);
+            if path == "wait" { own_opens(store, &settings, seat, &rows); }
+        }
+    }
     let log_path = delivery_log_path(store);
     if let Some(dir) = log_path.parent() {
         if fs::create_dir_all(dir).is_err() {
@@ -300,6 +314,50 @@ pub fn record_room_deliveries(
             let _ = std::io::Write::write_all(&mut fh, &line);
         }
     }
+}
+
+pub(crate) fn hand_outside<'r>(
+    store: &ChatStore, settings: &Settings, seat: &str, room: &str, rows: impl IntoIterator<Item = &'r Map<String, Value>>, opens: bool, again: bool,
+) -> bool {
+    use fleetd_infra::outside;
+    let (mut names, mut new) = (None, false);
+    for row in rows {
+        let (Some(wish), Some(id)) = (outside::wished(row), row.get("id").and_then(Value::as_str)) else { continue };
+        let names = names.get_or_insert_with(|| crate::deliverable::seat_names(seat, &seat_scope(store, seat)));
+        // A shared room keeps whom a row calls beside its words.
+        let called = row.get("to").and_then(Value::as_array).is_some_and(|to| to.iter().filter_map(Value::as_str).any(|n| names.iter().any(|m| m.eq_ignore_ascii_case(n))));
+        if !called && !crate::needs_act::addresses(settings, row, names) { continue; }
+        let mark = outside::Handed { row: id.to_owned(), who: wish.who, member: wish.member, room: room.to_owned(), at: now_secs(), live: true, opens, over_at: 0.0 };
+        // One that could not be written reads as an error at the seat's next tool call, never as no mark.
+        match outside::hand(store.fleet_global(), seat, mark, again) {
+            Ok(added) => new |= added,
+            Err(why) => eprintln!("fleetd: {seat} was given a row from outside and its mark was not written ({why}); its calls count as marked"),
+        }
+    }
+    new
+}
+
+/// A row of this Fleet's own, or a member's in his project's own room, opens a turn of `seat`: what a program without turn events ends a mark by.
+fn own_opens<'r>(store: &ChatStore, settings: &Settings, seat: &str, rows: impl IntoIterator<Item = &'r Map<String, Value>>) {
+    let names = crate::deliverable::seat_names(seat, &seat_scope(store, seat));
+    if !rows.into_iter().any(|row| fleetd_infra::outside::wished(row).is_none_or(|wish| wish.member) && crate::needs_act::addresses(settings, row, &names)) { return; }
+    if let Err(why) = fleetd_infra::outside::ours(store.fleet_global(), seat) { eprintln!("fleetd: {seat} was given a row of ours, and that is not noted ({why})"); }
+}
+
+/// Type a row's line in the seat's pane. The mark of one from outside is written before the first key, since the line may open
+/// the turn at once, and goes again when nothing was sent.
+pub(crate) fn typing_row<T>(store: &ChatStore, seat: &str, id: &str, type_it: impl FnOnce() -> T, sent: impl FnOnce(&T) -> bool) -> T {
+    let settings = store.settings();
+    let found = if fleetd_infra::outside::reached(store.fleet_global(), &|key| settings.lookup(key)) { crate::locate::row_by_id_for_seat(store, id, seat) } else { None };
+    let marked = found.as_ref().is_some_and(|(room, row)| hand_outside(store, &settings, seat, room, [row], true, true));
+    let typed = type_it();
+    if let (Some((_, row)), true) = (&found, sent(&typed)) { own_opens(store, &settings, seat, [row]); }
+    else if marked {
+        if let Err(why) = fleetd_infra::outside::take_back(store.fleet_global(), seat, id) {
+            eprintln!("fleetd: the line of a row from outside was not typed to {seat}, and its mark stays ({why})");
+        }
+    }
+    typed
 }
 
 fn lastread_path(store: &ChatStore, reader: &str) -> PathBuf {
@@ -426,7 +484,7 @@ pub(crate) fn handed_ids(store: &ChatStore, seat: &str) -> BTreeSet<String> {
     kept.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-pub(crate) fn record_handed(store: &ChatStore, seat: &str, rows: &[(String, String)]) -> std::io::Result<()> {
+pub fn record_handed(store: &ChatStore, seat: &str, rows: &[(String, String)]) -> std::io::Result<()> {
     let path = handed_path(store, seat);
     let kept = read_last_bytes(&path, 1 << 16);
     let mut ids: Vec<String> = kept.and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -438,6 +496,8 @@ pub(crate) fn record_handed(store: &ChatStore, seat: &str, rows: &[(String, Stri
 
 /// Snapshot before append.
 pub(crate) fn shown_answers(store: &ChatStore, room: &str, row: &Map<String, Value>) -> Option<Value> {
+    // Another system's words answer no ask, also not by a task they name.
+    if fleetd_infra::chat_lead::is_foreign(row) { return None; }
     let (explicit, names) = crate::pending::answer_of(row);
     // Mark even the empty set: legacy acks/verdicts also answered names. A new
     // explicit answer must not collect any other IDs, even ones already shown.
@@ -462,7 +522,7 @@ pub(crate) fn shown_answers(store: &ChatStore, room: &str, row: &Map<String, Val
     let settings = store.settings();
     let me = [seat.to_string()];
     let _ = crate::span_index::visit_receipt(&store.room_path(room), &rest, |id, ask| {
-        let text = ask.get("text").and_then(Value::as_str).unwrap_or_default();
+        let text = fleetd_infra::chat_lead::heard(ask).unwrap_or_default();
         if crate::pending::is_ask(ask, &me) && !crate::needs_act::owner_message(ask, &settings)
             && fleetd_infra::taskid::extract_task_ids(text, false).iter().any(|t| tasks.contains(t))
         {
@@ -477,7 +537,7 @@ pub(crate) fn answers_ask_of(store: &ChatStore, room: &str, row: &Map<String, Va
     let ids: Vec<String> = crate::pending::answer_of(row).0.into_iter().collect();
     let mut found = false;
     let _ = crate::span_index::visit_receipt(&store.room_path(room), &ids, |_, ask| {
-        let text = ask.get("text").and_then(Value::as_str).unwrap_or_default();
+        let text = fleetd_infra::chat_lead::heard(ask).unwrap_or_default();
         found |= ask.get("from").and_then(Value::as_str).is_some_and(|from| crate::names::recipient_matches(from, seat))
             && ["ACT", "ASK"].iter().any(|tag| crate::address::has_tag(text, tag));
     });
@@ -609,16 +669,6 @@ pub(crate) fn read_last_bytes(path: &std::path::Path, max_bytes: u64) -> Option<
     read_slice(path, None, |size| Some((size.saturating_sub(max_bytes), size))).ok().flatten().map(|(_, data)| data)
 }
 
-/// Read `[from..eof)` of a regular room log pinned to `(dev, ino)` when `eof - from <= max_bytes` (used by
-/// `doorbell::ack_ids_since` and cold `ackop` legacy-ack checks).
-pub(crate) fn read_range_from(path: &std::path::Path, dev: u64, ino: u64, from: u64, max_bytes: u64) -> Option<Vec<u8>> {
-    // fail-open-allow: callers fall back to `span_index` when the room moved or exceeded `max_bytes`
-    read_slice(path, Some((dev, ino)), |size| (from <= size && size - from <= max_bytes).then_some((from, size)))
-        .ok()
-        .flatten()
-        .map(|(_, data)| data)
-}
-
 /// `(row or None, start, end)` of each complete line of `data`, a room log's bytes from `off`.
 pub(crate) fn lines_of(data: &[u8], off: u64) -> Vec<(Option<Row>, u64, u64)> {
     let mut entries = Vec::new();
@@ -645,7 +695,7 @@ pub fn window(
     cur: &Value,
     cap: Option<usize>,
 ) -> Result<Option<Window>> {
-    let cap = cap.unwrap_or_else(|| store.settings().usize("chat.scan_cap_bytes"));
+    let cap = cap.unwrap_or(store.scan_cap_bytes);
     let Some((fh, st)) = fleetd_infra::fs::open_regular(&store.room_path(room))? else { return Ok(None) };
     let ct = Some(st.ctime() * 1_000_000_000 + st.ctime_nsec());
     let mut off = int_field(cur, "off").unwrap_or(0);
@@ -717,34 +767,6 @@ pub fn window(
 pub enum SessionKey {
     Every,
     Of(Option<String>),
-}
-
-/// The row ids `row` acks for `seat`. With no session fence it is the seat-level ack the ring reads; given one, the ack
-/// counts only when it records that session. A `None` session honours no ack. Sender withdrawals are never recipient acks.
-pub(crate) fn acks_of(row: &Row, seat: &str, session: &SessionKey) -> Vec<String> {
-    if row.get("ackstate").and_then(Value::as_str) == Some("withdrawn") {
-        return Vec::new();
-    }
-    if let SessionKey::Of(want) = session {
-        let ok = match want {
-            None => false,
-            Some(want) => row
-                .get("session")
-                .and_then(Value::as_str)
-                .is_some_and(|s| s == cursor::sid8(Some(want)).unwrap_or_default()),
-        };
-        if !ok {
-            return Vec::new();
-        }
-    }
-    if names_match(
-        &py_str(row.get("from").unwrap_or(&Value::Null)),
-        std::iter::once(&seat.to_string()),
-    ) {
-        crate::render::ack_ids(row)
-    } else {
-        Vec::new()
-    }
 }
 
 /// `{ack state path: [stamp, {row id: {sender}} withdrawn, {(seat, session): row ids acked}]}`: what [`recorded`] and
@@ -851,28 +873,19 @@ pub fn acked_at(
     if !entries.iter().any(|(row, _, _)| row.as_ref().and_then(|r| r.get("id")).and_then(Value::as_str).is_some()) {
         return BTreeSet::new();
     }
-    let mut last: HashMap<String, i64> = HashMap::new();
-    for (row, start, _end) in entries {
-        if let Some(row) = row {
-            for a in acks_of(row, seat, session) {
-                last.insert(a, *start as i64);
-            }
-        }
-    }
     let (seen, withdrawn) = ack_view(store, room, Some(seat), session);
     let mut out = BTreeSet::new();
-    for (row, start, end) in entries {
+    for (row, start, _end) in entries {
         let Some(row) = row else { continue };
         let id = row
             .get("id")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
-        let by_ack_row = last.get(&id).is_some_and(|s| *s >= *end as i64);
         let sender = crate::names::canonical(&py_str(row.get("from").unwrap_or(&Value::Null)))
             .unwrap_or_default();
         let by_withdrawal = withdrawn.get(&id).is_some_and(|who| who.contains(&sender));
-        if by_ack_row || seen.contains(&id) || by_withdrawal {
+        if seen.contains(&id) || by_withdrawal {
             out.insert(*start);
         }
     }
@@ -1083,7 +1096,7 @@ pub fn owed(
 pub const STATE_HEADS: [&str; 2] = ["[capacity mode ", "[main red "];
 
 fn state_head(row: &Row) -> Option<(String, String)> {
-    let text = row.get("text").and_then(|v| v.as_str())?;
+    let text = fleetd_infra::chat_lead::heard(row)?;
     let head = STATE_HEADS.iter().find(|h| text.starts_with(**h))?;
     let end = text.find(']')?;
     Some((
@@ -1822,7 +1835,7 @@ mod tests {
         let settings = store.settings();
         let view = crate::pending::Pending { store: &store, settings: &settings };
         let owed = |from: &str| {
-            let mut ids: Vec<String> = view.owed_asks(from, crate::look::epoch_now()).into_iter().map(|i| i.id).collect();
+            let mut ids: Vec<String> = view.owed_asks(from, crate::look::epoch_now()).0.into_iter().map(|i| i.id).collect();
             ids.sort();
             ids
         };

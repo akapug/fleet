@@ -63,10 +63,6 @@ fn preview_list(items: &[String]) -> String {
     }
 }
 
-fn is_git_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
 fn valid_git_token(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('-')
@@ -138,7 +134,7 @@ impl<'a> SettingsView<'a> {
     }
 }
 
-const NO_VERDICT_YET: &str = "proxywatch has recorded no upstream verdict yet";
+const NO_VERDICT_YET: &str = "no AI account has been checked yet";
 
 fn families_signal(global_dir: &Path, _cfg: &SettingsView<'_>, now: f64) -> (&'static str, String) {
     let pw_path = global_dir.join(".state").join("proxywatch.json");
@@ -276,13 +272,14 @@ fn resolve_shared_checkout(global_dir: &Path, cfg: &SettingsView<'_>) -> Result<
         if let Some(live) = crate::console_follow::live_release(estate) {
             if let Some(home) = crate::console_follow::home_repo(estate, &live) {
                 let p = PathBuf::from(home);
-                if p.is_absolute() {
+                // A release names the folder it was built in. One that is not on this machine is not this fleet's.
+                if p.is_absolute() && p.is_dir() {
                     return Ok(Some(p));
                 }
             }
         }
     }
-    Ok(own_release_home_repo())
+    Ok(own_release_home_repo().filter(|p| p.is_dir()))
 }
 
 fn manifest_unread(global_dir: &Path) -> Option<String> {
@@ -313,7 +310,7 @@ fn resolve_git_ref(gitdir: &Path, ref_name: &str, depth: u8) -> Result<String, S
             if let Some(target) = trimmed.strip_prefix("ref:") {
                 return resolve_git_ref(gitdir, target.trim(), depth + 1);
             }
-            if is_git_oid(trimmed) {
+            if fleetd_infra::crypto::is_full_oid(trimmed) {
                 return Ok(trimmed.to_owned());
             }
             return Err(format!("malformed loose ref {}", loose.display()));
@@ -627,7 +624,7 @@ fn shared_checkout_signal(global_dir: &Path, cfg: &SettingsView<'_>) -> (&'stati
             Ok(oid) => oid,
             Err(why) => return ("UNKNOWN", format!("shared checkout {} HEAD ref unreadable: {why}", repo.display())),
         }
-    } else if is_git_oid(head_trimmed) {
+    } else if fleetd_infra::crypto::is_full_oid(head_trimmed) {
         if !follow_detached {
             return (
                 "RED",
@@ -726,6 +723,8 @@ pub(crate) fn enrich_readiness(
     // No agent was ever added: there is no window to list and no family record owed, so what was never written is
     // "none yet". A record that is there is still judged.
     let none_yet = records.is_empty();
+    // None was ever started either: no model was called, so no family has a verdict to owe.
+    let none_ran = records.iter().all(|r| pick_str(r, &["state", "status"]) == fleetd_seats::state::NOT_STARTED);
     let pane = match data.facts.get("panes").and_then(Value::as_u64) {
         Some(n) => ("GREEN", format!("the pane host answered: {n} panes listed")),
         None => match data
@@ -759,8 +758,8 @@ pub(crate) fn enrich_readiness(
 
     let cfg = SettingsView::open(global_dir, settings);
     let families = match families_signal(global_dir, &cfg, now_s()) {
-        // The watcher ran and found no family to judge, or has not written at all: with no agent either, that is none yet.
-        (_, said) if none_yet && (said == NO_VERDICT_YET || matches!(global_dir.join(".state/proxywatch.json").try_exists(), Ok(false))) => ("GREEN", "none yet".into()),
+        // The watcher ran and found no family to judge, or has not written at all: with no agent run either, that is none yet.
+        (_, said) if none_ran && (said == NO_VERDICT_YET || matches!(global_dir.join(".state/proxywatch.json").try_exists(), Ok(false))) => ("GREEN", "none yet".into()),
         judged => judged,
     };
     let checkout = shared_checkout_signal(global_dir, &cfg);

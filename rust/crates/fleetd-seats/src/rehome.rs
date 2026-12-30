@@ -1,7 +1,7 @@
 //! The pool-seat rehome law: a pool seat lives on the fleet home, and `fleet seat rehome` moves it anywhere else only under a pin with an end and a reason.
 //!
 //! WHO IS A POOL SEAT: every seat that is not project-homed. A seat is project-homed when its record's `project` is a
-//! `project=` word of `capacity.homed_pools`, or when the account its current home is on is one of the owner's
+//! `project=` of a Claude account in `capacity.homed_pools` (by folder), or its current home is on one of the owner's
 //! `switchrule.excluded_homes`. Those are the settings autoswitch's own project-homed exclusion reads, so this law
 //! declares no second list. The second clause covers a project whose seats' project name is not the pool's (seats
 //! on `d@` under a project name that pool does not carry).
@@ -10,25 +10,20 @@
 //! (fleetd-planner `autoswitch::off_home`) does not count a seat as off-home while its pin holds, and moves it back onto
 //! the fleet home at its turn end once the pin has expired. Any move onto the fleet home ends the pin.
 
-use fleetd_infra::filecache::FileStamp;
+use fleetd_infra::filecache::{FileStamp, StatCache};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 const META_CACHE_MAX: usize = 512;
 
-#[derive(Default)]
-struct RehomeMetaCache {
-    tick: u64,
-    entries: HashMap<(PathBuf, bool), (FileStamp, Option<String>, u64)>,
-}
+type RehomeMetaCache = StatCache<(PathBuf, bool), Option<String>>;
 
 static REHOME_META_CACHE: OnceLock<Mutex<RehomeMetaCache>> = OnceLock::new();
 
 fn meta_cache() -> &'static Mutex<RehomeMetaCache> {
     REHOME_META_CACHE.get_or_init(|| {
-        Mutex::new(RehomeMetaCache::default())
+        Mutex::new(StatCache::new(META_CACHE_MAX))
     })
 }
 
@@ -36,34 +31,23 @@ fn cached_meta(path: PathBuf, is_plan: bool, parse: impl FnOnce(&[u8]) -> Option
     let key = (path, is_plan);
     let Some(stamp) = FileStamp::of_file(&key.0) else {
         if let Ok(mut guard) = meta_cache().lock() {
-            guard.entries.remove(&key);
+            guard.remove(&key);
         }
         return None;
     };
     let settled = stamp.settled();
     if settled {
         if let Ok(mut guard) = meta_cache().lock() {
-            if guard.entries.get(&key).is_some_and(|(s, _, _)| *s == stamp) {
-                guard.tick = guard.tick.wrapping_add(1);
-                let tick = guard.tick;
-                if let Some(entry) = guard.entries.get_mut(&key) {
-                    entry.2 = tick;
-                    return entry.1.clone();
-                }
+            if let Some(val) = guard.get_matching(&key, &stamp) {
+                return val.clone();
             }
         }
     }
     let val = crate::wake::read::read_regular(&key.0).ok().flatten().and_then(|bytes| parse(&bytes));
     if settled && FileStamp::of_file(&key.0) == Some(stamp) {
         if let Ok(mut guard) = meta_cache().lock() {
-            if !guard.entries.contains_key(&key) && guard.entries.len() >= META_CACHE_MAX {
-                if let Some(oldest) = guard.entries.iter().min_by_key(|(_, (_, _, t))| *t).map(|(k, _)| k.clone()) {
-                    guard.entries.remove(&oldest);
-                }
-            }
-            guard.tick = guard.tick.wrapping_add(1);
-            let tick = guard.tick;
-            guard.entries.insert(key, (stamp, val.clone(), tick));
+            let cost = key.0.as_os_str().len() + val.as_ref().map_or(0, String::len) + 64;
+            guard.put(key, stamp, val.clone(), cost);
         }
     }
     val
@@ -72,12 +56,16 @@ fn cached_meta(path: PathBuf, is_plan: bool, parse: impl FnOnce(&[u8]) -> Option
 /// The seat record field a pinned rehome writes and autoswitch reads.
 pub const PIN_FIELD: &str = "rehome_pin";
 
-/// The projects homed to their own team accounts: each `project=` word of `capacity.homed_pools`
-/// (`POOL=FAMILY:ACCOUNT[+ACCOUNT]:project=NAME`, the shape fleetd-planner's publisher reads).
+/// A different vendor's pool does not home a Claude seat. Read the same owners as the start door.
 pub fn homed_projects(pools: Option<&Value>) -> Vec<String> {
-    words(pools).iter().filter_map(|w| w.split_once('=').map(|(_, spec)| spec))
-        .filter_map(|spec| spec.split(':').skip(2).find_map(|p| p.trim().strip_prefix("project=")).map(str::to_owned))
-        .filter(|p| !p.is_empty()).collect()
+    homed_owners(pools).into_iter().filter(|(family, _, project)| family == crate::accountpage::CLAUDE_FAMILY && !project.is_empty())
+        .map(|(_, _, project)| project).chain(words(pools).into_iter().filter(|w| w.contains(crate::accountpage::APART))).collect()
+}
+
+pub(crate) fn homed_project<'a>(project: &str, homed: &'a [String]) -> Option<&'a str> {
+    let folder = crate::accountpage::project_folder(project);
+    if folder.is_empty() || crate::accountpage::apart(homed, project) { return None; }
+    homed.iter().find(|p| !p.contains(crate::accountpage::APART) && crate::accountpage::project_folder(p) == folder).map(String::as_str)
 }
 
 pub fn measured_key(name: &str) -> String {
@@ -124,13 +112,24 @@ pub fn plan_of(home: &Path) -> Option<String> {
 
 /// Why `record` is a project-homed seat, or None for a pool seat.
 pub fn project_homed(record: &Map<String, Value>, homed_projects: &[String], excluded_accounts: &[String]) -> Option<String> {
-    if let Some(p) = record.get("project").and_then(Value::as_str).filter(|p| homed_projects.iter().any(|h| h == p)) {
+    if let Some(p) = record.get("project").and_then(Value::as_str).and_then(|p| homed_project(p, homed_projects)) {
         return Some(format!("its project {p} is homed (capacity.homed_pools)"));
     }
     let home = record.get("config_home").and_then(Value::as_str).filter(|h| !h.is_empty())?;
     let account = account_of(Path::new(home))?;
     excluded_accounts.iter().any(|e| e.eq_ignore_ascii_case(&account))
         .then(|| format!("its home {home} is on {account}, a project-homed account (switchrule.excluded_homes)"))
+}
+
+/// THE LAW OVER THE SETTINGS `get` reads by key, for the seat doors and autoswitch's off-home pass alike: [`project_homed`],
+/// or Err when nothing homes the seat and `capacity.homed_pools` does not read (no answer, never "no account of its own").
+pub fn homed_by_settings(record: &Map<String, Value>, get: impl Fn(&str) -> Option<Value>) -> Result<Option<String>, String> {
+    let pools = get("capacity.homed_pools");
+    let homed = project_homed(record, &homed_projects(pools.as_ref()), &words(get("switchrule.excluded_homes").as_ref()));
+    if homed.is_none() && pools.is_some_and(|v| !crate::accountpage::words_read(&v)) {
+        return Err("whether its project has an account of its own is UNKNOWN (capacity.homed_pools does not read)".into());
+    }
+    Ok(homed)
 }
 
 /// The fleet home `accounts.fleet_home_path` names, `{fleet}` expanded to the fleet home (the global dir's parent) and a

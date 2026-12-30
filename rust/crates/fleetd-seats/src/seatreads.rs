@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::io::ErrorKind;
 use std::path::Path;
 
-const AVAILABILITY_USAGE: &str = "usage: fleet seat availability <seat> [--json]";
+const AVAILABILITY_USAGE: &str = "\
+usage: fleet seat availability <seat> [--json]
+Says whether the seat can take work now, and its rest if it has one.
+example: fleet seat availability my-agent";
 const FACES_USAGE: &str = "usage: fleet seat faces [--json]\nEvery claimed face: seat, face, when planted, and the session that planted it.";
 
 pub(super) fn availability(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
@@ -75,7 +78,10 @@ pub(super) fn faces(duty: &SeatsDuty, rest: &[String]) -> CliAnswer {
     answer
 }
 
-const RESUME_TURN_USAGE: &str = "usage: fleet seat resume-turn --show TOKEN | --status [--json]";
+const RESUME_TURN_USAGE: &str = "\
+usage: fleet seat resume-turn --show TOKEN | --status [--json]
+--show prints the words an agent was given to go on with, by their token; --status lists each agent's mode, last decision and count.
+example: fleet seat resume-turn --status";
 const RESUME_TURN_MOVED: [(&str, &str); 4] = [
     ("--nudge", "a seat is woken by a row addressed to it, through its beacon (`fab dispatch send` or `fleet chat post \
                  @<seat>`); a dead pane comes back with `fleet seat relaunch <seat>`"),
@@ -490,7 +496,7 @@ fn add_place(duty: &SeatsDuty, docs: &mut [&mut Value]) {
 }
 
 /// `fleet seat land-rate`'s usage.
-const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over the last 12 hours; under 50% it asks for another family's read first; always exits 0)";
+const LAND_RATE_USAGE: &str = "usage: fleet seat land-rate <seat> [--json]   (the seat's land share over the last 12 hours; under land.seat_rate.read_first_below it asks for another family's read first; always exits 0)";
 
 /// `fleet seat land-rate <seat> [--json]`: in one line the seat's land share over the window, and under the bar an
 /// ask to have another model family read the tip first. The share is the console's (fleetd-console
@@ -701,5 +707,23 @@ mod tests {
         assert_eq!(got_parent.lines, got.lines);
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod help_says_what_each_answers {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_availability_and_resume_turn_says_what_each_answers() {
+        for (page, first, example) in [
+            (AVAILABILITY_USAGE, "usage: fleet seat availability <seat> [--json]", "example: fleet seat availability "),
+            (RESUME_TURN_USAGE, "usage: fleet seat resume-turn --show TOKEN | --status [--json]", "example: fleet seat resume-turn --status"),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

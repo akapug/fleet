@@ -6,7 +6,7 @@ use crate::desk::branch_of;
 use crate::log::{Ending, Entry, Event, Log};
 use crate::said::{common, plain, reasons, Green, Reason};
 use crate::seams::Red;
-use crate::take_out::{has_said_all, BORN_RED, GREEN_ON};
+use crate::take_out::{has_said_all, BORN_RED, GREEN_ON, ONE_RED};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
@@ -48,6 +48,8 @@ struct Ended {
     passed: Option<Oid>,
     /// The test came red with its change: that says nothing of another red.
     born_red: bool,
+    /// What the hunt that ended said of it.
+    why: Option<String>,
 }
 
 #[derive(Default)]
@@ -104,7 +106,7 @@ impl Reds {
                 Event::Hunted { test, first_red, end, guilty, why } => {
                     let asked = has_said_all(*end, why.as_deref());
                     let passed = why.as_deref().and_then(|w| w.strip_prefix(GREEN_ON)).and_then(|w| Oid::try_from(w.split(',').next()?.to_owned()).ok());
-                    let ended = Ended { seq: e.seq, at_ms: e.at_ms, first_red: first_red.clone(), how: *end, out: self.out, guilty: guilty.clone(), asked, passed, born_red: why.as_deref().is_some_and(|w| w.starts_with(BORN_RED)) };
+                    let ended = Ended { seq: e.seq, at_ms: e.at_ms, first_red: first_red.clone(), how: *end, out: self.out, guilty: guilty.clone(), asked, passed, born_red: why.as_deref().is_some_and(|w| w.starts_with(BORN_RED)), why: why.clone() };
                     self.ended.insert(test.clone(), ended);
                 }
                 _ => {}
@@ -113,8 +115,13 @@ impl Reds {
     }
 
     /// Every test that main still has and that is red now, the ones with the fewest suspects first.
+    ///
+    /// Read off the clocks' own set of red tests, not off the newest listing: a round that goes in parts writes its
+    /// `Event::Listed` row only after its last part (behind.rs:1167), and so a test red on a part that has already
+    /// answered was left out until the round ended. A test main no longer has is out of that set too
+    /// (clocks.rs:302-331), so nothing is gained by the listing here.
     pub fn open(&self) -> Vec<Red> {
-        let mut open: Vec<Red> = self.clocks.listed().filter_map(|t| self.clocks.red(t)).collect();
+        let mut open: Vec<Red> = self.clocks.red_tests().iter().filter_map(|t| self.clocks.red(t)).collect();
         open.sort_by(|a, b| (a.between.len(), &a.test).cmp(&(b.between.len(), &b.test)));
         open
     }
@@ -193,6 +200,27 @@ impl Reds {
         found.into_iter().map(|(_, l)| l).find(|l| !but(l)).cloned()
     }
 
+    /// By part, the newest still-open red a hunt held for a change that said all there is, with the test it was and what
+    /// it was told: another red whose one suspect is that change is the same cause, told of it with no run of its own.
+    pub fn held_guilty(&self) -> HashMap<String, (TestId, ChangeId, String)> {
+        let mut held: HashMap<String, (u64, TestId, ChangeId, String)> = HashMap::new();
+        for (test, e) in &self.ended {
+            let (Some(guilty), Some(why)) = (e.guilty.clone(), e.why.clone()) else { continue };
+            if e.how != Ending::Held || !e.asked || e.born_red || !self.clocks.red(test).is_some() {
+                continue;
+            }
+            let said = format!("{why}{}{test}", ONE_RED);
+            held.entry(test.part().to_owned())
+                .and_modify(|cur| {
+                    if e.seq > cur.0 {
+                        *cur = (e.seq, test.clone(), guilty.clone(), said.clone());
+                    }
+                })
+                .or_insert_with(|| (e.seq, test.clone(), guilty, said));
+        }
+        held.into_iter().map(|(part, (_, test, guilty, said))| (part, (test, guilty, said))).collect()
+    }
+
     pub fn last(&self, test: &TestId) -> Option<&LastRed> {
         self.clocks.of(test)?.last_red.as_deref()
     }
@@ -240,6 +268,8 @@ impl Reds {
                 listed < ended.out || !red_again && now_ms < ended.at_ms.saturating_add(again_ms)
             }
             Ending::Held => ended.asked && ended.first_red == red.first_red.commit,
+            // Red before the first change that Fleet knows, and never green since: whoever looks again finds the same.
+            Ending::NoChange => red.last_green.is_none() && red.old_words.is_none() && ended.first_red == red.first_red.commit,
             _ => false,
         }
     }
@@ -343,4 +373,103 @@ mod tests {
         red(3);
         assert!(!told(), "red on the head it passed on, or after it, counts");
     }
+
+    /// A head landed on main, and one of its tests answered red on it.
+    fn landed_and_answered(log: &mut Rows, n: u64, test: &TestId, job: &str) {
+        let touched = Touched::default();
+        log.append(1, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+        let check = Check::Test(test.clone());
+        log.append(1, Event::Answered(Proof { check, place: place(n), answer: Answer::Failed, inputs: None, runner: "box".into(), job: job.into(), started_ms: 1, ended_ms: 1, core_ms: 1, tests_ms: 0 })).unwrap();
+    }
+
+    /// danger: revert: a red of a round that goes in parts is hunted at once, and not when its last part ends
+    #[test]
+    fn a_red_of_a_head_whose_listing_has_not_come_is_hunted_at_once() {
+        let test = serde_json::from_value::<TestId>(serde_json::json!(["app", "suite", "parts"])).unwrap();
+        let mut log = Rows::default();
+        // No `Event::Listed` row holds it: a round that goes in parts writes that row only after its last part
+        // (behind.rs:1167), so the answers of the parts that came before it are the first of its reds to be read.
+        landed_and_answered(&mut log, 1, &test, "job_1");
+        let mut reds = Reds::default();
+        reds.follow(&log).unwrap();
+        let open: Vec<TestId> = reds.open().into_iter().map(|r| r.test).collect();
+        assert_eq!(open, vec![test], "a red that no Listed row holds is left for the end of the round");
+    }
+
+    /// danger: revert: a test main no longer has is counted as an open red, and a hunt of it takes a landing out
+    #[test]
+    fn a_test_that_main_no_longer_has_is_not_counted() {
+        let test = serde_json::from_value::<TestId>(serde_json::json!(["app", "suite", "gone"])).unwrap();
+        let mut log = Rows::default();
+        landed_and_answered(&mut log, 1, &test, "job_1");
+        log.append(1, Event::Listed { place: place(1), reads: vec![(test.clone(), None)], guards: vec![], gone: vec![] }).unwrap();
+        for n in 2..=4 {
+            let touched = Touched::default();
+            log.append(1, Event::Landed(Landed { change: ChangeId(format!("c{n}")), author: "ann".into(), place: place(n), touched, chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+        }
+        // The listing of c2 no longer holds it: it is gone from main, and an answer that came after is no red of main.
+        log.append(1, Event::Listed { place: place(2), reads: vec![], guards: vec![], gone: vec![test.clone()] }).unwrap();
+        let check = Check::Test(test.clone());
+        log.append(1, Event::Answered(Proof { check, place: place(2), answer: Answer::Failed, inputs: None, runner: "box".into(), job: "job_2".into(), started_ms: 1, ended_ms: 1, core_ms: 1, tests_ms: 0 })).unwrap();
+        let mut reds = Reds::default();
+        reds.follow(&log).unwrap();
+        let open: Vec<TestId> = reds.open().into_iter().map(|r| r.test).collect();
+        assert!(open.is_empty(), "a test main no longer has was counted: {open:?}");
+        // It came back with c3, and its listing has not come yet: it is a test of main again, and its red counts. Its
+        // answer is an early one until then, held for the landing (clocks.rs:214), which is what takes it out of `gone`.
+        let check = Check::Test(test.clone());
+        log.append(1, Event::Answered(Proof { check, place: place(3), answer: Answer::Failed, inputs: None, runner: "box".into(), job: "job_3".into(), started_ms: 1, ended_ms: 1, core_ms: 1, tests_ms: 0 })).unwrap();
+        let mut reds = Reds::default();
+        reds.follow(&log).unwrap();
+        let open: Vec<TestId> = reds.open().into_iter().map(|r| r.test).collect();
+        assert_eq!(open, vec![test], "a test that came back was left out of the reds until its listing came");
+    }
+    /// danger: revert: a first complete empty listing is read as no listing at all, so a test main no longer has is
+    /// still hunted, and a late answer of the head that went out opens a red of main again
+    #[test]
+    fn no_first_listing_then_removed() {
+        let test = serde_json::from_value::<TestId>(serde_json::json!(["app", "suite", "part"])).unwrap();
+        let mut log = Rows::default();
+        landed_and_answered(&mut log, 1, &test, "job_1");
+        let mut reds = Reds::default();
+        reds.follow(&log).unwrap();
+        assert_eq!(reds.open().len(), 1);
+        log.append(2, Event::Landed(Landed { change: ChangeId("c2".into()), author: "ann".into(), place: place(2), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+        // behind.rs computes gone only from previously listed names, and there were none.
+        log.append(3, Event::Listed { place: place(2), reads: vec![], guards: vec![], gone: vec![] }).unwrap();
+        reds.follow(&log).unwrap();
+        assert!(reds.open().is_empty(), "the first complete empty listing still hunts a vanished test");
+        // A late red answer of the head that went out (place 1) opens nothing: main no longer has the test.
+        let check = Check::Test(test.clone());
+        log.append(4, Event::Answered(Proof { check, place: place(1), answer: Answer::Failed, inputs: None, runner: "box".into(), job: "job_4".into(), started_ms: 0, ended_ms: 0, core_ms: 0, tests_ms: 0 })).unwrap();
+        reds.follow(&log).unwrap();
+        assert!(reds.open().is_empty(), "a late red answer on the old head opened a red of main");
+    }
+
+    /// danger: revert: a slow listing must neither hide the failure on the newer landing nor blame the older one.
+    #[test]
+    fn a_listing_between_two_failures_keeps_only_the_newer_failure() {
+        let t: TestId = serde_json::from_value(serde_json::json!(["app", "suite", "back"])).unwrap();
+        for listed in [false, true] {
+            let mut log = Rows::default();
+            landed_and_answered(&mut log, 1, &t, "old");
+            let reads = || vec![(t.clone(), None)];
+            if listed {
+                log.append(1, Event::Listed { place: place(1), reads: reads(), guards: vec![], gone: vec![] }).unwrap();
+            }
+            log.append(2, Event::Landed(Landed { change: ChangeId("c2".into()), author: "ann".into(), place: place(2), touched: Touched::default(), chosen: vec![], asked_at_ms: 0, waited: vec![], undoes: None, unread: false, none_owed: None, reader_ms: 0, lines: None })).unwrap();
+            landed_and_answered(&mut log, 3, &t, "new");
+            let gone = if listed { vec![t.clone()] } else { vec![] };
+            log.append(4, Event::Listed { place: place(2), reads: vec![], guards: vec![], gone }).unwrap();
+            let mut reds = Reds::default();
+            reds.follow(&log).unwrap();
+            assert_eq!(reds.open().into_iter().map(|r| (r.test, r.first_red.commit)).collect::<Vec<_>>(), vec![(t.clone(), oid(3))]);
+            log.append(5, Event::Listed { place: place(3), reads: reads(), guards: vec![], gone: vec![] }).unwrap();
+            let check = Check::Test(t.clone());
+            log.append(6, Event::Answered(Proof { check, place: place(1), answer: Answer::Failed, inputs: None, runner: "box".into(), job: "late".into(), started_ms: 1, ended_ms: 6, core_ms: 1, tests_ms: 0 })).unwrap();
+            reds.follow(&log).unwrap();
+            assert_eq!(reds.open().into_iter().map(|r| (r.test, r.first_red.commit)).collect::<Vec<_>>(), vec![(t.clone(), oid(3))]);
+        }
+    }
+
 }

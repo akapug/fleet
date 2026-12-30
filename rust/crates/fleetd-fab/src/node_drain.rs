@@ -184,16 +184,17 @@ pub fn caller_from(params: &Value) -> Value {
     Value::Object(from)
 }
 
-pub fn record_from(hold: &mut NodeHold, from: &Value) {
-    if from.as_object().is_some_and(|o| !o.is_empty()) {
-        hold.extra.insert(FROM_KEY.to_owned(), from.clone());
+pub fn record_from(global: Option<&Path>, hold: &mut NodeHold, from: &Value) {
+    let normalized = crate::seat_lineage::normalize_from(global, from.clone());
+    if normalized.as_object().is_some_and(|o| !o.is_empty()) {
+        hold.extra.insert(FROM_KEY.to_owned(), normalized);
     }
 }
 
-/// The seat or session asking now (`from`) is the one that set `hold`: its recorded `hold_from` names it.
-pub fn asked_by_setter(hold: &NodeHold, from: &Value) -> bool {
-    let made = hold.extra.get(FROM_KEY);
-    ["seat", "session"].iter().any(|k| from.get(*k).and_then(Value::as_str).is_some_and(|v| !v.is_empty() && made.and_then(|m| m.get(*k)).and_then(Value::as_str) == Some(v)))
+/// The seat or session asking now (`from`) is the one that set `hold`: its recorded `hold_from` names it (resolved
+/// through seat rename lineage). One login is every seat's: the seat, not the holder, tells them apart.
+pub fn asked_by_setter(global: Option<&Path>, hold: &NodeHold, from: &Value) -> bool {
+    crate::seat_lineage::same_from(global, hold.extra.get(FROM_KEY), from)
 }
 
 pub fn person(from: &Value) -> bool {
@@ -253,15 +254,25 @@ pub fn launch_withdrawn(holds: &BTreeMap<String, NodeHold>, host: &str, canary: 
 
 /// "NODE is held: WHY" while `job`'s node takes no new work and waits for its jobs to end, this one too: under a drain or
 /// maintain hold (not a RED one, nor a plain hold, which waits for nobody), or another's booking of the whole node that drains.
-pub fn waits_out(snap: &StoreSnapshot, job: &JobRecord, now: u64) -> Option<String> {
+pub fn waits_out(global: Option<&Path>, snap: &StoreSnapshot, job: &JobRecord, now: u64) -> Option<String> {
     let host = job.assigned_host.as_deref()?;
     let hold = snap.node_holds.get(host).into_iter().chain(snap.under_holds.get(host).into_iter().flatten())
         .find(|h| gen_of(h).is_some() && fences(h, canary_of(job), false, now)).map(|h| crate::node_lifecycle::display_maint_reason(&h.reason));
     // One login books and submits for several seats: where the booking and the job each name a seat, another seat's job is
     // not the holder's own.
     let served = job.extra.get("serves").and_then(|s| s["seat"].as_str()).filter(|s| !s.is_empty());
-    let others = |b: &crate::store::NodeBooking| b.owner != job.submitted_by || b.extra.get(crate::placement_health::BOOKED_FROM_KEY)
-        .and_then(|f| f["seat"].as_str()).filter(|s| !s.is_empty()).zip(served).is_some_and(|(made, serves)| made != serves);
+    let same = |a: &str, b: &str| crate::seat_lineage::same_seat(global, a, b);
+    let others = |b: &crate::store::NodeBooking| {
+        // When booked for a seat, compare with that seat, not the maker's. A login alias names no particular seat.
+        if let Some(principal) = b.resolved_holder() {
+            if !same(principal, &job.submitted_by) { return true; }
+            let owner_seat = crate::route_read::holder_seat(&b.owner).unwrap_or(&b.owner);
+            return !same(&b.owner, principal) && !same(owner_seat, principal)
+                && served.is_some_and(|seat| !same(seat, &b.owner) && !same(seat, owner_seat) && !same(owner_seat, &crate::sqlite_store::holder_name(principal, &snap.principals)));
+        }
+        !same(&b.owner, &job.submitted_by) || b.extra.get(crate::placement_health::BOOKED_FROM_KEY)
+            .and_then(|f| f["seat"].as_str()).filter(|s| !s.is_empty()).zip(served).is_some_and(|(made, serves)| !same(made, serves))
+    };
     let booked = || snap.bookings.holding(host, now)
         .find(|b| b.state == BookingState::Draining && b.is_whole() && others(b))
         .map(|b| format!("booked whole by {}: {}", b.owner, b.extra.get("whole").and_then(Value::as_str).unwrap_or_else(|| b.purpose())));

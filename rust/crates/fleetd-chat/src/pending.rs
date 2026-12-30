@@ -1,7 +1,8 @@
 
 use crate::address;
+use crate::lenient::{Lenient, Soft};
 use crate::names::{canonical, clip, one_line, recipient_matches, seat_label};
-use crate::render::{ack_ids, truthy, Row};
+use crate::render::{truthy, Row};
 use crate::roster;
 use crate::settings::Settings;
 use crate::store::{seat_key, slug, ChatStore};
@@ -40,11 +41,46 @@ pub(crate) fn fold(name: &str) -> String {
 }
 
 fn text_of(row: &Row) -> &str {
-    row.get("text").and_then(Value::as_str).unwrap_or("")
+    fleetd_infra::chat_lead::heard(row).unwrap_or("")
 }
 
 pub(crate) fn get<'a>(row: &'a Row, k: &str) -> &'a str {
     row.get(k).and_then(Value::as_str).unwrap_or("")
+}
+
+fn machine_row_task(sender: &str, text: &str) -> Option<(String, String)> {
+    let sender = sender.trim().to_ascii_lowercase();
+    let (reader, rest) = match sender.as_str() {
+        "goal-steps" => {
+            let rest = text.strip_prefix('@')?;
+            let seat_len = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).count();
+            let reader = rest[..seat_len].to_lowercase();
+            let after_seat = rest[seat_len..].strip_prefix(' ')?;
+            let rest = after_seat.strip_prefix("[ACT] ")?;
+            (reader, rest)
+        }
+        "bones" => {
+            let rest = text.strip_prefix("[ACT] @")?;
+            let seat_len = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')).count();
+            let reader = rest[..seat_len].to_lowercase();
+            let rest = rest[seat_len..].strip_prefix(' ')?;
+            (reader, rest)
+        }
+        _ => return None,
+    };
+    // The id is `task/<digits>` right after the opener; the digits stop at the first non-digit (bones writes "task/12:").
+    let Some(after_task) = rest.strip_prefix("task/") else { return None };
+    let digit_end = after_task.find(|c: char| !c.is_ascii_digit()).unwrap_or(after_task.len());
+    let (digits, tail) = after_task.split_at(digit_end);
+    if digits.is_empty() { return None; }
+    let id = format!("task/{digits}");
+    // The notice's own words must follow the id, so a row that merely mentions a task stays owed.
+    let notice = match sender.as_str() {
+        "goal-steps" => tail.starts_with(" is yours now:"),
+        "bones" => tail.starts_with(": the time you set to look again has come"),
+        _ => false,
+    };
+    notice.then(|| (id, reader))
 }
 
 pub fn epoch(ts: Option<&Value>) -> Option<i64> {
@@ -72,7 +108,11 @@ pub(crate) fn exact_answers(ids: &mut BTreeSet<String>, shown: Option<&Value>) -
 
 /// classify.answer_of: (row ids it answers, folded names it answers).
 pub(crate) fn answer_of(row: &Row) -> (BTreeSet<String>, BTreeSet<String>) {
-    let mut ids: BTreeSet<String> = ack_ids(row).into_iter().collect();
+    let mut ids = BTreeSet::new();
+    // Another system's words answer no ask.
+    if fleetd_infra::chat_lead::is_foreign(row) {
+        return (ids, BTreeSet::new());
+    }
     ids.extend(crate::tags::answer_ids(row.get("tagged")));
     if let Some(reply) = row.get("reply_to").filter(|v| truthy(Some(v))) {
         ids.insert(crate::render::py_str(reply));
@@ -287,135 +327,49 @@ enum RawRows {
     Array(Vec<Option<String>>),
 }
 
-struct OptJsonStr(Option<String>);
-
-impl<'de> serde::Deserialize<'de> for OptJsonStr {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = OptJsonStr;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any json value")
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(Some(v.to_owned())))
-            }
-            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(Some(v)))
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(None))
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(None))
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(None))
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(None))
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(None))
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(OptJsonStr(None))
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(OptJsonStr(None))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
-                Ok(OptJsonStr(None))
-            }
+impl<'de> Soft<'de> for RawRows {
+    fn other() -> Self {
+        RawRows::Falsy
+    }
+    fn text(v: &str) -> Self {
+        Self::scalar(!v.is_empty())
+    }
+    fn scalar(truthy: bool) -> Self {
+        if truthy { RawRows::TruthyNonArray } else { RawRows::Falsy }
+    }
+    fn list<A: serde::de::SeqAccess<'de>>(mut seq: A) -> Result<Self, A::Error> {
+        let mut out = Vec::new();
+        while let Some(Lenient(item)) = seq.next_element::<Lenient<Option<String>>>()? {
+            out.push(item);
         }
-        deserializer.deserialize_any(V)
+        Ok(if out.is_empty() { RawRows::Falsy } else { RawRows::Array(out) })
+    }
+    fn object<A: serde::de::MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut non_empty = false;
+        while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {
+            non_empty = true;
+        }
+        Ok(Self::scalar(non_empty))
     }
 }
 
-impl<'de> serde::Deserialize<'de> for RawRows {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = RawRows;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("any json value")
-            }
-            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-                Ok(if v { RawRows::TruthyNonArray } else { RawRows::Falsy })
-            }
-            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-                Ok(if v == 0 { RawRows::Falsy } else { RawRows::TruthyNonArray })
-            }
-            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-                Ok(if v == 0 { RawRows::Falsy } else { RawRows::TruthyNonArray })
-            }
-            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-                Ok(if v == 0.0 { RawRows::Falsy } else { RawRows::TruthyNonArray })
-            }
-            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-                Ok(if v.is_empty() { RawRows::Falsy } else { RawRows::TruthyNonArray })
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawRows::Falsy)
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawRows::Falsy)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                let mut out = Vec::new();
-                while let Some(OptJsonStr(item)) = seq.next_element::<OptJsonStr>()? {
-                    out.push(item);
-                }
-                Ok(if out.is_empty() { RawRows::Falsy } else { RawRows::Array(out) })
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut non_empty = false;
-                while map.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {
-                    non_empty = true;
-                }
-                Ok(if non_empty { RawRows::TruthyNonArray } else { RawRows::Falsy })
-            }
-        }
-        deserializer.deserialize_any(V)
+/// An ack's `evidence`, for its `sha` alone.
+struct EvidenceSha(Option<String>);
+
+impl<'de> Soft<'de> for EvidenceSha {
+    fn other() -> Self {
+        EvidenceSha(None)
     }
-}
-
-struct OptEvidenceSha(Option<String>);
-
-impl<'de> serde::Deserialize<'de> for OptEvidenceSha {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = OptEvidenceSha;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("optional evidence object")
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> { Ok(OptEvidenceSha(None)) }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(OptEvidenceSha(None))
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut sha = None;
-                while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-                    if k == "sha" {
-                        sha = map.next_value::<OptJsonStr>()?.0;
-                    } else {
-                        let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                    }
-                }
-                Ok(OptEvidenceSha(sha))
+    fn object<A: serde::de::MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut sha = None;
+        while let Some(k) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if k == "sha" {
+                sha = map.next_value::<Lenient<Option<String>>>()?.0;
+            } else {
+                let _ = map.next_value::<serde::de::IgnoredAny>()?;
             }
         }
-        deserializer.deserialize_any(V)
+        Ok(EvidenceSha(sha))
     }
 }
 
@@ -469,65 +423,37 @@ struct RawAckObj {
     evidence_sha: Option<String>,
 }
 
-enum RawAckJson {
-    Obj(RawAckObj),
-    NonObj,
-}
-
-impl<'de> serde::Deserialize<'de> for RawAckJson {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> serde::de::Visitor<'de> for V {
-            type Value = RawAckJson;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("json ack record")
-            }
-            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                Ok(RawAckJson::NonObj)
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut obj = RawAckObj::default();
-                while let Some(field) = map.next_key::<AckField>()? {
-                    match field {
-                        AckField::Row => obj.row = map.next_value::<OptJsonStr>()?.0,
-                        AckField::Rows => obj.rows = map.next_value::<RawRows>()?,
-                        AckField::Seat => obj.seat = map.next_value::<OptJsonStr>()?.0,
-                        AckField::State => obj.state = map.next_value::<OptJsonStr>()?.0,
-                        AckField::Session => obj.session = map.next_value::<OptJsonStr>()?.0,
-                        AckField::Id => obj.id = map.next_value::<OptJsonStr>()?.0,
-                        AckField::Ts => obj.ts = map.next_value::<OptJsonStr>()?.0,
-                        AckField::Evidence => obj.evidence_sha = map.next_value::<OptEvidenceSha>()?.0,
-                        AckField::Other => {
-                            let _ = map.next_value::<serde::de::IgnoredAny>()?;
-                        }
-                    }
+/// A line that is not an object reads as no ack record.
+impl<'de> Soft<'de> for Option<RawAckObj> {
+    fn other() -> Self {
+        None
+    }
+    fn object<A: serde::de::MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut obj = RawAckObj::default();
+        while let Some(field) = map.next_key::<AckField>()? {
+            let slot = match field {
+                AckField::Row => &mut obj.row,
+                AckField::Seat => &mut obj.seat,
+                AckField::State => &mut obj.state,
+                AckField::Session => &mut obj.session,
+                AckField::Id => &mut obj.id,
+                AckField::Ts => &mut obj.ts,
+                AckField::Rows => {
+                    obj.rows = map.next_value::<Lenient<RawRows>>()?.0;
+                    continue;
                 }
-                Ok(RawAckJson::Obj(obj))
-            }
+                AckField::Evidence => {
+                    obj.evidence_sha = map.next_value::<Lenient<EvidenceSha>>()?.0 .0;
+                    continue;
+                }
+                AckField::Other => {
+                    let _ = map.next_value::<serde::de::IgnoredAny>()?;
+                    continue;
+                }
+            };
+            *slot = map.next_value::<Lenient<Option<String>>>()?.0;
         }
-        deserializer.deserialize_any(V)
+        Ok(Some(obj))
     }
 }
 
@@ -536,9 +462,9 @@ fn ack_map_line(line: &[u8]) -> AckMapLine {
     let Ok(s) = std::str::from_utf8(line) else {
         return AckMapLine::Torn;
     };
-    let parsed = match serde_json::from_str::<RawAckJson>(s) {
-        Ok(RawAckJson::Obj(obj)) => obj,
-        Ok(RawAckJson::NonObj) => return AckMapLine::Skip,
+    let parsed = match serde_json::from_str::<Lenient<Option<RawAckObj>>>(s) {
+        Ok(Lenient(Some(obj))) => obj,
+        Ok(Lenient(None)) => return AckMapLine::Skip,
         Err(_) => return AckMapLine::Torn,
     };
     let key = match parsed.row {
@@ -1351,6 +1277,20 @@ pub struct Item {
     pub close: Option<String>,
 }
 
+/// One ask a seat sent and where each seat it was put to stands ([`Pending::sent_asks`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SentAsk {
+    pub id: String,
+    /// The ask's words; empty when only its closing notices were read.
+    pub text: String,
+    pub at: Option<i64>,
+    /// Who answered, when, and in what words; no stamp where the answer closed nothing and stands in another room.
+    pub answered: Vec<(String, Option<i64>, String)>,
+    pub waiting: Vec<String>,
+    /// Whether one still waited on is past the ask's time ([`Item::owed`]).
+    pub late: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Shown {
     pub items: Vec<Item>,
@@ -1737,17 +1677,83 @@ impl Pending<'_> {
 
     /// The asks `seat` sent that are owed an answer at `now_f`: the rows [`Pending::pending_at`] marks owed, read from
     /// the ask rows alone (the owed index marks each one as it folds it), not from every delivery the seat ever sent.
-    pub fn owed_asks(&self, seat: &str, now_f: f64) -> Vec<Item> {
+    pub fn owed_asks(&self, seat: &str, now_f: f64) -> (Vec<Item>, Vec<Fault>) {
         let auth = crate::readop::AuthorizedSeat::for_seat(self.store, seat, false);
-        let shown = self.pending_from(&auth, crate::owedindex::Query::AsksFrom, None, now_f, true);
-        shown.items.into_iter().filter(|it| it.owed && {
+        let Shown { items, faults, .. } = self.pending_from(&auth, crate::owedindex::Query::AsksFrom, None, now_f, true, false);
+        let owed = items.into_iter().filter(|it| it.owed && {
             let names = vec![it.to.clone()];
             let at = crate::pending::epoch(it.ts.as_ref()).map(|e| (e as i128) * 1_000_000_000);
             let acks = crate::pending::ack_map_shared(self.store, &it.room).0;
             crate::rows::held(self.store, &it.room).is_none_or(|held| {
                 !crate::owedindex::ask_answered(&held.rows, &it.room, &it.to, &names, seat, &it.id, at, &acks)
             })
-        }).collect()
+        }).collect();
+        (owed, faults)
+    }
+
+    pub fn sent_asks(&self, seat: &str, now_f: f64) -> (Vec<SentAsk>, Vec<Fault>) {
+        let auth = crate::readop::AuthorizedSeat::for_seat(self.store, seat, false);
+        let shown = self.pending_from(&auth, crate::owedindex::Query::AsksFrom, None, now_f, false, true);
+        let mut faults = shown.faults;
+        let mut by_id: BTreeMap<&str, (Vec<&Item>, Vec<&Item>)> = BTreeMap::new();
+        for item in shown.items.iter().filter(|it| !it.id.is_empty()) {
+            let (open, done) = by_id.entry(&item.id).or_default();
+            if item.state == "done-unchecked" { done.push(item) } else { open.push(item) }
+        }
+        let keys = seat_keys(self.store, &roster::roster_checked_shared(self.store).0);
+        let at = |ts: Option<&Value>| epoch(ts);
+        let mut rooms: BTreeMap<String, Arc<crate::rows::Checked>> = BTreeMap::new();
+        let mut asks = Vec::new();
+        for (id, (open, done)) in by_id {
+            let mut ask = SentAsk { id: id.to_owned(), ..Default::default() };
+            for item in &done {
+                if !ask.answered.iter().any(|(who, ..)| *who == item.to) {
+                    ask.answered.push((item.to.clone(), at(item.ts.as_ref()), item.text.clone()));
+                }
+            }
+            // A notice stands in the ask's own room, but for a DM ask, which asked the one who closed it and no other.
+            let Some(room) = open.first().or(done.first()).map(|it| it.room.clone()) else { continue };
+            let held = rooms.entry(room.clone()).or_insert_with(|| crate::rows::read_checked_unheld(self.store, &room));
+            match held.rows.iter().find(|row| get(row, "id") == id) {
+                Some(row) => {
+                    ask.at = at(row.get("ts"));
+                    ask.text = text_of(row).to_string();
+                    let asked_at = ask.at.map(|at| i128::from(at) * 1_000_000_000);
+                    let acks = ack_map_shared(self.store, &room).0;
+                    for (cf, who) in recipients(row, &keys, true) {
+                        if auth.aliases.iter().any(|own| recipient_matches(&cf, own)) || !is_ask(row, std::slice::from_ref(&cf))
+                            || (!truthy(row.get("dm")) && !keys.contains_key(&cf) && !seat_shaped(&cf))
+                            || ask.answered.iter().any(|(by, ..)| recipient_matches(&cf, by))
+                        {
+                            continue;
+                        }
+                        let names = [who.clone()];
+                        let answers = |row: &Row| crate::owedindex::ask_answered(std::slice::from_ref(row), &room, &who, &names, seat, id, asked_at, &AckMap::default());
+                        // Still listed for this one: the owed index saw no ack and no answer id of theirs, so only those it
+                        // dropped are asked about again (each such question stats every room).
+                        let listed = open.iter().find(|it| canonical(&it.to) == canonical(&who));
+                        if let Some(reply) = held.rows.iter().rev().find(|row| answers(row)) {
+                            ask.answered.push((who, at(reply.get("ts")), text_of(reply).to_string()));
+                        } else if listed.is_none()
+                            && (crate::owedindex::ask_answered(&[], &room, &who, &names, seat, id, asked_at, &acks) || crate::owedindex::answered(self.store, &who, id))
+                        {
+                            ask.answered.push((who, None, String::new()));
+                        } else {
+                            ask.late |= listed.is_some_and(|it| it.owed);
+                            ask.waiting.push(who);
+                        }
+                    }
+                }
+                None if !open.is_empty() => faults.push(fault("row", &room, "an ask's row was not found")),
+                None => {}
+            }
+            // A plain mention asks nothing and closes nothing: no ask.
+            if !ask.answered.is_empty() || !ask.waiting.is_empty() {
+                asks.push(ask);
+            }
+        }
+        faults.dedup();
+        (asks, faults)
     }
 
     pub(crate) fn pending_at_authorized(
@@ -1756,7 +1762,7 @@ impl Pending<'_> {
         cap: Option<usize>,
         now_f: f64,
     ) -> Shown {
-        self.pending_from(auth, crate::owedindex::Query::From, cap, now_f, false)
+        self.pending_from(auth, crate::owedindex::Query::From, cap, now_f, false, true)
     }
 
     fn pending_from<'q>(
@@ -1766,6 +1772,7 @@ impl Pending<'_> {
         cap: Option<usize>,
         now_f: f64,
         owed_only: bool,
+        include_closed: bool,
     ) -> Shown {
         let mut sender_names: BTreeSet<String> = auth.aliases.iter().filter_map(|a| canonical(a)).collect();
         if let Some(scf) = canonical(&auth.seat) {
@@ -1777,7 +1784,7 @@ impl Pending<'_> {
             faults.push(fault("roster", "the seat roster", "unreadable"));
         }
         let mut queries = vec![sent(sender_names.clone())];
-        if !owed_only {
+        if include_closed {
             queries.push(crate::owedindex::Query::To {
                 names: sender_names.clone(),
                 only_from_fold: Some(ASK_CLOSE),
@@ -1791,7 +1798,7 @@ impl Pending<'_> {
             &mut faults,
         );
         let mut dm_allowed_memo: HashMap<String, bool> = HashMap::new();
-        let closed: Vec<_> = if owed_only {
+        let closed: Vec<_> = if !include_closed {
             Vec::new()
         } else {
             batch
@@ -1958,7 +1965,7 @@ impl Pending<'_> {
                     ts: m.get("ts").cloned(),
                     why,
                     dm: truthy(m.get("dm")),
-                    text: text_of(m).to_string(),
+                    text: get(m, "text").to_string(),
                     owed: false,
                     close: None,
                 });
@@ -2344,7 +2351,7 @@ pub fn is_ask(row: &Row, names: &[String]) -> bool {
     if truthy(row.get("react")) || truthy(row.get("ack")) {
         return false;
     }
-    let Some(text) = row.get("text").and_then(Value::as_str) else { return false };
+    let Some(text) = fleetd_infra::chat_lead::heard(row) else { return false };
     let from = get(row, "from");
     if names.iter().any(|n| recipient_matches(from, n)) {
         return false;
@@ -2484,7 +2491,7 @@ pub fn is_invite(row: &Row, names: &[String]) -> bool {
     if truthy(row.get("react")) || truthy(row.get("ack")) {
         return false;
     }
-    let Some(text) = row.get("text").and_then(Value::as_str) else {
+    let Some(text) = fleetd_infra::chat_lead::heard(row) else {
         return false;
     };
     if !text.contains(INVITE_TAG) || names.iter().any(|n| recipient_matches(get(row, "from"), n)) {
@@ -2696,7 +2703,7 @@ impl Pending<'_> {
 
     pub fn end_asks(
         &self,
-        ended: impl FnOnce(&BTreeSet<String>) -> Result<HashMap<String, f64>, String>,
+        ended: impl FnOnce(&BTreeSet<String>) -> Result<HashMap<String, (f64, String, Option<f64>)>, String>,
         dry: bool,
     ) -> Result<Vec<(String, String, Vec<String>)>, String> {
         let (rows, failed) = roster::roster_checked_shared(self.store);
@@ -2740,14 +2747,19 @@ impl Pending<'_> {
                 named.insert((owe.room.clone(), owe.rid.clone()), (get(m, "from").to_string(), at, ids));
             }
         }
-        if named.is_empty() {
+        let machine = self.machine_task_rows(&mut lazy_files)?;
+        let ids_of = |named: &BTreeMap<(String, String), (String, i64, Vec<String>)>| {
+            named.values().flat_map(|(_, _, ids)| ids.iter().cloned()).collect::<BTreeSet<String>>()
+        };
+        let all_ids = ids_of(&named).into_iter().chain(machine.iter().map(|(_, _, _, task, ..)| task.clone())).collect::<BTreeSet<String>>();
+        if all_ids.is_empty() && named.is_empty() {
             return Ok(Vec::new());
         }
-        let ends = ended(&named.values().flat_map(|(_, _, ids)| ids.iter().cloned()).collect())?;
+        let ends = ended(&all_ids)?;
         let now = crate::readop::now_epoch() as f64;
         let mut done = Vec::new();
         for ((room, rid), (from, at, ids)) in named {
-            if !ids.iter().all(|id| ends.get(id).is_some_and(|end| *end > at as f64 && now - *end >= 86_400.0)) {
+            if !ids.iter().all(|id| ends.get(id).is_some_and(|(end, ..)| *end > at as f64 && now - *end >= 86_400.0)) {
                 continue;
             }
             if !dry {
@@ -2758,7 +2770,63 @@ impl Pending<'_> {
             }
             done.push((room, rid, ids));
         }
+        for (room, rid, from, task, reader, recheck_opening) in machine {
+            let over = match ends.get(&task) {
+                Some((end, owner, recheck)) => {
+                    let ended = *end > 0.0;
+                    // Handed on: the task has a real owner and it is not the reader's (an unowned task is not handed on).
+                    let handed_on = !reader.is_empty() && !owner.is_empty() && !owner.eq_ignore_ascii_case(&reader);
+                    let look_moved = recheck_opening && recheck.is_some_and(|at| at > now);
+                    ended || handed_on || look_moved
+                }
+                None => false,
+            };
+            if !over {
+                continue;
+            }
+            if !dry {
+                let _lock = self.store.room_lock(&room).map_err(|e| format!("#{room} stayed locked: {e}"))?;
+                let note = format!("task-ended: {task} ended after this ask; nothing left to do (fleet, task/27259)");
+                record(self.store, &room, &Act { seat: &from, keys: std::slice::from_ref(&rid), state: "withdrawn", session: None, note: Some(&note), evidence: None })
+                    .map_err(|e| format!("the machine ask {rid} in #{room} was not withdrawn: {e}"))?;
+            }
+            done.push((room, rid, vec![task]));
+        }
         Ok(done)
+    }
+
+    fn machine_task_rows(&self, files: &mut crate::owedindex::OpenFiles) -> Result<Vec<(String, String, String, String, String, bool)>, String> {
+        let senders = BTreeSet::from(["goal-steps".to_string(), "bones".to_string()]);
+        let mut faults = Vec::new();
+        let owes = crate::owedindex::query_batch_meta_with(self.store, &[crate::owedindex::Query::AsksFrom(senders)], true, false, &mut faults)
+            .pop()
+            .unwrap_or_default();
+        let mut out = Vec::new();
+        for owe in &owes {
+            if owe.rid.is_empty() {
+                continue;
+            }
+            let acks = ack_map_shared(self.store, &owe.room).0;
+            if acks.get(&owe.rid).is_some_and(|t| t.contains_str(&format!("withdrawn:{}", owe.frm))) {
+                continue;
+            }
+            let loaded;
+            let m = match &owe.row {
+                Some(row) => row,
+                None => match crate::owedindex::load_meta_row(self.store, files, owe) {
+                    Ok(row) => {
+                        loaded = row;
+                        &loaded
+                    }
+                    Err(_) => continue,
+                },
+            };
+            let text = text_of(m);
+            let Some((task, reader)) = machine_row_task(&owe.frm, text) else { continue };
+            let recheck_opening = owe.frm.eq_ignore_ascii_case("bones");
+            out.push((owe.room.clone(), owe.rid.clone(), owe.frm.clone(), task, reader, recheck_opening));
+        }
+        Ok(out)
     }
 
     pub fn withdraw_machine_asks(&self, room: &str, from: &str, to: &str, opening: &[String], note: &str) -> Result<usize, String> {
@@ -2903,6 +2971,7 @@ impl Pending<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::ack_ids;
 
     fn owed_pairs_of(shown: &Shown) -> (BTreeMap<(String, String), String>, Option<String>) {
         let mut pairs = BTreeMap::new();
@@ -3513,7 +3582,7 @@ mod tests {
         let view = Pending { store: &store, settings: &settings };
 
         let mark = fleetd_infra::proc::thread_read_mark();
-        let owed = view.owed_asks("sender", now);
+        let owed = view.owed_asks("sender", now).0;
         let read_bytes = fleetd_infra::proc::thread_read_delta(mark).expect("delta");
 
         assert_eq!(owed.len(), 1, "expected only live-ask-1 owed: {owed:?}");

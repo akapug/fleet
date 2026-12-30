@@ -7,12 +7,10 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use crate::settings::products::Product;
 use crate::store_obs;
 use crate::store_cmd_argv::ParsedArgs;
 use crate::time;
 
-const FIRE_LOG_DIR: &str = "inject.fire_log_dir";
 const WHISPERS_WINDOW_H_DEFAULT: f64 = 24.0;
 
 /// `firelog.seat_key`: `[^A-Za-z0-9._-]` -> `_`, then `lstrip(".")`, `or "_unnamed"`.
@@ -36,19 +34,9 @@ fn seat_key(seat: &str) -> String {
     }
 }
 
-/// `firelog.log_dir`: the setting with `{global}` -> the state root and a leading `~` expanded;
-/// default `{global}/.state/whisper-fires`.
-fn log_dir(state_root: &Path, settings: &Product, now: f64) -> PathBuf {
-    let raw = settings
-        .resolve(FIRE_LOG_DIR, None, now)
-        .ok()
-        .and_then(|r| r.value.as_str().map(str::to_string))
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "{global}/.state/whisper-fires".to_string());
-    PathBuf::from(store_obs::expanduser(&raw.replace(
-        "{global}",
-        &state_root.display().to_string(),
-    )))
+/// `firelog.log_dir`: `<global>/.state/whisper-fires`.
+fn log_dir(state_root: &Path) -> PathBuf {
+    state_root.join(".state").join("whisper-fires")
 }
 
 /// `firelog._logs(since, seat_key)`: [(seat key, [paths])] — each seat's `.jsonl.1` then `.jsonl`, files last written before `since` skipped unread.
@@ -860,7 +848,7 @@ fn render_turns(
     }
     if rows.is_empty() {
         return vec![
-            "fleet store whispers: no turns in the window (inject.fire_log writes one line a turn when on)"
+            "fleet store whispers: no turns in the window (fire log writes one line a turn)"
                 .to_string(),
         ];
     }
@@ -1061,7 +1049,7 @@ fn render_stats(report: &Value) -> String {
     let seats = report.get("seats").and_then(Value::as_object);
     if seats.is_none_or(Map::is_empty) {
         out.push(
-            "  no turns in the window (inject.fire_log writes one line a turn; inject.fire_log=false or the fast path writes none)"
+            "  no turns in the window (fire log writes one line a turn; the fast path writes none)"
                 .to_string(),
         );
     }
@@ -1120,9 +1108,7 @@ fn render_stats(report: &Value) -> String {
 /// `whispers.command(ns, project, say)` -> (stdout, stderr, rc).
 pub fn cmd_whispers(
     state_root: &Path,
-    settings: &Product,
     ns: &ParsedArgs,
-    now: f64,
 ) -> (String, String, u8) {
     let Some(hours) = hours_of(ns.get("--hours")) else {
         return (
@@ -1132,7 +1118,7 @@ pub fn cmd_whispers(
         );
     };
     let seat = ns.get("--seat");
-    let dir = log_dir(state_root, settings, now);
+    let dir = log_dir(state_root);
     let since = time::now() - hours * 3600.0;
     let by_seat = read_log(&dir, since, seat);
     let body = match (ns.has("--json"), ns.has("--stats")) {

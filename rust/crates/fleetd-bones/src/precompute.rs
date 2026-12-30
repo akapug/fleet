@@ -38,6 +38,8 @@ pub const STATE: &str = "precompute.json";
 pub const GUARD_KEY: &str = "guard_named";
 /// Seconds between two fresh-flag fetches when telemetry is enabled.
 const PRECOMPUTE_INTERVAL_S: i64 = 21_600;
+/// Seconds between two periodic guard passes over forced homes.
+const PRECOMPUTE_GUARD_INTERVAL_S: i64 = 600;
 pub const BYPASS_KEY: &str = "bypass_named";
 pub const SCRATCH_PREFIX: &str = "precompute-fetch-";
 pub const WRITE_ATTEMPTS: usize = 3;
@@ -68,7 +70,7 @@ pub const USAGE: &str = "usage: fleet precompute [status] [--json]\n       fleet
 
 pub fn no_timer_line(arg: &str) -> String {
     format!(
-        "fleet precompute {arg}: the served front keeps precompute's flags itself (fleetd_bones::precompute, composed by fleetd_front::precompute): it fetches every 6h, guards forced homes every precompute.guard_interval_s and within bones.precompute.watch_s of a write to one; there is no timer or watch process to run. `fleet precompute refresh` runs one pass now."
+        "fleet precompute {arg}: the served front keeps precompute's flags itself (fleetd_bones::precompute, composed by fleetd_front::precompute): it fetches every 6h, guards forced homes every 600 s and within bones.precompute.watch_s of a write to one; there is no timer or watch process to run. `fleet precompute refresh` runs one pass now."
     )
 }
 
@@ -81,6 +83,7 @@ pub type ArmFn = Arc<dyn Fn(&str, &JsonMap) -> Option<(f64, f64)> + Send + Sync>
 pub type PostFn = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
 /// How many helpers of the seat run now (fleetd_seats `SeatsDuty::helpers_running`, by its register record); None is UNKNOWN.
 pub type HelpersFn = Arc<dyn Fn(&str) -> Option<usize> + Send + Sync>;
+pub type ResolveSeatFn = Arc<dyn Fn(String) -> String + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub enum FetchRunError {
@@ -1746,6 +1749,10 @@ pub struct PrecomputeRefresher {
     arm: Option<ArmFn>,
     /// How many helpers of a seat run now; unbound, none is counted.
     helpers: Option<HelpersFn>,
+    /// Optional seat-lineage resolver (defaults to `fleetd_infra::seat_name::current_name_with`).
+    resolve_seat: Option<ResolveSeatFn>,
+    /// Claude Code binary name launched headless for fresh-flag fetches.
+    claude_program: &'static str,
     inner: Mutex<RefresherState>,
     outcomes: Mutex<Outcomes>,
 }
@@ -1794,6 +1801,8 @@ impl PrecomputeRefresher {
             run,
             arm: None,
             helpers: None,
+            resolve_seat: None,
+            claude_program: "claude",
             inner: Mutex::new(RefresherState::default()),
             outcomes: Mutex::new(Outcomes::new(STATUS_WINDOW).with_checkpoint(outcomes_path)),
         }
@@ -1819,6 +1828,27 @@ impl PrecomputeRefresher {
         self
     }
 
+    /// Resolve a process's frozen `FLEET_CHAT_NAME` through the seat domain's lineage reader (`fleetd_seats::record::current_name`).
+    pub fn with_resolve_seat(mut self, resolve: ResolveSeatFn) -> Self {
+        self.resolve_seat = Some(resolve);
+        self
+    }
+
+    fn current_seat_name(&self, raw: String) -> String {
+        if let Some(resolve) = &self.resolve_seat {
+            return resolve(raw);
+        }
+        fleetd_infra::seat_name::current_name_with(&self.global_dir, raw, |n| {
+            Ok((self.seat_record)(n).is_some())
+        })
+    }
+
+    #[cfg(test)]
+    fn with_claude_program(mut self, program: &'static str) -> Self {
+        self.claude_program = program;
+        self
+    }
+
     fn seat_helpers(&self, seat: &str) -> Option<usize> {
         self.helpers.as_ref().and_then(|count| count(seat))
     }
@@ -1829,12 +1859,6 @@ impl PrecomputeRefresher {
         (self.setting)(key)
             .and_then(|v| v.as_bool())
             .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_bool(key))
-    }
-
-    fn setting_i64(&self, key: &str) -> i64 {
-        (self.setting)(key)
-            .and_then(|v| is_number_non_bool(&v).map(|f| f as i64))
-            .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_i64(key))
     }
 
     fn setting_str(&self, key: &str) -> String {
@@ -1865,8 +1889,8 @@ impl PrecomputeRefresher {
             family,
             proxy,
             &self.words("precompute.seats"),
-            &self.words("precompute.proxy_seats"),
-            &self.words("precompute.exclude_seats"),
+            &["all".to_string()],
+            &[],
         )
     }
 
@@ -2010,9 +2034,11 @@ impl PrecomputeRefresher {
             }
             let seat = self
                 .env_for_pid(state, pid)
-                .and_then(|e| e.get("FLEET_CHAT_NAME").cloned());
+                .and_then(|e| e.get("FLEET_CHAT_NAME").cloned())
+                .filter(|s| !s.is_empty())
+                .map(|raw| self.current_seat_name(raw));
             let start = proc_starttime(pid, &self.proc_root);
-            if let (Some(seat), Some(start)) = (seat.filter(|s| !s.is_empty()), start) {
+            if let (Some(seat), Some(start)) = (seat, start) {
                 let replace = best
                     .get(&seat)
                     .is_none_or(|&(_, prev_start)| start < prev_start);
@@ -2341,6 +2367,7 @@ impl PrecomputeRefresher {
                         .get("FLEET_CHAT_NAME")
                         .filter(|s| !s.is_empty())
                         .cloned()
+                        .map(|raw| self.current_seat_name(raw))
                         .unwrap_or_else(|| "?".into());
                     out.push((who, pid));
                 }
@@ -2365,7 +2392,7 @@ impl PrecomputeRefresher {
             );
         };
         let exp = exp_ms / 1000.0;
-        let margin: f64 = 1800.0;
+        const FETCH_LOGIN_MARGIN_S: f64 = 1800.0;
         if exp <= now {
             return (
                 None,
@@ -2376,19 +2403,19 @@ impl PrecomputeRefresher {
                 )),
             );
         }
-        if exp - now < margin {
+        if exp - now < FETCH_LOGIN_MARGIN_S {
             return (
                 None,
                 None,
                 Some(format!(
-                    "login expires in {}s, inside precompute.fetch_login_margin_s ({}s); not fetched",
+                    "login expires in {}s, inside fetch login margin ({}s); not fetched",
                     (exp - now) as i64,
-                    margin as i64
+                    FETCH_LOGIN_MARGIN_S as i64
                 )),
             );
         }
-        let claude_name = self.setting_str("bones.precompute.claude");
-        let Some(program) = which_program(&claude_name) else {
+        let claude_name = self.claude_program;
+        let Some(program) = which_program(claude_name) else {
             return (
                 None,
                 None,
@@ -2530,7 +2557,7 @@ impl PrecomputeRefresher {
             return true;
         };
         let interval = PRECOMPUTE_INTERVAL_S;
-        let guard = self.setting_i64("precompute.guard_interval_s");
+        let guard = PRECOMPUTE_GUARD_INTERVAL_S;
         now - last >= (interval - guard).max(0) as f64
     }
 
@@ -3338,7 +3365,7 @@ impl PrecomputeRefresher {
         if self.fetch_due(&st, now) {
             return said(self.run_pass_inner(&mut state, now, true));
         }
-        let guard_interval = self.setting_i64("precompute.guard_interval_s") as f64;
+        let guard_interval = PRECOMPUTE_GUARD_INTERVAL_S as f64;
         if state
             .last_guard
             .is_none_or(|lg| now - lg >= guard_interval)
@@ -3606,11 +3633,9 @@ impl PrecomputeRefresher {
             }
         };
         let mut out = vec![format!(
-            "precompute compaction (force {}; seats opted in: {}; proxy seats opted in: {}; excluded: {}; every known home forced: {})",
+            "precompute compaction (force {}; seats opted in: {}; proxy seats opted in: all; excluded: none; every known home forced: {})",
             join_or_none("precompute.force_flags"),
             join_or_none("precompute.seats"),
-            join_or_none("precompute.proxy_seats"),
-            join_or_none("precompute.exclude_seats"),
             if self.setting_bool("precompute.force_all_homes") {
                 "on"
             } else {
@@ -4246,15 +4271,15 @@ impl Detector {
         let Some(arm) = points.and_then(|(arm, _)| arm) else {
             return (None, Some("its arm point does not read, so no compaction is known to have had a head start".to_string()));
         };
+        /// Consecutive compaction outcomes window for native harnesses before flagging latched.
+        const LATCH_OUTCOME_WINDOW: i64 = 6;
         /// Consecutive compaction outcomes window for proxy harnesses before flagging latched.
         const LATCH_OUTCOME_PROXY_WINDOW: i64 = 12;
         let proxy = rec.get("harness").and_then(Value::as_str) == Some("claude-proxy");
         let window = if proxy {
             LATCH_OUTCOME_PROXY_WINDOW
         } else {
-            (self.setting)("bones.latch.outcome_window")
-                .and_then(|v| is_number_non_bool(&v).map(|f| f as i64))
-                .unwrap_or(0)
+            LATCH_OUTCOME_WINDOW
         };
         if window <= 0 {
             return (None, Some("the outcome check is off".to_string()));
@@ -4853,13 +4878,9 @@ mod tests {
             "seats.do_not_track" => telemetry_word.load(Ordering::SeqCst).then_some(Value::Bool(false)),
             "seats.orca_user_data" => Some(Value::String(orca_str.clone())),
             "precompute.seats" => Some(Value::Array(vec![Value::String("cred-steward-seat".into())])),
-            "precompute.proxy_seats" => Some(Value::Array(vec![Value::String("none".into())])),
-            "precompute.exclude_seats" => Some(Value::Array(vec![Value::String("none".into())])),
             "precompute.force_flags" => Some(Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
             "precompute.force_all_homes" => Some(Value::Bool(true)),
-            "precompute.guard_interval_s" => Some(Value::from(600)),
             "bones.precompute.enabled" => Some(Value::Bool(true)),
-            "bones.precompute.claude" => Some(Value::String("/bin/sh".into())),
             _ => None,
         });
         let fetches = Arc::new(AtomicUsize::new(0));
@@ -4882,7 +4903,8 @@ mod tests {
             Arc::new(|_| None),
             Arc::new(|_, _| true),
             fake_run,
-        );
+        )
+        .with_claude_program("/bin/sh");
 
         let now = 1_800_000_000.0;
         // danger: reached-people: as shipped, Claude Code is never started with its telemetry on, also when asked for a refresh now
@@ -5092,7 +5114,6 @@ mod tests {
         let setting: SettingsFn = Arc::new(move |k: &str| match k {
             "seats.orca_user_data" => Some(Value::String(orca_dir.clone())),
             "precompute.force_all_homes" => Some(Value::Bool(true)),
-            "precompute.guard_interval_s" => Some(Value::from(60)),
             _ => None,
         });
         let refresher = PrecomputeRefresher::with_overrides(
@@ -5121,7 +5142,7 @@ mod tests {
         for step in 1..=5 {
             assert!(refresher.tick(now + step as f64 * 5.0).is_none());
         }
-        let r2 = refresher.tick(now + 120.0).expect("warm guard pass runs");
+        let r2 = refresher.tick(now + 660.0).expect("warm guard pass runs");
         assert_eq!(r2.get("fetched"), Some(&Value::Bool(false)));
 
         // Regression tooth: flip flag off in home 0 (new size/mtime) -> next tick must detect loss and re-force.
@@ -5132,7 +5153,7 @@ mod tests {
             "projects": {"pad": format!("{pad}x")}
         });
         fs::write(config_path(&homes[0]), serde_json::to_vec(&mutated).unwrap()).unwrap();
-        let r3 = refresher.tick(now + 135.0).expect("watch_mark must detect flag loss");
+        let r3 = refresher.tick(now + 675.0).expect("watch_mark must detect flag loss");
         let guards = r3.get("guard").and_then(Value::as_array).expect("guard array");
         assert_eq!(guards.len(), 1, "must re-force the one mutated home: {guards:?}");
         assert_eq!(
@@ -5734,7 +5755,6 @@ mod detector_tests {
             fs::write(proc.join("stat"), format!("cpu 1 2 3\nbtime {BTIME}\nprocesses 9\n")).unwrap();
             // The maps the closures read; the fixture holds the same Arcs so a test can override a setting.
             let settings_map = Arc::new(Mutex::new(BTreeMap::from([
-                ("bones.latch.outcome_window".to_string(), Value::from(6)),
                 ("precompute.force_flags".to_string(), Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
             ])));
             let names_map = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
@@ -6026,8 +6046,6 @@ mod detector_tests {
         assert_eq!(f.det.confirm("s", 501, f.fresh_record()), Ok(()));
         assert!(f.det.confirm("s", 777, f.fresh_record()).unwrap_err().contains("pid 501"));
         assert!(f.det.confirm("nobody", 501, f.fresh_record()).is_err());
-        f.set("bones.latch.outcome_window", Value::from(0));
-        assert!(f.det.confirm("s", 501, f.fresh_record()).unwrap_err().contains("the outcome check is off"), "a check switched off since the poll acts on nothing");
     }
 
     #[test]
@@ -6042,17 +6060,6 @@ mod detector_tests {
         now.insert("session".into(), Value::String("sess-next".into()));
         let why = f.det.confirm("s", 501, Arc::new(move |_: &str| Some(now.clone()))).expect_err("its present session precomputes");
         assert!(why.starts_with("6 of its last 6"), "{why}");
-    }
-
-    #[test]
-    fn a_changed_outcome_window_is_read_under_an_unchanged_transcript() {
-        let f = Fixture::new("latch-window");
-        f.seat("s", 501, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
-        assert_eq!(f.latched().0.get("s"), Some(&501));
-        f.set("bones.latch.outcome_window", Value::from(12));
-        assert!(f.latched().0.is_empty(), "six misses do not fill a window of twelve");
-        f.set("bones.latch.outcome_window", Value::from(6));
-        assert_eq!(f.latched().0.get("s"), Some(&501));
     }
 
     /// TOOTH: the detector kept its cursors in memory only, so every start of the front read the last
@@ -6153,17 +6160,13 @@ mod detector_tests {
     }
 
     #[test]
-    fn the_window_off_judges_nothing_and_an_unchanged_transcript_is_not_reread() {
+    fn an_unchanged_transcript_is_not_reread() {
         let f = Fixture::new("latch-off");
         f.seat("s", 631, BTIME + 1000, PAIR, "claude-native", true, &Fixture::misses(6));
         assert_eq!(f.latched().0.get("s"), Some(&631));
         // The held verdict comes back without re-reading: appending nothing, the mark is unchanged.
         let (latched, _) = f.latched();
         assert_eq!(latched.get("s"), Some(&631));
-        f.set("bones.latch.outcome_window", Value::from(0));
-        let (latched, why) = f.latched();
-        assert!(latched.is_empty());
-        assert_eq!(why.get("s").map(String::as_str), Some("the outcome check is off"), "{:?}", why.get("s"));
     }
 
     #[test]
@@ -6317,7 +6320,6 @@ mod detector_tests {
             Arc::new(|key: &str| match key {
                 "precompute.force_flags" => Some(Value::Array(vec![Value::String("tengu_sepia_moth".into())])),
                 "precompute.seats" => Some(Value::Array(vec![Value::String("all".into())])),
-                "precompute.guard_interval_s" => Some(Value::from(3600)),
                 _ => None,
             }),
             Arc::new(|| Ok(Vec::new())),
@@ -6338,6 +6340,95 @@ mod detector_tests {
         fs::write(&forced_cfg, make_cfg(false, 3)).unwrap();
         assert!(refresher.tick(now + 31.0).is_some(), "dropped forced flag must still trigger guard pass");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_login_margin_s_setting_steers_skip_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "precompute-login-margin-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let home = dir.join("acct-home");
+        fs::create_dir_all(&home).unwrap();
+        let now = 1_800_000_000.0;
+        let make_refresher = || {
+            PrecomputeRefresher::with_overrides(
+                dir.clone(),
+                dir.join("user-home"),
+                dir.join("proc"),
+                Arc::new(|_key: &str| None),
+                Arc::new(|| Ok(Vec::new())),
+                Arc::new(|_| None),
+                Arc::new(|_, _| true),
+                Arc::new(|_, _, _, _| panic!("no fetch")),
+            )
+            .with_claude_program("__nonexistent_claude_for_margin_test__")
+        };
+
+        let creds_soon = serde_json::json!({
+            "claudeAiOauth": { "expiresAt": ((now + 600.0) * 1000.0) as i64 }
+        });
+        fs::write(home.join(CREDS), creds_soon.to_string()).unwrap();
+        let (_, _, why_soon) = make_refresher().fetch_fresh(&home.to_string_lossy(), now);
+        assert!(
+            why_soon.as_deref().is_some_and(|w| w.contains("inside fetch login margin (1800s)")),
+            "expected margin skip at 1800s, got {why_soon:?}"
+        );
+
+        let creds_ok = serde_json::json!({
+            "claudeAiOauth": { "expiresAt": ((now + 2400.0) * 1000.0) as i64 }
+        });
+        fs::write(home.join(CREDS), creds_ok.to_string()).unwrap();
+        let (_, _, why_ok) = make_refresher().fetch_fresh(&home.to_string_lossy(), now);
+        assert!(
+            why_ok.as_deref().is_some_and(|w| w.contains("no `__nonexistent_claude_for_margin_test__` on PATH")),
+            "expected margin check to pass outside 1800s, got {why_ok:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renamed_agent_precompute_maps_live_process_and_unpaired_to_current_name() {
+        let dir = std::env::temp_dir().join(format!("precompute-renamed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let proc_root = dir.join("proc");
+        let pdir = proc_root.join("4242");
+        let home = dir.join("acct-home");
+        fs::create_dir_all(dir.join(".state")).unwrap();
+        fs::create_dir_all(&pdir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::write(
+            dir.join(".state/actors.json"),
+            r#"{"by_name":{"old-pre":"a1"},"actors":{"a1":{"canonical_name":"new-pre"}}}"#,
+        ).unwrap();
+        fs::write(pdir.join("cmdline"), b"claude\0--resume\0").unwrap();
+        fs::write(
+            pdir.join("stat"),
+            "4242 (claude) S 1 4242 4242 0 -1 0 0 0 0 0 0 0 0 20 0 1 0 1000 0 0\n",
+        ).unwrap();
+        fs::write(
+            pdir.join("environ"),
+            format!("FLEET_CHAT_NAME=old-pre\0CLAUDE_CONFIG_DIR={}\0", home.display()),
+        ).unwrap();
+        let refresher = PrecomputeRefresher::with_overrides(
+            dir.clone(),
+            dir.join("user-home"),
+            proc_root,
+            Arc::new(|_| None),
+            Arc::new(|| Ok(vec!["new-pre".into()])),
+            Arc::new(|_| None),
+            Arc::new(|_, _| true),
+            Arc::new(|_, _, _, _| panic!("no fetch")),
+        );
+        let mut state = RefresherState::default();
+        let live = refresher.live_seats(&mut state);
+        assert_eq!(live.get("new-pre"), Some(&4242), "live_seats kept old name: {live:?}");
+        assert!(!live.contains_key("old-pre"), "old name leaked into live_seats: {live:?}");
+        let unpaired = refresher.telemetry_on(&mut state, &realpath_lossy(&home).to_string_lossy());
+        assert_eq!(unpaired, vec![("new-pre".to_owned(), 4242)], "telemetry_on kept old name: {unpaired:?}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

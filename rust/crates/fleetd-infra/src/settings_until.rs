@@ -1,6 +1,6 @@
 //! Shared `_settings_until` timed-override schema and evaluation.
 
-use crate::time::UtcTimestamp;
+use crate::time::{UtcTimestamp, Zone};
 use serde_json::{Map, Value};
 
 /// Sidecar key in `settings.json` holding timed overrides.
@@ -8,6 +8,28 @@ pub const RECORDS: &str = "_settings_until";
 
 const MIN_UNIX_SECS_F64: f64 = -62_135_596_800.0;
 const MAX_UNIX_SECS_F64: f64 = 253_402_300_799.0;
+
+/// The owner zone a bare `--until`/`valid_until` day ends on, loaded as fleetd-seats' exemptions review loads it
+/// (`clock.zoneinfo_dir`, `clock.zone`; a value `get` answers None, unset or blank reads the shipped default;
+/// UTC when the named zone does not load). `get` is the caller's settings reader, None for unset.
+pub fn owner_zone(get: &dyn Fn(&str) -> Option<String>) -> Zone {
+    let text = |key: &str, shipped: &str| -> String {
+        get(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| shipped.to_owned())
+    };
+    Zone::load(
+        std::path::Path::new(&text("clock.zoneinfo_dir", "/usr/share/zoneinfo")),
+        &text("clock.zone", "America/Los_Angeles"),
+    )
+    .unwrap_or_else(|_| Zone::utc())
+}
+
+pub fn until_day_end(text: &str, zone: &Zone) -> Option<f64> {
+    let (y, m, d) = crate::time::parse_date(text.trim())?;
+    zone.day_end(y, m, d).map(|t| t as f64)
+}
 
 /// Parse a `_settings_until` deadline string (RFC3339 or legacy ISO UTC) into positive finite unix seconds.
 pub fn parse_until_str(raw: &str) -> Option<f64> {
@@ -26,8 +48,9 @@ pub fn parse_until_value(v: &Value) -> Option<f64> {
     }
 }
 
-/// Parse `--until` (`30m`, `2h`, `1d`, `90s`, or RFC3339/ISO UTC timestamp) into `(unix_secs, canonical_iso)`.
-pub fn parse_until(raw: &str, now: f64) -> Result<(f64, String), String> {
+/// Parse `--until` (`30m`, `2h`, `1d`, `90s`, a bare `YYYY-MM-DD` day in `zone`, or RFC3339/ISO UTC timestamp)
+/// into `(unix_secs, canonical_iso)`.
+pub fn parse_until(raw: &str, now: f64, zone: &Zone) -> Result<(f64, String), String> {
     let text = raw.trim();
     if text.is_empty() {
         return Err("until must be non-empty".to_string());
@@ -37,6 +60,13 @@ pub fn parse_until(raw: &str, now: f64) -> Result<(f64, String), String> {
             return Err(format!("until {text:?} must be in the future"));
         }
         let target = (now + secs).floor();
+        let iso = format_until_iso(target).ok_or_else(|| format!("until {text:?} is out of range"))?;
+        return Ok((target, iso));
+    }
+    if let Some(target) = until_day_end(text, zone) {
+        if target <= now {
+            return Err(format!("until {text:?} is not in the future"));
+        }
         let iso = format_until_iso(target).ok_or_else(|| format!("until {text:?} is out of range"))?;
         return Ok((target, iso));
     }

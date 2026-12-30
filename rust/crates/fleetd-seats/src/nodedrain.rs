@@ -6,7 +6,7 @@
 //! relaunches) runs [`step`] on each node with work: it queues each drained seat's stop, and on a requested return
 //! starts the seats tier by tier in the order `seats.node_return_order` names, ending only this generation's rest
 //! on each. A started seat is then proven back as what it was at the drain: its chat waiter armed
-//! (crate::census::seat_waiter), its carry plugin loaded from no stale release root
+//! (crate::census::seat_waiter_with_lazy_options), its carry plugin loaded from no stale release root
 //! (`seats.node_return_stale_roots`), its face bound. One that fails within `seats.node_return_check_s` is rested
 //! again under the same generation with the failure named, so it stays in maintenance at zero capacity; asking the
 //! return again retries it.

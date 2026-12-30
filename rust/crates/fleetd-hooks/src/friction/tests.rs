@@ -211,7 +211,7 @@
         drop(f);
         let now = 1_796_504_400.0;
         let census = serve(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now).unwrap();
-        let cost = serve(&root, &settings_map(), &["cost".into(), "--days".into(), "1".into(), "--json".into()], now).unwrap();
+        let cost = cost_serve_with_source_bytes_cap(&root, &settings_map(), &["--days".into(), "1".into(), "--json".into()], now, None).unwrap();
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(census.rc, 0, "{census:?}");
         let cdoc: Value = serde_json::from_str(&census.lines[0]).unwrap();
@@ -619,7 +619,7 @@
             "id": "r1",
             "ts": "2026-12-05T18:03:00Z",
             "guard": "argv-guard",
-            "seat": "fleet-demokc",
+            "seat": "fleet-demomc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:hub-cost",
             "facts": {"tool_use_id": "toolu_real_1", "shape": "git:arg"},
@@ -628,7 +628,7 @@
             "id": "r2",
             "ts": "2026-12-05T18:04:00Z",
             "guard": "push-guard",
-            "seat": "fleet-demokc",
+            "seat": "fleet-demomc",
             "session": "real-session",
             "reason": "PreToolUse:Bash:push",
             "facts": {"tool_use_id": "toolu_real_2"},

@@ -7,6 +7,8 @@ use crate::settle::GUARDED;
 
 // A message is quoted, never the whole diff: the note must stay shorter than reading the log again.
 const MAX_LINE_BYTES: usize = 220;
+// How far above a vitest FAIL line its own message may stand (the `Failed Tests` banner prints it two lines above).
+const VITEST_ABOVE_LINES: usize = 5;
 // How far below its header a failure's own lines may start (a long custom message before left/right, a vitest diff).
 const MAX_BODY_LINES: usize = 60;
 const FAB_BLOCK: &str = "[fab.test.failure_debug] ";
@@ -126,9 +128,17 @@ pub(crate) struct Reds {
     shown: Vec<Red>,
     /// The debugger's answer for the first failure: its place and values survive a filter inside the job.
     block: Option<Red>,
+    /// A vitest message the text holds but this reader did not read as one test's: several failing tests stand above one
+    /// message, or the message stands too far above the FAIL line to be sure whose it is. The note then says where it is.
+    holds_message: bool,
 }
 
 impl Reds {
+    /// Whether the text holds a vitest message the reader did not read as one test's own (see [`Reds::holds_message`]).
+    pub(crate) fn holds_message(&self) -> bool {
+        self.holds_message
+    }
+
     pub(crate) fn told(&self) -> Option<&Red> {
         self.shown.iter().chain(&self.block).find(|r| r.told())
     }
@@ -258,7 +268,18 @@ pub(crate) fn read(clean: &str) -> Reds {
             reds.show(Red { test: name, place, message });
         } else if let Some(name) = vitest(bare) {
             let (place, message) = vitest_body(rest);
-            reds.show(Red { test: name.to_owned(), place, message });
+            let mut red = Red { test: name.to_owned(), place, message };
+            // A vitest message above the FAIL line: vitest's `Failed Tests` banner prints it two lines above the line
+            // that names the test. Read it only when it is clearly this failure's own; when the text holds one but two
+            // failures stand above it, the note says where the message is instead of "no message".
+            if !red.has_message() {
+                let fails = lines.iter().filter(|l| vitest(l).is_some()).count();
+                match vitest_message(&lines[..at - 1], fails) {
+                    Some(message) => red.message = message,
+                    None => reds.holds_message |= vitest_message_seen(&lines[..at - 1]),
+                }
+            }
+            reds.show(red);
         } else if let Some(id) = line.strip_prefix(FAB_BLOCK) {
             reds.id.get_or_insert_with(|| id.trim().to_owned());
             reds.block = reds.block.take().or_else(|| block(id, rest));
@@ -443,6 +464,28 @@ pub(crate) fn vitest(line: &str) -> Option<&str> {
     let start = rest.split(' ').take(4).scan(0, |at, w| { let here = *at; *at += w.len() + 1; Some((here, w)) }).find(|(_, w)| is_file(w))?.0;
     let name = rest[start..].trim_end();
     Some(name.split_once(" [ ").map_or(name, |(file, _)| file))
+}
+
+/// The message above a vitest FAIL line, when it is clearly that failure's own: an `AssertionError:` line at most
+/// [`VITEST_ABOVE_LINES`] lines above the FAIL, with no other FAIL between. Only `AssertionError:` counts above: a bare
+/// `Error:` line above a FAIL may be a passing test's `console.error`, not this failure's message. `lines` holds the
+/// lines ABOVE the FAIL line (the FAIL line itself is not in them); `fails` counts the FAIL lines in the whole text.
+/// `None` when the text holds none, or holds one whose owner is not clear (two failures above one message).
+fn vitest_message(lines: &[&str], fails: usize) -> Option<Printed> {
+    let between = &lines[lines.len().saturating_sub(VITEST_ABOVE_LINES)..];
+    let found: Vec<_> = between.iter().copied().filter(|l| l.trim().starts_with("AssertionError:")).collect();
+    match found.len() {
+        // One message, and this is the only FAIL line in the text: it is this failure's own.
+        1 if fails == 1 => Some(Printed::of([found[0]], side)),
+        // None, or two failures above one message: not read as its own.
+        _ => None,
+    }
+}
+
+/// Whether the lines above hold a vitest message line at all, whatever its distance. A bare `Error:` does not count:
+/// above a FAIL line it may be a passing test's `console.error`, not this failure's message.
+fn vitest_message_seen(lines: &[&str]) -> bool {
+    lines.iter().any(|l| l.trim().starts_with("AssertionError:"))
 }
 
 // The error under one or more FAIL lines, the first changed lines of its diff, and the first frame in a test file.

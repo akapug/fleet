@@ -10,7 +10,7 @@ use std::path::Path;
 pub const TRIM_KEY: &str = "agy_pace_trim";
 
 /// The state key the pace's rests are recorded under: `{seat: {until, at, burn, window, window_s, pool, rest,
-/// asked}}`, `asked` the asks put to the seat in this rest (named as `TRIM_KEY` is, for the same reason). A row outlives its rest by the burn's window (`paced_rests`), `until` then the moment
+/// account, asked}}`, `account` the login it was judged by (`switched`), `asked` the asks put to the seat in this rest (named as `TRIM_KEY` is, for the same reason). A row outlives its rest by the burn's window (`paced_rests`), `until` then the moment
 /// the seat came back.
 pub(super) const REST_KEY: &str = "agy_pace";
 
@@ -20,6 +20,82 @@ const ASKS_NAMED: usize = 6;
 /// The codex family as its modes row names it.
 const CODEX: &str = "codex";
 
+#[derive(Clone, Debug)]
+pub(super) struct GiverNote {
+    pub(super) word: String,
+    pub(super) who: String,
+    pub(super) seat: String,
+    pub(super) pool: String,
+    pub(super) hand: i64,
+    pub(super) to_lanes: i64,
+    pub(super) is_rest: bool,
+    pub(super) until: f64,
+    pub(super) seat_burn: Option<f64>,
+    pub(super) pool_burn: Option<(String, f64)>,
+    pub(super) target_pace: Option<f64>,
+}
+
+pub(super) fn flush_givers(p: &mut Pass) -> Vec<String> {
+    let notes = std::mem::take(&mut p.giver_notes);
+    if p.dry || notes.is_empty() {
+        return Vec::new();
+    }
+    let mut groups: BTreeMap<(String, String), Vec<GiverNote>> = BTreeMap::new();
+    for note in notes {
+        groups.entry((note.word.clone(), note.who.clone())).or_default().push(note);
+    }
+    let mut lines = Vec::new();
+    for ((word, who), mut group) in groups {
+        group.sort_by(|a, b| a.seat.cmp(&b.seat));
+        let verb = if group.iter().all(|n| !n.is_rest) {
+            "trimmed"
+        } else if group.iter().all(|n| n.is_rest) {
+            "rested"
+        } else {
+            "cut"
+        };
+        let mut by_pool: BTreeMap<&str, String> = BTreeMap::new();
+        for n in &group {
+            by_pool.entry(n.pool.as_str()).or_insert_with(|| match (&n.pool_burn, n.target_pace) {
+                (Some((win, pb)), Some(target)) => format!("{} burn {pb:.2}%/h over {win} vs {target:.2}%/h pace", n.pool),
+                (Some((win, pb)), None) => format!("{} burn {pb:.2}%/h over {win}", n.pool),
+                (None, Some(target)) => format!("{} pace {target:.2}%/h", n.pool),
+                (None, None) => String::new(),
+            });
+        }
+        let reasons: Vec<String> = by_pool.into_values().filter(|s| !s.is_empty()).collect();
+        let reason_clause = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) };
+        let items: Vec<String> = group.iter().map(|n| {
+            let hand = if n.hand < 0 { "uncapped".to_owned() } else { n.hand.to_string() };
+            let own = n.seat_burn
+                .filter(|sb| n.pool_burn.as_ref().is_none_or(|(_, pb)| (sb - pb).abs() > 0.005))
+                .map_or_else(String::new, |sb| format!("{sb:.2}%/h, "));
+            if n.is_rest {
+                format!("{}: {hand} -> 0 ({own}resting until {})", n.seat, rule::short(Some(n.until)))
+            } else {
+                format!("{}: {hand} -> {} ({own}until {})", n.seat, n.to_lanes, rule::short(Some(n.until)))
+            }
+        }).collect();
+        let hint = if group.len() == 1 {
+            format!("To end that: `fleet capacity set {} {} --until DATE --burst --because TEXT`", group[0].seat, group[0].hand)
+        } else {
+            "To end that: `fleet capacity set SEAT WIDTH --until DATE --burst --because TEXT`".to_owned()
+        };
+        let text = format!(
+            "fleet-autoswitch: the pace keeper {verb} {word} below your hand width{reason_clause}: {}. {hint}",
+            items.join("; ")
+        );
+        let key = format!("{word}-pace/{who}/giver@{}", p.now as i64);
+        let seats: Vec<&str> = group.iter().map(|n| n.seat.as_str()).collect();
+        let line = match p.seams.say(super::CHAT_ROOM, &text, Some(&who), Some(&key)) {
+            Ok(()) => format!("{word} pace: told {who} who gave hand width for {}", seats.join(", ")),
+            Err(e) => format!("{word} pace: {who} who gave hand width for {} NOT told ({e})", seats.join(", ")),
+        };
+        lines.push(line);
+    }
+    lines
+}
+
 /// What every pace rest's `because` starts with for a family's line word (`agy`, `codex`): how the pass knows a standing
 /// rest is its own.
 pub fn head(word: &str) -> String {
@@ -27,9 +103,6 @@ pub fn head(word: &str) -> String {
 }
 
 pub fn codex(p: &mut Pass) -> Vec<String> {
-    if !p.s.flag("autoswitch.codex_pace_enabled") {
-        return vec!["codex pace: off (autoswitch.codex_pace_enabled)".into()];
-    }
     let has_codex_state = p.root.join(".state").join(crate::codexbudget::BUDGET_NAME).exists()
         || p.root.join(".state/codex").exists();
     let modes = match p.pass_switch_modes() {
@@ -72,7 +145,12 @@ pub fn codex(p: &mut Pass) -> Vec<String> {
             lines.push(format!("codex pace: no working seat is proven to draw {}", mp.pool));
         }
         for name in &seats {
-            lines.extend(seat(p, CODEX, name, mp, None));
+            // The login in use is told only by a proven draw: a seat listed for its held row alone reads none.
+            let account = mp.account.as_deref().filter(|_| mp.seats.contains(name));
+            match account.and_then(|a| switched(p, CODEX, name, a, &mp.members)) {
+                Some(ended) => lines.extend(ended),
+                None => lines.extend(seat(p, CODEX, name, mp, None, account)),
+            }
         }
     }
     if (!paces.is_empty() || has_codex_state) && super::rehearse::should_rehearse(p, "codex") {
@@ -80,6 +158,7 @@ pub fn codex(p: &mut Pass) -> Vec<String> {
         super::rehearse::record_rehearsal(p, "codex", &rlines);
         lines.extend(rlines);
     }
+    lines.extend(flush_givers(p));
     lines
 }
 
@@ -101,12 +180,43 @@ fn draw_shares(root: &Path, max: u64, family: &str, now: f64) -> Result<BTreeMap
 
 /// One main seat judged on `mp`: its pre-wall drain first (super::drain, on the room `own` names, else the pool's), then its
 /// pace (`paced`).
-pub fn seat(p: &mut Pass, word: &str, seat: &str, mp: &MainPace, own: Option<&super::drain::Own>) -> Vec<String> {
-    let window_s = p.num(super::drain::WINDOW_KEY).max(0.0) * 60.0;
+pub fn seat(p: &mut Pass, word: &str, seat: &str, mp: &MainPace, own: Option<&super::drain::Own>, account: Option<&str>) -> Vec<String> {
+    let window_s = super::drain::PREWALL_DRAIN_MIN * 60.0;
     let cause = super::drain::forecast(mp, own, window_s, p.now);
     let mut lines = super::drain::judge(p, word, seat, cause);
-    lines.extend(paced(p, word, seat, mp));
+    lines.extend(paced(p, word, seat, mp, account));
     lines
+}
+
+/// Ends the pace rest of `seat` that was judged by another login than `account`, the one in use now: its figures speak of an
+/// account the seat no longer draws. `same` names the other accounts that are one login with it. None when the standing rest
+/// is not the pace's, records no account, or was judged by this one.
+pub fn switched(p: &mut Pass, word: &str, seat: &str, account: &str, same: &[String]) -> Option<Vec<String>> {
+    let held = p.get(REST_KEY)[seat].clone();
+    let judged = held["account"].as_str().filter(|a| *a != account && !same.iter().any(|m| m == a))?;
+    let head = head(word);
+    fleetd_seats::lifecycle::read_rest(&p.root, seat).standing(p.now).filter(|r| is_ours(r, &head, held["until"].as_f64()))?;
+    let why = format!("it was judged by account {judged}, and {seat} now runs on {account}");
+    Some(end_rest(p, word, seat, &held, &why))
+}
+
+/// Ends the standing pace rest `held` records, for `why`, and tells the seat and its lead.
+fn end_rest(p: &mut Pass, word: &str, seat: &str, held: &Value, why: &str) -> Vec<String> {
+    if p.dry {
+        return vec![format!("{word} {seat} pace: {why}: WOULD end its rest")];
+    }
+    match p.seams.unrest(seat, &format!("{}{why}", head(word))) {
+        Ok(detail) => {
+            p.invalidate_pass_reads();
+            let mut back = held.clone();
+            back["until"] = json!(p.now);
+            p.set_pace(seat, back);
+            let text = format!("fleet-autoswitch: {seat}'s pace rest ended early: {why} ({detail}).");
+            let told = p.notify(word, seat, &text, "lifted");
+            vec![format!("{word} {seat} pace: {why}: rest ended ({detail}; {told})")]
+        }
+        Err(e) => vec![format!("{word} {seat} pace: {why}, but its rest did NOT end ({e}); it ends by itself at {}", rule::short(held["until"].as_f64()))],
+    }
 }
 
 /// Whether the standing rest `r` is the one the pace recorded as ending at `until`: its words open with the pace's `head`
@@ -120,9 +230,6 @@ fn is_ours(r: &fleetd_seats::wake::rest::RestRecord, head: &str, until: Option<f
 /// its rest stands and, once the seat is back, until the burn's window shows what it draws. A seat resting by another hand,
 /// parked at a wall or gone from the register takes no share; a record that does not read proves none of these and counts.
 fn paced_rests(p: &Pass, seat: &str, head: &str, mp: &MainPace) -> BTreeMap<String, PacedRest> {
-    if !p.s.flag("pace.main_multi_seat") {
-        return BTreeMap::new();
-    }
     let mut rows: BTreeMap<String, PacedRest> = p.get(REST_KEY).as_object().into_iter().flatten().filter_map(|(name, row)| {
         let (at, until, burn) = (row["at"].as_f64()?, row["until"].as_f64()?, row["burn"].as_f64()?);
         let counts = row["pool"].as_str() == Some(mp.pool.as_str()) && until + row["window_s"].as_f64()? > p.now;
@@ -223,7 +330,7 @@ fn answers_spend(mp: &MainPace, seat: &str, now: f64) -> String {
 
 /// One main seat's pace on `mp`, its lines starting `{word} {seat} pace`: a rest this pass wrote is lifted when `lift` says
 /// so, a standing cut when `released` does; otherwise the verdict is written (a cut, a rest) or said.
-fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
+fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace, account: Option<&str>) -> Vec<String> {
     let head = head(word);
     let mp = &MainPace { paced: paced_rests(p, seat, &head, mp), ..mp.clone() };
     let held = p.get(REST_KEY)[seat].clone();
@@ -238,21 +345,7 @@ fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
             let said = answers(p, word, seat, mp, held["until"].as_f64());
             return vec![format!("{word} {seat} pace: resting until {}{said} (recorded: {})", rule::short(held["until"].as_f64()), held["rest"].as_str().unwrap_or_default())];
         };
-        if p.dry {
-            return vec![format!("{word} {seat} pace: {why}: WOULD end its rest")];
-        }
-        return match p.seams.unrest(seat, &format!("{head}{why}")) {
-            Ok(detail) => {
-                p.invalidate_pass_reads();
-                let mut back = held.clone();
-                back["until"] = json!(p.now);
-                p.set_pace(seat, back);
-                let text = format!("fleet-autoswitch: {seat}'s pace rest ended early: {why} ({detail}).");
-                let told = p.notify(word, seat, &text, "lifted");
-                vec![format!("{word} {seat} pace: {why}: rest ended ({detail}; {told})")]
-            }
-            Err(e) => vec![format!("{word} {seat} pace: {why}, but its rest did NOT end ({e}); it ends by itself at {}", rule::short(held["until"].as_f64()))],
-        };
+        return end_rest(p, word, seat, &held, &why);
     }
     if standing.is_some() {
         return vec![format!("{word} {seat} pace: it rests by another hand; the pace never writes over that rest")];
@@ -299,6 +392,7 @@ fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
             }
             p.set_trim(seat, json!({"lanes": lanes, "until": until, "at": p.now, "burn": b, "window": window, "pool": mp.pool, "why": why, "day_judged": true}));
             let told = p.notify(word, seat, &format!("fleet-autoswitch: {why}; it keeps working, trimmed to {n} until {}.", rule::short(Some(until))), "trim");
+            p.queue_giver(word, seat, mp, lanes, false, until, &told);
             vec![format!("{word} {seat} pace: {why}: trimmed to {n} until {} ({told})", rule::short(Some(until)))]
         }
         Verdict::Within(why) => vec![format!("{word} {seat} pace: {why}")],
@@ -309,8 +403,9 @@ fn paced(p: &mut Pass, word: &str, seat: &str, mp: &MainPace) -> Vec<String> {
                 p.invalidate_pass_reads();
                 let (window, _, w) = mp.burn.clone().unwrap_or_default();
                 let b = mp.seat_burn(seat, p.now).unwrap_or_default();
-                p.set_pace(seat, json!({"until": until, "at": p.now, "burn": b, "window": window, "window_s": w, "pool": mp.pool, "rest": detail}));
+                p.set_pace(seat, json!({"until": until, "at": p.now, "burn": b, "window": window, "window_s": w, "pool": mp.pool, "account": account, "rest": detail}));
                 let told = p.notify(word, seat, &format!("fleet-autoswitch: {why}."), "rest");
+                p.queue_giver(word, seat, mp, 0, true, until, &told);
                 let said = answers(p, word, seat, mp, Some(until));
                 vec![format!("{word} {seat} pace: {why}: rest {detail} ({told}){said}")]
             }
@@ -336,6 +431,41 @@ impl Pass<'_> {
             doc.insert(seat.into(), entry);
         }
         self.set(key, Value::Object(doc));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn queue_giver(&mut self, word: &str, seat: &str, mp: &MainPace, to_lanes: i64, is_rest: bool, until: f64, told: &str) {
+        if self.dry {
+            return;
+        }
+        let found = {
+            let inputs = self.pass_inputs();
+            let Some(width) = inputs.words.get(seat).filter(|w| w.state != crate::words::State::Expired) else { return };
+            if width.premise.as_deref().is_some_and(|p| p.starts_with("capacity-rule-")) {
+                return;
+            }
+            let (Some(cap), Some((who, _))) = (width.cap, width.because.as_deref().and_then(|b| b.split_once(": "))) else { return };
+            if cap >= 0 && to_lanes >= cap {
+                return;
+            }
+            if told.split(", ").any(|t| t.strip_prefix("told ") == Some(who)) {
+                return;
+            }
+            (cap, who.to_owned())
+        };
+        self.giver_notes.push(GiverNote {
+            word: word.to_owned(),
+            who: found.1,
+            seat: seat.to_owned(),
+            pool: mp.pool.clone(),
+            hand: found.0,
+            to_lanes,
+            is_rest,
+            until,
+            seat_burn: mp.seat_burn(seat, self.now),
+            pool_burn: mp.burn.as_ref().map(|(w, b, _)| (w.clone(), *b)),
+            target_pace: mp.target(self.now),
+        });
     }
 
     /// One keyed row to the seat and one to the lead its project's team names (without a team, each lead by the

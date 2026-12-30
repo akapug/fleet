@@ -114,6 +114,11 @@ const CUT_MIN: usize = 8;
 /// the composer. Grok's composer and footer read the same idle and mid-turn; the row over them says which.
 const ANCHORED_WINDOW: usize = 12;
 
+/// The bar OpenCode draws down the left of a message and of its input box.
+const BAR: char = '\u{2503}';
+/// The row that parts the two for a marker, which reads no empty rows.
+const SEAM: &str = " ";
+
 /// `line` with its CSI escape sequences removed.
 pub fn strip_ansi(line: &str) -> String {
     let (bytes, mut out, mut i) = (line.as_bytes(), String::with_capacity(line.len()), 0);
@@ -145,16 +150,41 @@ pub fn at_idle_prompt(tail: &str, markers: &[String], chrome: &PaneChrome) -> Op
     if markers.is_empty() {
         return None;
     }
-    let mut rows: Vec<String> = tail.lines().rev().map(strip_ansi).filter(|l| !l.trim().is_empty()).take(ANCHORED_WINDOW).collect();
-    rows.reverse();
+    let rows = bottom_rows(tail);
     let end = rows.iter().rposition(|r| is_box_edge(r)).filter(|&edge| edge + 1 < rows.len() && chrome.is_chrome(&rows[edge + 1..].join(" "))).map_or(rows.len(), |edge| edge + 2);
     let cols = screen_cols(tail);
     markers.iter().find_map(|m| {
-        let from = if m.ends_with("\\Z") { rows.len().saturating_sub(ANCHORED_WINDOW) } else { end.saturating_sub(IDLE_WINDOW) };
+        let from = if m.ends_with("\\Z") { 0 } else { end.saturating_sub(IDLE_WINDOW) };
         let window = &rows[from..];
         let found = fleetd_infra::regex::python(m).ok()?.find(&window.join("\n")).map(|hit| hit.as_str().lines().next().unwrap_or_default().trim().to_owned());
         found.or_else(|| cut_prompt(window, m, cols))
     })
+}
+
+/// `tail`'s last [`ANCHORED_WINDOW`] non-blank rows, ANSI stripped, with one row of a space over OpenCode's input box where a
+/// message stands right on it ([`box_top`]).
+fn bottom_rows(tail: &str) -> Vec<String> {
+    let mut all: Vec<String> = tail.lines().map(strip_ansi).collect();
+    let bar = |row: &String| row.trim_start().strip_prefix(BAR).map(|text| text.trim().to_owned());
+    if let Some(model) = all.iter().rposition(|row| bar(row).is_some()) {
+        let run = all[..=model].iter().rev().map_while(bar).count();
+        let top = model + 1 - run;
+        let dropped = !all.iter().any(|row| row.trim().is_empty());
+        let texts: Vec<String> = all[top..=model].iter().filter_map(bar).collect();
+        let top = top + box_top(&texts, dropped);
+        if all[..top].iter().rev().find(|row| !row.trim().is_empty()).is_some_and(|above| bar(above).is_some()) { all.insert(top, SEAM.to_owned()); }
+    }
+    let kept = |row: &&String| row.as_str() == SEAM || !row.trim().is_empty();
+    let from = all.iter().filter(kept).count().saturating_sub(ANCHORED_WINDOW);
+    all.iter().filter(kept).skip(from).cloned().collect()
+}
+
+/// WHERE OPENCODE'S INPUT BOX BEGINS under a message nobody answered.
+pub fn box_top(run: &[String], dropped: bool) -> usize {
+    let Some(model) = run.len().checked_sub(1).filter(|_| dropped) else { return 0 };
+    let Some(text) = run[..model].iter().rposition(|t| !t.is_empty()) else { return 0 };
+    if model - text > 4 { return model - 3; }
+    (1..text).rev().find(|&at| run[at].is_empty() && run[at - 1].is_empty() && run[..at].iter().any(|t| !t.is_empty())).unwrap_or(0)
 }
 
 /// The pane's width as its own screen draws it: the input box's edge ([`is_box_edge`]) runs the whole width of the
@@ -628,7 +658,7 @@ pub fn seathealth_page_text(
     }
     if sensor == "write" {
         return format!(
-            "{head}. Its CLI is writing disk above `seats.write_mbps_max`; do not poke it as an idle pane. Inspect what the PID is writing (e.g. `/proc/<pid>/fd` or `lsof -p <pid>`) and interrupt it or {put_back}. `fleet q seat-health` names every broken seat."
+            "{head}. Its CLI is writing disk above 10 MB/s; do not poke it as an idle pane. Inspect what the PID is writing (e.g. `/proc/<pid>/fd` or `lsof -p <pid>`) and interrupt it or {put_back}. `fleet q seat-health` names every broken seat."
         );
     }
     if sensor == "windows" {
@@ -666,13 +696,13 @@ pub fn seathealth_page_text(
                 );
             }
             return format!(
-                "{head}. Its last turn ended on a transient or upstream API error: check `fleet seat doctor {seat}` for its current hold or pane state, then wake it with a row addressed to it (`fleet chat post @{seat} \"your last turn ended on an API error; continue\"`). `fleet q seat-health` names every broken seat."
+                "{head}. Its last turn ended on a transient or upstream API error: check `fleet seat doctor {seat}` for its current hold or pane state, then wake it with a row addressed to it (`fleet dm {seat} -- \"your last turn ended on an API error; continue\"`). `fleet q seat-health` names every broken seat."
             );
         }
     }
     if sensor == "api" {
         return format!(
-            "{head} None of its requests went through (fleet's own limiter's answers are not counted as failures): check its proxy and its credential, then wake it with a row addressed to it (`fleet chat post @{seat} \"your last requests failed; continue\"`). `fleet q seat-health` names every broken seat."
+            "{head} None of its requests went through (fleet's own limiter's answers are not counted as failures): check its proxy and its credential, then wake it with a row addressed to it (`fleet dm {seat} -- \"your last requests failed; continue\"`). `fleet q seat-health` names every broken seat."
         );
     }
     format!(
@@ -699,13 +729,13 @@ mod tests {
 
     #[test]
     fn seathealth_page_text_write_sensor_guides_disk_write_not_idle_pane() {
-        let reading = "WRITING: its CLI (pid 7101) wrote 22.9 MB/s to disk over 20s (write_bytes of its own threads; seats.write_mbps_max 10)";
+        let reading = "WRITING: its CLI (pid 7101) wrote 22.9 MB/s to disk over 20s (write_bytes of its own threads; limit 10 MB/s)";
         let msg = seathealth_page_text("neon", "write", reading, 900_000_000, "its rescuer", "", None, Some(0));
         assert!(
-            msg.starts_with("[ACT] @neon is broken: write since 00:15Z (its rescuer). WRITING: its CLI (pid 7101) wrote 22.9 MB/s to disk over 20s (write_bytes of its own threads; seats.write_mbps_max 10). "),
+            msg.starts_with("[ACT] @neon is broken: write since 00:15Z (its rescuer). WRITING: its CLI (pid 7101) wrote 22.9 MB/s to disk over 20s (write_bytes of its own threads; limit 10 MB/s). "),
             "{msg}"
         );
-        assert!(msg.contains("writing disk above `seats.write_mbps_max`"), "{msg}");
+        assert!(msg.contains("writing disk above 10 MB/s"), "{msg}");
         assert!(msg.contains("fleet seat relaunch neon"), "{msg}");
         assert!(msg.ends_with("`fleet q seat-health` names every broken seat."), "{msg}");
         assert!(!msg.contains("Rows are owed to it"), "write page fell through to pane default: {msg}");
@@ -717,7 +747,7 @@ mod tests {
     fn seathealth_page_text_agy_signin_refusal_tells_person_and_advises_no_fold_or_relaunch() {
         let reading = "needs a sign-in: Error: Please sign in to view account usage.";
         for sensor in ["pane", "api"] {
-            let msg = seathealth_page_text("fleet-demokc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
+            let msg = seathealth_page_text("fleet-demomc", sensor, reading, 900_000_000, "its lead", "", None, Some(0));
             assert!(msg.contains("needs a sign-in"), "{msg}");
             assert!(msg.contains("Google sign-in was refused by agy"), "{msg}");
             assert!(!msg.contains("fleet seat relaunch"), "must not advise relaunch: {msg}");

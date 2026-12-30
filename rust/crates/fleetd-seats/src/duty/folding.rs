@@ -136,7 +136,7 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
         Ok(meta) => meta.len(),
         Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {}: {err}", path.display())),
     };
-    // An over-bound source folds from its tail window (`compaction.fold_source_tail_bytes`) when that window's fold fits
+    // An over-bound source folds from its tail window (1 GiB default) when that window's fold fits
     // the bound; with no window or one that does not fit, the source is refused by name before anything runs.
     let read_window = match limits.window(source_bytes) {
         Ok(window) => window,
@@ -177,28 +177,15 @@ pub(super) fn seat_fold(duty: &SeatsDuty, call: &Call<'_>, rest: &[String]) -> C
     let lookback_turns = lean_options.get("lookback_turns").and_then(Value::as_i64).unwrap_or(crate::fold::DEFAULT_LOOKBACK_TURNS);
     let expert_pack_max_bytes = crate::fold::expert_pack_max_bytes(&setting_lookup);
 
-    let keep_recent_s = match crate::host::Settings::get(&settings, crate::fold::KEEP_RECENT_SETTING) {
-        Err(err) => return CliAnswer::refuse(1, format!("fleet seat fold: {err}")),
-        Ok(v) => match v.as_i64() {
-            Some(n) => n,
-            None => return CliAnswer::refuse(1, format!("fleet seat fold: {} is not a whole number: {v}", crate::fold::KEEP_RECENT_SETTING)),
-        },
-    };
-    let whole = |key: &str| -> Result<i64, String> {
-        match crate::host::Settings::get(&settings, key) {
-            Err(err) => Err(format!("fleet seat fold: {err}")),
-            Ok(v) => v.as_i64().ok_or_else(|| format!("fleet seat fold: {key} is not a whole number: {v}")),
-        }
-    };
-    let (keep_recent_tokens, collapse_after_s) = match (whole(crate::fold::KEEP_RECENT_TOKENS_SETTING), whole(crate::fold::COLLAPSE_AFTER_SETTING)) {
-        (Ok(t), Ok(c)) => (t, c),
-        (Err(why), _) | (_, Err(why)) => return CliAnswer::refuse(1, why),
-    };
+    // Default fold keep windows (overridable per fold via `--keep-recent-s`, `--keep-recent-tokens`, `--collapse-after-s`).
+    let (keep_recent_s, keep_recent_tokens, collapse_after_s) = (
+        crate::fold::KEEP_RECENT_S_DEFAULT,
+        crate::fold::KEEP_RECENT_TOKENS_DEFAULT,
+        crate::fold::COLLAPSE_AFTER_S_DEFAULT,
+    );
     let (keep_recent_s, keep_recent_tokens, collapse_after_s) =
         keep.iter().fold((keep_recent_s, keep_recent_tokens, collapse_after_s), |(s, t, c), (flag, n)| {
             let n = *n;
-            // Each flag's own name, from the one place that names it beside the setting it overrides: a knob is the
-            // knob its flag names, never a knob chosen by the order the flags happen to sit in.
             let named = |i: usize| flag.as_str() == crate::foldcarry::KEEP_FLAGS[i].flag;
             if named(0) { (n, t, c) } else if named(1) { (s, n, c) } else if named(2) { (s, t, n) } else { (s, t, c) }
         });
@@ -313,10 +300,9 @@ fn fold_job(duty: &SeatsDuty, seat: &str, kind: &str, limits: &crate::foldjob::L
             CliAnswer { lines: Vec::new(), notes: lines, rc: 1 }
         }
         Err(crate::foldjob::NotStarted::MemoryHeld(running)) => {
-            let mut notes = vec![format!(
-                "fleet seat fold: refused - the fold jobs running now hold {} (what every fold child may hold together); nothing new started",
-                crate::foldjob::MEMORY_KEY
-            )];
+            let mut notes = vec![
+                "fleet seat fold: refused - the fold jobs running now hold the fold child memory bound (what every fold child may hold together); nothing new started".to_owned(),
+            ];
             for doc in &running {
                 notes.extend(crate::foldjob::receipt_lines(doc, "fleet seat fold"));
             }
@@ -394,7 +380,7 @@ fn seat_carry(duty: &SeatsDuty, seat: &str, named: Option<String>, dry: bool, as
             Err(why) => return CliAnswer::refuse(1, format!("{verb}: {seat_owned}: {why}; nothing was typed")),
         };
         let line = crate::foldcarry::line(&source, &made);
-        let typed = if dry { None } else { Some(seat_type_line(&owner, &seat_owned, &line)) };
+        let typed = if dry { None } else { Some(seat_type_line(&owner, &seat_owned, &line, false)) };
         let (rc, said) = match &typed {
             None => (0, "dry run: nothing typed".to_owned()),
             Some(TypeAs::Sent(said)) => (0, format!("typed: {said}")),
@@ -536,7 +522,7 @@ fn title_fold(duty: &SeatsDuty, seat: &str, new: &str) -> Result<(), String> {
 fn placement_target(record: &Map<String, Value>, home: &str, session: &str) -> Result<(crate::foldresume::Target, crate::foldresume::Stamp), String> {
     use crate::foldresume::{self as fr, words};
     if let Some(port) = fr::fold_port(record) {
-        return Err(format!("placing a {} fold (a family folded through a cv port) is not ported to this tree", port.cv.unwrap_or_default()));
+        return Err(format!("Fleet cannot verify the source session, write the fold and read it back in the native store for {}", port.cv.unwrap_or_default()));
     }
     let home = std::fs::canonicalize(home).map_err(|e| format!("the seat's config home {home}: {e}"))?.to_string_lossy().into_owned();
     let (project, source) = fr::session_transcript(&home, session, None, true).map_err(|e| words(&e))?;
@@ -694,7 +680,6 @@ pub fn seat_fold_undo_on(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], hos
 
 fn fold_undo(duty: &SeatsDuty, call: &Call<'_>, seat: &str, hosts: HostOf<'_>) -> Result<(String, String), String> {
     use crate::foldresume::{self as fr, words};
-    use crate::host::Settings;
     let verbs = FoldVerbs::new(duty, hosts)?;
     if let Some(port) = duty.register().get_map(seat).ok().flatten().as_ref().and_then(fr::fold_port) {
         return Err(format!("undo is not wired for a {} fold; its way back is recorded under the fold's id", port.cv.unwrap_or_default()));
@@ -703,8 +688,7 @@ fn fold_undo(duty: &SeatsDuty, call: &Call<'_>, seat: &str, hosts: HostOf<'_>) -
     if call.session_id().is_some_and(|own| own == target.session) {
         return Err("run the undo from outside the target's active session".to_owned());
     }
-    let racy = verbs.settings.number("fleetd.stat_racy_s").map_err(|e| format!("fleetd.stat_racy_s did not read ({e})"))?;
-    let stamp = fr::transcript_stamp(&target.source, Some((racy * 1e9) as i64)).map_err(|e| words(&e))?;
+    let stamp = fr::transcript_stamp(&target.source, Some(2_000_000_000)).map_err(|e| words(&e))?;
     // The fold's original may have been packed while idle; put the plain file back before way_back checks it.
     if let Ok(tr) = fr::read_transition(&duty.global_dir, seat, &target.session) {
         let same_home = tr.row.get("config_home").and_then(Value::as_str) == Some(target.home.as_str());
@@ -797,7 +781,7 @@ impl crate::foldresume::Verbs for FoldVerbs<'_> {
         let bound = |key: &str| crate::host::Settings::number(&self.settings, key).ok();
         let record = Map::from_iter([("config_home".to_owned(), json!(config_home))]);
         let working = crate::working::WORKING_WRITE_DEFAULT_S;
-        let (word, _) = crate::gather::session_hook_turn(&self.duty.global_dir, session, self.now(), &record, bound("seats.hook_recent_s")?, bound("seats.turn_stall_s")?, working);
+        let (word, _) = crate::gather::session_hook_turn(&self.duty.global_dir, session, self.now(), &record, crate::gather::HOOK_RECENT_DEFAULT_S, bound("seats.turn_stall_s")?, working);
         word.map(str::to_owned)
     }
     fn host(&self, name: &str) -> Result<Box<dyn crate::host::PaneHost + '_>, crate::host::HostError> { (self.hosts)(name) }

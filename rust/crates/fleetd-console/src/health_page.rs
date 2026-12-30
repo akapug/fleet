@@ -5,7 +5,7 @@ use crate::backing::PageData;
 use crate::{look, look_feed};
 use crate::pages_b2::{arr_field, fopt, row_window, sopt, sv, uopt};
 use crate::pages_people_trace::{clip, is_down_intent, is_proven_down, is_trouble};
-use crate::render::{ago_words, esc};
+use crate::render::{ago_words, esc, pill};
 use crate::signed::{self, Column, SIGN_IN, SIGN_IN_WHY};
 use fleetd_infra::time::age_m_dh;
 use serde_json::{Map, Value};
@@ -46,7 +46,6 @@ pub fn draw(data: &PageData, query: &Map<String, Value>) -> String {
     )
 }
 
-fn pill(cls: &str, text: &str) -> String { format!("<span class=\"pill {cls}\">{}</span>", esc(text)) }
 fn count(n: usize, one: &str, many: &str) -> String { format!("{n} {}", if n == 1 { one } else { many }) }
 fn ms(v: Option<f64>) -> String { v.map_or_else(|| "not measured".into(), |ms| if ms.fract() == 0.0 { format!("{ms:.0} ms") } else { format!("{ms:.1} ms") }) }
 fn strings<'a>(m: &'a Map<String, Value>, k: &str) -> Vec<&'a str> {
@@ -415,22 +414,24 @@ fn now(data: &PageData, ops: &Ops<'_>) -> String {
     let gauge = |lab: &str, p95: &str, n: &str, bar: &str, note: &str| {
         let (p, limit) = (fopt(g, p95), fopt(bars, bar));
         let sub = if p.is_some() { format!("19 of 20 are faster; limit {}; {}", ms(limit), uopt(g, n).map_or_else(|| "samples not counted".into(), |n| count(n as usize, "sample", "samples"))) }
-            else { notes.iter().find(|s| s.starts_with(note)).map_or_else(|| front_why.unwrap_or(if ops.hidden && !data.facts.contains_key("notes") { SIGN_IN_WHY } else { "nothing yet" }).to_owned(), |s| s.replace(" (console.page_window_s)", "")) };
+            else { notes.iter().find(|s| s.starts_with(note)).map_or_else(|| front_why.unwrap_or(if ops.hidden && !data.facts.contains_key("notes") { SIGN_IN_WHY } else { "nothing yet" }).to_owned(), |s| (*s).to_owned()) };
         let over = p.zip(limit).is_none_or(|(p, l)| p > l);
         tile(&Tile { id: "", href: &speed_tab, lab, big: ms(p), sub, tone: if over { "warn" } else { "" } })
     };
     tiles.push_str(&gauge("Agent check speed", "hook_p95_ms", "hook_samples", "hook_p95_ms", "hook latency"));
     tiles.push_str(&gauge("Chat page speed", "chat_page_p95_ms", "chat_page_samples", "chat_p95_ms", "chat page latency"));
     let lost = uopt(g, "unanswered_calls");
+    let up = uopt(g, "uptime_s");
     if !above(NO_ANSWER) { tiles.push_str(&tile(&Tile {
         id: "", href: &speed_tab, lab: "Calls unanswered", big: lost.map_or_else(|| "not read".into(), |n| n.to_string()),
-        sub: format!("{}; limit {}", covers(g), uopt(bars, "unanswered_max").map_or_else(|| "not read".into(), |n| n.to_string())),
+        sub: if up.is_none() && lost.is_none() { "the service's counts were not read".into() }
+            else { format!("{}; limit {}", covers(g), uopt(bars, "unanswered_max").map_or_else(|| "not read".into(), |n| n.to_string())) },
         tone: if lost.is_none() || lost > uopt(bars, "unanswered_max") { "warn" } else { "" },
     })); }
-    let up = uopt(g, "uptime_s");
     tiles.push_str(&tile(&Tile {
         id: "", href: &speed_tab, lab: "Fleet's service up", big: up.map_or_else(|| "not read".into(), |s| age_m_dh(s as f64)),
-        sub: format!("{} calls, {} refused", num(g, "total_calls"), num(g, "refused_calls")),
+        sub: if uopt(g, "total_calls").is_none() && uopt(g, "refused_calls").is_none() { "its calls were not counted".into() }
+            else { format!("{} calls, {} refused", num(g, "total_calls"), num(g, "refused_calls")) },
         tone: if up.is_none() { "warn" } else { "" },
     }));
     if let Some(ka) = data.facts.get("chat_key_audit").filter(|v| v.is_object() && sopt(v, "status") != Some("none_yet") && sopt(v, "status") != Some("ok")) {

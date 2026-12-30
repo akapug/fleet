@@ -191,3 +191,46 @@ func TestPatchConflictNamesPushQualificationOnlyBesidePatch(t *testing.T) {
 		}
 	}
 }
+
+// DRAFT, red until it is so: a diff kept by a program that trims text has lost its last newline, or its last blank
+// line too, and git calls it corrupt. It is the same patch, and is applied as one.
+func TestAPatchTrimmedAtItsEndIsTheSamePatch(t *testing.T) {
+	repo, base, _ := patchRepo(t)
+	var lines []string
+	for _, word := range []string{"one", "two", "three", "", "five", "six"} {
+		lines = append(lines, word)
+	}
+	path := filepath.Join(repo, "c.txt")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	patchGit(t, repo, "add", "c.txt")
+	patchGit(t, repo, "commit", "-qm", "c")
+	base = patchGit(t, repo, "rev-parse", "HEAD")
+	// The change is on the first line, so the diff's last line of context is the blank one: " " and nothing else.
+	whole := []byte("diff --git a/c.txt b/c.txt\n--- a/c.txt\n+++ b/c.txt\n@@ -1,4 +1,4 @@\n-one\n+ONE\n two\n three\n \n")
+	_, want, _, err := Patched(repo, base, whole)
+	if err != nil {
+		t.Fatalf("the whole patch: %v", err)
+	}
+	for name, cut := range map[string][]byte{
+		"the last newline gone":                  bytes.TrimSuffix(whole, []byte("\n")),
+		"trimmed whole: the blank line gone too": bytes.TrimSpace(whole),
+		"trimmed, and a newline put behind":      append(bytes.TrimSpace(whole), '\n'),
+	} {
+		if _, tree, _, err := Patched(repo, base, cut); err != nil || tree != want {
+			t.Errorf("%s: tree %q want %q: %v", name, tree, want, err)
+		}
+	}
+	// A trimmed patch made on another commit says what is wrong with it: its lines do not stand there. "corrupt" sends the
+	// caller to its own file, which is whole.
+	other := bytes.TrimSpace(bytes.ReplaceAll(whole, []byte("two"), []byte("zwei")))
+	_, _, _, err = Patched(repo, base, other)
+	if err == nil || !strings.Contains(err.Error(), "patch failed: c.txt:1") || strings.Contains(err.Error(), "corrupt") {
+		t.Errorf("a trimmed patch of another commit: %v", err)
+	}
+	// Text that is no patch stays git's own words.
+	if _, _, _, err = Patched(repo, base, []byte("not a patch")); err == nil || !strings.Contains(err.Error(), "does not apply to") {
+		t.Errorf("no patch at all: %v", err)
+	}
+}

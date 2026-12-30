@@ -8,6 +8,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/akapug/fleet/client/internal/ownkey"
 	"github.com/akapug/fleet/client/internal/sock"
 )
 
@@ -25,12 +26,12 @@ func runFrontsClient() {
 	}
 	root := filepath.Dir(filepath.Dir(release))
 	// A pinned seat's client is its pin (followPin): handing it on would only be handed back.
-	if seat := os.Getenv("FLEET_CHAT_NAME"); seat != "" && !strings.ContainsRune(seat, '/') {
+	if seat := ownkey.CurrentSeatEnv(); seat != "" && !strings.ContainsRune(seat, '/') {
 		if _, pinned := pinTarget(filepath.Join(root, "front-seats", seat), root); pinned {
 			return
 		}
 	}
-	// Not through the route table (resolveFrontSocketForTree): its load leads back to the handlers that refuse.
+	// Not through the route table: its load leads back to the handlers that refuse.
 	socket, err := resolveFrontSocketPath(filepath.Join("fleetd-front", "run", "fleetd.sock"))
 	if err != nil {
 		return

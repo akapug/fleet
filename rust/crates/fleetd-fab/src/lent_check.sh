@@ -1,4 +1,4 @@
-# What fab needs to know of a machine before it takes it (crate::lent). It changes nothing there. One "word=value" a line.
+# What fab needs to know of a machine before it takes it (crate::lent); lent_look.sh runs after it. One "word=value" a line.
 set -u
 export LC_ALL=C
 say() { printf '%s=%s\n' "$1" "$2"; }
@@ -30,4 +30,3 @@ if command -v tailscale >/dev/null 2>&1 && tailscale status --self --json 2>/dev
 [ -e "$HOME/$FOLDER" ] && say folder there
 # Its own host keys, read inside a login the person's own ssh already trusts: fab pins these and takes no others.
 for f in /etc/ssh/ssh_host_*_key.pub; do [ -r "$f" ] && say host_key "$(awk 'NR == 1 {print $1 " " $2}' "$f")"; done
-say checked yes

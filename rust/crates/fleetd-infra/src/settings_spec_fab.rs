@@ -360,3 +360,10 @@ pub const ALL: &[&SettingSpec] = &[
     &PLACEMENT_RANK_BY_FINISH_ALL,
     &PLACEMENT_RANK_TIE_MARGIN,
 ];
+
+/// Whether a `SettingSpec` key in `ALL` is read by `fabd` from `fabd.json` (overlaid by `_global/settings.json` and
+/// live `config.set`), rather than by `fleetd-gates` (`land.*`). Those keys resolve through `fabd`'s single
+/// `config.get` resolver on `fab settings get` and `fab settings explain` so both verbs report the same value and file.
+pub fn is_fabd_policy_key(key: &str) -> bool {
+    ALL.iter().any(|s| s.key == key && !s.key.starts_with("land."))
+}

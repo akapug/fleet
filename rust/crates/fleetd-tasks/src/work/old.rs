@@ -46,6 +46,7 @@ struct Lane {
     lease: String,
     landed: bool,
     moved: f64,
+    admin: Option<PathBuf>,
 }
 
 /// One seat's leases, and the old lanes among them, the last to grow old first.
@@ -144,12 +145,12 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
             let moved = grew.map(|t| t.as_secs_f64().max(since));
             let why = match moved {
                 None => Some("its branch log did not read, so its age is UNKNOWN".to_owned()),
-                Some(at) if at > before => Some(format!("it moved {:.1} h ago, inside work.old_lane_h {} h", (grants.now - at) / 3600.0, settings.old_lane_h)),
+                Some(at) if at > before => Some(format!("it moved {:.1} h ago, inside {} h", (grants.now - at) / 3600.0, settings.old_lane_h)),
                 Some(_) if !landed.contains(lane) && !pushed.contains(lane) => Some("it is neither landed on the trunk nor pushed to a remote".to_owned()),
                 // Old: it is given back, and there is nothing to say.
                 Some(_) => None,
             };
-            let row = Lane { name: lane.to_owned(), root: root.clone(), lease: lease.to_owned(), landed: landed.contains(lane), moved: moved.unwrap_or_default() };
+            let row = Lane { name: lane.to_owned(), root: root.clone(), lease: lease.to_owned(), landed: landed.contains(lane), admin: None, moved: moved.unwrap_or_default() };
             if let Some(why) = why {
                 seats.entry(seat.to_owned()).or_default().not_old.insert(lane.to_owned(), why);
             } else {
@@ -157,12 +158,12 @@ fn held(tasks_root: &Path, book: &Book, settings: &Settings, only: Option<&str>)
             }
         }
         let gone = superseded(tasks_root, settings, &root, &ended, &tips, grants.now);
-        let locked = if ended.is_empty() { BTreeSet::new() } else { lease_locked(&logs) };
+        let locked = if ended.is_empty() { BTreeMap::new() } else { lease_locked(&logs) };
         for (lane, seat) in ended {
-            if locked.contains(&lane) && (landed.contains(&lane) || pushed.contains(&lane)) {
+            if locked.contains_key(&lane) && (landed.contains(&lane) || pushed.contains(&lane)) {
                 let grew = std::fs::metadata(logs.join(&lane)).and_then(|m| m.modified()).ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok());
                 if let Some(moved) = grew.map(|t| t.as_secs_f64()).filter(|at| *at <= before) {
-                    let row = Lane { name: lane.clone(), root: root.clone(), lease: String::new(), landed: landed.contains(&lane), moved };
+                    let row = Lane { name: lane.clone(), root: root.clone(), lease: String::new(), landed: landed.contains(&lane), admin: locked.get(&lane).cloned(), moved };
                     seats.entry(seat.clone()).or_default().rooms.push(row);
                 }
             }
@@ -272,13 +273,13 @@ fn safe<'a>(settings: &Settings, root: &Path, lanes: impl Iterator<Item = &'a st
 }
 
 /// The lanes whose room still carries a lease's lock, from git's own record of the rooms beside the branch logs at `logs`.
-fn lease_locked(logs: &Path) -> BTreeSet<String> {
-    let Some(rooms) = logs.ancestors().nth(4).and_then(|common| std::fs::read_dir(common.join("worktrees")).ok()) else { return BTreeSet::new() };
+fn lease_locked(logs: &Path) -> BTreeMap<String, PathBuf> {
+    let Some(rooms) = logs.ancestors().nth(4).and_then(|common| std::fs::read_dir(common.join("worktrees")).ok()) else { return BTreeMap::new() };
     rooms.flatten().filter_map(|room| {
         // fail-open-allow: a room git gives no lock or no branch for is not counted; the release reads both again
         let word = |name: &str| std::fs::read_to_string(room.path().join(name)).ok();
         word("locked").filter(|why| why.starts_with("lease:"))?;
-        Some(word("HEAD")?.trim().strip_prefix("ref: refs/heads/lane/")?.to_owned())
+        Some((word("HEAD")?.trim().strip_prefix("ref: refs/heads/lane/")?.to_owned(), room.path()))
     }).collect()
 }
 
@@ -333,8 +334,86 @@ fn keeps(git: &Git, lane: &Lane) -> Keeps {
 /// What each seat with old lanes hears: how many the one command ends, the newest by name, and apart from them those it
 /// cannot end, for their rooms hold uncommitted files. A checkout that did not read adds nothing.
 pub fn clauses(tasks: &crate::Tasks) -> Result<BTreeMap<String, String>, String> {
+    clauses_with_panes(tasks, &|| {
+        let state = tasks.custody_domain().map_or_else(|| tasks.root().to_owned(), |domain| domain.state_root);
+        let word = std::env::var(fleetd_seats::host::METAHARNESS_ENV).unwrap_or_default();
+        fleetd_seats::duty::pane_census(tasks.root(), &state, &word)
+    })
+}
+
+/// Read the linked room from its registration, not a guessed checkout path. No Git or remote per room.
+fn notice_path(lane: &Lane, limit: u64) -> Option<String> {
+    let admin = lane.admin.as_ref()?;
+    crate::retire::notice_admin(admin, limit).ok()?;
+    let link = crate::retire::read_small(&admin.join("gitdir"), limit, true).ok()?;
+    let git = admin.join(std::str::from_utf8(&link).ok()?.trim_end_matches(['\r', '\n']));
+    let room = git.parent()?.canonicalize().ok()?;
+    if !admin.join("index").is_file() || crate::vcs::gitdir_of(&room)? != admin.canonicalize().ok()? {
+        return None;
+    }
+    Some(room.to_str()?.to_owned())
+}
+
+/// The width tick must not pay a GC pass's full status time (128 x ~230 ms). Share its count
+/// ceiling, but spend at most two seconds starting and waiting for statuses across ALL seats.
+/// Resume after the last attempted admin, even on timeout. No GC cursor or stale clean answers.
+const NOTICE_STATUS_FOR: Duration = Duration::from_secs(2);
+static NOTICE_AFTER: Mutex<BTreeMap<PathBuf, PathBuf>> = Mutex::new(BTreeMap::new());
+
+fn clean_rooms(root: &Path, settings: &Settings, mut candidates: Vec<(PathBuf, String)>) -> BTreeSet<PathBuf> {
+    let mut clean = BTreeSet::new();
+    let after = NOTICE_AFTER.lock().unwrap_or_else(|e| e.into_inner()).remove(root);
+    if let Some(last) = after {
+        let start = candidates.partition_point(|(admin, _)| admin <= &last);
+        candidates.rotate_left(start);
+    }
+    let start = Instant::now();
+    let mut tried = 0;
+    for (admin, path) in candidates.iter().take(settings.reap_max_per_pass) {
+        let left = NOTICE_STATUS_FOR.saturating_sub(start.elapsed());
+        // Leave a normal status window for the next room rather than repeatedly timing it out at the edge.
+        if left < Duration::from_millis(250) { break; }
+        let git = Git { timeout: settings.git_timeout.min(left) };
+        let how = crate::git::How { read: true, env: &[("GIT_NO_LAZY_FETCH", "1")], ..Default::default() };
+        let dirt = super::dirty_with(&git, path, how);
+        tried += 1;
+        if !dirt.no_index && !dirt.kept() && start.elapsed() < NOTICE_STATUS_FOR
+            && crate::retire::notice_index(admin, settings.retire.index_entry_cap)
+        {
+            clean.insert(admin.clone());
+        }
+    }
+    if tried > 0 && tried < candidates.len() {
+        NOTICE_AFTER.lock().unwrap_or_else(|e| e.into_inner()).insert(root.to_owned(), candidates[tried - 1].0.clone());
+    }
+    clean
+}
+
+pub fn clauses_with_panes(tasks: &crate::Tasks, panes: Panes) -> Result<BTreeMap<String, String>, String> {
     let settings = Settings::load(tasks.root())?;
-    let (seats, _) = held(tasks.root(), &Book::open(tasks.root(), &settings), &settings, None)?;
+    let (mut seats, _) = held(tasks.root(), &Book::open(tasks.root(), &settings), &settings, None)?;
+    // Only the notice filters candidates. Release must still explain every refusal on a fresh reading.
+    let paths: BTreeMap<_, _> = seats.values().flat_map(|h| &h.rooms).filter_map(|lane| {
+        Some((lane.admin.clone()?, notice_path(lane, settings.retire.output_bytes)?))
+    }).collect();
+    let mut candidates = Vec::new();
+    if !paths.is_empty() {
+        if let Ok(bound) = panes() {
+            let census = crate::board::occupants(&paths.values().map(String::as_str).collect::<Vec<_>>());
+            if census.read {
+                for (admin, path) in paths {
+                    let room = Path::new(&path);
+                    if super::room_custody(census.held(room, Path::new(crate::board::PROC)), || Ok(bound.at(room))).is_ok() {
+                        candidates.push((admin, path));
+                    }
+                }
+            }
+        }
+    }
+    let free = clean_rooms(tasks.root(), &settings, candidates);
+    for h in seats.values_mut() {
+        h.rooms.retain(|lane| lane.admin.as_ref().is_some_and(|admin| free.contains(admin)));
+    }
     let git = Git { timeout: settings.git_timeout };
     let idle_h = settings.stalled_idle_h;
     Ok(seats.into_iter().filter(|(_, h)| !h.old.is_empty() || !h.stalled.is_empty() || !h.rooms.is_empty()).map(|(seat, h)| {
@@ -344,7 +423,6 @@ pub fn clauses(tasks: &crate::Tasks) -> Result<BTreeMap<String, String>, String>
             let (noun, are) = if h.stalled.len() == 1 { ("lane", "is") } else { ("lanes", "are") };
             format!("{} {noun} of yours whose lease ended {are} pushed, not on the trunk and untouched for {idle_h} h: {}{more}. `fab work claim LANE` takes one back to land it; one that will never land leaves this line by `fab work release lane/LANE --superseded REASON --tip SHA --by SHA`", h.stalled.len(), names.join(", "))
         });
-        // Counted, not promised: which of them hold uncommitted files costs a git status each, and the command says it.
         let rooms = (!h.rooms.is_empty()).then(|| {
             let (noun, stand) = if h.rooms.len() == 1 { ("room", "stands") } else { ("rooms", "stand") };
             format!("{} {noun} of yours whose lease ended still {stand} on disk: {}. `fab work release --old` takes each that holds no uncommitted files; branches stay", h.rooms.len(), named(&h.rooms))

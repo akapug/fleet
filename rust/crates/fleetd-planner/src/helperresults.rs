@@ -119,19 +119,19 @@ struct Commit<'a> {
     seat: &'a str,
     session: &'a str,
     body: &'a str,
+    record: Option<Value>,
 }
 
 const FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%ct%x1f%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)%x1f%(trailers:key=Fleet-Session,valueonly,separator=%x2C)%x1f%B";
-
-fn record(body: &str) -> Option<Value> {
-    body.lines().rev().find_map(|l| l.strip_prefix("Land-Record: ")).and_then(|j| fleetd_infra::json::decode::<Value>(j.as_bytes()).ok())
-}
 
 /// The landed changes of one main, from its log in [`FORMAT`], newest commit first as git prints it.
 pub(crate) fn pieces(log: &str) -> Vec<Piece> {
     let commits: Vec<Commit> = log.split('\u{1e}').filter_map(|one| {
         let mut f = one.splitn(6, '\u{1f}');
-        Some(Commit { sha: f.next()?, parents: f.next()?.split_whitespace().collect(), at: f.next()?.parse().ok()?, seat: f.next()?, session: f.next()?, body: f.next()? })
+        let (sha, parents, at, seat, session, body) = (f.next()?, f.next()?, f.next()?.parse().ok()?, f.next()?, f.next()?, f.next()?);
+        let record = body.lines().rev().find_map(|l| l.strip_prefix("Land-Record: "))
+            .and_then(|j| fleetd_infra::json::decode(j.as_bytes()).ok());
+        Some(Commit { sha, parents: parents.split_whitespace().collect(), at, seat, session, body, record })
     }).collect();
     let by_sha: HashMap<&str, usize> = commits.iter().enumerate().map(|(i, c)| (c.sha, i)).collect();
     // Main's own line: what no change brought.
@@ -143,7 +143,7 @@ pub(crate) fn pieces(log: &str) -> Vec<Piece> {
     }
     let (mut taken, mut out): (HashSet<usize>, Vec<Piece>) = (HashSet::new(), Vec::new());
     for merge in commits.iter().rev().filter(|c| c.parents.len() == 2) {
-        let Some(rec) = record(merge.body).filter(|r| r["undoes"].is_null()) else { continue };
+        let Some(rec) = merge.record.as_ref().filter(|r| r["undoes"].is_null()) else { continue };
         let word = |k: &str| rec[k].as_str().unwrap_or("").to_owned();
         let mut piece = Piece { change: word("change"), author: word("author"), merge: merge.sha.to_owned(), at: merge.at, ..Piece::default() };
         let mut walk = vec![merge.parents[1]];
@@ -163,16 +163,15 @@ pub(crate) fn pieces(log: &str) -> Vec<Piece> {
     }
     for piece in &mut out {
         let names: Vec<&str> = piece.commits.iter().map(String::as_str).chain([piece.merge.as_str()]).filter_map(|s| s.get(..9)).collect();
+        let reverts: Vec<_> = names.iter().map(|n| format!("This reverts commit {n}")).collect();
         for c in commits.iter().filter(|c| c.at >= piece.at && c.at <= piece.at + WATCH_S && c.sha != piece.merge) {
-            let rec = record(c.body);
-            if rec.as_ref().is_some_and(|r| r["undoes"].as_str() == Some(&piece.change))
-                || names.iter().any(|n| c.body.contains(&format!("This reverts commit {n}"))) {
-                piece.out = true;
-            } else if rec.is_none() && c.parents.len() == 1 && repairs(c.body) && !c.seat.trim().is_empty() && c.seat.trim() != piece.author
-                && !piece.seats.contains(c.seat.trim()) && !piece.commits.iter().any(|s| s == c.sha)
-                && (names.iter().any(|n| c.body.contains(n)) || piece.commits.first().is_some_and(|tip| c.parents[0] == tip)) {
-                piece.cured = true;
-            }
+            let undo = c.record.as_ref().is_some_and(|r| r["undoes"].as_str() == Some(&piece.change))
+                || reverts.iter().any(|text| c.body.contains(text));
+            piece.out |= undo;
+            piece.cured |= !undo && c.record.is_none() && c.parents.len() == 1 && repairs(c.body)
+                && !c.seat.trim().is_empty() && c.seat.trim() != piece.author && !piece.seats.contains(c.seat.trim())
+                && !piece.commits.iter().any(|s| s == c.sha)
+                && (names.iter().any(|n| c.body.contains(n)) || piece.commits.first().is_some_and(|tip| c.parents[0] == tip));
         }
     }
     out
@@ -250,11 +249,9 @@ pub(crate) fn table(helpers: &[Helper], pieces: &[Piece], now: f64) -> Vec<Strin
         }
         row.landed += 1;
         young.extend(mine.iter().filter(|p| !p.out && now - p.at < WATCH_S).map(|p| p.merge.as_str()));
-        if mine.iter().any(|p| p.out) {
-            row.out += 1;
-        } else if mine.iter().any(|p| p.cured) {
-            row.cured += 1;
-        }
+        let taken_out = mine.iter().any(|p| p.out);
+        row.out += u64::from(taken_out);
+        row.cured += u64::from(!taken_out && mine.iter().any(|p| p.cured));
         if !seen.woken {
             row.tokens.push(h.tokens as f64 / mine.len() as f64);
             row.minutes.push((h.last_at - h.first_at) / 60.0 / mine.len() as f64);

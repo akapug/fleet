@@ -303,29 +303,27 @@ fn wanted(rid: &str, tids: &BTreeSet<String>, prefixes: &[String]) -> bool {
     tids.contains(rid) || prefixes.iter().any(|t| rid != t && rid.starts_with(t.as_str()))
 }
 
-/// Look up all `(off, end)` byte spans of `id` in `room` using its persistent `.idx` file when
-/// the index cleanly covers `(dev, ino)` up to `mcov <= size` with no scan fault (`mfault.is_empty()`),
-/// scanning only the uncovered tail `[mcov..size)` if `mcov < size` (and bounded to 4 MiB).
-/// Returns `None` whenever the index is absent, stale, faulted, or cannot prove boundary parity so
-/// callers fail closed to their full-room fallback.
-pub(crate) fn lookup_id_spans_if_clean(
+/// Validate clean index coverage `[0..mcov)` + optional clean tail `[mcov..size)` (capped at 4 MiB,
+/// advancing `.idx` for complete appended rows) and return all matching `(rid, off, end)` entries.
+fn read_clean_entries(
     store: &ChatStore,
     room: &str,
     file: &std::fs::File,
     dev: u64,
     ino: u64,
     size: u64,
-    id: &str,
-) -> Option<Vec<(u64, u64)>> {
+    wanted: impl Fn(&str) -> bool,
+) -> Option<Vec<(String, u64, u64)>> {
     const MAX_TAIL_BYTES: u64 = 4 << 20;
-    if id.is_empty() {
-        return None;
-    }
     let ip = idx_path(store, room);
-    let held = read_idx(&ip, dev, ino, size, |rid| rid == id)?;
+    let held = read_idx(&ip, dev, ino, size, &wanted)?;
     if held.fault.is_some() { return None; }
     let mcov = held.cov;
-    let mut spans: Vec<(u64, u64)> = held.hits.into_iter().map(|(_, off, end)| (off, end)).filter(|(off, end)| off < end && *end <= mcov).collect();
+    let mut entries: Vec<(String, u64, u64)> = held
+        .hits
+        .into_iter()
+        .filter(|(_, off, end)| off < end && *end <= mcov)
+        .collect();
     if mcov > 0 {
         let mut nl = [0u8; 1];
         if file.read_exact_at(&mut nl, mcov - 1).is_err() || nl[0] != b'\n' {
@@ -350,14 +348,63 @@ pub(crate) fn lookup_id_spans_if_clean(
             append_idx(&ip, dev, ino, scan.cov, None, &scan.entries[..complete]);
         }
         for (rid, off, end) in scan.entries {
-            if rid == id && off < end && end <= size {
-                spans.push((off, end));
+            if wanted(&rid) && off < end && end <= size {
+                entries.push((rid, off, end));
             }
         }
     }
+    Some(entries)
+}
+
+/// Look up all `(off, end)` byte spans of `id` in `room` using its persistent `.idx` file when
+/// the index cleanly covers `(dev, ino)` up to `mcov <= size` with no scan fault (`mfault.is_empty()`),
+/// scanning only the uncovered tail `[mcov..size)` if `mcov < size` (and bounded to 4 MiB).
+/// Returns `None` whenever the index is absent, stale, faulted, or cannot prove boundary parity so
+/// callers fail closed to their full-room fallback.
+pub(crate) fn lookup_id_spans_if_clean(
+    store: &ChatStore,
+    room: &str,
+    file: &std::fs::File,
+    dev: u64,
+    ino: u64,
+    size: u64,
+    id: &str,
+) -> Option<Vec<(u64, u64)>> {
+    if id.is_empty() {
+        return None;
+    }
+    let mut spans: Vec<(u64, u64)> = read_clean_entries(store, room, file, dev, ino, size, |rid| rid == id)?
+        .into_iter()
+        .map(|(_, off, end)| (off, end))
+        .collect();
     spans.sort_unstable();
     spans.dedup();
     Some(spans)
+}
+
+/// Load a single-call `rid -> spans` map for `room` from its persistent `.idx` file once (with the
+/// same clean-coverage and tail-verification parity as [`lookup_id_spans_if_clean`]). Callers that
+/// check multiple ids against one room hold this map for the loop and drop it on return.
+pub(crate) fn load_clean_index(
+    store: &ChatStore,
+    room: &str,
+    file: &std::fs::File,
+    dev: u64,
+    ino: u64,
+    size: u64,
+) -> Option<std::collections::HashMap<String, Vec<(u64, u64)>>> {
+    let entries = read_clean_entries(store, room, file, dev, ino, size, |_| true)?;
+    let mut by_id: std::collections::HashMap<String, Vec<(u64, u64)>> = std::collections::HashMap::new();
+    for (rid, off, end) in entries {
+        by_id.entry(rid).or_default().push((off, end));
+    }
+    for spans in by_id.values_mut() {
+        if spans.len() > 1 {
+            spans.sort_unstable();
+            spans.dedup();
+        }
+    }
+    Some(by_id)
 }
 
 /// The lane's rows matching `tids` (exact) and `prefixes`, from its index when it covers the file and

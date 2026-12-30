@@ -9,6 +9,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
+use fleetd_infra::json::truthy;
 use fleetd_infra::text::launder;
 use fleetd_infra::time::UtcTimestamp;
 use serde::de::{Deserialize, Deserializer, Error as _, MapAccess, SeqAccess, Visitor};
@@ -609,18 +610,6 @@ fn models<'a>(purposes: &'a JsonMap<String, JsonValue>, rows: &mut Vec<(&'a Json
     Ok(())
 }
 
-/// Python truthiness for a JSON scalar (the serving row handle's `or` chain).
-fn truthy(v: &JsonValue) -> bool {
-    match v {
-        JsonValue::Null => false,
-        JsonValue::Bool(b) => *b,
-        JsonValue::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
-        JsonValue::String(s) => !s.is_empty(),
-        JsonValue::Array(a) => !a.is_empty(),
-        JsonValue::Object(o) => !o.is_empty(),
-    }
-}
-
 /// `"%s" % value` for the path handles: a string bare, None as `None`, anything else its JSON text.
 fn py_str(v: Option<&JsonValue>) -> String {
     match v {
@@ -736,7 +725,7 @@ mod tests {
     }
 
     fn settings(url: &str, extra: Value) -> Value {
-        let mut s = json!({"map.box_map.url": url, "map.doc_roots": [], "map.commits_repos": []});
+        let mut s = json!({"map.box_map.url": url, "map.doc_roots": []});
         if let (Some(m), Value::Object(o)) = (s.as_object_mut(), extra) {
             m.extend(o);
         }

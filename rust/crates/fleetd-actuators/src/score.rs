@@ -21,7 +21,7 @@ pub const TICK_USAGE: &str = "The score board's clock: one `fab score refresh` p
 
 pub const USAGE: &str = "usage: fab score [refresh] [--json]\n  refresh samples each declared metric's sources once and publishes the snapshot; the bare verb reads it and\n  samples nothing. Every metric is declared in `scoreboard.metrics` (key -> PROBLEM row, target, better).\n  Under the board: what a landed change costs, each number with its parts and its limit (`scoreboard.cost.*`),\n  read once an hour by the timer.";
 
-const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down"}, "lanes_running": {"row": "fleet/449", "target": "live", "better": "up"}, "lands_24h": {"row": "fleet/443", "target": 960, "better": "up"}, "landed_rows_still_open": {"row": "fleet/443", "target": 0, "better": "down"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
+const DEFAULT_METRICS: &str = r#"{"main_reds": {"row": "fleet/440", "target": 0, "better": "down"}, "land_to_verdict_minutes": {"row": "fleet/443", "target": 30, "better": "down"}, "open_fleet_rows": {"row": "fleet/446", "target": 60, "better": "down"}, "new_non_owner_rows_24h": {"row": "fleet/446", "target": 2, "better": "down"}, "task_list_seconds": {"row": "fleet/436", "target": 2, "better": "down"}, "lands_24h": {"row": "fleet/443", "target": 960, "better": "up"}, "owner_repeats_today": {"row": "fleet/446", "target": 0, "better": "down"}}"#;
 /// The published snapshot, under the state root.
 const STATE_FILE: &str = "score-readings.json";
 /// The readings kept of one metric, and the oldest of them: a week, by count so that a fast clock cannot grow the file.
@@ -32,15 +32,13 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Maximum stdout bytes accepted from a single `git` read in `src_trunk_git`.
 const GIT_OUTPUT_MAX: usize = 8 * 1024 * 1024;
 
-const MEASURES: [(&str, &[&str]); 9] = [
+const MEASURES: [(&str, &[&str]); 7] = [
     ("main_reds", &["trunk_ci"]),
     ("land_to_verdict_minutes", &["trunk_ci", "trunk_git"]),
     ("open_fleet_rows", &["task_list"]),
     ("new_non_owner_rows_24h", &["task_list"]),
     ("task_list_seconds", &["task_list"]),
-    ("lanes_running", &["capacity_board"]),
     ("lands_24h", &["trunk_git"]),
-    ("landed_rows_still_open", &["task_work"]),
     ("owner_repeats_today", &["task_list", "second_time"]),
 ];
 
@@ -83,7 +81,6 @@ pub struct Binds<'a> {
     pub read_tasks: Option<&'a dyn Fn() -> Result<TaskRows, String>>,
     /// What the landing engine's log says of main (superfan::MainRead), or why it does not read. None: not bound here.
     pub verdicts: Option<&'a dyn Fn() -> Result<Vec<Value>, String>>,
-    pub board_read: Option<&'a dyn Fn(Option<&str>) -> Value>,
     /// The records what a landed change costs is read from ([`crate::work_cost`]). None: this caller reads none of them and
     /// the last reading stands; only the hourly tick binds them.
     pub cost: Option<crate::work_cost::Sources>,
@@ -199,7 +196,8 @@ struct Src {
     at: Option<f64>,
     failing: f64,
     judged: bool,
-    board: Option<Value>,
+    /// What the other projects' mains add to the reds: who is red and who did not read. Empty: none of either.
+    beside: String,
     /// Why some of the owner's messages count as unread; unlike `unread` it leaves the count its lower bound.
     unread_words: Option<String>,
 }
@@ -366,24 +364,49 @@ fn src_trunk_ci(binds: &Binds) -> Src {
         Ok(rows) => rows.into_iter().filter(Value::is_object).collect(),
         Err(why) => return unread(why),
     };
+    // The rows of the other projects' mains carry their name; the measured checkout's carry none.
+    let (others, verdicts): (Vec<Value>, Vec<Value>) = verdicts.into_iter().partition(|v| v.get("project").is_some());
     let at_of = |v: &Value| v.get("at").and_then(Value::as_f64).unwrap_or(0.0);
     // Two answers of one instant: the later row counts what the earlier one did and its own.
     let Some(newest) = verdicts.iter().max_by(|a, b| at_of(a).total_cmp(&at_of(b))) else {
         return unread("no test has answered on main yet");
     };
-    let red = newest.get("red").cloned().unwrap_or(Value::Null);
-    let failing = match &red {
+    let count = |red: &Value| match red {
         Value::Array(a) => a.len() as f64,
         Value::String(s) => s.chars().count() as f64,
         v if !truthy(v) => 0.0,
         Value::Number(n) => n.as_f64().unwrap_or(0.0),
         _ => 1.0,
     };
+    let red = newest.get("red").cloned().unwrap_or(Value::Null);
+    let mut failing = count(&red);
+    let (mut reds, mut unreads) = (Vec::new(), Vec::new());
+    for v in &others {
+        let name = py_text(v.get("project"));
+        match v.get("unread") {
+            Some(why) => unreads.push(format!("{name} ({})", head(&py_text(Some(why)), 80))),
+            None => {
+                let n = count(v.get("red").unwrap_or(&Value::Null));
+                if n > 0.0 {
+                    failing += n;
+                    reds.push(format!("{name} {n}"));
+                }
+            }
+        }
+    }
+    let mut beside = String::new();
+    if !reds.is_empty() {
+        beside = format!("; also red: {}", reds.join(", "));
+    }
+    if !unreads.is_empty() {
+        beside += &format!("; not read: {}", unreads.join(", "));
+    }
     Src {
-        state: Some(if truthy(&red) { "RED" } else { "GREEN" }),
+        state: Some(if truthy(&red) || failing > 0.0 { "RED" } else { "GREEN" }),
         sha: newest.get("sha").filter(|s| truthy(s)).map(|s| py_text(Some(s))),
         at: newest.get("at").and_then(Value::as_f64),
         failing,
+        beside,
         judged: true,
         ..Src::default()
     }
@@ -406,27 +429,11 @@ fn read_source(name: &'static str, binds: &Binds, decls: &[Decl], now: f64, sour
     if sources.contains_key(name) {
         return;
     }
-    if name == "task_work" {
-        read_source("task_list", binds, decls, now, sources, order);
-    }
     let mine: Vec<&Decl> = decls.iter().filter(|d| d.sources.contains(&name)).collect();
     let got = match name {
         "task_list" => src_task_list(binds),
-        "task_work" => {
-            let tl = &sources["task_list"];
-            unread(tl.unread.clone().unwrap_or_else(|| "the work-state join is not composed for a board-wide read".into()))
-        }
         "trunk_git" => src_trunk_git(binds, &mine, now),
         "trunk_ci" => src_trunk_ci(binds),
-        "capacity_board" => match binds.board_read {
-            None => unread("the capacity board's lanes fold is not composed for a refresh"),
-            Some(read) => {
-                let declared = mine.iter().find_map(|d| d.project.as_deref());
-                let resolved = own_project(binds);
-                let project = declared.or(resolved.as_deref());
-                Src { board: Some(read(project)), ..Src::default() }
-            }
-        },
         "second_time" => Src { unread_words: day_of(now).and_then(|day| fleetd_infra::ownerwords::ReadState::unread(&binds.global_dir, &day, now)), ..Src::default() },
         other => unread(format!("no source named {other}")),
     };
@@ -459,9 +466,13 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, binds: &Binds, now: f64
     match decl.key.as_str() {
         "main_reds" => {
             let t = &s["trunk_ci"];
-            match (&t.sha, t.state) {
-                (Some(sha), Some(state)) if !(state == "RED" && t.failing == 0.0) => {
-                    got(Some(t.failing), format!("sha={} state={state}", head(sha, 12)))
+            match (&t.sha, t.state, t.at) {
+                (Some(sha), Some(state), Some(at)) if !(state == "RED" && t.failing == 0.0) => {
+                    let when = fleetd_bones::work_passes::clock_day_hm(Some(at));
+                    got(Some(t.failing), format!("sha={} state={state} at {when}{}", head(sha, 12), t.beside))
+                }
+                (Some(sha), Some(state), None) if !(state == "RED" && t.failing == 0.0) => {
+                    got(Some(t.failing), format!("sha={} state={state}{}", head(sha, 12), t.beside))
                 }
                 _ => got(None, format!("unjudged: state={} why={}", t.state.unwrap_or("None"), t.unread.as_deref().unwrap_or("None"))),
             }
@@ -518,38 +529,12 @@ fn measure(decl: &Decl, s: &BTreeMap<&'static str, Src>, binds: &Binds, now: f64
                 None => got(tl.elapsed_s, "wall at the in-process read"),
             }
         }
-        "lanes_running" => {
-            let b = &s["capacity_board"];
-            if let Some(why) = &b.unread {
-                return got(None, format!("lanes unread: {why}"));
-            }
-            let project = decl.project.as_deref().map(str::to_owned).or_else(|| own_project(binds));
-            let lanes = b.board.as_ref().and_then(|bd| bd.get("projects")).and_then(|p| project.as_deref().and_then(|name| p.get(name)));
-            let lanes = lanes.and_then(|g| g.get("lanes"));
-            let running = lanes.and_then(|l| l.get("running")).and_then(Value::as_f64);
-            let target = lanes.as_ref().and_then(|l| l.get("target")).filter(|t| truthy(t)).cloned();
-            // A lanes fold that says it is unread is UNKNOWN, whatever its running count says.
-            // A lanes fold that says it is unread is UNKNOWN, whatever its running count says.
-            let lanes = lanes.filter(|l| l.is_object() && target.as_ref().is_some_and(truthy) && !l.get("unread").is_some_and(truthy));
-            match (lanes, running, target) {
-                (Some(_), Some(running), Some(target)) => Got {
-                    value: Some(running),
-                    detail: format!("target={}", py_text(Some(&target))),
-                    target: Some(target),
-                },
-                _ => got(None, format!("lanes unread: {}", lanes.map(Value::to_string).unwrap_or_else(|| "None".into()))),
-            }
-        }
         "lands_24h" => {
             let g = &s["trunk_git"];
             match g.day_updates {
                 None => got(None, "origin/main reflog has no readable observations"),
                 Some(n) => got(Some(n as f64), format!("tip={}", head(g.tip.as_deref().unwrap_or("None"), 12))),
             }
-        }
-        "landed_rows_still_open" => {
-            let tw = &s["task_work"];
-            got(None, tw.unread.clone().unwrap_or_else(|| "no composed work-state join".into()))
         }
         "owner_repeats_today" => {
             let tl = &s["task_list"];
@@ -614,9 +599,12 @@ pub fn load_state(path: &Path) -> Result<Value, String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("no refresh has published yet (fab score refresh)".into()),
         Err(e) => return Err(format!("{} unreadable ({e})", path.display())),
     };
-    let doc: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} unreadable ({e})", path.display()))?;
+    let mut doc: Value = serde_json::from_slice(&bytes).map_err(|e| format!("{} unreadable ({e})", path.display()))?;
     if doc.get("schema").and_then(Value::as_i64) != Some(SCHEMA) || !doc.get("metrics").is_some_and(Value::is_object) {
         return Err(format!("{} is not a score snapshot", path.display()));
+    }
+    if let Some(costs) = doc.get_mut("costs") {
+        crate::work_cost::retire_missing_suites(costs);
     }
     Ok(doc)
 }
@@ -754,8 +742,25 @@ fn fmt_val(v: &Value) -> String {
     }
 }
 
-pub fn score_lines(doc: &Value) -> Vec<String> {
-    let mut out = vec!["  metric                     value   target   status      detail".to_owned()];
+/// Format age as "Xm ago", "Xh ago", or "Xd ago".
+fn age_str(age_s: f64) -> String {
+    if age_s < 0.0 {
+        return "?".to_owned();
+    }
+    let age_s = age_s as u64;
+    if age_s < 60 {
+        format!("{age_s}s ago")
+    } else if age_s < 3600 {
+        format!("{}m ago", age_s / 60)
+    } else if age_s < 86400 {
+        format!("{}h ago", age_s / 3600)
+    } else {
+        format!("{}d ago", age_s / 86400)
+    }
+}
+
+pub fn score_lines(doc: &Value, now: f64) -> Vec<String> {
+    let mut out = vec!["  metric                     value   target   status      detail           age".to_owned()];
     let Some(metrics) = doc.get("metrics").and_then(Value::as_object) else {
         return out;
     };
@@ -779,9 +784,14 @@ pub fn score_lines(doc: &Value) -> Vec<String> {
                 .and_then(|l| l.get("detail"))
                 .map(|d| py_text(Some(d)))
                 .unwrap_or_default(),
-            40,
+            30,
         );
-        out.push(format!("  {key:<26} {val_str:<7} {tgt_str:<8} {status:<11} {detail}"));
+        let age = latest
+            .and_then(|l| l.get("observed_at"))
+            .and_then(Value::as_f64)
+            .map(|at| age_str(now - at))
+            .unwrap_or_else(|| "?".to_owned());
+        out.push(format!("  {key:<26} {val_str:<7} {tgt_str:<8} {status:<11} {detail:<30} {age}"));
     }
     out.extend(crate::work_cost::lines(&doc["costs"]));
     out
@@ -810,7 +820,7 @@ pub fn serve(binds: &Binds, args: &[&str], setting: Setting, now: f64) -> fleetd
                 let lines = if as_json {
                     vec![fleetd_infra::pyjson::dumps_value(&doc, Some(1), true)]
                 } else {
-                    score_lines(&doc)
+                    score_lines(&doc, now)
                 };
                 CliAnswer {
                     lines,
@@ -830,7 +840,7 @@ pub fn serve(binds: &Binds, args: &[&str], setting: Setting, now: f64) -> fleetd
     let lines = if as_json {
         vec![fleetd_infra::pyjson::dumps_value(&doc, Some(1), true)]
     } else {
-        score_lines(&doc)
+        score_lines(&doc, now)
     };
     CliAnswer { lines, notes: errors, rc: 0 }
 }
@@ -930,7 +940,6 @@ impl fleetd_infra::duty::Duty for Score {
             own_root: self.own_root.clone(),
             read_tasks: tasks_closure.as_ref().map(|f| f as &dyn Fn() -> Result<TaskRows, String>),
             verdicts: verdicts_closure.as_ref().map(|f| f as &dyn Fn() -> Result<Vec<Value>, String>),
-            board_read: None,
             cost: None,
         };
         let setting = |key: &str| -> Option<Value> {
@@ -962,7 +971,6 @@ mod tests {
             own_root: None,
             read_tasks: None,
             verdicts: None,
-            board_read: None,
             cost: None,
         };
         let no_settings = |_: &str| None;
@@ -984,8 +992,19 @@ mod tests {
 
         let table = serve(&binds, &[], &no_settings, 1_700_000_001.0);
         assert_eq!(table.rc, 0);
-        assert_eq!(table.lines[0], "  metric                     value   target   status      detail");
-        assert_eq!(table.lines.len(), 10);
+        assert_eq!(table.lines[0], "  metric                     value   target   status      detail           age");
+        assert_eq!(table.lines.len(), 8);
+
+        // An older publisher kept the last staging sample long after the gate stopped running.
+        let path = state_path(&dir);
+        let mut snapshot = load_state(&path).unwrap();
+        snapshot["costs"] = json!({"at": 200, "suites": {"staging": {"at": 100, "last_s": 561, "status": "dearer"}},
+            "pages": [{"key": "suite:staging"}, {"key": "suite:programs/fleetd-front-tests"}, {"key": "door_per_landing"}]});
+        write_state(&path, &snapshot).unwrap();
+        let cached = serve(&binds, &["--json"], &no_settings, 1_700_000_002.0);
+        let doc: Value = serde_json::from_str(&cached.lines[0]).unwrap();
+        assert_eq!(doc["costs"]["suites"]["staging"]["status"], "not observed");
+        assert_eq!(doc["costs"]["pages"], json!([{"key": "suite:programs/fleetd-front-tests"}, {"key": "door_per_landing"}]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1019,9 +1038,21 @@ mod tests {
             own_root: None,
             read_tasks: None,
             verdicts: None,
-            board_read: None,
             cost: None,
         }
+    }
+
+    #[test]
+    fn the_reds_of_every_other_projects_main_are_counted_and_an_unread_one_is_named() {
+        let dir = scratch("reds-of-all");
+        let said = || Ok(vec![json!({"at": 10.0, "sha": "abc", "red": 0}), json!({"project": "second", "at": 20.0, "red": 2}),
+            json!({"project": "quiet", "at": 5.0, "red": 0}), json!({"project": "third", "unread": "no log"})]);
+        let mut binds = binds_at(&dir);
+        binds.verdicts = Some(&said);
+        let read = src_trunk_ci(&binds);
+        assert_eq!((read.failing, read.state, read.sha.as_deref()), (2.0, Some("RED"), Some("abc")));
+        assert_eq!(read.beside, "; also red: second 2; not read: third (no log)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1342,44 +1373,6 @@ mod tests {
         // No checkout bound: no project, and the metrics read under none.
         binds.own_root = None;
         assert_eq!(own_project(&binds), None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn lanes_running_reads_the_projects_lanes_the_same_way_the_board_is_read() {
-        let dir = scratch("lanes-project");
-        let repo = dir.join("fleet-checkout");
-        let reg = json!({"projects": {"trunk": {"path": repo.to_string_lossy(), "kind": "git"}}});
-        std::fs::write(dir.join("registry.json"), reg.to_string()).unwrap();
-        let lanes = json!({"projects": {"trunk": {"lanes": {"running": 4.0, "target": 6}}}});
-        let sources = BTreeMap::from_iter([("capacity_board", Src { board: Some(lanes), ..Src::default() })]);
-        let decl = |project: Option<&str>| Decl {
-            key: "lanes_running".into(),
-            row: "fleet/449".into(),
-            target: json!("live"),
-            better: "up".into(),
-            project: project.map(str::to_string),
-            repo: None,
-            sources: vec!["capacity_board"],
-        };
-        let now = 1_777_000_000.0;
-        let mut binds = binds_at(&dir);
-        binds.own_root = Some(repo);
-        // No declared project: the register's word names the lanes the board read for.
-        let got = measure(&decl(None), &sources, &binds, now);
-        assert_eq!((got.value, got.target), (Some(4.0), Some(json!(6))), "{}", got.detail);
-        // A declared project names lanes the register does not resolve.
-        assert_eq!(measure(&decl(Some("other")), &sources, &binds, now).value, None);
-        // A lanes fold saying it is unread is UNKNOWN even with a running count and a target: the old guard stays.
-        let unread = json!({"projects": {"trunk": {"lanes": {"running": 4.0, "target": 6, "unread": true}}}});
-        let unread_sources = BTreeMap::from_iter([("capacity_board", Src { board: Some(unread), ..Src::default() })]);
-        let blind = measure(&decl(None), &unread_sources, &binds, now);
-        assert_eq!(blind.value, None, "an unread lanes fold is not a good reading: {}", blind.detail);
-        // The same fold without the mark still scores: the guard is the mark, not the shape of the fold.
-        assert_eq!(measure(&decl(None), &sources, &binds, now).value, Some(4.0));
-        // No checkout bound: no project, no lanes, never a fixed word.
-        binds.own_root = None;
-        assert_eq!(measure(&decl(None), &sources, &binds, now).value, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

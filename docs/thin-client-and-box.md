@@ -35,6 +35,16 @@ On a 24 GB Linux laptop connected as a thin client to an always-on box, a read-o
 
 On the always-on box, `fleetd`, `fabd`, and any model proxies carry the server workload while coding agents run beside them. Keeping agents, builds, and daemons off the laptop leaves the laptop's memory to your browser and editor.
 
+## With no window
+
+With tmux you need not open any window. Each agent runs in a tmux session, and you read and answer it in the console. This works on a laptop, a server or in a container.
+
+- **You gain:** on a server or in a container the agents go on while your laptop sleeps, and you need no desktop app there.
+- **You lose:** unless you attach (`tmux attach -t seat-NAME`), you do not see what a program shows only in its own window: a request to sign in, Claude Code's page about permission prompts, a question the program asks on screen.
+- **`headless` is something else.** With that value of `seats.pane_host` there is no screen at all, only a log file. The program runs for one turn and ends; a message for the agent starts the next turn in the same session. What comes while it works goes together into the turn after. You cannot look in or type, a question the program asks on screen ends its turn, and each turn starts the program anew.
+
+What we saw: one Linux container (2 GB of memory, 2 processors) with two OpenCode agents on a model server of ours, and nobody at any window. We killed the container and started it again on the same folder; from 0.1.12 on, both agents come back by themselves. An agent that dies alone comes back too, after `fleet settings set seats.supervise_hosts '["tmux"]' --because "nobody sits at the windows"`; `fleet seat stop NAME` keeps one down. We have not tried Claude Code or another program that way. The container's files and the records of the run are not in the download.
+
 ## Layout A: Laptop only
 
 Use this when everything lives on one Linux or macOS machine.
@@ -43,7 +53,7 @@ Use this when everything lives on one Linux or macOS machine.
 2. Open the local console at `http://fleet-HOST.localhost:7433/` (using the exact address `fleetd` printed when it started). To sign in locally for writes, run `fleet door` and open the link it prints.
 3. Choose your window host before spawning agents:
 
-- **Orca (default).** Open Orca IDE and enable its `orca-ide` shell launcher. No setting change is needed. Find an agent's tab with `fleet seat where demo-claude`, then use the value after `orca handle` in place of `HANDLE` in `orca-ide terminal switch --terminal HANDLE`.
+- **Orca, taken first where it is installed.** Open Orca IDE and enable its `orca-ide` shell launcher. No setting change is needed. Find an agent's tab with `fleet seat where demo-claude`, then use the value after `orca handle` in place of `HANDLE` in `orca-ide terminal switch --terminal HANDLE`.
 - **herdr.** Start herdr first, then tell Fleet to open agent panes there:
 
 ```sh
@@ -72,7 +82,7 @@ Run all Fleet and Fab commands on the always-on box—**do not install `fleetd` 
 
 1. Install Fleet on the box (on Linux with `sh install --service`, then run the `systemctl --user` line it prints: that line starts `fleetd` and makes both start at login; see the [install guide](install.md)), register your project, and run `fab init-local`. Then run `loginctl enable-linger` once. Without it both servers start only when you log in to the box, and stop after you log out.
 2. Choose the window host that runs on the box:
-   - **Orca:** default; keep Orca running on the box (or connect Orca from your thin client to the box over SSH/remote workspace).
+   - **Orca:** taken first where it is installed; keep Orca running on the box (or connect Orca from your thin client to the box over SSH/remote workspace).
    - **herdr:** start herdr on the box, then run:
 
 ```sh
@@ -115,7 +125,7 @@ Keep Fab worker machines and shared boxes in `console.worker_devices`, and enrol
 
 Restart `fleetd` on the box (for a login service, `systemctl --user restart fleet-fleetd-current.service`).
 
-For HTTPS (required by browsers if you use voice calls from a laptop or phone), generate a certificate with `tailscale cert <your tailnet name>`, set `console.tls_cert`, `console.tls_key`, and `console.tls` to `true` (optional port in `console.tls_port`), and restart `fleetd`. [Read the console from your laptop](other-computers.md#read-the-console-from-your-laptop) has every detail.
+For HTTPS (required by browsers if you use voice calls from a laptop or phone), generate a certificate with `tailscale cert <your tailnet name>`, set `console.tls_cert` and `console.tls_key` to your PEM certificate and key file paths, set `console.tls` to `true` (optional port in `console.tls_port`), and restart `fleetd`. [Read the console from your laptop](other-computers.md#read-the-console-from-your-laptop) has every detail.
 
 ### 3. Connect from the thin client
 

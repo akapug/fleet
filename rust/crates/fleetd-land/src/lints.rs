@@ -21,10 +21,13 @@ pub struct Lints {
 struct Said {
     passed: u32,
     failed: u32,
-    /// The job of the last failure, and when the first and last ones ended.
+    /// The job of the last failure, when the first one ended, and when the last one began.
     job: String,
     since_ms: u64,
-    last_failed_ms: u64,
+    #[serde(default)]
+    last_began_ms: u64,
+    #[serde(default)]
+    runner: String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +50,8 @@ pub struct RedRun {
     pub landed: Vec<(ChangeId, String)>,
     /// Main-line landed commits in the same order as `landed` (1-to-1 with `landed`).
     pub landed_commits: Vec<Oid>,
+    /// The paths each landing touched, 1-to-1 with `landed`: what the landing changed on main.
+    pub landed_paths: Vec<Vec<String>>,
 }
 
 /// Owned snapshot of [`Red`], for watchers sharing [`crate::heads`] incremental state.
@@ -62,6 +67,8 @@ pub struct RedOwned {
     pub newest_job: String,
     /// Failed heads in this red stretch, oldest to newest, each with what landed since the prior answered head.
     pub runs: Vec<RedRun>,
+    /// How many failed answers this red rests on: 1 is one box so far, and a second box is being asked.
+    pub failed: u32,
 }
 
 impl Lints {
@@ -80,8 +87,9 @@ impl Lints {
                         said.since_ms = e.at_ms;
                     }
                     said.failed += 1;
-                    said.last_failed_ms = said.last_failed_ms.max(e.at_ms);
+                    said.last_began_ms = said.last_began_ms.max(p.started_ms);
                     said.job.clone_from(&p.job);
+                    said.runner.clone_from(&p.runner);
                 }
                 Answer::NotAnswered(_) => {}
             }
@@ -97,19 +105,50 @@ impl Lints {
         })
     }
 
-    /// The newest head that has built, when neither it nor a later one has an answer.
+    /// Total failed answers across the current red stretch, matching [`RedOwned::failed`].
+    fn red_stretch_failed(&self) -> u32 {
+        let mut failed = 0;
+        for (_, _, red, said) in self.answered().rev() {
+            if !red {
+                break;
+            }
+            failed += said.failed;
+        }
+        failed
+    }
+
+    /// The newest head that has built, when neither it nor a later one has an answer — or when the newest answer
+    /// stands on it, has not passed, and the whole red stretch rests on one failed answer (so a silent second box
+    /// or restart while it was out still gets a second look).
     pub fn owes(&self) -> Option<&Landed> {
         let (n, head) = self.newest_built()?;
-        self.answered().next_back().is_none_or(|(last, ..)| last < n).then_some(head)
+        let needs = match self.answered().next_back() {
+            None => true,
+            Some((last, ..)) if last < n => true,
+            Some((last, _, red, _)) if last == n && red && self.red_stretch_failed() == 1 => true,
+            _ => false,
+        };
+        needs.then_some(head)
+    }
+
+    /// When `commit` is the newest built head owed a second look (single-failed red stretch standing on it),
+    /// returns the runner of that first failed answer (may be empty if none was recorded).
+    pub fn pending_second_runner(&self, commit: &Oid) -> Option<&str> {
+        let (n, head) = self.newest_built()?;
+        if &head.place.commit != commit {
+            return None;
+        }
+        let (last, _, red, said) = self.answered().next_back()?;
+        (last == n && red && self.red_stretch_failed() == 1).then_some(said.runner.as_str())
     }
 
     fn newest_built(&self) -> Option<(usize, &Landed)> {
         self.builds.line.iter().enumerate().rev().find(|(_, l)| self.builds.good(&l.place.commit)).map(|(n, l)| (n, &**l))
     }
 
-    /// When the newest answer failed, if the newest answer is a red.
+    /// When the newest answer's run began, if the newest answer is a red.
     pub fn last_red_ms(&self) -> Option<u64> {
-        self.answered().next_back().filter(|(_, _, red, _)| *red).map(|(_, _, _, said)| said.last_failed_ms)
+        self.answered().next_back().filter(|(_, _, red, _)| *red).map(|(_, _, _, said)| said.last_began_ms)
     }
 
     /// Whether their newest answer is a red.
@@ -117,7 +156,8 @@ impl Lints {
         self.last_red_ms().is_some()
     }
 
-    /// The red that stands now, once two answers since the last pass failed: of one head or of two.
+    /// The red that stands now, from the first answer that failed since the last pass: of one head or of two. The second
+    /// look is the correction, not the price of admission: a head that said both is no red, so a pass there ends it.
     pub fn red(&self) -> Option<Red<'_>> {
         let mut first = None;
         let mut from = None;
@@ -130,7 +170,7 @@ impl Lints {
             first = Some((n, l, said));
             failed += said.failed;
         }
-        let (n, l, said) = first.filter(|_| failed > 1)?;
+        let (n, l, said) = first.filter(|_| failed >= 1)?;
         let since = from.and_then(|from| self.builds.line.get(from..=n)).unwrap_or_default();
         Some(Red { first: &l.place.commit, job: &said.job, since_ms: said.since_ms, since })
     }
@@ -148,7 +188,7 @@ impl Lints {
             failed_runs.push((n, l, said));
             failed += said.failed;
         }
-        if failed <= 1 || failed_runs.is_empty() {
+        if failed < 1 || failed_runs.is_empty() {
             return None;
         }
         failed_runs.reverse();
@@ -170,6 +210,14 @@ impl Lints {
                 .map(|x| x.place.commit.clone())
                 .collect()
         };
+        let map_paths = |start: Option<usize>, end: usize| -> Vec<Vec<String>> {
+            start
+                .and_then(|s| self.builds.line.get(s..=end))
+                .unwrap_or_default()
+                .iter()
+                .map(|x| x.touched.paths.iter().cloned().collect())
+                .collect()
+        };
         let since = map_slice(from, first_n);
         let mut runs = Vec::with_capacity(failed_runs.len());
         let mut prev_end = from;
@@ -179,6 +227,7 @@ impl Lints {
                 job: said.job.clone(),
                 landed: map_slice(prev_end, n),
                 landed_commits: map_commits(prev_end, n),
+                landed_paths: map_paths(prev_end, n),
             });
             prev_end = Some(n + 1);
         }
@@ -190,6 +239,7 @@ impl Lints {
             newest_commit: newest_l.place.commit.clone(),
             newest_job: newest_said.job.clone(),
             runs,
+            failed,
         })
     }
 
@@ -228,7 +278,7 @@ mod tests {
 
     /// danger: reached-people: the lints fell out of landing, and four reds of three authors stood on main for hours with nobody told
     #[test]
-    fn a_red_names_what_landed_since_the_lints_passed_and_only_when_it_is_red_twice() {
+    fn a_red_names_what_landed_since_the_lints_passed_and_ends_when_the_second_look_passes() {
         let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
         let place = |c: char| Place { commit: oid(c), tree: oid(c), parent: oid('f') };
 
@@ -247,9 +297,10 @@ mod tests {
         for (c, author) in [('b', "bob"), ('c', "cid")] {
             tell(&mut lints, landed(c, author));
         }
+        // One failure is a red at once: the second look is the correction, and the news does not wait for it.
         tell(&mut lints, said('c', Answer::Failed));
-        assert!(lints.is_red() && lints.red().is_none(), "the box may be at fault");
-        tell(&mut lints, said('c', Answer::Failed));
+        assert!(lints.is_red(), "one failed answer already makes the check red");
+        assert_eq!(lints.red().map(|r| r.first), Some(&oid('c')), "the first failed answer names the red");
         // One that comes after a red is not named for it, and the red stays the same one.
         tell(&mut lints, landed('d', "dan"));
         tell(&mut lints, said('d', Answer::Failed));
@@ -259,14 +310,46 @@ mod tests {
         assert_eq!(owned.runs.len(), 2);
         assert_eq!((&owned.runs[0].commit, owned.runs[0].landed.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>()), (&oid('c'), vec!["bob", "cid"]));
         assert_eq!((&owned.runs[1].commit, owned.runs[1].landed.iter().map(|(_, a)| a.as_str()).collect::<Vec<_>>()), (&oid('d'), vec!["dan"]));
+        assert_eq!(owned.failed, 2, "two boxes failed, so the red rests on two");
+        // A head that said both is no red: the second look passing ends the red by itself.
+        tell(&mut lints, said('d', Answer::Passed));
+        assert!(lints.red().is_none() && !lints.is_red(), "a pass on the same head ends the red");
         tell(&mut lints, landed('e', "eve"));
         tell(&mut lints, said('e', Answer::Passed));
         assert!(lints.red().is_none() && !lints.is_red());
-        // The second look had no answer: the next head's red is the second.
-        for c in ['1', '2'] {
-            tell(&mut lints, landed(c, "fay"));
-            tell(&mut lints, said(c, Answer::Failed));
-        }
-        assert_eq!(lints.red().map(|r| r.first), Some(&oid('1')));
+        // An answer that is not answered rests nothing, and the next head's red is the first of its own.
+        tell(&mut lints, landed('1', "fay"));
+        tell(&mut lints, said('1', Answer::NotAnswered("the box went".into())));
+        assert!(!lints.is_red(), "an answer that is not answered is no red");
+        tell(&mut lints, landed('2', "gus"));
+        tell(&mut lints, said('2', Answer::Failed));
+        assert_eq!(lints.red().map(|r| r.first), Some(&oid('2')), "the head that failed is the red");
+        assert_eq!(lints.red_owned().map(|r| r.failed), Some(1), "one box so far");
+        assert_eq!(lints.owes().map(|l| &l.place.commit), Some(&oid('2')), "a single-failed red stretch owes a second look on the newest built head");
+        assert_eq!(lints.pending_second_runner(&oid('2')), Some("box"));
+        // A second failed answer on the same head stops asking it again.
+        tell(&mut lints, said('2', Answer::Failed));
+        assert_eq!(lints.red_owned().map(|r| r.failed), Some(2));
+        assert!(lints.owes().is_none(), "two failed answers on the same head must not be asked again");
+        assert!(lints.pending_second_runner(&oid('2')).is_none());
+        // Start a fresh green, then a single failure on head 4, then head 5 lands and also fails once:
+        // whole stretch has failed == 2, so head 5 is not re-asked even though head 5 alone has failed == 1.
+        tell(&mut lints, landed('3', "hal"));
+        tell(&mut lints, said('3', Answer::Passed));
+        assert!(lints.owes().is_none());
+        tell(&mut lints, landed('4', "ivy"));
+        tell(&mut lints, said('4', Answer::Failed));
+        assert_eq!(lints.owes().map(|l| &l.place.commit), Some(&oid('4')));
+        assert_eq!(lints.pending_second_runner(&oid('4')), Some("box"));
+        tell(&mut lints, landed('5', "jay"));
+        assert_eq!(lints.owes().map(|l| &l.place.commit), Some(&oid('5')), "a newer built head goes first");
+        assert!(lints.pending_second_runner(&oid('5')).is_none(), "fresh head has no prior runner to exclude");
+        tell(&mut lints, said('5', Answer::Failed));
+        assert_eq!(lints.red_owned().map(|r| r.failed), Some(2));
+        assert!(lints.owes().is_none(), "stretch with two failures across two heads must not re-ask the newest head");
+        assert!(lints.pending_second_runner(&oid('5')).is_none());
+        // Existing checkpoints without `runner` in `Said` deserialize cleanly with `runner == ""`.
+        let legacy: Said = serde_json::from_str(r#"{"passed":0,"failed":1,"job":"j","since_ms":1}"#).unwrap();
+        assert_eq!(legacy.runner, "");
     }
 }

@@ -283,5 +283,5 @@ fn already_holds(tx: &mut dyn Tx, caller: &Context, add: &AddRequest) -> Result<
 }
 
 pub(super) fn is_lower_hex64(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    fleetd_infra::crypto::is_lower_hex(value, 64)
 }

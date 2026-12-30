@@ -50,7 +50,7 @@ pub struct NeedsSettings {
     pub wall_route_grace_s: f64,
     /// `stack.tokens.wall_short_s`: seconds left to a wall's stated reset inside which moving work is not worth it.
     pub wall_short_s: f64,
-    /// `autoswitch.every`, in seconds: the account-switch pass's interval; stale past three of its intervals it reads
+    /// The account-switch pass's interval in seconds (300 s); stale past three of its intervals it reads
     /// broken ([`NeedsSettings::switch_stale_after_s`]).
     pub switch_every_s: f64,
     /// `stack.comms.unanswered_max_s`: the oldest a row addressed to a live seat may sit unanswered: an hour past the
@@ -67,9 +67,9 @@ pub struct NeedsSettings {
     pub esteem_disagree_max: u64,
     /// The seat named for each layer (holder.rs); a layer that names none is the stack lead's.
     pub holders: crate::holder::Holders,
-    /// The fold's child memory bound (`compaction.fold_child_memory_bytes`), the memory a fold
+    /// The fold's child memory bound (10.5 GiB), the memory a fold
     /// needs (six bytes per source byte), and the tail window an over-bound source folds from
-    /// (`compaction.fold_source_tail_bytes`, 0 = off): the memory layer's fold-window leg judges each live seat's
+    /// (1 GiB; 0 = off): the memory layer's fold-window leg judges each live seat's
     /// session size against them before the seat needs the fold.
     pub fold_child_memory_bytes: u64,
     pub fold_working_set_ratio: f64,
@@ -90,34 +90,29 @@ impl NeedsSettings {
 
     /// Read the needs/esteem keys from a flat `{key: value}` settings map; absent or wrong-typed keys take shipped defaults.
     pub fn from_values(values: &serde_json::Map<String, Value>) -> Self {
-        let count = |k: &str| {
-            values
-                .get(k)
-                .and_then(Value::as_u64)
-                .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64(k))
-        };
-        let switch_default = span_secs(&fleetd_infra::settings_read::fleet_default_text("autoswitch.every"))
-            .expect("shipped autoswitch.every is a valid span");
+        const AUTOSWITCH_EVERY_S: f64 = 300.0;
         Self {
             wall_route_grace_s: 600.0,
             wall_short_s: 3600.0,
-            switch_every_s: values
-                .get("autoswitch.every")
-                .and_then(Value::as_str)
-                .and_then(span_secs)
-                .unwrap_or(switch_default),
+            switch_every_s: AUTOSWITCH_EVERY_S,
             unanswered_max_s: 5400.0,
             memory_window_s: 86_400.0,
             carry_grace_s: 600.0,
             fold_scan_bytes: 16 * 1024 * 1024,
             esteem_disagree_max: 0,
             holders: crate::holder::Holders::read(values, crate::settings::now_secs()),
-            fold_child_memory_bytes: count("compaction.fold_child_memory_bytes"),
+            fold_child_memory_bytes: {
+                const FOLD_CHILD_MEMORY_BYTES: u64 = 11_274_289_152;
+                FOLD_CHILD_MEMORY_BYTES
+            },
             fold_working_set_ratio: {
                 const FOLD_WORKING_SET_RATIO: f64 = 6.0;
                 FOLD_WORKING_SET_RATIO
             },
-            fold_source_tail_bytes: count("compaction.fold_source_tail_bytes"),
+            fold_source_tail_bytes: {
+                const FOLD_SOURCE_TAIL_BYTES: u64 = 1_073_741_824;
+                FOLD_SOURCE_TAIL_BYTES
+            },
         }
     }
 
@@ -323,7 +318,7 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
             judged.push(Judged::Ok);
             continue;
         }
-        judged.push(match &s.wake {
+        let wake = match &s.wake {
             // A seat taking a turn is not deaf: its rows reach it at its next tool call. Between turns DEAF stays
             // DEAF, word for word, and an unread turn never turns DEAF into an all-clear.
             Read::Known(w) if w == "DEAF" => {
@@ -340,10 +335,12 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
             Read::Known(w) if w == "UNPROVEN" => Judged::Unmeasured(format!("{} wake path UNPROVEN", s.seat)),
             Read::Known(_) => Judged::Ok,
             Read::Unread(why) => Judged::Unmeasured(format!("{} wake path {why}", s.seat)),
-        });
+        };
+        let wake_measured = matches!(wake, Judged::Ok);
+        judged.push(wake);
         judged.push(match &s.owed {
             Read::Known(Some((n, at, id))) if now - s.walled_until.map_or(*at, |until| at.max(until)) > set.unanswered_max_s => {
-                owed.push((s.seat.clone(), *n, id.clone()));
+                owed.push((s.seat.clone(), *n, id.clone(), wake_measured));
                 Judged::Broken(format!(
                     "{} owes {} addressed row{} unanswered, oldest {} (row {id}: answer it, or fleet chat ack {id} done)",
                     s.seat,
@@ -360,7 +357,9 @@ pub fn comms_row(seats: &[CommsSeat], set: &NeedsSettings, now: f64) -> LayerRow
     let ok = format!("{} live seat(s) wakeable and answering", seats.len());
     let owes = (owed.len() == 1 && judged.iter().filter(|j| matches!(j, Judged::Broken(_))).count() == 1)
         .then(|| owed.into_iter().next())
-        .flatten();
+        .flatten()
+        .filter(|(_, _, _, wake_measured)| *wake_measured)
+        .map(|(seat, n, id, _)| (seat, n, id));
     let mut item = item("seat wake and answers", bar, judged, ok);
     item.owes = owes;
     row("comms", set.owner_of("comms"), vec![item], Some(now))
@@ -1187,15 +1186,15 @@ fn fold_size_words(bytes: u64) -> String {
     }
 }
 
-/// One live seat's fold-window reading: OK while its whole session would fold inside `compaction.fold_child_memory_bytes`
+/// One live seat's fold-window reading: OK while its whole session would fold inside the fold child memory bound
 /// (six times the source size); AMBER when it is over that bound and the tail fold
-/// (`compaction.fold_source_tail_bytes`) the fold actually runs will carry it ("folds from its last N MB"); BROKEN when
+/// (1 GiB source tail window) the fold actually runs will carry it ("folds from its last N MB"); BROKEN when
 /// the tail fold is off (0) or its own window does not fit the bound either, since the fold then refuses the source.
 fn judge_session_fold(sz: &SessionSize, set: &NeedsSettings) -> Judged {
     let (mem, ratio, tail) = (set.fold_child_memory_bytes, set.fold_working_set_ratio, set.fold_source_tail_bytes);
     if mem == 0 || !ratio.is_finite() || ratio <= 0.0 {
         return Judged::Unmeasured(format!(
-            "{}: fold bounds unread (compaction.fold_child_memory_bytes {mem}, working-set ratio {ratio})",
+            "{}: fold bounds unread (fold child memory bound {mem}, working-set ratio {ratio})",
             sz.seat
         ));
     }
@@ -1212,7 +1211,7 @@ fn judge_session_fold(sz: &SessionSize, set: &NeedsSettings) -> Judged {
     let tail_need = tail as f64 * ratio;
     if tail > 0 && tail < bytes && tail_need.is_finite() && tail_need <= mem as f64 {
         return Judged::Amber(format!(
-            "{whose}, over the {0} foldable bound (compaction.fold_child_memory_bytes {2} divided by the working-set ratio {1}): folds from its last {3} of the source",
+            "{whose}, over the {0} foldable bound (fold child memory bound {2} divided by the working-set ratio {1}): folds from its last {3} of the source",
             fold_size_words(foldable),
             ratio,
             fold_size_words(mem),
@@ -1221,7 +1220,7 @@ fn judge_session_fold(sz: &SessionSize, set: &NeedsSettings) -> Judged {
     }
     if tail == 0 {
         return Judged::Broken(format!(
-            "{whose}, over the {} foldable bound, and the tail fold is off (compaction.fold_source_tail_bytes 0): the fold refuses it",
+            "{whose}, over the {} foldable bound, and the tail fold is off (source tail window 0): the fold refuses it",
             fold_size_words(foldable)
         ));
     }

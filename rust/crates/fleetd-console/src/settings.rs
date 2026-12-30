@@ -9,8 +9,11 @@ use std::time::Duration;
 /// Default chat reactions (`fleetd/defaults.d/console.json` `console.chat_reacts`).
 pub const DEFAULT_CHAT_REACTS: &[&str] = &["👍", "🎉", "🔥", "❤️", "👀"];
 
-/// Default skill homes (`fleetd/defaults.d/console.json` `console.skill_homes`).
+/// Default skill homes listed by the Configs page.
 pub const DEFAULT_SKILL_HOMES: &[&str] = &["~/.claude/skills", "~/.claude-homes/*/skills"];
+
+/// Default read-only friction census argv used by `/rainbow-compact` and `/guards`.
+pub const DEFAULT_FRICTION_ARGV: &[&str] = &["fleet", "friction", "--days", "7", "--json"];
 
 /// Default ledger projects (`console.ledger_projects`).
 pub const DEFAULT_LEDGER_PROJECTS: &[&str] = &["fleet"];
@@ -137,7 +140,8 @@ settings_struct! {
         tls_outside_port: u16 = 0,
         window_ttl_s: u64 = 43_200,
         window_request_s: u64 = 120,
-        /// The program that speaks a phone call, as a list of words; empty (as shipped): no calls.
+        /// A program of one's own that speaks a phone call, as a list of words; empty (as shipped): the release's own, where
+        /// this computer has what it needs.
         call_program: Vec<String> = Vec::new(),
         call_port: u16 = 5070,
         write_routes: BTreeSet<String> = crate::registry::default_write_routes().clone(),
@@ -190,6 +194,7 @@ settings_struct! {
         vitals_ttl_s: f64 = 60.0,
         fabd_ttl_s: f64 = 15.0,
         skill_homes: Vec<String> = owned(DEFAULT_SKILL_HOMES),
+        friction_argv: Vec<String> = owned(DEFAULT_FRICTION_ARGV),
         /// `console.node_history_dir`: where example-project's node-history writes history.json and history.html (/node-history).
         node_history_dir: String = "~/.cache/pack-vitals".into(),
         node_history_max_bytes: usize = 67_108_864,
@@ -297,14 +302,6 @@ fn ov_u64_between(map: &Map<String, Value>, key: &str, min: u64, max: u64, dst: 
     }
 }
 
-fn ov_usize_between(map: &Map<String, Value>, key: &str, min: u64, max: u64, dst: &mut usize) {
-    if let Some(v) = map.get(key).and_then(Value::as_u64).filter(|n| (min..=max).contains(n)) {
-        if let Ok(n) = usize::try_from(v) {
-            *dst = n;
-        }
-    }
-}
-
 fn ov_f64_between(map: &Map<String, Value>, key: &str, min: f64, max: f64, dst: &mut f64) {
     if let Some(v) = map.get(key).and_then(Value::as_f64).filter(|n| n.is_finite() && (min..=max).contains(n)) {
         *dst = v;
@@ -320,12 +317,6 @@ fn ov_words(map: &Map<String, Value>, key: &str, dst: &mut Vec<String>) {
     let Some(arr) = raw.as_array() else { return };
     if arr.iter().all(|v| v.as_str().is_some()) {
         *dst = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
-    }
-}
-
-fn ov_choice(map: &Map<String, Value>, key: &str, choices: &[&str], dst: &mut String) {
-    if let Some(v) = map.get(key).and_then(Value::as_str).filter(|v| choices.contains(v)) {
-        *dst = v.to_owned();
     }
 }
 
@@ -486,11 +477,8 @@ impl ConsoleSettings {
         ov_f64_max(map, "console.gauge_refresh_after_s", 86_400.0, &mut self.gauge_refresh_after_s);
         ov_f64_max(map, "console.memo_idle_s", 86_400.0, &mut self.memo_idle_s);
         ov_f64_max(map, "console.memo_hidden_idle_s", 86_400.0, &mut self.memo_hidden_idle_s);
-        ov_f64_max(map, "console.page_window_s", 604_800.0, &mut self.page_window_s);
-        ov_f64_max(map, "console.page_start_grace_s", 3_600.0, &mut self.page_start_grace_s);
 
         // The catalog keys the struct already holds. A value outside the catalog's bounds keeps the default.
-        ov_usize_between(map, "console.chat_rooms_shown", 1, 10_000, &mut self.chat_rooms_shown);
         ov_f64_between(map, "console.lanes_ttl_s", 0.0, 3_600.0, &mut self.lanes_ttl_s);
         ov_words(map, "console.ledger_projects", &mut self.ledger_projects);
         if let Some(v) = nonempty_str(map, "console.timezone").or_else(|| nonempty_str(map, "fabd_node.reboot_window_tz")) {
@@ -503,8 +491,8 @@ impl ConsoleSettings {
         ov_words(map, "console.readonly_ledgers", &mut self.readonly_ledgers);
         // 0 is "until I sign out"; a value out of range or of another kind leaves what stood.
         ov_u64_between(map, WINDOW_TTL, 0, 2_592_000, &mut self.window_ttl_s);
+        ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
         ov_words(map, "console.call_program", &mut self.call_program);
-        ov_choice(map, "user.mode", &["vibecoder", "engineer"], &mut self.user_mode);
     }
 }
 
@@ -567,26 +555,17 @@ mod tests {
     fn a_host_override_reaches_each_catalog_key_the_console_holds() {
         let mut settings = ConsoleSettings::default();
         let doc = json!({
-            "console.chat_rooms_shown": 15,
             "console.lanes_ttl_s": 45.0,
-            "user.mode": "engineer",
         });
         settings.apply_overrides(doc.as_object().unwrap());
         assert_eq!(settings.tray_max, 20);
-        assert_eq!(settings.chat_rooms_shown, 15);
+        assert_eq!(settings.chat_rooms_shown, 30);
         assert_eq!(settings.lanes_ttl_s, 45.0);
         assert_eq!(settings.notice, "");
         assert_eq!(settings.chat_ttl_s, 10.0);
         assert_eq!(settings.budgets.bytes.get("chat"), Some(&114_688));
         assert_eq!(settings.budgets.bytes.get("*"), Some(&65_536));
-        assert_eq!(settings.user_mode, "engineer");
-
-        let mut kept = ConsoleSettings::default();
-        kept.apply_overrides(json!({
-            "user.mode": "nope",
-        }).as_object().unwrap());
-        assert_eq!(kept.tray_max, 20);
-        assert_eq!(kept.user_mode, "vibecoder");
+        assert_eq!(settings.user_mode, "vibecoder");
     }
 
     #[test]
@@ -685,5 +664,27 @@ impl OwnerDoorSettings {
         ov_u64_between(map, "owner_web.device_ttl_s", 30, 7_776_000, &mut self.device_ttl_s);
         ov_u64_between(map, "owner_web.exchange_ttl_s", 10, 3_600, &mut self.exchange_ttl_s);
         ov_u64_between(map, "owner_web.handoff_ttl_s", 30, 86_400, &mut self.handoff_ttl_s);
+    }
+}
+
+#[cfg(test)]
+mod owner_door_settings_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn owner_door_settings_apply_overrides_reads_ttl_keys() {
+        let mut s = OwnerDoorSettings::default();
+        let doc = json!({
+            "owner_web.session_ttl_s": 1200,
+            "owner_web.device_ttl_s": 86_400,
+            "owner_web.exchange_ttl_s": 45,
+            "owner_web.handoff_ttl_s": 600,
+        });
+        s.apply_overrides(doc.as_object().unwrap());
+        assert_eq!(s.session_ttl_s, 1200);
+        assert_eq!(s.device_ttl_s, 86_400);
+        assert_eq!(s.exchange_ttl_s, 45);
+        assert_eq!(s.handoff_ttl_s, 600);
     }
 }

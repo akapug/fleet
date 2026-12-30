@@ -822,8 +822,8 @@ fn undated(r: &Value) -> String {
 }
 
 fn lasts_text(r: &Value, fig: &Value, now: f64) -> String {
-    // The member's own pace basis (fold::pace_basis: its recent pace when a burst or lull departs from the dry window's),
-    // else the pool's dry window for a fold that named none.
+    // The member's own pace basis (fold::pace_basis: its recent pace when a lull, or a burst that empties it within the dry
+    // window, departs from the dry window's), else the pool's dry window for a fold that named none.
     let word = r["basis"]["window"].as_str().or_else(|| fig["dry"]["window"].as_str()).map(str::to_owned).or_else(|| {
         r["pace"].as_array().and_then(|p| p.last()).and_then(|p| p["window"].as_str()).map(str::to_owned)
     }).unwrap_or_else(|| "24h".into());
@@ -869,7 +869,9 @@ fn row_text(r: &Value, fig: &Value, now: f64, sized: bool) -> String {
     if state == "unread" {
         return format!("{head} UNKNOWN ({})", r["why"].as_str().filter(|w| !w.is_empty()).unwrap_or("never read"));
     }
-    let mut age_said = num(&r["read_at"]).map_or_else(|| "never read".into(), |at| format!("read {} ago", age_dh(now - at)));
+    let mut age_said = num(&r["read_at"]).map_or_else(|| "never read".into(), |at| {
+        if r["source"] == crate::statusreading::SOURCE { crate::statusreading::said(now - at) } else { format!("read {} ago", age_dh(now - at)) }
+    });
     if r["stated"].is_object() {
         age_said = format!("stated ({} by {}), {age_said}", r["stated"]["source"].as_str().unwrap_or("?"), r["stated"]["by"].as_str().unwrap_or("?"));
     }

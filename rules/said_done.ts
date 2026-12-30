@@ -494,6 +494,8 @@ const SEGMENT = pyRe(String.raw`[^a-z0-9]+`);
 const BODY_FILE = pyRe(String.raw`--body-file\s+(\S+)`);
 const BODY_SUBST = pyRe(String.raw`"\$\(\s*cat\s+([^)\s]+)\s*\)"|\`cat\s+([^\`\s]+)\``);
 const CHAT_BODY = pyRe(String.raw`\bfleet chat (?:post|reply|dm)\b`);
+const REPL_TOOLS = new Set(["REPL", "Eval"]);
+const REPL_ACT = pyRe(String.raw`\btools\.(?:Monitor|CronCreate|Agent|ScheduleWakeup)\(`);
 /** The seat's own pronoun: a clause holding it is the seat's, whoever else it names. */
 const FIRST = pyRe(String.raw`\bI\b`);
 /** A clause's subject word: its first word, an @ and a possessive dropped (a seat name whole, hyphens and all). */
@@ -536,6 +538,7 @@ interface Act {
   readonly to: Set<string>;
   readonly unread: string | null;
   readonly tasks: Set<string>;
+  readonly whole?: boolean;
 }
 interface Said {
   readonly sentence: string;
@@ -773,6 +776,7 @@ function acts(parts: readonly Part[], results: { readonly [id: string]: string }
     let t: string;
     let kind: string | null;
     let unread: string | null;
+    let whole = false;
     if (name === "Bash") {
       t = text(pairsGet(args, "command"));
       const [body, why] = bodyText(t, w);
@@ -780,6 +784,11 @@ function acts(parts: readonly Part[], results: { readonly [id: string]: string }
       t = t + "\n" + body;
       kind = search(dcmd, t) ? DELEGATE : search(docmd, t) ? DO : null;
       if (!kind && unread && search(CHAT_BODY, t)) kind = DELEGATE;
+    } else if (REPL_TOOLS.has(name)) {
+      t = text(pairsGet(args, "code"));
+      kind = search(REPL_ACT, t) !== null || search(CHAT_BODY, t) !== null ? DELEGATE : null;
+      whole = true;
+      unread = null;
     } else {
       t = args.filter(([, v]) => typeof v === "string").map(([, v]) => v as string).join(" ");
       kind = delegate.has(name) ? DELEGATE : doTools.has(name) ? DO : null;
@@ -794,7 +803,7 @@ function acts(parts: readonly Part[], results: { readonly [id: string]: string }
     if (name === "SendMessage" && typeof sendTo === "string") to.add(sendTo.toLowerCase());
     const tasks: Set<string> = new Set(findall(TASK, t).map((m) => m[0]));
     for (const m of findall(TASK, saidBack)) tasks.add(m[0]);
-    out.push({ kind, tool: name, text: t, to, unread, tasks });
+    out.push({ kind, tool: name, text: t, to, unread, tasks, whole });
   }
   return out;
 }
@@ -850,7 +859,7 @@ function match(promiseWords: Set<string>, act: Act, w: World, sentence: string |
     const hit = sorted(Array.from(named).filter((tok) => hay.includes(tok)));
     return hit.length > 0 ? hit : null;
   }
-  const theirs = words(head(act.text, int(w.get(K_ACT_CHARS), K_ACT_CHARS)), w);
+  const theirs = words(act.whole ? act.text : head(act.text, int(w.get(K_ACT_CHARS), K_ACT_CHARS)), w);
   const shared = new Set(Array.from(promiseWords).filter((x) => theirs.has(x)));
   if (promiseWords.size === 0 || shared.size < int(w.get(K_MATCH), K_MATCH)) return null;
   return 100 * shared.size >= int(w.get(K_SHARE), K_SHARE) * promiseWords.size ? sorted(shared) : null;

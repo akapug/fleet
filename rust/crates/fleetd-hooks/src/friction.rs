@@ -24,7 +24,7 @@ const FRICTION_CACHE_MAX: usize = 64;
 /// Only persist on-disk checkpoints for friction files at least this large (avoids tiny test churn).
 const FRICTION_CKPT_MIN_BYTES: u64 = 64 << 10;
 const FRICTION_CKPT_STAMP: &str = "fleetd-hooks/friction-fold/v3";
-pub(super) const FRICTION_FOLD_VERSION: u8 = 4;
+pub(super) const FRICTION_FOLD_VERSION: u8 = 5;
 pub(crate) const FRICTION_TAIL_MAX_BYTES: usize = 8 << 20;
 const INDEX_CKPT_WRITE_EVERY_S: f64 = 300.0;
 
@@ -341,47 +341,6 @@ where
     Ok(Some(arc))
 }
 
-#[derive(Clone, Serialize, Deserialize)]
-struct CachedCensusHour {
-    min_ts: f64,
-    max_ts: f64,
-    first_off: u64,
-    last_end_off: u64,
-    agg: CensusAgg,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CachedCensusFile {
-    #[serde(default)]
-    version: u8,
-    path: PathBuf,
-    prefix: String,
-    excluded: Vec<String>,
-    cursor: FileCursor,
-    invalid: i64,
-    hours: BTreeMap<i64, CachedCensusHour>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CachedCostHour {
-    min_ts: f64,
-    max_ts: f64,
-    first_off: u64,
-    last_end_off: u64,
-    counts: BTreeMap<String, i64>,
-}
-
-#[derive(Clone, Serialize, Deserialize)]
-struct CachedCostFile {
-    #[serde(default)]
-    version: u8,
-    path: PathBuf,
-    excluded: Vec<String>,
-    cursor: FileCursor,
-    invalid: i64,
-    hours: BTreeMap<i64, CachedCostHour>,
-}
-
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct CachedIndexFile {
     path: PathBuf,
@@ -407,16 +366,19 @@ impl CachedIndexFile {
     }
 }
 
-static CENSUS_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedCensusFile>>>> = OnceLock::new();
-static COST_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedCostFile>>>> = OnceLock::new();
+type CensusCache = Mutex<Vec<Arc<FoldState<CensusAgg>>>>;
+type CostCache = Mutex<Vec<Arc<FoldState<BTreeMap<String, i64>>>>>;
+
+static CENSUS_FILE_CACHE: OnceLock<CensusCache> = OnceLock::new();
+static COST_FILE_CACHE: OnceLock<CostCache> = OnceLock::new();
 static INDEX_FILE_CACHE: OnceLock<Mutex<Vec<Arc<CachedIndexFile>>>> = OnceLock::new();
 static INDEX_CKPT_CADENCE: OnceLock<CkptCadenceMap> = OnceLock::new();
 
-fn census_cache() -> &'static Mutex<Vec<Arc<CachedCensusFile>>> {
+fn census_cache() -> &'static CensusCache {
     CENSUS_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn cost_cache() -> &'static Mutex<Vec<Arc<CachedCostFile>>> {
+fn cost_cache() -> &'static CostCache {
     COST_FILE_CACHE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -583,61 +545,82 @@ fn for_each_straddling_line(
     Ok(true)
 }
 
-fn apply_cached_census(
-    cached: &CachedCensusFile,
-    path: &Path,
-    open_file: Option<&mut std::fs::File>,
-    census: &mut Census,
-) -> std::io::Result<bool> {
-    let straddling: Vec<(i64, u64, u64)> = cached.hours.iter()
-        .filter(|(_, s)| s.max_ts >= census.since && s.min_ts <= census.until && !(s.min_ts >= census.since && s.max_ts <= census.until))
-        .map(|(&hr, s)| (hr, s.first_off, s.last_end_off))
-        .collect();
-    let merge_whole = |census: &mut Census| {
-        census.invalid += cached.invalid;
-        for slot in cached.hours.values() {
-            if slot.min_ts >= census.since && slot.max_ts <= census.until {
-                census.agg.merge(&slot.agg);
-            }
-        }
-    };
-    if straddling.is_empty() {
-        merge_whole(census);
-        return Ok(true);
-    }
-    let mut matched = Vec::new();
-    if !for_each_straddling_line(path, cached.cursor.stamp, open_file, &straddling, |hr, row| {
-        if excluded(row, &census.excluded) { return; }
-        let at = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc);
-        let guard = token_of(row.get("guard"));
-        if row.get("kind").and_then(Value::as_str) != Some(DECLARED) && (guard.is_empty() || at.is_none()) { return; }
-        if let Some(at_f64) = at.map(UtcTimestamp::as_unix_f64) {
-            if hour_bucket(at_f64) == hr && (census.since..=census.until).contains(&at_f64) {
-                matched.push((row.clone(), at_f64, guard));
-            }
-        }
-    })? {
-        return Ok(false);
-    }
-    merge_whole(census);
-    for (row, at_f64, guard) in matched {
-        census.agg.record_row(&row, at_f64, &guard, &census.prefix);
-    }
-    Ok(true)
+/// One hour slot of a cached fold: the bounds the straddle filter reads and the kind's own aggregate.
+#[derive(Clone, Serialize, Deserialize)]
+struct HourSlot<T> {
+    min_ts: f64,
+    max_ts: f64,
+    first_off: u64,
+    last_end_off: u64,
+    agg: T,
 }
 
-fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
-    let prefix = census.prefix.clone();
-    let excluded_list = census.excluded.clone();
+/// A generation's fold state: the cursor, the invalid count, and the hour slots.
+#[derive(Clone, Serialize, Deserialize)]
+struct FoldState<T> {
+    #[serde(default)]
+    version: u8,
+    path: PathBuf,
+    prefix: String,
+    excluded: Vec<String>,
+    cursor: FileCursor,
+    invalid: i64,
+    hours: BTreeMap<i64, HourSlot<T>>,
+}
+
+/// A row a rescan matched inside the window, ready to be recorded into the answer.
+struct Matched<T> {
+    row: Value,
+    at: f64,
+    payload: T,
+}
+
+/// How one decoded row contributes to a fold: `Counted(at)` when it is a counted row with its unix-second time,
+/// `Skip` when it is not this fold's kind (or is excluded), `Invalid` when it is a row that counts as invalid.
+/// The exclusion-vs-invalid order is the fold's own decision, made once per fold kind below.
+enum RowVerdict {
+    Invalid,
+    Skip,
+    Counted(f64),
+}
+
+/// What a fold accumulates into: the invalid count, how a row is turned into a slot's payload, and how a row, a
+/// whole slot, or a rescanned row is recorded into the answer. One impl per fold kind.
+trait FoldAcc {
+    type Agg: Clone + Default + Serialize + serde::de::DeserializeOwned;
+    fn agg_of(&mut self, row: &Value) -> Self::Agg;
+    fn add_invalid(&mut self, n: i64);
+    fn apply_slot(&mut self, agg: &Self::Agg);
+    fn apply_row(&mut self, row: &Value, at: f64, agg: &Self::Agg);
+    /// Update an aggregate with a row, without needing &mut self. Used during scan to build cached hour slots.
+    fn update_agg(agg: &mut Self::Agg, row: &Value, at: f64, prefix: &str);
+}
+
+/// Fold one generation through the shared hour-fold driver. `state` is the answer accumulator (it carries the
+/// window bounds, the invalid count and the fold's own apply); the fold kind says how a row counts through
+/// `verdict` and nothing else — the read, the cursor and the straddling hours live here once, for every fold kind.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn fold_hour_generation<T: FoldAcc<Agg = A>, A: Clone + Default + Serialize + serde::de::DeserializeOwned>(
+    cache: &Mutex<Vec<Arc<FoldState<A>>>>,
+    ckpt: &'static str,
+    path: &Path,
+    excluded_list: &[String],
+    since: f64,
+    until: f64,
+    state: &mut T,
+    verdict: fn(&Value, &[String]) -> RowVerdict,
+    prefix: &str,
+) -> std::io::Result<()> {
+    // Collect extra invalids and rows (unterminated lines) as locals, not touching `state`.
     let mut extra_invalid = 0_i64;
-    let mut extra_rows: Vec<(Value, f64, String)> = Vec::new();
+    let mut extra_rows: Vec<(Value, f64)> = Vec::new();
     let _ = fold_generation_cached(
-        census_cache(),
+        cache,
         path,
-        "census",
+        ckpt,
         None,
         |e| e.path == path && e.prefix == prefix && e.excluded == excluded_list,
-        |a, b| a.path == b.path && a.prefix == b.prefix && a.excluded == b.excluded,
+        |a, b| a.path == b.path && a.prefix == prefix && a.excluded == b.excluded,
         |loaded| {
             if loaded.version != FRICTION_FOLD_VERSION || loaded.prefix != prefix || loaded.excluded != excluded_list {
                 return false;
@@ -647,16 +630,48 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
         },
         |e| &e.cursor,
         |e| &mut e.cursor,
-        || CachedCensusFile {
+        || FoldState {
             version: FRICTION_FOLD_VERSION,
             path: path.to_path_buf(),
-            prefix: prefix.clone(),
-            excluded: excluded_list.clone(),
+            prefix: prefix.to_string(),
+            excluded: excluded_list.to_vec(),
             cursor: FileCursor::default(),
             invalid: 0,
             hours: BTreeMap::new(),
         },
-        |cached, open_file| apply_cached_census(cached, path, open_file, census),
+        |cached, open_file| {
+            // Rescan straddling hours (slots that partially overlap the window) and apply matched rows.
+            // This runs FIRST: when the read answers false (the file changed under us), fold_generation_cached
+            // goes on and calls this closure again after a rescan, so nothing may touch `state` before it.
+            let straddling: Vec<(i64, u64, u64)> = cached.hours.iter()
+                .filter(|(_, s)| s.max_ts >= since && s.min_ts <= until && !(s.min_ts >= since && s.max_ts <= until))
+                .map(|(&hr, s)| (hr, s.first_off, s.last_end_off))
+                .collect();
+
+            if !straddling.is_empty() {
+                let mut matched: Vec<Matched<A>> = Vec::new();
+                if !for_each_straddling_line(path, cached.cursor.stamp, open_file, &straddling, |hr, row| {
+                    if let RowVerdict::Counted(at) = verdict(row, excluded_list) {
+                        if hour_bucket(at) == hr && (since..=until).contains(&at) {
+                            matched.push(Matched { row: row.clone(), at, payload: state.agg_of(row) });
+                        }
+                    }
+                })? {
+                    return Ok(false);
+                }
+                for m in matched {
+                    state.apply_row(&m.row, m.at, &m.payload);
+                }
+            }
+            // Apply the cached state to the answer, only after the straddle read succeeded.
+            state.add_invalid(cached.invalid);
+            for slot in cached.hours.values() {
+                if slot.min_ts >= since && slot.max_ts <= until {
+                    state.apply_slot(&slot.agg);
+                }
+            }
+            Ok(true)
+        },
         |file, start_off, entry| {
             fleetd_infra::lines::Lines::new(&*file, start_off).for_each(|line| {
                 let end_off = line.at.saturating_add(line.len);
@@ -671,96 +686,157 @@ fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
                 let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
                     return;
                 };
-                if excluded(&row, &excluded_list) {
-                    return;
-                }
-                let at = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc);
-                let guard = token_of(row.get("guard"));
-                if row.get("kind").and_then(Value::as_str) != Some(DECLARED) && (guard.is_empty() || at.is_none()) {
-                    if line.terminated {
-                        entry.invalid += 1;
-                    } else {
-                        extra_invalid += 1;
+                match verdict(&row, excluded_list) {
+                    RowVerdict::Invalid => {
+                        if line.terminated {
+                            entry.invalid += 1;
+                        } else {
+                            extra_invalid += 1;
+                        }
                     }
-                    return;
+                    RowVerdict::Skip => {}
+                    RowVerdict::Counted(at) => {
+                        if !line.terminated {
+                            // Counted but never saved: collect for later application to the answer.
+                            extra_rows.push((row, at));
+                            return;
+                        }
+                        let slot = entry.hours.entry(hour_bucket(at)).or_insert_with(|| HourSlot {
+                            min_ts: at,
+                            max_ts: at,
+                            first_off: line.at,
+                            last_end_off: end_off,
+                            agg: A::default(),
+                        });
+                        slot.min_ts = slot.min_ts.min(at);
+                        slot.max_ts = slot.max_ts.max(at);
+                        slot.first_off = slot.first_off.min(line.at);
+                        slot.last_end_off = slot.last_end_off.max(end_off);
+                        // Update the slot's aggregate using the fold kind's update logic.
+                        T::update_agg(&mut slot.agg, &row, at, prefix);
+                    }
                 }
-                let Some(at_f64) = at.map(UtcTimestamp::as_unix_f64) else {
-                    return;
-                };
-                if !line.terminated {
-                    extra_rows.push((row, at_f64, guard));
-                    return;
-                }
-                let hr = hour_bucket(at_f64);
-                let slot = entry.hours.entry(hr).or_insert_with(|| CachedCensusHour {
-                    min_ts: at_f64,
-                    max_ts: at_f64,
-                    first_off: line.at,
-                    last_end_off: end_off,
-                    agg: CensusAgg::default(),
-                });
-                slot.min_ts = slot.min_ts.min(at_f64);
-                slot.max_ts = slot.max_ts.max(at_f64);
-                slot.first_off = slot.first_off.min(line.at);
-                slot.last_end_off = slot.last_end_off.max(end_off);
-                slot.agg.record_row(&row, at_f64, &guard, &prefix);
             })
             .map(|_| ())
         },
     )?;
-    census.invalid += extra_invalid;
-    for (row, at_f64, guard) in extra_rows {
-        if (census.since..=census.until).contains(&at_f64) {
-            census.agg.record_row(&row, at_f64, &guard, &census.prefix);
+
+    // Apply extra invalids and rows (unterminated lines) to the answer.
+    state.add_invalid(extra_invalid);
+    for (row, at) in extra_rows {
+        if (since..=until).contains(&at) {
+            state.apply_row(&row, at, &T::Agg::default());
         }
     }
+
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_cached_cost(
-    cached: &CachedCostFile,
-    path: &Path,
-    open_file: Option<&mut std::fs::File>,
-    excluded_prefixes: &[String],
-    since: f64,
-    now: f64,
-    counts: &mut BTreeMap<String, i64>,
-    invalid: &mut i64,
-) -> std::io::Result<bool> {
-    let straddling: Vec<(i64, u64, u64)> = cached.hours.iter()
-        .filter(|(_, s)| s.max_ts >= since && s.min_ts <= now && !(s.min_ts >= since && s.max_ts <= now))
-        .map(|(&hr, s)| (hr, s.first_off, s.last_end_off))
-        .collect();
-    let merge_whole = |counts: &mut BTreeMap<String, i64>, invalid: &mut i64| {
-        *invalid += cached.invalid;
-        for slot in cached.hours.values() {
-            if slot.min_ts >= since && slot.max_ts <= now {
-                for (k, n) in &slot.counts {
-                    *counts.entry(k.clone()).or_default() += *n;
-                }
-            }
+/// The census fold: `Census` is the answer accumulator; a slot holds a [`CensusAgg`].
+struct CensusFold<'a> {
+    census: &'a mut Census,
+}
+
+impl FoldAcc for CensusFold<'_> {
+    type Agg = CensusAgg;
+    fn agg_of(&mut self, row: &Value) -> CensusAgg {
+        let mut agg = CensusAgg::default();
+        let guard = token_of(row.get("guard"));
+        agg.record_row(row, 0.0, &guard, &self.census.prefix);
+        agg
+    }
+    fn add_invalid(&mut self, n: i64) {
+        self.census.invalid += n;
+    }
+    fn apply_slot(&mut self, agg: &CensusAgg) {
+        self.census.agg.merge(agg);
+    }
+    fn apply_row(&mut self, row: &Value, at: f64, _agg: &CensusAgg) {
+        let guard = token_of(row.get("guard"));
+        self.census.agg.record_row(row, at, &guard, &self.census.prefix);
+    }
+    fn update_agg(agg: &mut CensusAgg, row: &Value, at: f64, prefix: &str) {
+        let guard = token_of(row.get("guard"));
+        agg.record_row(row, at, &guard, prefix);
+    }
+}
+
+/// The cost fold: `CostFold` is the answer accumulator; a slot holds the counts map.
+struct CostFold<'a> {
+    counts: &'a mut BTreeMap<String, i64>,
+    invalid: &'a mut i64,
+}
+
+impl FoldAcc for CostFold<'_> {
+    type Agg = BTreeMap<String, i64>;
+    fn agg_of(&mut self, row: &Value) -> BTreeMap<String, i64> {
+        let mut agg = BTreeMap::new();
+        *agg.entry(cost_key(row)).or_default() += 1;
+        agg
+    }
+    fn add_invalid(&mut self, n: i64) {
+        *self.invalid += n;
+    }
+    fn apply_slot(&mut self, agg: &BTreeMap<String, i64>) {
+        for (k, n) in agg {
+            *self.counts.entry(k.clone()).or_default() += *n;
         }
+    }
+    fn apply_row(&mut self, row: &Value, _at: f64, _agg: &BTreeMap<String, i64>) {
+        *self.counts.entry(cost_key(row)).or_default() += 1;
+    }
+    fn update_agg(agg: &mut BTreeMap<String, i64>, row: &Value, _at: f64, _prefix: &str) {
+        *agg.entry(cost_key(row)).or_default() += 1;
+    }
+}
+
+/// A census row of kind `declared` needs no guard and no time; any other row counts only with a readable `ts` and a
+/// non-empty guard. Exclusion is checked FIRST: a row outside the project list is left out before its time is read.
+fn census_verdict(row: &Value, prefixes: &[String]) -> RowVerdict {
+    if excluded(row, prefixes) {
+        return RowVerdict::Skip;
+    }
+    let at = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
+    let guard = token_of(row.get("guard"));
+    if row.get("kind").and_then(Value::as_str) != Some(DECLARED) && (guard.is_empty() || at.is_none()) {
+        return RowVerdict::Invalid;
+    }
+    at.map_or(RowVerdict::Skip, RowVerdict::Counted)
+}
+
+/// A refusal row is counted with a readable `ts`; a non-refusal kind is skipped before its time is read. Exclusion
+/// is checked LAST (time first): a row outside the project list with no readable time counts as invalid, exactly as
+/// today's cost fold does.
+fn cost_verdict(row: &Value, prefixes: &[String]) -> RowVerdict {
+    if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
+        return RowVerdict::Skip;
+    }
+    let at = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64);
+    let Some(at) = at else {
+        return RowVerdict::Invalid;
     };
-    if straddling.is_empty() {
-        merge_whole(counts, invalid);
-        return Ok(true);
+    if excluded(row, prefixes) {
+        return RowVerdict::Skip;
     }
-    let mut keys = Vec::new();
-    if !for_each_straddling_line(path, cached.cursor.stamp, open_file, &straddling, |hr, row| {
-        if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) { return; }
-        let Some(at) = row.get("ts").and_then(Value::as_str).and_then(UtcTimestamp::parse_iso_utc).map(UtcTimestamp::as_unix_f64) else { return };
-        if hour_bucket(at) == hr && since <= at && at <= now && !excluded(row, excluded_prefixes) {
-            keys.push(cost_key(row));
-        }
-    })? {
-        return Ok(false);
-    }
-    merge_whole(counts, invalid);
-    for key in keys {
-        *counts.entry(key).or_default() += 1;
-    }
-    Ok(true)
+    RowVerdict::Counted(at)
+}
+
+fn fold_census_file(path: &Path, census: &mut Census) -> std::io::Result<()> {
+    let since = census.since;
+    let until = census.until;
+    let prefix = census.prefix.clone();
+    let mut acc = CensusFold { census };
+    fold_hour_generation(
+        census_cache(),
+        "census",
+        path,
+        &acc.census.excluded.clone(),
+        since,
+        until,
+        &mut acc,
+        census_verdict,
+        &prefix,
+    )
 }
 
 fn fold_cost_file(
@@ -771,95 +847,18 @@ fn fold_cost_file(
     counts: &mut BTreeMap<String, i64>,
     invalid: &mut i64,
 ) -> std::io::Result<()> {
-    let mut extra_invalid = 0_i64;
-    let mut extra_keys: Vec<String> = Vec::new();
-    let _ = fold_generation_cached(
+    let mut acc = CostFold { counts, invalid };
+    fold_hour_generation(
         cost_cache(),
-        path,
         "cost",
-        None,
-        |e| e.path == path && e.excluded == excluded_prefixes,
-        |a, b| a.path == b.path && a.excluded == b.excluded,
-        |loaded| {
-            if loaded.version != FRICTION_FOLD_VERSION || loaded.excluded != excluded_prefixes {
-                return false;
-            }
-            loaded.path = path.to_path_buf();
-            true
-        },
-        |e| &e.cursor,
-        |e| &mut e.cursor,
-        || CachedCostFile {
-            version: FRICTION_FOLD_VERSION,
-            path: path.to_path_buf(),
-            excluded: excluded_prefixes.to_vec(),
-            cursor: FileCursor::default(),
-            invalid: 0,
-            hours: BTreeMap::new(),
-        },
-        |cached, open_file| apply_cached_cost(cached, path, open_file, excluded_prefixes, since, now, counts, invalid),
-        |file, start_off, entry| {
-            fleetd_infra::lines::Lines::new(&*file, start_off).for_each(|line| {
-                let end_off = line.at.saturating_add(line.len);
-                if line.terminated {
-                    entry.cursor.read_to = end_off;
-                }
-                if line.over_long {
-                    return;
-                }
-                let raw = line.bytes();
-                let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
-                let Ok(row) = fleetd_infra::json::decode::<Value>(stripped) else {
-                    return;
-                };
-                if row.get("kind").and_then(Value::as_str).is_some_and(|k| NON_REFUSAL_KINDS.contains(&k)) {
-                    return;
-                }
-                let Some(at) = row
-                    .get("ts")
-                    .and_then(Value::as_str)
-                    .and_then(UtcTimestamp::parse_iso_utc)
-                    .map(UtcTimestamp::as_unix_f64)
-                else {
-                    if line.terminated {
-                        entry.invalid += 1;
-                    } else {
-                        extra_invalid += 1;
-                    }
-                    return;
-                };
-                if excluded(&row, excluded_prefixes) {
-                    return;
-                }
-                let key = cost_key(&row);
-                if !line.terminated {
-                    if since <= at && at <= now {
-                        extra_keys.push(key);
-                    }
-                    return;
-                }
-                let hr = hour_bucket(at);
-                let slot = entry.hours.entry(hr).or_insert_with(|| CachedCostHour {
-                    min_ts: at,
-                    max_ts: at,
-                    first_off: line.at,
-                    last_end_off: end_off,
-                    counts: BTreeMap::new(),
-                });
-                slot.min_ts = slot.min_ts.min(at);
-                slot.max_ts = slot.max_ts.max(at);
-                slot.first_off = slot.first_off.min(line.at);
-                slot.last_end_off = slot.last_end_off.max(end_off);
-                *slot.counts.entry(key).or_default() += 1;
-            })
-            .map(|_| ())
-        },
-    )?;
-    *invalid += extra_invalid;
-    for key in extra_keys {
-        *counts.entry(key).or_default() += 1;
-    }
-    Ok(())
+        path,
+        excluded_prefixes,
+        since,
+        now,
+        &mut acc,
+        cost_verdict,
+        "", // cost fold does not use prefix
+    )
 }
 
 use fleetd_infra::duty::{CliAnswer, Refusal};
@@ -987,7 +986,7 @@ pub fn serve_with(
         _ => args,
     };
     if args.first().map(String::as_str) == Some("cost") {
-        return cost_serve(global_dir, map, &args[1..], now);
+        return cost_serve_with_source_bytes_cap(global_dir, map, &args[1..], now, None);
     }
     let settings = Settings::of(map);
     let (mut days, mut by_seat, mut want_json) = (WINDOW_DAYS, false, false);
@@ -1016,12 +1015,6 @@ pub fn serve_with(
         return Ok(json_answer(&value));
     }
     Ok(CliAnswer::out(0, census_lines(&value, days, by_seat, settings.checks_shown)))
-}
-
-fn cost_source_bytes_of(map: &BTreeMap<String, Value>) -> Option<u64> {
-    map.get("friction.cost_source_bytes")
-        .and_then(|v| (!v.is_boolean()).then(|| v.as_u64()).flatten())
-        .filter(|&n| n > 0)
 }
 
 /// Maximum metadata inventory files examined by `fleet friction cost`.
@@ -1193,7 +1186,13 @@ fn autopilot_status(global_dir: &Path, _map: &BTreeMap<String, Value>) -> CliAns
 
 const MARK: &str = "[fleet/friction-autopilot:";
 
-fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String], now: f64) -> Result<CliAnswer, Refusal> {
+pub fn cost_serve_with_source_bytes_cap(
+    global_dir: &Path,
+    map: &BTreeMap<String, Value>,
+    args: &[String],
+    now: f64,
+    source_bytes_cap: Option<u64>,
+) -> Result<CliAnswer, Refusal> {
     const COST_USAGE: &str = "usage: fleet friction cost [--days N] [--top N|--all] [--json]\n  Read-only refusal-event counts over the retained window; --top and --all change only the view.";
     let (mut days, mut top, mut want_json, mut everything) = (None, None, false, false);
     let mut rest = args;
@@ -1220,7 +1219,6 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
     let settings = Settings::of(map);
     let days = days.unwrap_or(WINDOW_DAYS);
     let top = top.unwrap_or(COST_TOP_DEFAULT);
-    let source_bytes_cap = cost_source_bytes_of(map);
     let since = now - days as f64 * 86_400.0;
     let ledger = global_dir.join(".state").join("friction.jsonl");
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
@@ -1237,7 +1235,7 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
                     if source_bytes > source_bytes_cap {
                         unreadable = true;
                         unreadable_reason = Some(format!(
-                            "source exceeds friction.cost_source_bytes ({source_bytes} > {source_bytes_cap})"
+                            "source exceeds cost source byte cap ({source_bytes} > {source_bytes_cap})"
                         ));
                         break;
                     }
@@ -1310,6 +1308,12 @@ fn cost_serve(global_dir: &Path, map: &BTreeMap<String, Value>, args: &[String],
     }
     let mut lines = vec![format!("rule cost proxy: {start} .. {end}; full-window coverage UNKNOWN")];
     lines.push(format!("refusals: {status}; invalid rows {invalid}; units events/retained-window"));
+    if unreadable {
+        lines.push(format!(
+            "not zero refusals: {}",
+            unreadable_reason.as_deref().unwrap_or("unreadable: OSError")
+        ));
+    }
     for entry in &entries {
         lines.push(format!(
             "  {:>7}  {}  valid_until=UNKNOWN; legitimate UNKNOWN; harm UNKNOWN; keep/UNKNOWN",

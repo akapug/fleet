@@ -42,6 +42,12 @@ impl JobEngine {
         format!("infra:{}{}", Self::oom_facts(k, host), if k.limit == "job" { " (the limit is its own)" } else { ". It is no verdict on the job" })
     }
 
+    /// A guard stop takes precedence. Otherwise a confirmed job cap, unlike a shared limit,
+    /// is conclusive on the first attempt, even when the job also filled its RAM tmp.
+    pub(super) fn job_memory_limit(r: &TerminalResources) -> bool {
+        r.cgroup_empty && r.stopped_by.is_none() && r.oom.as_ref().is_some_and(|k| k.limit == "job")
+    }
+
     /// Whether the job itself met the limit: its own one, or one it held at least half of and more than any other unit.
     fn oom_by_itself(k: &node_runner::OomKill) -> bool {
         k.limit == "job" || (k.biggest == "this-job" && k.held_bytes > 0 && k.held_bytes.saturating_mul(2) >= k.limit_bytes)
@@ -69,25 +75,32 @@ impl JobEngine {
         })
     }
 
-    /// Why an attempt the kernel killed for memory is the job's own end after all: it met the limit itself, and so did an
-    /// attempt of it before (`oom_killed`), neither with a filled RAM tmp. Infra for ever would hide a change that eats the memory.
+    /// A shared limit needs two attempts that took the memory themselves, neither with a filled RAM tmp.
     pub(super) fn oom_own_end(snap: &StoreSnapshot, req: &ExecutionRequest) -> Option<String> {
-        let kill = snap.attempts.get(&req.attempt_id)
-            .and_then(|a| serde_json::from_value::<TerminalResources>(a.extra.get("terminal_resources")?.clone()).ok())
-            .filter(|r| r.cgroup_empty && r.stopped_by.is_none() && !Self::ram_tmp_full(r))?.oom.filter(Self::oom_by_itself)?;
+        let term = snap.attempts.get(&req.attempt_id)
+            .and_then(|a| serde_json::from_value::<TerminalResources>(a.extra.get("terminal_resources")?.clone()).ok())?;
+        let kill = term.oom.as_ref()?;
+        if Self::job_memory_limit(&term) {
+            let need = snap.jobs.get(&req.job_id).map_or(0, Self::memory_need_of);
+            return Some(format!("{} (limit_bytes={}, memory_need_bytes={need}). Held to its own limit; estimated need {} MiB. If the job needs more, request --memory-gb G within the node and isolation limits", Self::oom_facts(kill, &req.host), kill.limit_bytes, need >> 20));
+        }
+        if !term.cgroup_empty || term.stopped_by.is_some() || Self::ram_tmp_full(&term) || !Self::oom_by_itself(kill) { return None; }
         snap.attempts.values()
             .filter(|a| a.job_id == req.job_id && !a.extra.get("terminal_resources")
                 .and_then(|r| serde_json::from_value(r.clone()).ok()).is_some_and(|r| Self::ram_tmp_full(&r)))
             .filter_map(|a| serde_json::from_value::<node_runner::OomKill>(a.extra.get("oom_killed")?.clone()).ok())
             .any(|k| Self::oom_by_itself(&k))
-            .then(|| format!("{}. It took that memory itself, as an attempt of it before did: the end is its own", Self::oom_facts(&kill, &req.host)))
+            .then(|| format!("{}. It took that memory itself, as an attempt of it before did: the end is its own", Self::oom_facts(kill, &req.host)))
     }
 
     /// Why a failed attempt's end is its node's and no verdict on the job, by the node's own record of an attempt nothing of
     /// which runs: the box's guard or the kernel took its memory, or its RAM tmp filled. None: the end is the job's own.
-    pub(super) fn node_end(terminal: Option<&TerminalResources>, host: &str) -> Option<String> {
+    pub(super) fn node_end(terminal: Option<&TerminalResources>, host: &str, target_ram_full: bool) -> Option<String> {
         if let Some(stop) = Self::box_stopped(terminal) { return Some(Self::box_stop_reason(stop, host)); }
         if let Some(k) = terminal.filter(|r| r.cgroup_empty).and_then(|r| r.oom.as_ref()) { return Some(Self::oom_reason(k, host)); }
+        if target_ram_full {
+            return Some(format!("infra:target_ram_full on {host}: warm target in RAM filled mid-build. It is no verdict on the job"));
+        }
         terminal.and_then(|r| r.tmp.as_ref()).filter(|t| t.full).map(|t| crate::job_tmp::full_reason(t, host))
     }
 
@@ -131,15 +144,14 @@ impl JobEngine {
         true
     }
 
-    /// An attempt that failed with a process of it killed for memory (`TerminalResources::oom`) runs once more: on
-    /// another node when one can take it, else on this one when its memory admits the job again (a pinned job, a fleet
-    /// of one). Who never leaves its node does not run again, as on a guard's stop. -> false when it may not, or did
-    /// already.
+    /// An attempt killed for memory outside its own cap (`TerminalResources::oom`) runs once more: on another node when
+    /// one can take it, else on this one when its memory admits the job again (a pinned job, a fleet of one). Who never
+    /// leaves its node does not run again, as on a guard's stop. -> false when it may not, or did already.
     pub(super) fn try_oom_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, executor: &dyn Executor, config: &FabConfig, ts: u64) -> bool {
         let term = snap.attempts.get(&req.attempt_id)
             .and_then(|a| a.extra.get("terminal_resources"))
             .and_then(|r| serde_json::from_value::<TerminalResources>(r.clone()).ok());
-        let Some((kill, tmp)) = term.filter(|r| r.cgroup_empty).and_then(|r| Some((r.oom?, r.tmp.filter(|t| t.full)))) else { return false };
+        let Some((kill, tmp)) = term.filter(|r| r.cgroup_empty && !Self::job_memory_limit(r)).and_then(|r| Some((r.oom?, r.tmp.filter(|t| t.full)))) else { return false };
         let Some(job) = snap.jobs.get(&req.job_id).filter(|job| job.current_attempt_id.as_deref() == Some(&req.attempt_id)
             && !job.state.is_terminal() && job.state != JobState::CancelRequested
             && job.attempt_count < config.max_job_attempts && Self::fixed_to_its_node(job).is_none()
@@ -205,6 +217,23 @@ impl JobEngine {
             json!({ "outcome": "RAM_TMP_FULL_REPLACED", "job_id": req.job_id, "from": req.host, "size_bytes": t.size_bytes, "peak_bytes": t.peak_bytes }), false, config, ts);
         if let Some(job) = snap.jobs.get_mut(&req.job_id) {
             crate::job_tmp::mark_filled(job, &req.attempt_id, crate::job_tmp::TmpUse { peak_bytes: t.peak_bytes, size_bytes: t.size_bytes, full: true, at_ms: ts });
+        }
+        true
+    }
+
+    /// An attempt whose RAM-backed warm target (`<hot>/target-ram`) filled mid-build runs again on the same node using
+    /// NVMe `<hot>/target` (`target_ram_fallback = true`): never a red job.
+    pub(super) fn try_target_ram_full_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, config: &FabConfig, ts: u64) -> bool {
+        let eligible = snap.jobs.get(&req.job_id).is_some_and(|job| job.current_attempt_id.as_deref() == Some(&req.attempt_id)
+            && !job.state.is_terminal() && job.state != JobState::CancelRequested
+            && job.attempt_count < config.max_job_attempts.max(2)
+            && job.extra.get("target_ram_fallback").and_then(serde_json::Value::as_bool) != Some(true));
+        if !eligible { return false; }
+        let reason = format!("infra:target_ram_full on {} (exit {}): warm target in RAM filled mid-build; falling back to NVMe target", req.host, output.exit_code);
+        Self::back_to_queue(snap, req, Some(output.exit_code), Some(output.log_path.as_str()), &reason, ("target_ram_full", json!({ "from": req.host, "exit": output.exit_code })), "TARGET_RAM_FULL_REPLACED",
+            json!({ "outcome": "TARGET_RAM_FULL_REPLACED", "job_id": req.job_id, "from": req.host, "exit_code": output.exit_code }), false, config, ts);
+        if let Some(job) = snap.jobs.get_mut(&req.job_id) {
+            job.extra.insert("target_ram_fallback".to_owned(), json!(true));
         }
         true
     }

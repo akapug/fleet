@@ -85,6 +85,7 @@ pub(super) static TABLE: [(&str, &[SeatVerb]); 6] = [
     ("identity", &[
         verb("role", "<seat> <role> [--apply] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "role")))),
         verb("grant", "<seat> <capability>[,...] [--dry-run] [--json]", Answer(|d, c, r| Ok(seat_promote(d, c, r, "grant")))),
+        verb("key-renew", "<seat> [--dry-run|--apply]", Answer(|d, c, r| Ok(key_renew::seat_key_renew(d, c, r)))),
         verb("lead-handoff", "(<seat> --until WHEN|--end) (--project P|--house) [--dry-run]", Answer(|d, c, r| Ok(identity_admin::seat_lead_handoff(d, c, r)))),
         verb("agent-mint", "[--faces] <seat>... [--dry-run]", Answer(|d, c, r| Ok(seat_agent_mint(d, c, r)))),
         verb("guest", "join <seat> --project P --room R --key PUBKEYFILE|leave <seat>|list", Guest),

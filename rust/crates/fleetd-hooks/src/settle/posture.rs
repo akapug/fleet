@@ -67,12 +67,9 @@ pub(crate) fn prompt_door_prefix(_settings: &Settings) -> String {
     "owner-prompt:".to_string()
 }
 
-/// `away.prompt_verbs`: the shipped tuple `("/away","/afk","/back")`; a list setting replaces it.
-pub(crate) fn prompt_verbs(settings: &Settings) -> Vec<String> {
-    match setting(settings, "away.prompt_verbs") {
-        Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-        _ => vec!["/away".to_string(), "/afk".to_string(), "/back".to_string()],
-    }
+/// The shipped away prompt verbs `("/away", "/afk", "/back")`.
+pub(crate) fn prompt_verbs(_settings: &Settings) -> Vec<String> {
+    vec!["/away".to_string(), "/afk".to_string(), "/back".to_string()]
 }
 
 const NOTICE_MAX: i64 = 240;

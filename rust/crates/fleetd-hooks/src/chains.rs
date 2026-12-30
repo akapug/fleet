@@ -50,7 +50,7 @@ use crate::{Call, EvaluationError, Event, Judgment, RuleHost, Verdict};
 
 /// Default maximum shell command length in characters before `max-command-chars` refuses.
 pub const DEFAULT_MAX_COMMAND_CHARS: usize = 32_768;
-/// Default summary character cap for rewritten shell commands (`hub_cost.summary_chars`).
+/// Default summary character cap for rewritten shell commands.
 pub const DEFAULT_SUMMARY_CHARS: usize = 200;
 /// Engine identity pinned into `SnapshotId`.
 pub const QUICKJS_ENGINE_ID: &str = "quickjs";
@@ -89,6 +89,7 @@ pub struct ChainConfig {
     /// Duty 8's shared resident task fold, set once by `HooksDuty::with_friction_tasks`: avoids opening a second cold
     /// `Record` over `follow.jsonl` from `state_claim` and `refocus_goal` live fact readers.
     pub tasks: Arc<OnceLock<Arc<fleetd_tasks::Tasks>>>,
+    pub lands: Arc<OnceLock<Arc<fleetd_land::lands::SharedEvery>>>,
     pub global_dir: PathBuf,
     pub rules_dir: Option<PathBuf>,
     pub store_dir: Option<PathBuf>,
@@ -98,7 +99,6 @@ pub struct ChainConfig {
     pub descriptors: Vec<OwnedSelectionDescriptor>,
     pub max_command_chars: usize,
     pub summary_chars: usize,
-    pub refusal_max_chars: usize,
     pub rulehost_pool_size: usize,
     pub cheap_mode: bool,
     pub fact_caps: FactCaps,
@@ -133,6 +133,12 @@ pub struct ChainConfig {
     pub answer_max_chars: Option<usize>,
     pub ending_budget: Option<usize>,
     pub snapshot_publish_s: Option<f64>,
+    /// Optional door-note quiet window override for in-process callers (`None` uses the 86,400 s constant).
+    pub door_quiet_s: Option<f64>,
+    /// Optional owed-by cache TTL override for in-process callers (`None` uses the 60 s constant).
+    pub owed_cache_s: Option<f64>,
+    /// Optional refocus turn-cadence override for in-process callers (`None` uses the 15-turn constant).
+    pub refocus_every_turns: Option<i64>,
 }
 
 impl ChainConfig {
@@ -158,6 +164,7 @@ impl ChainConfig {
             state_root,
             fallback_root: Arc::new(OnceLock::new()),
             tasks: Arc::new(OnceLock::new()),
+            lands: Arc::new(OnceLock::new()),
             global_dir,
             rules_dir: None,
             store_dir,
@@ -167,7 +174,6 @@ impl ChainConfig {
             descriptors: Vec::new(),
             max_command_chars: DEFAULT_MAX_COMMAND_CHARS,
             summary_chars: DEFAULT_SUMMARY_CHARS,
-            refusal_max_chars: DEFAULT_REFUSAL_MAX_CHARS,
             rulehost_pool_size,
             cheap_mode: false,
             fact_caps: FactCaps::default(),
@@ -192,6 +198,9 @@ impl ChainConfig {
             answer_max_chars: None,
             ending_budget: None,
             snapshot_publish_s: None,
+            door_quiet_s: None,
+            owed_cache_s: None,
+            refocus_every_turns: None,
         }
     }
 
@@ -226,15 +235,11 @@ impl ChainConfig {
     }
 
     pub fn effective_summary_chars(&self) -> usize {
-        if self.summary_chars != DEFAULT_SUMMARY_CHARS {
-            self.summary_chars
-        } else {
-            self.setting_usize("hub_cost.summary_chars", self.summary_chars)
-        }
+        self.summary_chars
     }
 
     pub fn effective_refusal_max_chars(&self) -> usize {
-        self.refusal_max_chars
+        self.setting_usize("judge.refusal_max_chars", DEFAULT_REFUSAL_MAX_CHARS)
     }
 
     pub fn effective_capacity_rungs(&self) -> Vec<String> {
@@ -264,6 +269,7 @@ impl ChainConfig {
             self.settings.get(key)?.as_array()?.iter().map(|w| w.as_str().map(str::to_owned)).collect()
         };
         let rows = words("judge.pa_equivalents").unwrap_or_else(crate::pa_hint::default_equivalents);
+        // Rules whose refusal names a pa equivalent; formerly `judge.pa_equivalent_rules`.
         let rules: Vec<String> = crate::pa_hint::DEFAULT_RULES.iter().map(|s| s.to_string()).collect();
         let angle = self.settings.get("classbrief.pa_angle").and_then(Value::as_str).unwrap_or(crate::pa_hint::DEFAULT_ANGLE);
         let mut hints = crate::pa_hint::PaHints::from_parts(&rows, &rules, angle);
@@ -272,7 +278,7 @@ impl ChainConfig {
             .get("hub_cost.rewrite_grep_to_pa")
             .and_then(Value::as_bool)
             .unwrap_or(crate::pa_hint::DEFAULT_REWRITE_GREP);
-        hints.assistant = words("assistant.command").unwrap_or_default();
+        hints.assistant = fleetd_infra::assistant::effective_command(&words("assistant.command").unwrap_or_default());
         hints.grep_hint_seats = words("pa_hint.grep_hint_seats").unwrap_or_else(crate::pa_hint::default_grep_hint_seats);
         hints.grep_hint_every_s = crate::pa_hint::DEFAULT_GREP_HINT_EVERY_S;
         hints

@@ -1046,7 +1046,7 @@ mod test_clock;
 #[doc(hidden)]
 pub use test_clock::{
     HeldTestClockGuard, ProcessTestClockGuard, TestClockGuard, advance_test_clock, advance_test_clock_process,
-    hold_test_clock,
+    hold_test_clock, hold_test_clock_at,
 };
 
 #[cfg(test)]

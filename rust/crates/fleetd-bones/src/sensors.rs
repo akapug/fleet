@@ -14,6 +14,8 @@ pub const LOOK: &str = "timer:kernel:sub:sensor-look";
 pub const DISAGREE_SUB: &str = "timer:kernel:sub:sensor-disagree";
 pub const PAGE: &str = "sensor-page";
 pub const FILE: &str = "sensor-trust.json";
+/// Review log for staged sensor guidance under `<global>/.state/`.
+pub const GUIDANCE_LOG_FILE: &str = "sensor-guidance.jsonl";
 
 /// The published board: the look's `publish` writes it, and the spawn hold (fleetd-hooks stack.board) reads it.
 pub fn board_path(global_dir: &Path) -> PathBuf {
@@ -598,7 +600,7 @@ fn lines(board: &Board, checks: &BTreeMap<String, Check>, s: &crate::settings::S
     let (stage_s, min_looks) = (SENSORS_STAGE_S, 20u64);
     let count = |w: &str| board.readings.values().filter(|r| r["trust"] == w).count();
     let mut out = vec![format!("sensors: {} trusted, {} staged, {} disagree, {} unchecked [read {} ago] · guidance fires from a trusted sensor only; a staged one logs what it would say (.state/{})",
-        count(TRUSTED), count(STAGED), count(DISAGREE), count(UNCHECKED), fleetd_infra::time::ago_words(age), s.text("sensors.log_file"))];
+        count(TRUSTED), count(STAGED), count(DISAGREE), count(UNCHECKED), fleetd_infra::time::ago_words(age), GUIDANCE_LOG_FILE)];
     let day_hm = crate::health_passes::clock_day_hm;
     for (sid, r) in &board.readings {
         if r["trust"] == UNCHECKED {

@@ -519,7 +519,12 @@ pub fn run_sweep_with_door(
     }
     let path = latch_path(root);
     let latch = read_latch(&path)?;
-    let holds = |read: &SeatRead| fleetd_seats::health_read::seat_hold(root, &read.seat, &read.record, &binds.freeze_dir, now);
+    let wall = fleetd_seats::walldoor::Door::new(root);
+    let holds = |read: &SeatRead| {
+        let hold = fleetd_seats::health_read::seat_hold(root, &read.seat, &read.record, &binds.freeze_dir, now)?;
+        // The automatic prepaid wake ends the rest before typing, but still owns the turn.
+        Ok(hold.or_else(|| wall.owes_credit_turn(&read.seat).then(|| "awaiting a prepaid retry answer".to_owned())))
+    };
     let r = reads_with_latch(binds, now, timing, &latch, &holds);
     sweep_with_latch(root, &path, latch, &r, now, timing, &holds, &|_| None, door, &fleetd_seats::record::current_names(&binds.root))
 }

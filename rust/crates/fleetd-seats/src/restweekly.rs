@@ -14,7 +14,7 @@
 //!
 //! OFF: `seats.rest_weekly` false (the rollback).
 
-use crate::bodies::{Emitted, Pass, Seams, Tell};
+use crate::bodies::{on, Emitted, Pass, Seams, Tell};
 use crate::wake::rest::{self, RestRecord};
 use crate::wake::Reader;
 use crate::SeatsDuty;
@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 type Union = std::collections::BTreeMap<String, Arc<serde_json::Map<String, serde_json::Value>>>;
 
 pub const TICK: &str = "timer:kernel:tick:rest-weekly";
+pub const SWITCH: &str = "seats.rest_weekly";
 /// The week a rest is listed in: seven days. A rest standing past a week is listed once in the week it crossed.
 pub const WEEK_S: f64 = 604_800.0;
 /// A rest older than this counts its week from here, so the rests that predate the pass are listed in the first
@@ -180,6 +181,11 @@ struct Watch {
 
 impl Pass for Watch {
     fn tick(&mut self, now: f64) -> Vec<Emitted> {
+        if !on(&self.seams.setting, SWITCH) {
+            self.why = None;
+            self.told.get_mut().unwrap().clear();
+            return Vec::new();
+        }
         let Some(tell) = &self.seams.tell else {
             self.why = Some("no keyed delivery is bound here: the weekly rest list cannot be told".into());
             return Vec::new();
@@ -415,6 +421,32 @@ mod tests {
         assert!(listed.contains(&"task/1"), "an endless stand-down is asked for: {listed:?}");
         assert!(!listed.contains(&"task/2"), "a lapsed stand-down holds nothing and is not asked for: {listed:?}");
         assert!(!listed.contains(&"task/3"), "a stand-down with an end still in the future is answered: {listed:?}");
+        let _ = std::fs::remove_dir_all(&global);
+    }
+
+    #[test]
+    fn rest_weekly_switch_off_lists_nobody() {
+        let global = std::env::temp_dir().join(format!("restweekly-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&global);
+        std::fs::create_dir_all(&global).unwrap();
+        rest::mark(&global, "seat-off", "waiting", "lead-a", "rest", None, SINCE).unwrap();
+        let (tell, said) = sink();
+        let duty = Arc::new(SeatsDuty::new(&global, &global, None));
+        let mut watch = Watch {
+            duty,
+            seams: Seams {
+                setting: Arc::new(|k| if k == SWITCH { json!(false) } else { serde_json::Value::Null }),
+                relaunch: None,
+                tell: Some(tell),
+                rows: None,
+                lands: None,
+                stood_down: None,
+            },
+            why: None,
+            told: Mutex::default(),
+        };
+        assert!(watch.tick(SINCE + WEEK_S).is_empty(), "seats.rest_weekly=false must emit nothing");
+        assert!(said.lock().unwrap().is_empty(), "seats.rest_weekly=false must tell nobody");
         let _ = std::fs::remove_dir_all(&global);
     }
 }

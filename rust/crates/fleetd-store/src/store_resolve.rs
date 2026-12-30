@@ -89,7 +89,7 @@ impl Census {
         };
         let val = Arc::new(parsed);
         let wall = crate::time::now();
-        let racy = crate::store_jit::racy_s(state_root);
+        let racy = crate::store_jit::RACY_S;
         let stable = std::fs::symlink_metadata(&path)
             .ok()
             .map(|m| crate::store_jit::FileSig::of(path.clone(), &m))
@@ -231,18 +231,8 @@ mod census_cache_tests {
 /// Whether multi-word matches rank above single-word matches in store resolution (shared by store and hooks).
 pub const RANK_MULTI: bool = true;
 
-/// Whether multi-word matches rank above single-word matches in store resolution.
-pub fn rank_multi(_state_root: &Path) -> bool {
-    RANK_MULTI
-}
-
 /// Tail characters of the final reply the Stop guard's reply resolve scans (shared by store and hooks).
 pub const REPLY_MAX_CHARS: usize = 8000;
-
-/// Tail characters of the final reply scanned by stop-guard reply resolve.
-pub fn reply_max_chars(_state_root: &Path) -> usize {
-    REPLY_MAX_CHARS
-}
 
 fn injectable(e: &StoreEntry) -> bool {
     matches!(e.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)

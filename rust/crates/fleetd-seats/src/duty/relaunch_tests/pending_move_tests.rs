@@ -99,6 +99,66 @@ fn a_pending_move_to_an_untrusted_claude_folder_starts_in_the_old_room() {
 }
 
 #[test]
+fn a_pending_move_proceeds_when_blocking_prompts_answers_trust_for_registered_repo() {
+    let all_trust = json!([
+        "Do you trust the files in this folder? => option: Yes, proceed",
+        "Quick safety check: Is this a project you created or one you trust? => option: Yes, I trust this folder",
+        "Trust this folder? => option: Yes, I trust this folder",
+        "Trust this repository? => option: Yes, I trust this repository",
+    ]);
+    let write_settings = |r: &Rooms, rows: &Value| {
+        let p = r.env.root.join("_global/settings.json");
+        let mut s: Value = serde_json::from_slice(&fs::read(&p).unwrap()).unwrap();
+        s["seats.blocking_prompts"] = rows.clone();
+        fs::write(&p, s.to_string()).unwrap();
+    };
+    let register_repo = |r: &Rooms| {
+        let base = fs::canonicalize(&r.repo).unwrap();
+        let entry = json!({"projects": {"acme": {"path": base}}}).to_string();
+        fs::write(r.env.root.join("_global/registry.json"), &entry).unwrap();
+        fs::write(r.env.root.join("_global/registry-authored.json"), &entry).unwrap();
+    };
+
+    // 1. Registered repo + blocking_prompts answers all trust headings -> move proceeds at relaunch, no trust wait/page.
+    let mut r = Rooms::claude("pend-trust-answered");
+    r.env.duty.timings.blocking_prompt_watch_s = Some(1.0);
+    write_settings(&r, &all_trust);
+    register_repo(&r);
+    r.pend();
+    assert!(r.told.lock().unwrap().is_empty(), "answered trust must not page anyone: {:?}", r.told.lock().unwrap());
+    let (rc, text) = r.env.relaunch(&["--now"]);
+    assert_eq!(rc, 0, "{text}");
+    assert_eq!(r.start_cwds(), [r.new.as_str()], "relaunch moves and starts in NEW: {text}");
+    assert!(r.registered(&r.new) && !r.registered(&r.old), "room moved to NEW");
+    assert!(r.told.lock().unwrap().is_empty(), "no trust escalation after relaunch: {:?}", r.told.lock().unwrap());
+
+    // 2. Unregistered repo + blocking_prompts answers trust -> MUST STILL WAIT.
+    let mut r = Rooms::claude("pend-trust-unregistered");
+    r.env.duty.timings.blocking_prompt_watch_s = Some(1.0);
+    write_settings(&r, &all_trust);
+    let (rc, text) = r.env.seat(&["set", "me", "--cwd", &r.new, "--move"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(text.contains("is not trusted in this home; the move waits"), "unregistered repo must still wait: {text}");
+
+    // 3. Registered repo + blocking_prompts answers trust + explicit decline in .claude.json -> MUST STILL WAIT.
+    let mut r = Rooms::claude("pend-trust-declined");
+    r.env.duty.timings.blocking_prompt_watch_s = Some(1.0);
+    write_settings(&r, &all_trust);
+    register_repo(&r);
+    let repo_real = fs::canonicalize(&r.repo).unwrap();
+    fs::write(
+        r.env.root.join("claude-cfg/.claude.json"),
+        json!({"projects": {
+            r.old.clone(): {"hasTrustDialogAccepted": true},
+            repo_real.to_string_lossy().into_owned(): {"hasTrustDialogAccepted": false},
+        }}).to_string(),
+    ).unwrap();
+    let (rc, text) = r.env.seat(&["set", "me", "--cwd", &r.new, "--move"]);
+    assert_eq!(rc, 0, "{text}");
+    assert!(text.contains("is not trusted in this home; the move waits"), "explicit decline must still wait: {text}");
+}
+
+#[test]
 fn pending_move_never_moves_a_replacement_worktree() {
     let r = Rooms::new("pend-rebind", true, false);
     r.pend();
@@ -146,7 +206,7 @@ fn a_running_seats_move_waits_pending_and_its_relaunch_starts_it_in_new() {
     let rec = r.record();
     assert_eq!(rec["worktree"].as_str(), Some(r.new.as_str()), "{rec}");
     assert!(rec.get("pending_move").is_none(), "the move is done, so nothing waits: {rec}");
-    assert!(r.registered(&r.new) && !r.registered(&r.old) && fs::symlink_metadata(&r.old).is_err(), "the room moved through its repository");
+    assert!(r.registered(&r.new) && !r.registered(&r.old) && fs::read_link(&r.old).ok().as_deref() == Some(Path::new(&r.new)), "the room moved through its repository and left OLD -> NEW for the vendor CLI");
     assert!(r.told.lock().unwrap().is_empty(), "a move that applied tells nobody: {:?}", r.told.lock().unwrap());
 }
 

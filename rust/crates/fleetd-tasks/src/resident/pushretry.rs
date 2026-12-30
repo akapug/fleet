@@ -6,7 +6,7 @@
 use super::PushRetry;
 use crate::ledger::Row;
 use crate::owner::cards;
-use crate::settings::{count, text};
+use crate::settings::text;
 use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
 use fleetd_bones::Bones;
 use fleetd_chat::owner_cards::{card_rev, filed_by_owner, now_ts, pushed, s, Cards, CLAIM};
@@ -36,14 +36,24 @@ struct Knobs {
 }
 
 impl Knobs {
-    fn from(v: &Map<String, Value>) -> Self {
+    fn from(root: &Path, v: &Map<String, Value>) -> Self {
         let decisions_file =
             text(v, "owner.decisions_file", "owner-decisions.jsonl").unwrap_or_else(|_| "owner-decisions.jsonl".to_owned());
-        let retry_s = count(v, "decide.push_retry_s", RETRY_DEFAULT_S, 1, 86_400).unwrap_or(RETRY_DEFAULT_S);
-        let push_quiet_s = count(v, "decide.push_quiet_s", QUIET_DEFAULT_S, 0, 3_600).unwrap_or(QUIET_DEFAULT_S) as f64;
+        let mut retry_s = RETRY_DEFAULT_S;
+        let mut push_quiet_s = QUIET_DEFAULT_S as f64;
+        let mut test_env = std::collections::BTreeMap::new();
+        fleetd_infra::scoped_env::apply(root, &mut test_env);
+        if let Some(s) = test_env.get("FLEETD_TEST_PUSH_RETRY_S").and_then(|s| s.parse::<u64>().ok()) {
+            retry_s = s.clamp(1, 86_400);
+        }
+        if let Some(s) = test_env.get("FLEETD_TEST_PUSH_QUIET_S").and_then(|s| s.parse::<u64>().ok()) {
+            push_quiet_s = s.min(3_600) as f64;
+        }
         let push_max_wait_s = MAX_WAIT_DEFAULT_S as f64;
         let push_named = PUSH_NAMED_DEFAULT as usize;
-        let call_quiet_s = fleetd_infra::oncall::unclosed_min(count(v, "console.voice_quiet_end_min", 0, 0, 240).ok()) * 60;
+        /// Minutes a voice call stays open after quiet; formerly `console.voice_quiet_end_min`.
+        const VOICE_QUIET_END_MIN: u64 = 3;
+        let call_quiet_s = fleetd_infra::oncall::unclosed_min(Some(VOICE_QUIET_END_MIN)) * 60;
         Self {
             call_quiet_s,
             decisions_file,
@@ -153,7 +163,7 @@ struct Tick {
 impl Body for Tick {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let v = super::values(&self.root);
-        let knobs = Knobs::from(&v);
+        let knobs = Knobs::from(&self.root, &v);
         if !(self.configured)() {
             ctx.wake_in(knobs.retry);
             return Outcome::Unchanged;
@@ -267,7 +277,7 @@ pub fn mount(
     configured: Box<dyn Fn() -> bool + Send + Sync>,
     push: PushRetry,
 ) -> Result<(), String> {
-    let knobs = Knobs::from(&super::values(root));
+    let knobs = Knobs::from(root, &super::values(root));
     let boot = knobs.retry.min(safe_duration_secs(knobs.push_quiet_s.max(1.0)));
     bones
         .mount(

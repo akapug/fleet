@@ -6,17 +6,19 @@
 //! without a word: that seat, once. The green run, a take-out or a change that is named closes it. Whoever says that he has it is seen by
 //! his ack of the row.
 //!
-//! A red with a proven patch that takes nothing of the change back has a row of the same kind: it shows the patch
-//! and asks for one word. "take HASH" in the ack of that row, by the seat it went to, lands that very patch as this
-//! seat's own landing (cure_land.rs taken). An ack without the word is none, and silence takes nothing.
+//! A red with a proven patch that takes nothing of the change back, or only writes a line of it in another way, has
+//! a row of the same kind: it shows the patch and asks for one word. "take HASH" in the ack of that row, by the
+//! seat it went to, lands that very patch as this seat's own landing (cure_land.rs taken). An ack without the word
+//! is none, and silence takes nothing.
 
 use crate::fire::FireHome;
 use crate::cure_land::{cured_without, may_take, taken, Case};
 use crate::fire_cure::{cap, guards, reds_alone, Fab, LandRed};
 use crate::resident::{asked_once, engine_logs, hold, id_of, text_setting, Keeper, Setting, Tell, MAIN, OUT};
+use fleetd_land::desk::branch_of;
 use fleetd_land::heads::{told, OpenRed};
-use fleetd_land::kinds::{ChangeId, Landed};
-use fleetd_land::log::{Entry, Event};
+use fleetd_land::kinds::{Because, ChangeId, Landed};
+use fleetd_land::log::{Ending, Entry, Event};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -161,11 +163,36 @@ fn suspects_of(open: &[OpenRed], tests: &[String]) -> BTreeSet<ChangeId> {
     open.iter().filter(|r| tests.contains(&id_of(&r.test))).flat_map(|r| r.suspects.iter().chain(&r.guilty)).cloned().collect()
 }
 
-/// What ends an offer whatever its answer: main is green, its change goes out, or a reader found that change wrong.
+/// The engine took the very change that brought this red out of main, for one of its own tests, at or after that landing: the patch
+/// has nothing left to cure, and its taker is told which take-out did it. None where the log does not read, where no change of it
+/// matches the guilty commit (the first red tip if unnamed), or where no such take-out stands.
+pub(crate) fn taken_out(rows: &[Entry], red: &LandRed) -> Option<String> {
+    // fail-open-allow: a log that does not read has no row, and so no change and no take-out
+    let commit = if red.guilty.is_empty() { &red.tip } else { &red.guilty };
+    let brought = rows.iter().rev().find_map(|e| match &e.event {
+        Event::Landed(l) if l.place.commit.as_str() == commit && l.undoes.is_none() => Some((e.at_ms, &l.change)),
+        _ => None,
+    })?;
+    rows.iter().rev().find_map(|e| match &e.event {
+        Event::TakenOut { change: out, commit, because, reds } if branch_of(out) == branch_of(brought.1) => {
+            let for_it = match because {
+                Because::Test(test) => red.ids.iter().any(|id| id == &id_of(test)),
+                Because::Word { .. } => reds.iter().any(|t| red.ids.iter().any(|id| id == &id_of(t))),
+            };
+            (for_it && e.at_ms >= brought.0).then(|| format!("the engine took {} out for it, {}", branch_of(out), commit.as_str()))
+        }
+        _ => None,
+    })
+}
+
+/// What ends an offer whatever its answer: main is green, its change goes out, the engine took it out already, or a reader found that change wrong.
 fn in_the_way(home: &FireHome, setting: &Setting, red: &LandRed, change: &str) -> Option<String> {
     let (open, rows, going) = logs(home, setting);
     if !open.iter().any(|r| red.ids.contains(&id_of(&r.test))) {
         return Some("main is green again".into());
+    }
+    if let Some(why) = taken_out(&rows, red) {
+        return Some(why);
     }
     if let Some(out) = going.iter().find(|c| c.0 == change || suspects_of(&open, &red.ids).contains(*c)) {
         return Some(format!("{} is on its way out of main", out.0));
@@ -196,8 +223,8 @@ pub(crate) struct Row {
 }
 
 /// The row for a proven patch of a red of main that takes nothing of the change back. change: the one that is named or likely, else
-/// empty. to_you: why this seat. first: what a reader looks at first.
-pub(crate) fn offer(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, (patch, job): (&str, &str), (change, to_you): (&str, &str), first: Option<&str>) -> Offer {
+/// empty. to_you: why this seat. first: what a reader looks at first; rewrites: that is a line of the change it writes in another way.
+pub(crate) fn offer(red: &LandRed, id: &str, home: &FireHome, setting: &Setting, (patch, job): (&str, &str), (change, to_you): (&str, &str), (first, rewrites): (Option<&str>, bool)) -> Offer {
     if !red.lane.starts_with(MAIN) || red.lane.starts_with(OUT) || red.seat.is_empty() || setting(crate::cure_land::TAKE).as_u64().unwrap_or(0) == 0 { // fail-open-allow: a setting that does not read is off
         return Offer::Told;
     }
@@ -230,8 +257,9 @@ pub(crate) fn offer(red: &LandRed, id: &str, home: &FireHome, setting: &Setting,
     let Some(test) = red.ids.first() else { return Offer::Told };
     let guard = Some(guards(&repo, &red.tip, test)).filter(|g| !g.is_empty()).unwrap_or_else(|| "it says nothing of itself".into());
     let of = if change.is_empty() { "the changes behind the red" } else { change };
+    let does = if rewrites { format!("It writes a line of {of} in another way") } else { format!("It takes back nothing of {of} that a program can see") };
     let text = format!(
-        "{OPENS}{hash}: {test}{more}. A patch for it is proven ({}). Look at it, then say take, and it lands as yours.\nThe red says: {}\nThe test guards: {guard}\nWhy this patch: {}\nIt takes back nothing of {of} that a program can see. Green is not right: does it cure the cause, or only make the red quiet?{}\n\u{60}\u{60}\u{60}diff\n{patch}\u{60}\u{60}\u{60}\nTake it: fleet chat ack ROWID --note \"take {hash}\" (ROWID is this row's id). It is proven once more on main as it is then, goes in by the door under your name, and is read after. Not this one: the same with --note \"no: WHY\". An ack without these words takes nothing.{to_you}",
+        "{OPENS}{hash}: {test}{more}. A patch for it is proven ({}). Look at it, then say take, and it lands as yours.\nThe red says: {}\nThe test guards: {guard}\nWhy this patch: {}\n{does}. Green is not right: does it cure the cause, or only make the red quiet?{}\n\u{60}\u{60}\u{60}diff\n{patch}\u{60}\u{60}\u{60}\nTake it: fleet chat ack ROWID --note \"take {hash}\" (ROWID is this row's id). It is proven once more on main as it is then, goes in by the door under your name, and is read after. Not this one: the same with --note \"no: WHY\". An ack without these words takes nothing.{to_you}",
         crate::fire_cure::run_name(job), first_line(&read("context.txt")), cap(read("reason.txt").trim(), 700),
         first.map(|why| format!(" Look first where {why}.")).unwrap_or_default(),
     );
@@ -409,6 +437,8 @@ pub fn look(home: &FireHome, setting: &Setting, desk: &Desk, tell: &Tell) -> Res
             Some(format!("{} is on its way out of main", out.0))
         } else if let Some(named) = mine.iter().find_map(|r| r.guilty.as_ref()).filter(|_| !named_already) {
             Some(format!("the landing engine names {} for it; its own row to that author stands", named.0))
+        } else if mine.iter().all(|r| r.ended.is_some_and(|(end, _)| end == Ending::NoChange)) {
+            Some("the hunt has ended: no change turns it green, so it is not yours; look at what changed on the boxes or in time".to_owned())
         } else if now > ask.at + OLD_S {
             Some("nobody closed it in six hours".to_owned())
         } else {

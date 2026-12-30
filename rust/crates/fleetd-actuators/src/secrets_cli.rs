@@ -25,8 +25,8 @@ const ADMIN_KEY_FILE: &str = "admin-key.json";
 const OUTPUT_MODES: [&str; 2] = ["none", "redacted"];
 const RECIPIENTS_KEY: &str = "tool_secrets.age_recipients";
 const BACKEND_KEY: &str = "tool_secrets.backend";
-const LOG_KEY: &str = "tool_secrets.log";
-const LOG_LINES_KEY: &str = "tool_secrets.log_lines";
+/// Default number of audit rows `fleet secrets log` prints.
+const LOG_LINES: usize = 200;
 /// The files `put|rotate --from-file` may read: path globs, `~/` the fleet user's home, `*` never crossing a `/`.
 const FROM_FILE_ALLOW_KEY: &str = "tool_secrets.from_file_allow";
 /// The largest file `--from-file` reads, in bytes; a larger one is refused unread past the cap.
@@ -50,7 +50,7 @@ pub const USAGE: &str = "usage: fleet secrets run REF [--env NAME] -- /ABS/TOOL 
        fleet secrets bind REF /ABS/TOOL IDENTITY [--output none|redacted]   (needs tool_secrets.grant)
        fleet secrets unbind REF /ABS/TOOL IDENTITY   (needs tool_secrets.grant)
        fleet secrets render-proxy <global>/seats/SEAT --provider P --model M --upstream-key-ref REF [--port N]   (renders that folder's proxy config.yaml with REF's value as the provider's outbound key: written into config.yaml's own inode so the running proxy's watch still fires, the seat register untouched; answers written or unchanged; needs tool_secrets.use and either your own seat or effective seats.manage)
-       fleet secrets log      (the newest tool_secrets.log_lines audit rows: who, reference, tool, verdict; never a value)
+       fleet secrets log      (the newest 200 audit rows: who, reference, tool, verdict; never a value)
        fleet secrets id [--mint]   (this node's age public key; --mint generates one if missing/corrupt)
        fleet secrets list      (references and the bindings that name them; never a value)";
 
@@ -239,12 +239,93 @@ fn is_env_name(text: &str) -> bool {
 
 // ------------------------------------------------------------------ the settings a call reads
 
-/// A value that refuses: toolsecrets.py `Refusal(reason)`.
+/// A value that refuses: toolsecrets.py `Refusal(reason)`, optionally carrying a user-facing detail
+/// while keeping `code` as the sanitized machine verdict for audit logs and callers like `notify_cli`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Refuse(&'static str);
+struct Refuse {
+    code: &'static str,
+    detail: Option<&'static str>,
+}
 
-const UNSAFE: Refuse = Refuse("secret_vault_unsafe");
-const POLICY: Refuse = Refuse("secret_policy_invalid");
+impl Refuse {
+    const fn new(code: &'static str) -> Self {
+        Self { code, detail: None }
+    }
+    const fn with_detail(code: &'static str, detail: &'static str) -> Self {
+        Self { code, detail: Some(detail) }
+    }
+    fn text(self) -> String {
+        match self.detail {
+            Some(detail) => format!("{} ({detail})", self.code),
+            None => self.code.to_owned(),
+        }
+    }
+}
+
+const UNSAFE: Refuse = Refuse::new("secret_vault_unsafe");
+const AGE_MISSING: Refuse = Refuse::with_detail(
+    "secret_vault_unsafe",
+    "age or age-keygen is not installed; install age or set tool_secrets.age_path",
+);
+const POLICY: Refuse = Refuse::new("secret_policy_invalid");
+
+fn is_executable_file(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|m| m.is_file() && (m.mode() & 0o111 != 0))
+}
+
+pub fn resolve_age_exe_on(path_env: Option<&std::ffi::OsStr>, extra_dirs: &[PathBuf]) -> Option<(String, String)> {
+    resolve_age_exe_by(path_env, extra_dirs, only_root_may_write)
+}
+
+/// [`resolve_age_exe_on`] with the test of a folder given: `of_root` says which folders only root may write in.
+pub fn resolve_age_exe_by(
+    path_env: Option<&std::ffi::OsStr>,
+    extra_dirs: &[PathBuf],
+    of_root: impl Fn(&Path) -> bool,
+) -> Option<(String, String)> {
+    let mut dirs: Vec<PathBuf> = path_env
+        .into_iter()
+        .flat_map(std::env::split_paths)
+        .filter(|d| !d.as_os_str().is_empty())
+        .collect();
+    dirs.extend(extra_dirs.iter().cloned());
+    dirs.sort_by_key(|dir| !of_root(dir));
+    for dir in &dirs {
+        let (age, keygen) = (dir.join("age"), dir.join("age-keygen"));
+        if is_executable_file(&age) && is_executable_file(&keygen) {
+            return Some((age.to_string_lossy().into_owned(), keygen.to_string_lossy().into_owned()));
+        }
+    }
+    let age = dirs.iter().map(|d| d.join("age")).find(|p| is_executable_file(p))?;
+    let keygen = dirs.iter().map(|d| d.join("age-keygen")).find(|p| is_executable_file(p))?;
+    Some((age.to_string_lossy().into_owned(), keygen.to_string_lossy().into_owned()))
+}
+
+/// Whether only root may write in `dir`: root owns it and neither group nor others may write. A folder that does not
+/// read is not one.
+fn only_root_may_write(dir: &Path) -> bool {
+    fs::metadata(dir).is_ok_and(|m| m.uid() == 0 && m.mode() & 0o022 == 0)
+}
+
+fn resolve_age_exe() -> Option<(String, String)> {
+    let mut extra: Vec<PathBuf> = [
+        "/usr/bin",
+        "/usr/local/bin",
+        "/opt/homebrew/bin",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .collect();
+    if let Some(prefix) = std::env::var_os("HOMEBREW_PREFIX").filter(|v| !v.is_empty()) {
+        extra.push(PathBuf::from(prefix).join("bin"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            extra.push(PathBuf::from(home).join(".local/bin"));
+        }
+    }
+    resolve_age_exe_on(std::env::var_os("PATH").as_deref(), &extra)
+}
 
 fn io_unsafe<T>(r: std::io::Result<T>) -> Result<T, Refuse> {
     r.map_err(|_| UNSAFE)
@@ -254,41 +335,41 @@ fn positive_int(v: &Value) -> Option<usize> {
     v.as_u64().filter(|n| *n > 0).and_then(|n| usize::try_from(n).ok())
 }
 
-/// Largest team-tool secret value stored or read, in bytes.
-const SECRET_MAX_BYTES: usize = 16_384;
-/// Default seconds an age encrypt, decrypt or keygen subprocess may take before it is refused.
-const AGE_TIMEOUT_S: f64 = 30.0;
+/// A positive finite number of seconds; None otherwise.
+fn positive_seconds(v: &Value) -> Option<f64> {
+    v.as_f64().filter(|f| f.is_finite() && *f > 0.0)
+}
 
 #[derive(Clone)]
 struct Conf {
     /// `setting(VAULT) or <root>/tool-secrets`: None when it is set and not a string.
     vault: Option<String>,
+    max_bytes: Value,
     backend: Value,
     age_exe: Value,
     recipients: Value,
     identity_path: Value,
-    age_timeout_s: f64,
+    age_timeout: Value,
     log: PathBuf,
-    log_lines: Value,
     from_file_allow: Value,
 }
 
 impl Conf {
     fn read(ctx: &Duty14Context) -> Conf {
-        Self::read_at(&ctx.global, &ctx.state_root, ctx.age_timeout_s)
+        Self::read_at(&ctx.global, &ctx.state_root)
     }
 
-    fn read_at(global: &Path, state_root: &Path, age_timeout_s: Option<f64>) -> Conf {
+    fn read_at(global: &Path, state_root: &Path) -> Conf {
         // Each name is written whole: the settings-readers check reads a key only where source spells it or builds it
         // inside a getter's call, and a name joined here from a list read as no reader at all.
         const KEYS: [&str; 8] = [
             "tool_secrets.vault",
+            "tool_secrets.max_bytes",
             "tool_secrets.backend",
             "tool_secrets.age_path",
             "tool_secrets.age_recipients",
             "tool_secrets.age_identity_path",
-            "tool_secrets.log",
-            "tool_secrets.log_lines",
+            "tool_secrets.age_timeout_s",
             "tool_secrets.from_file_allow",
         ];
         let got = fleet_settings(global, &KEYS);
@@ -301,21 +382,18 @@ impl Conf {
         } else {
             Some(state_root.join("tool-secrets").to_string_lossy().into_owned())
         };
-        let log = match get("log").as_str() {
-            Some(p) if !p.is_empty() => PathBuf::from(p),
-            _ => state_root.join("tool-secrets.jsonl"),
-        };
+        let log = state_root.join("tool-secrets.jsonl");
         let recipients = get("age_recipients");
         let identity_path = get("age_identity_path");
         Conf {
             vault,
+            max_bytes: get("max_bytes"),
             backend: get("backend"),
             age_exe: get("age_path"),
             recipients: if truthy(&recipients) { recipients } else { Value::Array(Vec::new()) },
             identity_path: if truthy(&identity_path) { identity_path } else { Value::Null },
-            age_timeout_s: age_timeout_s.unwrap_or(AGE_TIMEOUT_S),
+            age_timeout: get("age_timeout_s"),
             log,
-            log_lines: get("log_lines"),
             from_file_allow: get("from_file_allow"),
         }
     }
@@ -363,7 +441,7 @@ fn euid() -> u32 {
 fn read_private(path: &Path, cap: usize) -> Result<Vec<u8>, Refuse> {
     let before = match fs::symlink_metadata(path) {
         Ok(st) => st,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refuse("secret_missing")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refuse::new("secret_missing")),
         Err(_) => return Err(UNSAFE),
     };
     if !before.file_type().is_file() {
@@ -391,7 +469,13 @@ fn read_private(path: &Path, cap: usize) -> Result<Vec<u8>, Refuse> {
 /// `_run_age`: `cmd` with `input` on its stdin, stdout kept, bounded at the age timeout (the shared bounded child,
 /// group-killed at the deadline); a helper that cannot start or outlives the bound is `secret_vault_unsafe`.
 fn run_age(cmd: &mut Command, input: Option<&[u8]>, timeout: Duration) -> Result<(bool, Vec<u8>), Refuse> {
-    let got = fleetd_infra::child::bounded(cmd, input, timeout).map_err(|_| UNSAFE)?;
+    let got = fleetd_infra::child::bounded(cmd, input, timeout).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            AGE_MISSING
+        } else {
+            UNSAFE
+        }
+    })?;
     if !got.finished() {
         return Err(UNSAFE);
     }
@@ -434,7 +518,7 @@ impl Vault<'_> {
     fn name(&self, reference: &str) -> Result<String, Refuse> {
         let name = format!("{reference}{}", self.suffix()?);
         if self.reserved().as_deref() == Some(reference) {
-            return Err(Refuse("secret_scope_denied"));
+            return Err(Refuse::new("secret_scope_denied"));
         }
         Ok(name)
     }
@@ -445,17 +529,20 @@ impl Vault<'_> {
     }
 
     fn age_conf(&self) -> Result<AgeConf, Refuse> {
-        let exe = self.conf.age_exe.as_str().filter(|e| e.starts_with('/')).ok_or(POLICY)?.to_string();
+        let raw = self.conf.age_exe.as_str().map(str::trim).ok_or(POLICY)?;
+        let (exe, keygen) = if raw == "age" || raw.is_empty() {
+            resolve_age_exe().ok_or(AGE_MISSING)?
+        } else if raw.starts_with('/') {
+            (raw.to_owned(), format!("{raw}-keygen"))
+        } else {
+            return Err(POLICY);
+        };
         let identity_path = match &self.conf.identity_path {
             Value::Null => None,
             Value::String(p) if p.starts_with('/') => Some(p.clone()),
             _ => return Err(POLICY),
         };
-        let timeout = if self.conf.age_timeout_s.is_finite() && self.conf.age_timeout_s > 0.0 {
-            self.conf.age_timeout_s
-        } else {
-            return Err(POLICY);
-        };
+        let timeout = positive_seconds(&self.conf.age_timeout).ok_or(POLICY)?;
         let Value::Array(items) = &self.conf.recipients else {
             return Err(POLICY);
         };
@@ -467,7 +554,7 @@ impl Vault<'_> {
             }
         }
         let timeout = fleetd_infra::time::safe_duration_secs(timeout.min(86_400.0));
-        Ok(AgeConf { keygen: format!("{exe}-keygen"), exe, timeout, recipients, identity_path })
+        Ok(AgeConf { keygen, exe, timeout, recipients, identity_path })
     }
 
     /// `_dir(create)`: the vault root, absolute, a directory of this user's no one else can enter.
@@ -481,7 +568,7 @@ impl Vault<'_> {
         }
         let st = match fs::symlink_metadata(&root) {
             Ok(st) => st,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refuse("secret_missing")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refuse::new("secret_missing")),
             Err(_) => return Err(UNSAFE),
         };
         if !st.file_type().is_dir() || st.uid() != euid() || st.mode() & 0o077 != 0 {
@@ -497,7 +584,7 @@ impl Vault<'_> {
     }
 
     fn cap(&self) -> Result<usize, Refuse> {
-        Ok(SECRET_MAX_BYTES)
+        positive_int(&self.conf.max_bytes).ok_or(POLICY)
     }
 
     /// `_mint`: age-keygen into a dotfile temp beside the identity, 0600, then renamed into place and the dir synced.
@@ -532,7 +619,7 @@ impl Vault<'_> {
         for attempt in 0..(if mint { 2 } else { 1 }) {
             let text = match read_private(&path, 16384) {
                 Ok(raw) => String::from_utf8(raw).map_err(|_| UNSAFE)?,
-                Err(Refuse("secret_missing")) if mint => String::new(),
+                Err(Refuse { code: "secret_missing", .. }) if mint => String::new(),
                 Err(e) => return Err(e),
             };
             let public = text
@@ -544,7 +631,7 @@ impl Vault<'_> {
                 return Ok((public, path.to_string_lossy().into_owned()));
             }
             if !mint {
-                return Err(if text.is_empty() { Refuse("secret_missing") } else { UNSAFE });
+                return Err(if text.is_empty() { Refuse::new("secret_missing") } else { UNSAFE });
             }
             if attempt == 1 {
                 break;
@@ -603,11 +690,11 @@ impl Vault<'_> {
         out
     }
 
-    /// `check_value`: the value's bytes, non-empty, NUL-free and within [`SECRET_MAX_BYTES`].
+    /// `check_value`: the value's bytes, non-empty, NUL-free and within `tool_secrets.max_bytes`.
     fn check_value(&self, value: &str) -> Result<Vec<u8>, Refuse> {
         let raw = value.as_bytes().to_vec();
         if raw.is_empty() || raw.len() > self.cap()? || raw.contains(&0) {
-            return Err(Refuse("secret_value_invalid"));
+            return Err(Refuse::new("secret_value_invalid"));
         }
         Ok(raw)
     }
@@ -634,7 +721,7 @@ impl Vault<'_> {
             return Err(UNSAFE);
         }
         if out.len() > self.cap()? + AGE_OVERHEAD {
-            return Err(Refuse("secret_value_invalid"));
+            return Err(Refuse::new("secret_value_invalid"));
         }
         Ok(out)
     }
@@ -698,7 +785,7 @@ impl Vault<'_> {
 
     fn read(&self, reference: &str) -> Result<String, Refuse> {
         if !is_reference(reference) {
-            return Err(Refuse("secret_scope_denied"));
+            return Err(Refuse::new("secret_scope_denied"));
         }
         let cap = self.cap()?;
         let backend = self.backend()?;
@@ -709,12 +796,12 @@ impl Vault<'_> {
         let raw = if backend == "age" {
             let conf = self.age_conf()?;
             let (_public, id_path) = self.identity(&conf, false).map_err(|e| match e {
-                Refuse("secret_missing") => Refuse("secret_key_denied"),
+                Refuse { code: "secret_missing", .. } => Refuse::new("secret_key_denied"),
                 other => other,
             })?;
             let (ok, out) = run_age(Command::new(&conf.exe).arg("-d").arg("-i").arg(&id_path), Some(&raw), conf.timeout)?;
             if !ok {
-                return Err(Refuse("secret_key_denied"));
+                return Err(Refuse::new("secret_key_denied"));
             }
             out
         } else {
@@ -731,13 +818,50 @@ impl Vault<'_> {
     }
 }
 
-pub(crate) fn read_secret(global: &Path, state_root: &Path, reference: &str) -> Result<String, &'static str> {
-    read_secret_with_timeout(global, state_root, reference, None)
+pub fn read_secret(global: &Path, state_root: &Path, reference: &str) -> Result<String, &'static str> {
+    let conf = Conf::read_at(global, state_root);
+    Vault { conf: &conf }.read(reference).map_err(|r| r.code)
 }
 
-pub(crate) fn read_secret_with_timeout(global: &Path, state_root: &Path, reference: &str, age_timeout_s: Option<f64>) -> Result<String, &'static str> {
-    let conf = Conf::read_at(global, state_root, age_timeout_s);
-    Vault { conf: &conf }.read(reference).map_err(|Refuse(why)| why)
+/// A project's key, kept under `reference` in the same vault, or (None) taken away: that of its own Claude account
+/// (`fleet projects account`) or of a room it joined (`fleet room join`). The verb that asks has judged whose word it is; the
+/// audit log names it as `op` and says who, never the value.
+/// -> whether another key stood there, which the new one replaced for good.
+pub fn keep_project_key(global: &Path, state_root: &Path, caller: &Value, op: &str, reference: &str, key: Option<&str>) -> Result<bool, String> {
+    let ctx = Duty14Context::new(state_root, state_root).with_global(global);
+    let call = Call { caller, conf: Conf::read(&ctx), ctx: &ctx };
+    let vault = Vault { conf: &call.conf };
+    let kept = if is_reference(reference) { Ok(()) } else { Err(Refuse::new("secret_scope_denied")) }
+        .and_then(|()| key.map(|key| vault.encode_for(key)).transpose())
+        .and_then(|encoded| match encoded {
+            Some(raw) => match change(&vault, Verb::Put, reference, Some(&raw)) {
+                Err(why) if why.code == "secret_exists" => change(&vault, Verb::Rotate, reference, Some(&raw)).map(|()| "rotated"),
+                done => done.map(|()| "stored"),
+            },
+            None => match change(&vault, Verb::Remove, reference, None) {
+                Err(why) if why.code == "secret_missing" => Ok("none"),
+                done => done.map(|()| "removed"),
+            },
+        });
+    let verdict = kept.map_or_else(|why| why.code, |done| done);
+    if verdict == "none" { return Ok(false); }
+    call.record(&[("op", json!(op)), ("reference", json!(reference)), ("verdict", json!(verdict))]);
+    kept.map(|done| done == "rotated").map_err(Refuse::text)
+}
+
+/// Whether the key under `reference` reads now, or why not; never its value.
+pub fn account_key_reads(global: &Path, state_root: &Path, reference: &str) -> Result<(), String> {
+    Vault { conf: &Conf::read_at(global, state_root) }.read(reference).map(drop).map_err(Refuse::text)
+}
+
+/// Hand out the key of project `project`'s own account, whose reference `allowed` names, or refuse as `allowed` does. Either way
+/// one audit row says who asked for which project's key.
+pub fn hand_account_key(global: &Path, state_root: &Path, caller: &Value, project: &str, allowed: Result<String, String>) -> Result<String, String> {
+    let ctx = Duty14Context::new(state_root, state_root).with_global(global);
+    let call = Call { caller, conf: Conf::read(&ctx), ctx: &ctx };
+    let read = allowed.map_err(|why| ("refused", why)).and_then(|reference| Vault { conf: &call.conf }.read(&reference).map_err(|why| (why.code, why.text())));
+    call.record(&[("op", json!("account-key")), ("project", json!(project)), ("verdict", json!(read.as_ref().map_or_else(|(code, _)| *code, |_| "handed")))]);
+    read.map_err(|(_, why)| why)
 }
 
 // ------------------------------------------------------------------ the words
@@ -760,14 +884,14 @@ fn value_op(call: &Call, verb: Verb, reference: &str, source: Source) -> CliAnsw
     }
     let vault = Vault { conf: &call.conf };
     let row = |verdict: &str| vec![("op", json!(op)), ("reference", json!(reference)), ("verdict", json!(verdict))];
-    let fail = |why: &'static str| {
-        call.record(&row(why));
-        let hint = match why {
+    let fail = |why: Refuse| {
+        call.record(&row(why.code));
+        let hint = match why.code {
             "secret_exists" => format!(" (fleet secrets rotate {reference} replaces it)"),
             "secret_missing" => format!(" (fleet secrets put {reference} stores a new one)"),
             _ => String::new(),
         };
-        refused(&format!("fleet secrets {op}: {why}{hint}"), 1)
+        refused(&format!("fleet secrets {op}: {}{hint}", why.text()), 1)
     };
     let from_file = match &source {
         Source::Stdin => None,
@@ -791,9 +915,9 @@ fn value_op(call: &Call, verb: Verb, reference: &str, source: Source) -> CliAnsw
     // The stored bytes (age -e and, on first use, age-keygen) are made before the lock is taken.
     let encoded = match value.map(|v| vault.encode_for(v)).transpose() {
         Ok(e) => e,
-        Err(Refuse(why)) => return fail(why),
+        Err(why) => return fail(why),
     };
-    if let Err(Refuse(why)) = change(&vault, verb, reference, encoded.as_deref()) {
+    if let Err(why) = change(&vault, verb, reference, encoded.as_deref()) {
         return fail(why);
     }
     let verdict = match verb {
@@ -927,7 +1051,7 @@ fn read_owned(path: &Path, cap: usize) -> Result<Vec<u8>, &'static str> {
     if st.nlink() != 1 {
         return Err("the source does not have exactly one link");
     }
-    const TOO_LARGE: &str = "the source is larger than the 65536-byte from-file limit";
+    const TOO_LARGE: &str = "the source is larger than the 65536-byte cap";
     if st.len() > cap as u64 {
         return Err(TOO_LARGE);
     }
@@ -1175,7 +1299,7 @@ fn render_proxy(call: &Call, ask: &RenderAsk) -> CliAnswer {
     };
     let key = match (Vault { conf: &call.conf }).read(ask.reference) {
         Ok(key) => key,
-        Err(Refuse(why)) => return refuse(format!("{why} reading {}", ask.reference)),
+        Err(why) => return refuse(format!("{} reading {}", why.text(), ask.reference)),
     };
     let spec = fleetd_store::proxyconfig::ProxySpec { dir, provider: ask.provider, model: ask.model, port, key: &key };
     let detail = format!(
@@ -1208,11 +1332,11 @@ fn change(vault: &Vault, verb: Verb, reference: &str, encoded: Option<&[u8]>) ->
     let _held = vault.lock()?;
     let exists = vault.exists(reference)?;
     if verb == Verb::Put && exists {
-        return Err(Refuse("secret_exists"));
+        return Err(Refuse::new("secret_exists"));
     }
     // A remove also answers a reference only the other backend's format holds: it sweeps both.
     if verb != Verb::Put && !exists && !(verb == Verb::Remove && vault.exists_stale(reference)?) {
-        return Err(Refuse("secret_missing"));
+        return Err(Refuse::new("secret_missing"));
     }
     match encoded {
         Some(raw) => vault.write_raw(&vault.name(reference)?, raw),
@@ -1379,12 +1503,10 @@ fn list(call: &Call) -> CliAnswer {
     CliAnswer::out(0, lines)
 }
 
-/// `fleet secrets log` (`Verb._audit_log`): the newest `tool_secrets.log_lines` rows for the caller's project (all rows
+/// `fleet secrets log` (`Verb._audit_log`): the newest `LOG_LINES` (200) rows for the caller's project (all rows
 /// for a caller with none), read from at most the file's last 4 MiB.
 fn audit_log(call: &Call) -> CliAnswer {
-    let Some(count) = positive_int(&call.conf.log_lines) else {
-        return refused(&format!("fleet secrets log: secret_policy_invalid ({LOG_KEY}, {LOG_LINES_KEY})"), 1);
-    };
+    let count = LOG_LINES;
     let project = call.field("project_id");
     let read = || -> std::io::Result<Vec<String>> {
         let (raw, skip) = fleetd_infra::fs::read_no_follow(&call.conf.log, LOG_TAIL_BYTES, true)?;
@@ -1417,7 +1539,7 @@ fn audit_log(call: &Call) -> CliAnswer {
 fn node_id(call: &Call, mint: bool) -> CliAnswer {
     let vault = Vault { conf: &call.conf };
     match vault.backend() {
-        Err(Refuse(why)) => return refused(&format!("fleet secrets id: {why}"), 1),
+        Err(why) => return refused(&format!("fleet secrets id: {}", why.text()), 1),
         Ok("age") => {}
         Ok(_) => return refused(&format!("fleet secrets id: {BACKEND_KEY} is 'file': this node has no age identity"), 1),
     }
@@ -1429,6 +1551,6 @@ fn node_id(call: &Call, mint: bool) -> CliAnswer {
             )],
             rc: 0,
         },
-        Err(Refuse(why)) => refused(&format!("fleet secrets id: {why}"), 1),
+        Err(why) => refused(&format!("fleet secrets id: {}", why.text()), 1),
     }
 }

@@ -68,11 +68,11 @@ pub(super) fn add_units(booking: &mut BTreeMap<String, Value>, asked: Vec<String
 impl JobEngine {
     /// The memory of `bookings` on `node`. `jobs`: what their holders' fab jobs hold counts as held too (a reader that
     /// already gives those jobs' memory back passes false).
-    pub(super) fn booked_memory<'b>(snap: &StoreSnapshot, node: &NodeRecord, bookings: impl IntoIterator<Item = &'b NodeBooking>, jobs: bool) -> BookedMemory {
+    pub(super) fn booked_memory<'b>(&self, snap: &StoreSnapshot, node: &NodeRecord, bookings: impl IntoIterator<Item = &'b NodeBooking>, jobs: bool) -> BookedMemory {
         let (mut all, mut counted) = (BookedMemory::default(), Vec::new());
         for booking in bookings {
             let Some(gb) = booking.booked_mem_gb() else { continue };
-            let held = outside(node, booking, &mut counted).saturating_add(if jobs { Self::holder_resident_bytes(snap, booking) } else { 0 });
+            let held = outside(node, booking, &mut counted).saturating_add(if jobs { self.holder_resident_bytes(snap, booking) } else { 0 });
             all.gb = all.gb.saturating_add(gb);
             all.held = all.held.saturating_add(held.min(gb.saturating_mul(crate::BYTES_PER_GIB)));
             all.owners.push(booking.owner.clone());
@@ -81,9 +81,10 @@ impl JobEngine {
     }
 
     /// What the fab jobs that draw on `booking` hold, as each one's last lookup read it (`observed_memory_bytes`).
-    fn holder_resident_bytes(snap: &StoreSnapshot, booking: &NodeBooking) -> u64 {
+    fn holder_resident_bytes(&self, snap: &StoreSnapshot, booking: &NodeBooking) -> u64 {
+        let g = self.config.fleet_global_dir();
         snap.jobs.values()
-            .filter(|j| j.state.is_live() && j.assigned_host.as_deref() == Some(booking.host.as_str()) && job_draws_booking(booking, j))
+            .filter(|j| j.state.is_live() && j.assigned_host.as_deref() == Some(booking.host.as_str()) && job_draws_booking_in(g, booking, j))
             .filter_map(|j| j.extra.get("observed_memory_bytes").and_then(Value::as_u64))
             .fold(0u64, u64::saturating_add)
     }

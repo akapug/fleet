@@ -31,7 +31,7 @@ use fleetd_seats::host::claude_box_live;
 use fleetd_seats::accountpage::{
     drawn, forget_told, front_target, lists_read, never_names, note_told, phone_words, phone_words_unknown,
     post_copy_live, question_id, read, same_question, told_by, unknown, unproven_key, walk, Closed, Key, Page, Pages,
-    Question, SendErr, StepSeam, WalkHalt, ALARM_CLASS, AUTOSWITCH_TELLER, COPY_READS, FRONT_KEY, PUSH_CLASSES_KEY,
+    Question, SendErr, StepSeam, WalkHalt, ALARM_CLASS, AUTOSWITCH_TELLER, COPY_READS, FRONT_KEY,
     SENSOR, SHARED_KEY, UNNAMED,
 };
 use serde_json::{json, Map, Value};
@@ -533,8 +533,8 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
     }
 
     /// Whom a question fleet leaves standing is told to: the seat's lead, unless the seat is its own lead or has none.
-    /// Then no seat can read the page, since its pane is the one the question blocks. The owner is phoned instead, when
-    /// `autoswitch.push_alarm_classes` names `account_question`, and the room is told either way.
+    /// Then no seat can read the page, since its pane is the one the question blocks. The owner is phoned instead on
+    /// live runs, and the room is told either way.
     fn tell_question(&self, seat: &str, body: &str, key: &str, phone: &str, lines: &mut Vec<String>) -> String {
         let who = match self.seams.lead(seat) {
             Ok(Some(lead)) if lead != seat => return self.page_to(Ok(Some(lead)), body, key),
@@ -544,7 +544,7 @@ needs: {choice}. Move the cursor there before Enter: it starts on \"{first_at}\"
         };
         let posted = self.say(body);
         if !self.phone_alarm_enabled(ALARM_CLASS) {
-            return format!("{who} and {PUSH_CLASSES_KEY} does not name {ALARM_CLASS}, so the owner's phone was not paged; the room: {posted}");
+            return format!("{who} (dry run: the owner's phone was not paged); the room: {posted}");
         }
         if self.phone_alarm(phone, lines) {
             format!("page: the owner's phone, as {who}; the room: {posted}")

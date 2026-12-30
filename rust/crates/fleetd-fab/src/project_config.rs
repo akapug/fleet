@@ -83,7 +83,12 @@ pub(crate) fn with_setting(doc: &Value, path: &str, value: &Value, until: Option
 /// have ended, and a record that would never end its write (no instant, or a value that is not the one held).
 pub(crate) fn check(doc: &Value) -> Result<(), FabError> {
     if let Some(bad) = doc.as_object().and_then(|o| o.keys().find(|k| !SECTIONS.contains(&k.as_str()) && !crate::accepts::CONFIG_UNREAD.iter().any(|(s, _)| s == k))) {
-        return Err(FabError::bad_request(format!("{bad} is no project config section (one of {})", SECTIONS.join(", "))));
+        let way = if fleetd_infra::settings_read::fab_row(bad).is_some() {
+            format!("; it is a setting of this machine: fab settings set {bad} VALUE")
+        } else {
+            String::new()
+        };
+        return Err(FabError::bad_request(format!("{bad} is no project config section (one of {}){way}", SECTIONS.join(", "))));
     }
     check_records(doc, "")?;
     for doc in [view(doc, 0.0), view(doc, f64::INFINITY)] {
@@ -101,8 +106,51 @@ pub(crate) fn check(doc: &Value) -> Result<(), FabError> {
         p0_seats(Some(&doc))?;
         crate::cache_ram::named(Some(&doc))?;
         rustc_ram_temps(Some(&doc))?;
+        target_ram(Some(&doc))?;
+        SharedBase::of(Some(&doc))?;
+        SharedBase::under(Some(&doc), "shared_packages")?;
+        crate::no_sync::quiet_sync(Some(&doc))?;
     }
     Ok(())
+}
+
+/// Whether this project's Rust jobs may lease a warm Cargo target slot in RAM (`<hot>/target-ram`, `ci.target_ram`;
+/// none: false, and true on a machine whose plan made that folder, crate::fit). Off by default; a node without `<hot>/target-ram` or short of RAM/space silently uses `<hot>/target`.
+pub(crate) fn target_ram(doc: Option<&Value>) -> Result<Option<bool>, FabError> {
+    match doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get("target_ram")) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_bool().map(Some).ok_or_else(|| FabError::bad_request("ci.target_ram must be true or false")),
+    }
+}
+
+/// `ci.shared_base`: a project's Rust jobs on a node read one shared warm folder and write in a layer of their own.
+/// `{"nodes": true | [names], "origin": URL}`; none or false: off. The origin is where the project's main is read
+/// (`fab mirror ensure --repo`): what fills the folder is never taken from a job's word. A node that cannot do it gives warm
+/// slots as before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SharedBase { nodes: Option<Vec<String>>, pub origin: String }
+
+impl SharedBase {
+    pub(crate) fn on(&self, host: &str) -> bool { self.nodes.as_ref().is_none_or(|n| n.iter().any(|n| n == host)) }
+
+    pub(crate) fn of(doc: Option<&Value>) -> Result<Option<Self>, FabError> { Self::under(doc, "shared_base") }
+
+    /// The setting `ci.<key>` in this form: `shared_base` (Cargo), `shared_packages` (JavaScript, crate::pkg_base).
+    pub(crate) fn under(doc: Option<&Value>, key: &str) -> Result<Option<Self>, FabError> {
+        let bad = || FabError::bad_request(format!(r#"ci.{key} must be false or {{"nodes": true or a list of node names, "origin": the git address main is read from}}"#));
+        let map = match doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get(key)) {
+            None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
+            Some(Value::Object(map)) if map.keys().all(|k| k == "nodes" || k == "origin") => map,
+            Some(_) => return Err(bad()),
+        };
+        let nodes = match map.get("nodes") {
+            Some(Value::Bool(true)) => None,
+            Some(Value::Array(names)) => Some(names.iter().map(|n| n.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>().ok_or_else(bad)?),
+            _ => return Err(bad()),
+        };
+        let origin = map.get("origin").and_then(Value::as_str).filter(|o| !o.is_empty() && !o.starts_with('-') && !o.contains(|c: char| c.is_whitespace() || c.is_control())).ok_or_else(bad)?;
+        Ok(Some(Self { nodes, origin: origin.to_owned() }))
+    }
 }
 
 /// Whether this project's Rust jobs may keep their compile temps in RAM (`ci.rustc_ram_temps`; none: true). That puts a

@@ -119,9 +119,8 @@ fn known(root: &Path, inputs: &Inputs, room: &Room, s: &Settings, now: f64) -> V
     }
     // A rested seat reads the mode when it resumes: a notice to it only woke the rest relay (seats.rest_rows_to), which
     // carried each rested recipient's copy to its lead. A rest record that does not read is no rest here; the notice goes.
-    // Resolve rest_dir once from `s` (never calling `read_rest` per seat, which re-reads settings.json on every seat when
-    // settings.json is inside the 2s racy window).
-    let rest_dir = fleetd_seats::lifecycle::rest_dir_at(root, s.get(fleetd_seats::lifecycle::REST_DIR_KEY).as_str());
+    // Resolve rest_dir once (never calling `read_rest` per seat).
+    let rest_dir = fleetd_seats::lifecycle::rest_dir(root);
     out.retain(|k| {
         fleetd_seats::lifecycle::RestReading::from(fleetd_seats::wake::read::rest_record_in(&rest_dir, &k.name))
             .standing(now)
@@ -215,7 +214,7 @@ fn refill_page(m: &Mode) -> Option<(String, String)> {
           format!("[ACT] [capacity refill {}] {}. Mode {}, lanes {lanes}, {by}.", m.family, said.join("; "), m.mode)))
 }
 
-/// The sensor incident a lane jump raises (modes.rs step_lanes): the lanes moved past capacity.lane_step_max in one pass,
+/// The sensor incident a lane jump raises (modes.rs step_lanes): the lanes moved past `LANE_STEP_MAX` in one pass,
 /// which only the data gap the jump names allows (the room rose since the family's last row: a refill, a reset). A
 /// pacing decision that moves that far is never silent: ONE row, keyed `capacity-lane-jump/<family>@<pass>`, to
 /// `incidents.lead_seat`, else to each lead who draws the pool, and a `capacity.lane_jump` event on the ring.
@@ -227,9 +226,9 @@ fn jump_page(m: &Mode) -> Option<(String, String)> {
     }
     let lanes = m.lanes.map_or_else(|| "UNKNOWN".to_owned(), |n| n.to_string());
     Some((format!("capacity-lane-jump/{}@{}", m.family, m.at as i64),
-          format!("[capacity lane_jump {}] {}. Lanes move past capacity.lane_step_max in one pass only on the data gap named \
+          format!("[capacity lane_jump {}] {}. Lanes move past the lane step cap ({}) in one pass only on the data gap named \
                    here: check that reading (`fleet creds`, the modes ledger row of {}); the family's lanes now {lanes}.",
-                  m.family, said.join("; "), modes::stamp(m.at))))
+                  m.family, said.join("; "), modes::LANE_STEP_MAX, modes::stamp(m.at))))
 }
 
 /// Progress on the latest edge. Only failed seats still drawing the pool are owed a retry;
@@ -585,7 +584,7 @@ mod perf_16001_tests {
         }
         put_json(&root.join("registry.json"), &json!({"projects": projs}));
         put_json(&root.join("registry-authored.json"), &json!({"projects": auth}));
-        let mut cfg = json!({"capacity.provider_families": ["anthropic=claude", "codex=codex", "gemini-agy=antigravity"], "subagent_cap.by_family": ["work-claude=4"], "stopguard.slots_memo_s": 1800, "capacity.api_credit_budgets": ["fleet-astra-demosb=200/cycle@15,reserve=8"], "planner.usage_record": root.join(".cache/fleet/usage-reader.json").display().to_string(), "_padding": "s".repeat(168_000)});
+        let mut cfg = json!({"capacity.provider_families": ["anthropic=claude", "codex=codex", "gemini-agy=antigravity"], "subagent_cap.by_family": ["work-claude=4"], "stopguard.slots_memo_s": 1800, "capacity.api_credit_budgets": ["fleet-astra-demovb=200/cycle@15,reserve=8"], "planner.usage_record": root.join(".cache/fleet/usage-reader.json").display().to_string(), "_padding": "s".repeat(168_000)});
         put_json(&root.join("settings.json"), &cfg);
         let pad = "x".repeat(1500);
         put_jsonl(&root.join("settings-changes.jsonl"), &(0..600).map(|i| json!({"ts": "2026-12-20T00:00:00Z", "key": format!("other.{i}"), "pad": &pad})).collect::<Vec<_>>());

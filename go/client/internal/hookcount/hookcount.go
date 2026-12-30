@@ -5,22 +5,14 @@
 // on this path is silent and NEVER changes the hook verb's exit code,
 // stdout or stderr contract.
 //
-// The file is bounded and rotated as SETTINGS, read on the miss path only
-// (never on the hot ok:true path). Two files answer, in precedence order:
-// <state_root>/settings-overrides.json — fleetd's own overrides envelope
-// {"version": N, "values": {key: value}} — then <state_root>/settings.json,
-// fleet's flat {key: value} override (the fleetd state root IS
-// <fleet home>/_global, where fleet/settings.py override_path lives).
-// The live file cap is 1 MiB (DefaultMaxBytes) and rotated backup count is
-// hooks.unanswered.generations (named default 2 rotated backups — live + 2).
-// Any read/parse/type failure at a layer falls through to the next; total
-// failure answers the named defaults. `fleet hooks unanswered`
-// (fleet/hookunanswered.py) is the reader.
+// The file is bounded and rotated with built-in constants: a 1 MiB live
+// file cap (DefaultMaxBytes) and 2 rotated backups (DefaultGenerations —
+// live + .1 + .2). `fleet hooks unanswered` (fleet/hookunanswered.py) is
+// the reader.
 package hookcount
 
 import (
 	"encoding/json"
-	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,24 +20,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 	"github.com/akapug/fleet/client/internal/sock"
 )
 
 const (
-	// DefaultMaxBytes and DefaultGenerations are the named defaults the
-	// settings keys fall back to — the same values the
-	// fleet/defaults/settings.d entries ship.
+	// DefaultMaxBytes and DefaultGenerations are the built-in counter cap
+	// and rotation backup count.
 	DefaultMaxBytes    int64 = 1024 * 1024
 	DefaultGenerations       = 2
 
-	// maxGenerations bounds the generations value settings may ask for:
-	// the number feeds a rename loop, so an absurd hand-edit costs the
-	// named default, not a billion renames.
-	maxGenerations = 16
-
-	fileName       = "hooks-unanswered.jsonl"
-	settingsFlat   = "settings.json"
-	settingsFolded = "settings-overrides.json"
+	fileName = "hooks-unanswered.jsonl"
 )
 
 type record struct {
@@ -99,11 +85,19 @@ func Begin(at time.Time) { began = at }
 // seatEnv is the variable the seat's name rides in; a var so a test can point it elsewhere.
 var seatEnv = "FLEET_CHAT_NAME"
 
-// seatName is the caller's seat, by the hook command's own rule for a name it routes on.
-func seatName() string {
+// seatName is the caller's seat, resolved through rename lineage and checked by the hook command's own rule.
+func seatName(sockPath string) string {
 	name := os.Getenv(seatEnv)
 	if name == "" || name == "." || name == ".." || strings.Contains(name, "/") || len(name) > 128 {
 		return ""
+	}
+	if sockPath != "" {
+		if resolved := ownkey.CurrentName(ownkey.GlobalFromState(sock.StateRoot(sockPath)), name); resolved != name {
+			return resolved
+		}
+	}
+	if global, err := envhome.GlobalDir(); err == nil {
+		return ownkey.CurrentName(global, name)
 	}
 	return name
 }
@@ -126,7 +120,7 @@ func AppendDetail(sockPath, event, why, detail string) {
 // AppendFromFront records a miss with optional attribution to the connected peer.
 func AppendFromFront(sockPath, event, why, detail string, front *sock.FrontGeneration) {
 	defer func() { _ = recover() }()
-	rec := record{Event: event, TS: time.Now().UnixMilli(), Why: why, Detail: detail, Seat: seatName(), Tool: tool, FrontGeneration: front}
+	rec := record{Event: event, TS: time.Now().UnixMilli(), Why: why, Detail: detail, Seat: seatName(sockPath), Tool: tool, FrontGeneration: front}
 	source.Lock()
 	rec.AnsweredBy, rec.HandbackReason = source.by, source.handback
 	source.Unlock()
@@ -174,77 +168,9 @@ func appendMiss(sockPath string, rec record) error {
 // overridden in white-box unit tests to exercise rotation without writing 1 MiB).
 var maxBytesCap int64 = DefaultMaxBytes
 
-// bounds resolves the counter byte cap and generation setting for one miss.
-// Each layer — fleetd's overrides envelope, then fleet's flat override —
-// answers hooks.unanswered.generations only when it reads, parses and
-// type-checks; anything less falls through to the named default.
-func bounds(root string) (maxBytes int64, generations int) {
-	maxBytes, generations = maxBytesCap, DefaultGenerations
-	over := readOverrides(root)
-	flat := readFlat(root)
-	if n, ok := pickInt(over, flat, "hooks.unanswered.generations"); ok &&
-		n <= maxGenerations {
-		generations = int(n)
-	}
-	return maxBytes, generations
-}
-
-// readOverrides reads fleetd's own overrides envelope
-// {"version": N, "values": {key: value}}; any failure reads as absent.
-func readOverrides(root string) map[string]json.RawMessage {
-	raw, err := os.ReadFile(filepath.Join(root, settingsFolded))
-	if err != nil {
-		return nil
-	}
-	var doc struct {
-		Values map[string]json.RawMessage `json:"values"`
-	}
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil
-	}
-	return doc.Values
-}
-
-// readFlat reads fleet's flat {key: value} override; any failure reads as
-// absent.
-func readFlat(root string) map[string]json.RawMessage {
-	raw, err := os.ReadFile(filepath.Join(root, settingsFlat))
-	if err != nil {
-		return nil
-	}
-	var doc map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return nil
-	}
-	return doc
-}
-
-// pickInt resolves one key: the overrides envelope's value wins, then the
-// flat override's, each only when it is a positive integer. A layer that
-// lacks the key — or carries it wrongly typed — falls through to the next.
-func pickInt(over, flat map[string]json.RawMessage, key string) (int64, bool) {
-	for _, doc := range []map[string]json.RawMessage{over, flat} {
-		if raw, ok := doc[key]; ok {
-			if n, ok := settingInt(raw); ok {
-				return n, true
-			}
-		}
-	}
-	return 0, false
-}
-
-// settingInt admits only a positive JSON integer. Floats, strings, bools,
-// zero and negatives are type failures, not values.
-func settingInt(raw json.RawMessage) (int64, bool) {
-	var v any
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return 0, false
-	}
-	f, ok := v.(float64)
-	if !ok || f != math.Trunc(f) || f < 1 || f > 1<<53 {
-		return 0, false
-	}
-	return int64(f), true
+// bounds returns the built-in counter byte cap and generation count.
+func bounds(_ string) (maxBytes int64, generations int) {
+	return maxBytesCap, DefaultGenerations
 }
 
 // rotate shifts live -> .1 -> .2 ... -> .generations, dropping the oldest

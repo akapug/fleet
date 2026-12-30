@@ -122,9 +122,7 @@ fn run_attr_git_with_budget(
     run_attr_git_with(dir, git_dir, args, stdin, rem)
 }
 
-pub(super) fn is_oid(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+pub(super) use fleetd_infra::crypto::is_full_sha as is_oid;
 
 fn req_seconds(obj: &serde_json::Map<String, Value>, label: &str) -> Result<f64, String> {
     obj.get("seconds").and_then(Value::as_f64).ok_or_else(|| format!("{label} wants seconds: number"))
@@ -247,6 +245,9 @@ struct OidRead {
 
 const OID_READS_CACHE_MAX: usize = 1 << 16;
 
+/// Not StatCache: the stamp is the object store's own revision stamp, not a [`FileStamp`], and the cap
+/// (65 536) is an ordered-eviction shape whose LRU order spans two key levels (common dir, then oid) —
+/// StatCache keys one entry per key, not a nested map.
 #[derive(Default)]
 struct OidReads {
     tick: u64,

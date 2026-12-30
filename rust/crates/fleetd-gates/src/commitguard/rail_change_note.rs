@@ -3,6 +3,7 @@ use super::git::{show, Repo};
 use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::fs::{self, HeldDirectory, ReplaceError, ReplaceOptions};
 use fleetd_infra::json::{decode_strict, StrictDecodeError};
+use fleetd_infra::shell::is_py_space as space;
 use fleetd_infra::text::repr;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -640,10 +641,6 @@ fn next_blob<'a>(bytes: &'a [u8], oid: &str) -> Option<(&'a [u8], &'a [u8])> {
         .ok()?;
     let (body, tail) = bytes[end + 1..].split_at_checked(size)?;
     Some((body, tail.strip_prefix(b"\n")?))
-}
-
-fn space(c: char) -> bool {
-    c.is_whitespace() || matches!(c, '\x1c'..='\x1f')
 }
 
 // Python str.splitlines, after treating CRLF as one separator.

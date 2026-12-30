@@ -19,7 +19,6 @@ use fleetd_infra::fs::{create_fifo, open_fifo_rdwr, open_fifo_wronly_nonblock, r
 use serde_json::Value;
 
 use super::sdbus::{DbusVal, Manager, ScopeProp, SdbusError};
-use super::setting;
 
 pub const ADOPT_FIFO: &str = ".adopt";
 pub const TICK_FIFO: &str = ".tick";
@@ -343,15 +342,11 @@ impl Drop for Handle {
     }
 }
 
-fn flag(settings: &BTreeMap<String, Value>, key: &str, default: bool) -> bool {
-    setting(settings, key).and_then(Value::as_bool).unwrap_or(default)
-}
-
 const SCOPE_ADOPT_WAIT_S: f64 = 0.5;
 
 pub fn spawn_tracked(
     state_root: PathBuf,
-    settings: BTreeMap<String, Value>,
+    _settings: BTreeMap<String, Value>,
     active: Option<mpsc::Sender<()>>,
 ) -> Handle {
     let folder = state_root.join(".state/hub-cost");
@@ -361,10 +356,6 @@ pub fn spawn_tracked(
         if tick.to_str().is_some_and(is_safe_path_str) {
             let _ = ensure_fifo(&tick, 0o600);
         }
-    }
-    if !flag(&settings, "hub_cost.scope_adopt", true) {
-        unlink_fifo(&fifo);
-        return Handle::idle();
     }
     let Some(fifo_str) = fifo.to_str() else {
         return Handle::idle();
@@ -580,7 +571,7 @@ mod tests {
 
     #[test]
     fn spawn_tracked_creates_tick_when_traps_dir_exists() {
-        // 1. Existing traps dir, scope_adopt = true -> both `.adopt` and `.tick` exist.
+        // 1. Existing traps dir -> both `.adopt` and `.tick` exist.
         let tmp_on = Scratch::new("tracked-on");
         let folder_on = tmp_on.path().join(".state/hub-cost");
         fs::create_dir_all(&folder_on).unwrap();
@@ -592,21 +583,7 @@ mod tests {
         assert_eq!(tick_on.permissions().mode() & 0o777, 0o600);
         drop(h_on);
 
-        // 2. Existing traps dir, scope_adopt = false -> `.tick` exists, `.adopt` absent.
-        let tmp_off = Scratch::new("tracked-off");
-        let folder_off = tmp_off.path().join(".state/hub-cost");
-        fs::create_dir_all(&folder_off).unwrap();
-        let mut settings_off = BTreeMap::new();
-        settings_off.insert("hub_cost.scope_adopt".into(), Value::Bool(false));
-        let h_off = spawn_tracked(tmp_off.path().to_path_buf(), settings_off, None);
-        assert!(!h_off.running());
-        assert!(!folder_off.join(".adopt").exists());
-        let tick_off = fs::symlink_metadata(folder_off.join(".tick"))
-            .expect("spawn_tracked must create .tick even when scope_adopt=false");
-        assert!(tick_off.file_type().is_fifo());
-        assert_eq!(tick_off.permissions().mode() & 0o777, 0o600);
-
-        // 3. Missing traps dir -> neither `.adopt` nor `.tick` created.
+        // 2. Missing traps dir -> neither `.adopt` nor `.tick` created.
         let tmp_missing = Scratch::new("tracked-missing");
         let h_missing = spawn_tracked(tmp_missing.path().to_path_buf(), BTreeMap::new(), None);
         assert!(!h_missing.running());

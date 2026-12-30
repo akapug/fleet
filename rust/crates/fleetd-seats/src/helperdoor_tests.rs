@@ -1024,7 +1024,7 @@ fn a_seat_that_was_stopped_holds_no_restart_and_one_stopped_by_a_restart_does() 
     write("b-ended", "the end of its process");
     let ahead = || lead_ahead(&s.root, "me", &|_| true, 1800.0, T0 + 60.0).unwrap();
     assert_eq!(ahead(), None);
-    write("c-relaunched", "fleet-demojc");
+    write("c-relaunched", "fleet-demolc");
     assert_eq!(ahead().as_deref(), Some("c-relaunched"));
 }
 

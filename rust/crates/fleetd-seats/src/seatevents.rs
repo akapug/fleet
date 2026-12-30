@@ -7,11 +7,6 @@
 //! (duty 2's one walk, each name through its rest or rename stand-in, down to `seats.integrator_seat`), never to the dead
 //! seat itself, and names the verb that brings it back.
 //!
-//! WHAT IT DOES NOT DO. It never resumes, spawns or types into a pane: the row is the report, the lead's act the cure. It
-//! posts nothing for a standing-archived seat, and nothing when no name in the paging order reads: an unaddressed row wakes
-//! nobody, so the incident stays owed, the pass says so (the front's clock reads it failed), and the next pass tries again. A stuck or deaf seat also reaches the owner as one
-//! `seat-stall` push, once per incident, through [`Seams::push`] when an owner channel is bound.
-//!
 //! THE `alive.teammates` GATE lives in [`Owner::pass_once`], not only on the clock: a manual pass is the same wake to the
 //! same teammate. An unreadable switch is off.
 
@@ -68,6 +63,12 @@ pub trait Seams {
     /// down. The row then says "restart asked at ..., not back" instead of the plain CRASHED row. `None` when no restart
     /// was asked for, or when its promise still stands (then [`restart_asked`] answers it).
     fn restart_not_back(&self, seat: &str) -> Option<String>;
+    fn free(&self, _seat: &str) -> Result<bool, String> {
+        Err("no pane host is bound on this front".into())
+    }
+    fn tell_go_on(&self, _seat: &str) -> Result<bool, String> {
+        Err("no pane host is bound on this front".into())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -105,6 +106,7 @@ pub struct Report {
     pub stuck: Vec<String>,
     pub deaf: Vec<String>,
     pub disabled: Option<String>,
+    pub freed: Vec<String>,
 }
 
 pub fn state_path(global_dir: &Path) -> PathBuf {
@@ -189,7 +191,7 @@ pub fn load(path: &Path) -> Map<String, Value> {
             m
         }
     };
-    for part in ["watching", "pushed", "down"] {
+    for part in ["watching", "pushed", "down", "freed"] {
         if !doc.get(part).is_some_and(Value::is_object) {
             doc.insert(part.into(), json!({}));
         }
@@ -208,7 +210,7 @@ pub fn save(path: &Path, doc: &Map<String, Value>, now: f64) -> Result<(), Strin
     let incidents = fresh(doc.get("incidents"), &|v| v.get("posted_at").and_then(num));
     let pushed = fresh(doc.get("pushed"), &|v| num(v));
     let clocks = |part: &str| -> Map<String, Value> { doc.get(part).and_then(Value::as_object).into_iter().flatten().filter(|(_, v)| num(v).is_some()).map(|(k, v)| (k.clone(), v.clone())).collect() };
-    let out = json!({"v": V, "incidents": incidents, "pushed": pushed, "watching": clocks("watching"), "down": clocks("down")});
+    let out = json!({"v": V, "incidents": incidents, "pushed": pushed, "freed": clocks("freed"), "watching": clocks("watching"), "down": clocks("down")});
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::os::unix::fs::DirBuilderExt::mode(std::fs::DirBuilder::new().recursive(true), 0o700).create(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
@@ -305,16 +307,46 @@ impl<S: Seams> Owner<S> {
         let down_before = doc.get("down").cloned().unwrap_or_else(|| json!({}));
         let mut watching = doc.get("watching").and_then(Value::as_object).cloned().unwrap_or_default();
         let mut down = doc.get("down").and_then(Value::as_object).cloned().unwrap_or_default();
+        // The frees pressed, by incident key: a free is pressed once per incident, whether or not its row went in.
+        let mut freed = doc.get("freed").and_then(Value::as_object).cloned().unwrap_or_default();
+        let mut attempted = BTreeSet::new();
         let found = self.scan(now, cfg, &mut watching, &mut down);
         doc.insert("watching".into(), Value::Object(watching));
         doc.insert("down".into(), Value::Object(down));
         let mut report = Report::default();
         for f in &found {
             let key = incident_key(&f.seat, &f.since, &f.kind);
+            let hung = f.kind == crate::state::STUCK && f.reason.contains(crate::gather::HUNG_REQUEST);
+            let mut told = false;
+            if hung && !freed.contains_key(&key) && attempted.insert(key.clone()) {
+                let result = self.seams.free(&f.seat);
+                if result.is_ok() {
+                    freed.insert(key.clone(), json!(now));
+                }
+                report.freed.push(match result {
+                    Ok(true) => {
+                        told = match self.seams.tell_go_on(&f.seat) {
+                            Ok(true) => true,
+                            Ok(false) | Err(_) => false,
+                        };
+                        if told {
+                            format!("{}: freed by the one Escape fleet pressed, told to go on", f.seat)
+                        } else {
+                            format!("{}: freed by the one Escape fleet pressed", f.seat)
+                        }
+                    }
+                    Ok(false) => format!("{}: Escape attempted; turn end unconfirmed", f.seat),
+                    Err(why) => format!("{}: nothing was freed ({why})", f.seat),
+                });
+            }
+            // A hung turn that was freed is never told as stuck, to its lead or to its owner: the relaunch a stuck row
+            // offers is the wrong next step, and an owner who pressed it would relaunch a pane that is alive again.
+            let freed_row = format!("SEAT FREED: {}'s turn was freed by the one Escape fleet pressed, told to go on, and its work is open again", f.seat);
+            let owner_row = if told { format!("@owner {freed_row}") } else { row_text(f, "owner") };
             let pushed = doc.get("pushed").and_then(|p| p.get(&key)).is_some();
             if OWNER_PAGED.contains(&f.kind.as_str()) && !pushed {
-                let title = if f.kind == crate::state::STUCK && open_tool(&f.reason).is_some() { "seat arrested" } else if f.kind == crate::state::STUCK { "seat stuck" } else { "seat deaf in its turn" };
-                if let Some(Ok(true)) = self.seams.push(&row_text(f, "owner"), &format!("{title}: {}", f.seat), &key) {
+                let title = if told { "seat freed" } else if f.kind == crate::state::STUCK && open_tool(&f.reason).is_some() { "seat arrested" } else if f.kind == crate::state::STUCK { "seat stuck" } else { "seat deaf in its turn" };
+                if let Some(Ok(true)) = self.seams.push(&owner_row, &format!("{title}: {}", f.seat), &key) {
                     if let Some(Value::Object(p)) = doc.get_mut("pushed") {
                         p.insert(key.clone(), json!(now));
                     }
@@ -328,7 +360,8 @@ impl<S: Seams> Owner<S> {
                 report.owed.push(key);
                 continue;
             };
-            if !matches!(self.seams.post(&cfg.room, &row_text(f, lead), &key), Ok(true)) {
+            let row = if told { format!("@{lead} {freed_row}") } else { row_text(f, lead) };
+            if !matches!(self.seams.post(&cfg.room, &row, &key), Ok(true)) {
                 report.owed.push(key);
                 continue;
             }
@@ -337,7 +370,8 @@ impl<S: Seams> Owner<S> {
             }
             report.posted.push(key);
         }
-        if !report.posted.is_empty() || !report.paged.is_empty() || doc.get("watching") != Some(&watched_before) || doc.get("down") != Some(&down_before) {
+        doc.insert("freed".into(), Value::Object(freed));
+        if !report.posted.is_empty() || !report.paged.is_empty() || !report.freed.is_empty() || doc.get("watching") != Some(&watched_before) || doc.get("down") != Some(&down_before) {
             save(&path, &doc, now)?;
         }
         self.passes += 1;
@@ -358,7 +392,6 @@ mod tests {
     use std::cell::RefCell;
     use std::collections::BTreeMap;
 
-    #[derive(Default)]
     struct Fake {
         seats: BTreeMap<String, (SeatRead, Map<String, Value>)>,
         lead: Option<String>,
@@ -370,6 +403,16 @@ mod tests {
         asked: BTreeMap<String, String>,
         /// The restarts that never came back, seat -> the queue's words for the ask.
         not_back: BTreeMap<String, String>,
+        freed: RefCell<Vec<String>>,
+        /// The word the free answers; Err when no pane host is bound (the trait's own default).
+        free: Result<bool, String>,
+        go_on: RefCell<Vec<String>>,
+        /// The word tell_go_on answers; Ok(true) is the line typed, Ok(false) the box not empty.
+        told: Result<bool, String>,
+    }
+
+    impl Default for Fake {
+        fn default() -> Self { Self { seats: BTreeMap::new(), lead: None, order: RefCell::new(None), posts: RefCell::new(Vec::new()), pushes: RefCell::new(Vec::new()), asked: BTreeMap::new(), not_back: BTreeMap::new(), freed: RefCell::new(Vec::new()), free: Ok(true), go_on: RefCell::new(Vec::new()), told: Ok(true) } }
     }
 
     impl Seams for &Fake {
@@ -383,6 +426,8 @@ mod tests {
         fn push(&self, body: &str, _title: &str, _r: &str) -> Option<Result<bool, String>> { self.pushes.borrow_mut().push(body.into()); Some(Ok(true)) }
         fn restart_asked(&self, seat: &str) -> Option<String> { self.asked.get(seat).cloned() }
         fn restart_not_back(&self, seat: &str) -> Option<String> { self.not_back.get(seat).cloned() }
+        fn free(&self, seat: &str) -> Result<bool, String> { self.freed.borrow_mut().push(seat.into()); self.free.clone() }
+        fn tell_go_on(&self, seat: &str) -> Result<bool, String> { self.go_on.borrow_mut().push(seat.into()); self.told.clone() }
     }
 
     fn dir() -> PathBuf {
@@ -530,6 +575,67 @@ mod tests {
         let g = dir();
         Owner::new(&g, &fake).pass_once(1000.0, &Config { room: "seats".into(), deaf_turn_s: 0.0, teammates: Some(true) }).unwrap();
         assert!(fake.posts.borrow().iter().any(|p| p.1.contains("SEAT STUCK") && p.1.ends_with("Restart it: fleet seat relaunch w --no-drain")), "{:?}", fake.posts.borrow());
+        let _ = std::fs::remove_dir_all(&g);
+    }
+
+    #[test]
+    fn a_hung_turn_is_freed_once_and_a_turn_held_by_a_tool_call_is_left_alone() {
+        let g = dir();
+        let cfg = Config { room: "seats".into(), deaf_turn_s: 0.0, teammates: Some(true) };
+        let hung = || SeatRead {
+            state: crate::state::STUCK.into(), at_once: "fleet seat relaunch w --no-drain".into(), helpers: Some(0),
+            reason: format!("its turn opened 28m ago and its transcript ends on a prompt: {}", crate::gather::HUNG_REQUEST),
+            ..SeatRead::default()
+        };
+        let mut fake = Fake::default();
+        fake.seats.insert("h".into(), (hung(), json!({"project": "p"}).as_object().cloned().unwrap()));
+        *fake.order.borrow_mut() = Some(vec!["lead1".into()]);
+        let r = Owner::new(&g, &fake).pass_once(1000.0, &cfg).unwrap();
+        assert_eq!(&*fake.freed.borrow(), &["h".to_owned()], "the hung turn is freed by the one Escape: {r:?}");
+        assert_eq!(&*fake.go_on.borrow(), &["h".to_owned()], "the seat is told to go on after the turn ended: {r:?}");
+        assert!(fake.posts.borrow().iter().any(|p| p.1.contains("SEAT FREED") && p.1.contains("told to go on")), "{:?}", fake.posts.borrow());
+        assert!(!fake.posts.borrow().iter().any(|p| p.1.contains("SEAT STUCK")), "a freed seat is not told as stuck: {:?}", fake.posts.borrow());
+        // A second pass of the same incident tells nobody again and presses nothing again, on the state file's own
+        // `freed` ledger (the one `save` writes), not on this pass's memory.
+        Owner::new(&g, &fake).pass_once(1300.0, &cfg).unwrap();
+        assert_eq!(fake.freed.borrow().len(), 1, "freed ONCE, never a second: {:?}", fake.freed.borrow());
+        assert_eq!(fake.go_on.borrow().len(), 1, "told ONCE, never a second: {:?}", fake.go_on.borrow());
+        let kept = std::fs::read_to_string(state_path(&g)).unwrap();
+        assert!(kept.contains("\"freed\""), "the free is on the state file, so a restart or an owed row cannot press twice: {kept}");
+        // THE CONTROL ONE: a turn held by one open tool call is arrested, and fleet frees nothing and tells it nothing.
+        let mut fake2 = Fake::default();
+        fake2.seats.insert("t".into(), (
+            SeatRead { state: crate::state::STUCK.into(), helpers: Some(0), reason: "its turn is held by one open tool call: shell".into(), ..SeatRead::default() },
+            json!({"project": "p"}).as_object().cloned().unwrap(),
+        ));
+        *fake2.order.borrow_mut() = Some(vec!["lead1".into()]);
+        Owner::new(&g, &fake2).pass_once(1000.0, &cfg).unwrap();
+        assert!(fake2.freed.borrow().is_empty(), "a long tool call is left alone: {:?}", fake2.freed.borrow());
+        assert!(fake2.go_on.borrow().is_empty(), "a turn left alone is told nothing: {:?}", fake2.go_on.borrow());
+        // THE CONTROL TWO: a turn whose Escape did NOT end it is freed but not told, because its turn is still open.
+        let mut fake3 = Fake::default();
+        fake3.seats.insert("n".into(), (hung(), json!({"project": "p"}).as_object().cloned().unwrap()));
+        fake3.free = Ok(false);
+        *fake3.order.borrow_mut() = Some(vec!["lead1".into()]);
+        Owner::new(&g, &fake3).pass_once(1000.0, &cfg).unwrap();
+        Owner::new(&g, &fake3).pass_once(1300.0, &cfg).unwrap();
+        assert_eq!(&*fake3.freed.borrow(), &["n".to_owned()], "the Escape is still pressed: {:?}", fake3.freed.borrow());
+        assert!(fake3.go_on.borrow().is_empty(), "a turn that did not end is told nothing: {:?}", fake3.go_on.borrow());
+        assert!(fake3.posts.borrow().iter().any(|p| p.1.contains("SEAT STUCK")), "a turn that did not end is still told as stuck: {:?}", fake3.posts.borrow());
+        // A lookup refusal sent nothing. Reload the same incident after its rows went out.
+        let mut retry = Fake { lead: Some("lead1".into()), free: Err("pane list unavailable".into()), ..Fake::default() };
+        retry.seats.insert("r".into(), (hung(), Map::new()));
+        Owner::new(&g, &retry).pass_once(1000.0, &cfg).unwrap();
+        assert_eq!(retry.freed.borrow().len(), 1, "no retry within the pass");
+        assert!(retry.go_on.borrow().is_empty());
+        retry.free = Ok(true);
+        Owner::new(&g, &retry).pass_once(1300.0, &cfg).unwrap();
+        assert_eq!(retry.freed.borrow().len(), 2, "a lookup refusal must not spend the Escape");
+        Owner::new(&g, &retry).pass_once(1600.0, &cfg).unwrap();
+        assert_eq!(retry.freed.borrow().len(), 2, "the later press spent the Escape");
+        assert_eq!(&*retry.go_on.borrow(), &["r"]);
+        assert_eq!(retry.posts.borrow().len(), 1);
+        assert_eq!(retry.pushes.borrow().len(), 1);
         let _ = std::fs::remove_dir_all(&g);
     }
 

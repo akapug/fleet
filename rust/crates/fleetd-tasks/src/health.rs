@@ -1,25 +1,13 @@
 //! Every figure is a count over the latest row of each id, native or routed, so its open count is the task list's
 //! and the Work page's own. A routed row carries no `created`, no due and no close record: its filing is `ts`, its
 //! end `closed_at`, else its last write. The definitions, each hand-countable:
-//!
-//!   * **open** — a row the record does not close (`record::closed`: not done, not abandoned).
-//!   * **late** — an open row whose `due` is set and past.
-//!   * **waiting for a word** — an open row the owner's word ends: marked `waits:owner`
-//!     (`owner_wait::marked_waits_on_owner`), in state `met` (its criterion met, awaiting the close), or carrying a
-//!     standing `close_proposal` (proposed for closure, awaiting the confirming word).
-//!   * **quiet over 3 days** — an open row last spoken for (`verbs::spoken_at`) more than three days ago.
-//!   * **opened N** — a row whose `created` falls in the last N days.
-//!   * **ended N** — a row whose close (`duetruth::closed_at`) falls in the last N days, split apart: **done**
-//!     (`state` done) and **retired** (`state` abandoned — the ledger's retirement).
-//!   * **trend** — the open count 7 days ago is `open − (opened_7d − ended_7d)`; the ledger burns down when more
-//!     ended than opened over the 7 days.
 
 use crate::argv::{self, task_usage, TASK_FLAGS};
 use crate::clock;
-use crate::duetruth;
 use crate::legacy;
 use crate::record::{closed, f, owner_of, s, Record, Row};
-use crate::resident::offer::{Rules, Standing};
+use crate::resident::offer::{is_waiting, Rules, Standing};
+use crate::rowfold;
 use crate::text::repr;
 use crate::union::Rows;
 use crate::verbs::{flag, leg_flags, spoken_at, switch, tagged_project, Say};
@@ -31,6 +19,15 @@ use std::path::Path;
 const DAY: f64 = 86_400.0;
 const QUIET_DAYS: f64 = 3.0;
 const OLD_S: f64 = 30.0 * DAY;
+const WEEK: f64 = 7.0 * DAY;
+const OLD_WEEKS: usize = 6;
+
+/// One week of the old rows: those older than 30 days still open at its end, and those that old which ended in it.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct OldWeek {
+    open: u64,
+    closed: u64,
+}
 
 /// One scope's figures: the counts over the rows the scope holds.
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
@@ -56,9 +53,68 @@ pub struct Figures {
     ended_7d: u64,
     done_7d: u64,
     retired_7d: u64,
-    old: u64,
+    old: [OldWeek; OLD_WEEKS],
     old_undated: u64,
-    old_week: u64,
+    seats: Tallies,
+}
+
+/// How long past its `due` an open row is, in seconds. None for a closed row and for one that waits
+/// ([`is_waiting`]): its date is what wakes somebody, not a date it is late against. The one definition
+/// `fab task list`, `health` and `add` read.
+pub(crate) fn late_by(row: &Row, now: f64) -> Option<f64> {
+    let due = f(row, "due").filter(|due| *due < now)?;
+    (!closed(row) && is_waiting(row, now).is_none()).then_some(now - due)
+}
+
+/// One owner's rows: open now and late among them, and those of them filed and ended in the last 24 h.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Tally {
+    pub(crate) open: u64,
+    pub(crate) late: u64,
+    pub(crate) opened_24h: u64,
+    pub(crate) ended_24h: u64,
+}
+
+pub(crate) type Tallies = BTreeMap<String, Tally>;
+
+/// Count one row for the seat that holds it: the one definition `fab task health` and `fab task add` both read. A row
+/// nobody owns counts for no one.
+pub(crate) fn tally(row: &Row, now: f64, into: &mut Tallies) {
+    let owner = owner_of(row);
+    if owner.is_empty() || owner.eq_ignore_ascii_case("unowned") {
+        return;
+    }
+    let facts = rowfold::facts(row);
+    let add = Tally {
+        open: u64::from(facts.end.is_none()),
+        late: u64::from(late_by(row, now).is_some()),
+        opened_24h: u64::from(now - facts.created <= DAY),
+        ended_24h: u64::from(facts.end.is_some_and(|end| now - end.at <= DAY)),
+    };
+    if add == Tally::default() {
+        return;
+    }
+    if !into.contains_key(owner) {
+        into.insert(owner.to_owned(), Tally::default());
+    }
+    if let Some(held) = into.get_mut(owner) {
+        held.open += add.open;
+        held.late += add.late;
+        held.opened_24h += add.opened_24h;
+        held.ended_24h += add.ended_24h;
+    }
+}
+
+/// The seats that filed more than they ended in 24 h, the furthest ahead first, five at most.
+fn grew(fig: &Figures) -> Vec<(&str, Tally)> {
+    let mut out: Vec<(&str, Tally)> = fig.seats.iter().filter(|(_, t)| t.opened_24h > t.ended_24h).map(|(seat, t)| (seat.as_str(), *t)).collect();
+    out.sort_by_key(|(seat, t)| (std::cmp::Reverse(t.opened_24h - t.ended_24h), *seat));
+    out.truncate(5);
+    out
+}
+
+fn grew_lines(fig: &Figures) -> impl Iterator<Item = String> + '_ {
+    grew(fig).into_iter().map(|(seat, t)| format!("  {seat}: opened {}, closed {} in 24 h; {} open, {} of them late", t.opened_24h, t.ended_24h, t.open, t.late))
 }
 
 impl Figures {
@@ -85,7 +141,7 @@ impl Figures {
     }
 
     pub fn old_tasks(&self) -> (u64, u64, u64) {
-        (self.old, self.old_undated, self.old_week)
+        (self.old[0].open, self.old_undated, self.old[1].open)
     }
 }
 
@@ -300,7 +356,7 @@ fn next_count(tasks: &crate::Tasks, now: f64) -> String {
 
 /// The rows `fab task list` names: the native ones that speak for their id, and the routed ones beside them.
 /// native-only: with `legacy::routed` beside it
-fn listed<'a>(record: &'a Record, routed: &'a Rows) -> impl Iterator<Item = &'a Row> {
+pub(crate) fn listed<'a>(record: &'a Record, routed: &'a Rows) -> impl Iterator<Item = &'a Row> {
     record
         .records()
         .filter(|row| legacy::pick(Some(*row), routed.get(s(row, "id"))) == legacy::Home::Native)
@@ -309,7 +365,7 @@ fn listed<'a>(record: &'a Record, routed: &'a Rows) -> impl Iterator<Item = &'a 
 
 /// `fab task health [--project NAME | --all-projects] [--json]`: the ledger's weather gauge. Its own figures are counted
 /// now; what is left is the resident's last [`Reading`], never counted for the asker.
-pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], union: Option<&Result<std::sync::Arc<Rows>, String>>) -> Result<Say, String> {
+pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], caller: Option<&str>, union: Option<&Result<std::sync::Arc<Rows>, String>>) -> Result<Say, String> {
     let (fields, words) = match argv::take(args, &TASK_FLAGS) {
         Ok(taken) => taken,
         Err(e) => return Ok(say.fail(2, &format!("fab task health: {e}"))),
@@ -376,6 +432,8 @@ pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], union
         }
         out
     };
+    let own_line = |fig: &Figures| caller.and_then(|seat| fig.seats.get(seat).filter(|t| t.open > 0))
+        .map(|t| format!("  you hold {} open rows, {} of them late", t.open, t.late));
     if switch(&fields, "all_projects") && project.is_none() {
         // One line per project, sorted by open count; the same line stands on the console.
         if as_json {
@@ -390,7 +448,9 @@ pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], union
             }
             for (name, fig) in &snap.by_project {
                 say.out(&format!("{} · {}", line(name, fig), left_words(Some(name))));
+                grew_lines(fig).for_each(|l| say.out(&l));
             }
+            own_line(&snap.all).iter().for_each(|l| say.out(l));
         }
         return Ok(say);
     }
@@ -405,14 +465,17 @@ pub(crate) fn command(tasks: &crate::Tasks, mut say: Say, args: &[String], union
     } else {
         let head = counted.as_deref().map_or_else(|| scope_name.to_owned(), |c| format!("{scope_name} · {c}"));
         say.out(&format!("{}\n{}", block(&head, &figures), left_words(project)));
+        grew_lines(&figures).for_each(|l| say.out(&l));
+        own_line(&figures).iter().for_each(|l| say.out(l));
     }
     Ok(say)
 }
 
 /// Fold one row into the figures at `now`.
 fn count(row: &Row, now: f64, owners: &[String], root: Option<&Path>, fig: &mut Figures) {
-    let native = !s(row, "state").is_empty();
-    let created = if native { f(row, "created") } else { legacy::filed(row) }.unwrap_or(0.0);
+    tally(row, now, &mut fig.seats);
+    let facts = rowfold::facts(row);
+    let created = facts.created;
     let age = [row.get("created"), row.get("created_at"), row.get("ts")]
         .into_iter()
         .flatten()
@@ -422,6 +485,7 @@ fn count(row: &Row, now: f64, owners: &[String], root: Option<&Path>, fig: &mut 
         });
     let undated = age.is_none();
     let old_at = |at: f64| age.is_none_or(|t| at - t > OLD_S);
+    let week_end = |back: usize| now - back as f64 * WEEK;
     // Opened: every row's creation falls in the window, open or closed — a row opened and ended inside the window
     // was opened in it, and the trend's net movement needs both sides counted.
     if now - created <= DAY {
@@ -430,11 +494,7 @@ fn count(row: &Row, now: f64, owners: &[String], root: Option<&Path>, fig: &mut 
     if now - created <= 7.0 * DAY {
         fig.opened_7d += 1;
     }
-    if let Some(reopen_at) = row
-        .get("reopened_wrong_end")
-        .and_then(|r| r.get("at"))
-        .and_then(Value::as_f64)
-    {
+    if let Some(reopen_at) = facts.reopened_at {
         if now - reopen_at <= DAY {
             fig.ends_reopened_24h += 1;
         }
@@ -442,78 +502,69 @@ fn count(row: &Row, now: f64, owners: &[String], root: Option<&Path>, fig: &mut 
             fig.ends_reopened_7d += 1;
         }
     }
-    if closed(row) {
-        if crate::close_proposal::provisional_look_owed_at(row, now) {
-            if crate::close_proposal::look_event_ready(row) {
+    if let Some(end) = facts.end {
+        match rowfold::look(row, now) {
+            Some(rowfold::Look::Ready) => {
                 fig.ends_look_owed += 1;
                 let owed_at = crate::close_proposal::look_ready_at(row);
                 if owed_at > 0.0 && now >= owed_at {
-                    let age = (now - owed_at) as u64;
-                    fig.ends_look_owed_oldest_age_s = Some(
-                        fig.ends_look_owed_oldest_age_s.map_or(age, |prev| prev.max(age)),
-                    );
+                    let owed_age = (now - owed_at) as u64;
+                    fig.ends_look_owed_oldest_age_s =
+                        Some(fig.ends_look_owed_oldest_age_s.map_or(owed_age, |prev| prev.max(owed_age)));
                 }
-            } else {
-                fig.ends_waiting_for_event += 1;
             }
+            Some(rowfold::Look::WaitingForEvent) => fig.ends_waiting_for_event += 1,
+            None => {}
         }
         // Ended: the close instant, split done and retired (abandoned).
-        let done = u64::from(if native { s(row, "state") == "done" } else { s(row, "status") == "closed" });
-        let ended_at = if native { duetruth::closed_at(row) } else { legacy::ended(row) };
-        if let Some(at) = ended_at {
-            if now - at <= DAY {
-                fig.ended_24h += 1;
-                fig.done_24h += done;
-                fig.retired_24h += 1 - done;
-            }
-            if now - at <= 7.0 * DAY {
-                fig.ended_7d += 1;
-                fig.done_7d += done;
-                fig.retired_7d += 1 - done;
-                // It ended inside the week, so it was still open a week ago; an older end was not.
-                if old_at(now - 7.0 * DAY) {
-                    fig.old_week += 1;
-                }
+        let done = u64::from(end.done);
+        let at = end.at;
+        if now - at <= DAY {
+            fig.ended_24h += 1;
+            fig.done_24h += done;
+            fig.retired_24h += 1 - done;
+        }
+        if now - at <= 7.0 * DAY {
+            fig.ended_7d += 1;
+            fig.done_7d += done;
+            fig.retired_7d += 1 - done;
+        }
+        // An old row was open at the end of every week before the one it ended in, and counts as closed in that one.
+        for (back, week) in fig.old.iter_mut().enumerate() {
+            if back > 0 && at > week_end(back) {
+                week.open += u64::from(old_at(week_end(back)));
+            } else if at > week_end(back + 1) {
+                week.closed += u64::from(old_at(at));
             }
         }
         return;
     }
     // Open.
     fig.open += 1;
-    if old_at(now) {
-        fig.old += 1;
-        if undated {
-            fig.old_undated += 1;
-        }
-        // Open now reads as open a week ago — the same standing assumption the trend's was_open
-        // makes — and the bound then sat a week deeper.
-        if old_at(now - 7.0 * DAY) {
-            fig.old_week += 1;
-        }
+    // Open now reads as open in the weeks before — the same standing assumption the trend's was_open makes — and the
+    // bound then sat a week deeper each.
+    for (back, week) in fig.old.iter_mut().enumerate() {
+        week.open += u64::from(old_at(week_end(back)));
     }
-    if let Some(due) = f(row, "due") {
-        if due < now {
-            fig.late += 1;
-        }
+    if undated && old_at(now) {
+        fig.old_undated += 1;
     }
+    fig.late += u64::from(late_by(row, now).is_some());
     let proposal_stands = crate::close_proposal::proposal_stands(row, now, root);
     if owner_wait::marked_waits_on_owner(&Value::from(row.clone())) || s(row, "state") == "met" || proposal_stands {
         fig.waiting += 1;
     }
-    if proposal_stands {
-        if let Some(proposal) = row.get("close_proposal").and_then(Value::as_object) {
-            let at = proposal.get("at").and_then(Value::as_f64).unwrap_or(created);
-            let in_day = now - at <= DAY;
-            if crate::close_proposal::is_look_first_proposal(row, owners) {
-                fig.closes_look_first += 1;
-                if in_day {
-                    fig.closes_look_first_24h += 1;
-                }
-            } else {
-                fig.closes_waiting_on_lead += 1;
-                if in_day {
-                    fig.closes_waiting_on_lead_24h += 1;
-                }
+    if let Some((at, look_first)) = rowfold::standing_proposal(row, proposal_stands, owners, created) {
+        let in_day = now - at <= DAY;
+        if look_first {
+            fig.closes_look_first += 1;
+            if in_day {
+                fig.closes_look_first_24h += 1;
+            }
+        } else {
+            fig.closes_waiting_on_lead += 1;
+            if in_day {
+                fig.closes_waiting_on_lead_24h += 1;
             }
         }
     }
@@ -537,7 +588,8 @@ fn json_figures(fig: &Figures) -> Value {
         "trend": {"open_was_7d_ago": fig.was_open(), "burning_down": fig.burning_down()},
         "today": {"opened": fig.opened_24h, "ended": fig.ended_24h, "done": fig.done_24h, "retired": fig.retired_24h, "closes_waiting_on_lead": fig.closes_waiting_on_lead_24h, "closes_look_first": fig.closes_look_first_24h, "ends_reopened": fig.ends_reopened_24h},
         "seven_days": {"opened": fig.opened_7d, "ended": fig.ended_7d, "done": fig.done_7d, "retired": fig.retired_7d, "ends_reopened": fig.ends_reopened_7d},
-        "old_tasks": {"open_over_30d": fig.old, "undated": fig.old_undated, "a_week_ago": fig.old_week},
+        "seats_that_grew": grew(fig).iter().map(|(seat, t)| json!({"seat": seat, "opened": t.opened_24h, "closed": t.ended_24h, "open": t.open, "late": t.late})).collect::<Vec<_>>(),
+        "old_tasks": {"open_over_30d": fig.old[0].open, "undated": fig.old_undated, "a_week_ago": fig.old[1].open},
     })
 }
 
@@ -571,17 +623,31 @@ fn look_owed_tail(fig: &Figures) -> String {
 /// The one line a project stands on: open with its trend, then late, waiting, quiet, and any ended rows waiting for look.
 pub fn line(name: &str, fig: &Figures) -> String {
     format!(
-        "{name}: open {} ({}) · late {} · waiting for a word {} · quiet over 3 days {}{}",
+        "{name}: open {}{} · late {} · waiting for a word {} · quiet over 3 days {}{}",
         fig.open, trend(fig), fig.late, fig.waiting, fig.quiet, look_owed_tail(fig)
     )
+}
+
+/// The old rows of one scope in words: open now and a week ago, then those closed week by week. None where no week holds one.
+pub fn old_line(fig: &Figures) -> Option<String> {
+    if fig.old.iter().all(|week| *week == OldWeek::default()) {
+        return None;
+    }
+    let closed: Vec<String> = fig.old.iter().map(|week| week.closed.to_string()).collect();
+    Some(format!(
+        "Tasks older than 30 days: {} open, {} a week ago. Closed in each of the last {OLD_WEEKS} weeks, latest first: {}.",
+        fig.old[0].open, fig.old[1].open, closed.join(", ")
+    ))
 }
 
 /// The trend words: how many fewer or more are open than 7 days ago, and whether the ledger burns down.
 fn trend(fig: &Figures) -> String {
     let verdict = crate::burndown::verdict(fig.was_open(), fig.open as i64);
+    // Nothing open a week ago is nothing to compare with: a new list has no trend.
     match fig.open as i64 - fig.was_open() {
-        0 => format!("as many as 7 days ago, {verdict}"),
-        n => format!("{} {} than 7 days ago, {verdict}", n.abs(), if n < 0 { "fewer" } else { "more" }),
+        _ if fig.was_open() <= 0 => String::new(),
+        0 => format!(" (as many as 7 days ago, {verdict})"),
+        n => format!(" ({} {} than 7 days ago, {verdict})", n.abs(), if n < 0 { "fewer" } else { "more" }),
     }
 }
 
@@ -594,7 +660,7 @@ pub fn block(scope: &str, fig: &Figures) -> String {
     };
     format!(
         "fab task health — {scope}\n\
-         open {} ({})\n\
+         open {}{}\n\
          late {} · waiting for a word {} · quiet over 3 days {}{}\n\
          last 24 h: {} opened, {} ended ({} done, {} retired), {} closes waiting on lead{lf_part}, {} ends opened again\n\
          last 7 days: {} opened, {} ended ({} done, {} retired)",

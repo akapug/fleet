@@ -3,12 +3,13 @@
 //! from disk by exact byte span (`start..end`).
 
 use crate::address;
+use crate::lenient::{Lenient, Soft};
 use crate::names::{canonical, names_match, recipient_matches};
 use crate::pending::{fold, get as row_get, AckMap, Fault, Owe};
 use crate::render::{py_str, truthy, Row};
 use crate::meld;
 use crate::store::{dm_room, ChatStore, DM_PREFIX, slug};
-use serde::de::{self, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -150,7 +151,7 @@ pub(crate) fn ask_answered(rows: &[Row], room: &str, seat: &str, names: &[String
         let key = crate::pending::commit_key(row);
         if slug(room) != room_c || key.is_none() || key <= at { return false; }
         named.contains(&asker_c)
-            || meld::block::reported_outcome(row_get(row, "text"))
+            || meld::block::reported_outcome(fleetd_infra::chat_lead::heard(row).unwrap_or_default())
                 .is_some_and(|out| matches!(out.get("outcome").map(String::as_str), Some("AGREED" | "SPLIT" | "RESEARCH")))
     })
 }
@@ -161,7 +162,7 @@ pub(crate) fn names_asker_after<'a>(rows: &'a [Row], seat: &str, names: &[String
     let row = rows.iter().rev().take_while(|row| crate::pending::commit_key(row) > at).find(|row| {
         let who = fold(row_get(row, "from"));
         (names_match(&who, names.iter()) || recipient_matches(&who, seat))
-            && scan_text_mentions(row_get(row, "text")).answer_named.contains(&asker_c)
+            && scan_text_mentions(fleetd_infra::chat_lead::heard(row).unwrap_or_default()).answer_named.contains(&asker_c)
     })?;
     Some(row_get(row, "id"))
 }
@@ -231,50 +232,30 @@ fn mk_fault(kind: &str, w: &str, reason: &str) -> Fault {
     Fault { kind: kind.into(), r#where: w.into(), reason: reason.into() }
 }
 
-macro_rules! ignore_other_json {
-    ($ty:ty, $val:expr) => {
-        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result { f.write_str("json") }
-        fn visit_bool<E: de::Error>(self, _: bool) -> Result<$ty, E> { Ok($val) }
-        fn visit_i64<E: de::Error>(self, _: i64) -> Result<$ty, E> { Ok($val) }
-        fn visit_u64<E: de::Error>(self, _: u64) -> Result<$ty, E> { Ok($val) }
-        fn visit_f64<E: de::Error>(self, _: f64) -> Result<$ty, E> { Ok($val) }
-        fn visit_unit<E: de::Error>(self) -> Result<$ty, E> { Ok($val) }
-        fn visit_none<E: de::Error>(self) -> Result<$ty, E> { Ok($val) }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<$ty, A::Error> {
-            while s.next_element::<IgnoredAny>()?.is_some() {}
-            Ok($val)
-        }
-    };
-}
-
 #[derive(Default)]
 struct KsigAt { at: Option<i64>, shown: Option<Value> }
 
-impl<'de> serde::Deserialize<'de> for KsigAt {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = KsigAt;
-            ignore_other_json!(KsigAt, KsigAt::default());
-            fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> { Ok(KsigAt::default()) }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                let mut sig = KsigAt::default();
-                while let Some(k) = map.next_key::<String>()? {
-                    match k.as_str() {
-                        "at" => sig.at = map.next_value::<Value>()?.as_i64().filter(|a| *a > 0),
-                        "shown_answers" => sig.shown = Some(map.next_value()?),
-                        _ => { map.next_value::<IgnoredAny>()?; }
-                    }
-                }
-                Ok(sig)
+impl<'de> Soft<'de> for KsigAt {
+    fn other() -> Self {
+        KsigAt::default()
+    }
+    fn object<A: MapAccess<'de>>(mut map: A) -> Result<Self, A::Error> {
+        let mut sig = KsigAt::default();
+        while let Some(k) = map.next_key::<String>()? {
+            match k.as_str() {
+                "at" => sig.at = map.next_value::<Value>()?.as_i64().filter(|a| *a > 0),
+                "shown_answers" => sig.shown = Some(map.next_value()?),
+                _ => { map.next_value::<IgnoredAny>()?; }
             }
         }
-        d.deserialize_any(V)
+        Ok(sig)
     }
 }
 
 #[derive(Default)]
 struct TextMentions {
+    /// `foreign_lead` of the text: what these readings are made of when the row turns out to be foreign.
+    lead: String,
     answer_named: Vec<String>,
     recip_canon: Vec<String>,
     runs: Vec<String>,
@@ -309,6 +290,7 @@ fn at_runs(text: &str) -> Vec<String> {
 }
 
 fn scan_text_mentions(text: &str) -> TextMentions {
+    let lead = fleetd_infra::chat_lead::foreign_lead(text).to_string();
     let review = crate::reach::scan_review_ask_text(text);
     let declared_act = address::declared_act(text);
     let declared_fyi = address::declared_fyi(text);
@@ -323,6 +305,7 @@ fn scan_text_mentions(text: &str) -> TextMentions {
             mixed_act_fyi,
             explicit_ask,
             closed_meld_outcome,
+            lead,
             ..TextMentions::default()
         };
     }
@@ -374,22 +357,16 @@ fn scan_text_mentions(text: &str) -> TextMentions {
         mixed_act_fyi,
         explicit_ask,
         closed_meld_outcome,
+        lead,
     }
 }
 
-impl<'de> serde::Deserialize<'de> for TextMentions {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct V;
-        impl<'de> Visitor<'de> for V {
-            type Value = TextMentions;
-            ignore_other_json!(TextMentions, TextMentions::default());
-            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> { Ok(scan_text_mentions(v)) }
-            fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Self::Value, A::Error> {
-                while m.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-                Ok(Default::default())
-            }
-        }
-        d.deserialize_any(V)
+impl<'de> Soft<'de> for TextMentions {
+    fn other() -> Self {
+        TextMentions::default()
+    }
+    fn text(v: &str) -> Self {
+        scan_text_mentions(v)
     }
 }
 
@@ -401,8 +378,6 @@ struct FoldRow {
     ksig: Option<KsigAt>,
     shown: Option<Value>,
     ack: Option<Value>,
-    acks: Option<Value>,
-    ackstate: Option<String>,
     react: bool,
     ambient: bool,
     redacted: bool,
@@ -435,11 +410,9 @@ impl<'de> serde::Deserialize<'de> for FoldRow {
                         "from" => r.from = as_opt_str(map.next_value()?),
                         "id" => r.id = as_opt_str(map.next_value()?),
                         "ts" => r.ts = as_opt_str(map.next_value()?),
-                        "ksig" => r.ksig = Some(map.next_value()?),
+                        "ksig" => r.ksig = Some(map.next_value::<Lenient<KsigAt>>()?.0),
                         "shown_answers" => r.shown = Some(map.next_value()?),
                         "ack" => r.ack = Some(map.next_value()?),
-                        "acks" => r.acks = Some(map.next_value()?),
-                        "ackstate" => r.ackstate = as_opt_str(map.next_value()?),
                         "react" => r.react = truthy(Some(&map.next_value::<Value>()?)),
                         "ambient" => r.ambient = truthy(Some(&map.next_value::<Value>()?)),
                         "redacted" => r.redacted = truthy(Some(&map.next_value::<Value>()?)),
@@ -455,9 +428,14 @@ impl<'de> serde::Deserialize<'de> for FoldRow {
                         "helper" => r.helper = as_opt_str(map.next_value()?),
                         "closes" => r.has_closes = map.next_value::<Value>()?.is_object(),
                         "tagged" => r.tagged = Some(map.next_value()?),
-                        "text" => r.mentions = map.next_value()?,
+                        "text" => r.mentions = map.next_value::<Lenient<TextMentions>>()?.0,
                         _ => { map.next_value::<IgnoredAny>()?; }
                     }
+                }
+                // The text is scanned as it streams by; a foreign row's answers are those of its lead alone.
+                if r.foreign {
+                    let lead = std::mem::take(&mut r.mentions.lead);
+                    r.mentions = scan_text_mentions(&lead);
                 }
                 Ok(r)
             }
@@ -555,18 +533,8 @@ impl FoldRow {
         self.ts.as_deref().and_then(crate::readop::parse_ts_epoch).map(|e| e as i128 * 1_000_000_000)
     }
 
-    fn ack_ids(&self) -> Vec<String> {
-        let Some(Value::String(one)) = self.ack.as_ref() else { return Vec::new() };
-        if one.is_empty() { return Vec::new(); }
-        if let Some(Value::Array(many)) = self.acks.as_ref() {
-            let ids: Option<Vec<String>> = many.iter().map(|a| a.as_str().filter(|s| !s.is_empty()).map(str::to_string)).collect();
-            if let Some(ids) = ids.filter(|ids| ids.first() == Some(one)) { return ids; }
-        }
-        vec![one.clone()]
-    }
-
     fn answer_of(&self) -> (BTreeSet<String>, BTreeSet<String>) {
-        let mut ids: BTreeSet<String> = self.ack_ids().into_iter().collect();
+        let mut ids = BTreeSet::new();
         ids.extend(crate::tags::answer_ids(self.tagged.as_ref()));
         if let Some(reply) = self.reply_to.as_ref().filter(|v| truthy(Some(v))) {
             ids.insert(py_str(reply));
@@ -605,8 +573,10 @@ impl FoldRow {
         }
 
         let mut to = BTreeSet::new();
-        if truthy(self.ack.as_ref()) || self.react || self.ambient { return Some(to); }
+        if truthy(self.ack.as_ref()) || self.react { return Some(to); }
         let author = self.from.as_deref().and_then(canonical);
+        let ambient_close = self.ambient && self.has_closes;
+        if self.ambient && !ambient_close { return Some(to); }
         if let Some(dm) = declared {
             let shown = self.dm_display.as_ref().filter(|v| truthy(Some(v))).map(py_str).unwrap_or(dm);
             to.insert(declared_canon.unwrap_or(shown));
@@ -683,6 +653,7 @@ const SLOT_EXPLICIT_ASK: u16 = 1 << 5;
 const SLOT_CLOSED_MELD_OUTCOME: u16 = 1 << 6;
 const SLOT_HELPER_DM: u16 = 1 << 7;
 const SLOT_HAS_CLOSES: u16 = 1 << 8;
+const SLOT_AMBIENT_CLOSE: u16 = 1 << 9;
 
 struct OweSlot {
     room: u32, start: u64, end: u64,
@@ -702,6 +673,7 @@ impl OweSlot {
     fn closed_meld_outcome(&self) -> bool { (self.flags & SLOT_CLOSED_MELD_OUTCOME) != 0 }
     fn is_helper_dm(&self) -> bool { (self.flags & SLOT_HELPER_DM) != 0 }
     fn has_closes(&self) -> bool { (self.flags & SLOT_HAS_CLOSES) != 0 }
+    fn ambient_close(&self) -> bool { (self.flags & SLOT_AMBIENT_CLOSE) != 0 }
 }
 
 struct FoldRoomCtx<'a> {
@@ -722,7 +694,7 @@ struct RoomState {
     head_probe: Vec<u8>,
     tail_probe: Vec<u8>,
     dm_target: Option<String>,
-    inline_acks: HashMap<Box<str>, SmallIds>, slots: Vec<u32>,
+    slots: Vec<u32>,
     keys: Vec<u32>,
     /// Cached closed-meld verdict for minted `meld-*` rooms, invalidated whenever the room file changes.
     meld_closed: Option<bool>,
@@ -735,6 +707,7 @@ struct OwedIndex {
     /// Every room file a row was folded from, `(room, device, inode)` to a number.
     places: HashMap<(u32, u64, u64), u32>,
     said: CompactSaid,
+    last_post: HashMap<u32, f64>,
     /// Reverse lookup from `"room:dm-<seat>-<hash>"` to interned `who_id`s that posted answers, so legacy DM rows
     /// without a `dm` JSON field settle on cross-room DM replies regardless of room fold order.
     dm_lane_senders: HashMap<String, SmallIds>,
@@ -842,6 +815,15 @@ impl OwedIndex {
         if let Some(st) = self.rooms.get_mut(ctx.room) {
             for id in filed { insert_sorted(&mut st.keys, id); }
         }
+        if !row.is_helper_dm() && !row.redacted && !row.ambient {
+            let sender = fold(row.from.as_deref().unwrap_or(""));
+            if !sender.is_empty() {
+                if let Some(ts) = row.ts.as_deref().and_then(fleetd_infra::time::strict_ts_epoch) {
+                    let sid = self.strings.intern(&sender);
+                    self.last_post.entry(sid).and_modify(|prev| *prev = prev.max(ts)).or_insert(ts);
+                }
+            }
+        }
         let Some(mut to) = row.admitted_recipients(ctx) else { return; };
         let (room, dev, ino) = (ctx.room, ctx.dev, ctx.ino);
         let room_id = self.strings.intern(room);
@@ -928,20 +910,7 @@ impl OwedIndex {
                 }
             }
         }
-        if truthy(row.ack.as_ref()) {
-            if let Some(cwho) = row.from.as_deref().and_then(canonical) {
-                let token = if row.ackstate.as_deref() == Some("withdrawn") { format!("withdrawn:{cwho}") } else { cwho };
-                let tok_id = self.strings.intern(&token);
-                if let Some(st) = self.rooms.get_mut(room) {
-                    for a in row.ack_ids() {
-                        if let Some(v) = st.inline_acks.get_mut(a.as_str()) { v.insert_sorted(tok_id); }
-                        else { st.inline_acks.insert(a.into_boxed_str(), SmallIds::One(tok_id)); }
-                    }
-                    st.had_answers = true;
-                }
-            }
-            return;
-        }
+        if truthy(row.ack.as_ref()) { return; }
         if answered_any { if let Some(st) = self.rooms.get_mut(room) { st.had_answers = true; } }
         if to.is_empty() { return; }
         let rid = row.id.clone().unwrap_or_default();
@@ -997,6 +966,7 @@ impl OwedIndex {
         if row.mentions.closed_meld_outcome { flags |= SLOT_CLOSED_MELD_OUTCOME; }
         if row.is_helper_dm() { flags |= SLOT_HELPER_DM; }
         if row.has_closes { flags |= SLOT_HAS_CLOSES; }
+        if row.ambient && row.has_closes { flags |= SLOT_AMBIENT_CLOSE; }
         let idx = self.slots.len() as u32;
         self.slots.push(OweSlot {
             room: room_id, start, end,
@@ -1346,7 +1316,9 @@ impl OwedIndex {
                         if let Some(sids) = self.by_to.get(&nid) {
                             picked.extend(sids.iter().map(|&s| s as usize).filter(|&s| {
                                 let sl = &self.slots[s];
-                                sl.to.contains_sorted(nid) && only_id.is_none_or(|f| sl.frm_fold == f)
+                                sl.to.contains_sorted(nid)
+                                    && only_id.is_none_or(|f| sl.frm_fold == f)
+                                    && (only_id.is_some() || !sl.ambient_close())
                             }));
                         }
                     }
@@ -1533,6 +1505,20 @@ pub(crate) fn answered(store: &ChatStore, who: &str, rid: &str) -> bool {
     }
 }
 
+pub(crate) fn last_posted(store: &ChatStore, who: &str) -> Option<f64> {
+    if who.is_empty() { return None; }
+    let idx_arc = store_index(&store.chat_dir);
+    let mut idx = idx_arc.lock().unwrap_or_else(|e| e.into_inner());
+    let mut faults = Vec::new();
+    idx.catch_up(store, &mut faults);
+    let folded = fold(who);
+    let ts_of = |name: &str| idx.strings.get(name).and_then(|id| idx.last_post.get(&id).copied());
+    match idx.alias_policy.groups.get(&folded) {
+        Some(group) => group.iter().filter_map(|a| ts_of(a)).reduce(f64::max),
+        None => ts_of(&folded),
+    }
+}
+
 /// Whether this process has folded the store's rooms once: after it a query reads what was appended, not the rooms.
 pub(crate) fn warmed(store: &ChatStore) -> bool {
     store_index(&store.chat_dir).lock().unwrap_or_else(|e| e.into_inner()).has_alias_policy
@@ -1567,17 +1553,13 @@ fn resolve_slot_to(
     });
     let sl = &idx.slots[s];
     let file_by = by_room.get(sl.rid.as_ref());
-    let inline_by = idx.rooms.get(room_name).and_then(|st| st.inline_acks.get(sl.rid.as_ref()));
-    let has_tok = |want: &str| {
-        file_by.is_some_and(|b| b.contains_str(want))
-            || inline_by.is_some_and(|toks| toks.as_slice().iter().any(|&tid| idx.strings.resolve(tid) == want))
-    };
+    let has_tok = |want: &str| file_by.is_some_and(|b| b.contains_str(want));
     let withdrawn = has_tok(&format!("withdrawn:{frm_name}"))
         || idx.alias_policy.groups.get(frm_name).is_some_and(|g| g.iter().any(|a| has_tok(&format!("withdrawn:{a}"))))
         || extra_from_names.is_some_and(|names| names.iter().any(|n| has_tok(&format!("withdrawn:{n}"))));
     if withdrawn { return None; }
     let mut to: BTreeSet<String> = sl.to.as_slice().iter().map(|&id| idx.strings.resolve(id).to_string()).collect();
-    if file_by.is_some() || inline_by.is_some() {
+    if file_by.is_some() {
         let dm_tag = format!("room:{room_name}");
         let dm_matches_room = |tok: &str| {
             let lane = dm_room(tok);
@@ -1585,8 +1567,6 @@ fn resolve_slot_to(
         };
         let dm_acked = file_by.is_some_and(|b| {
             b.iter().any(|opt| opt.is_some_and(|tok| tok != "withdrawn:None" && dm_matches_room(tok)))
-        }) || inline_by.is_some_and(|toks| {
-            toks.as_slice().iter().any(|&tid| dm_matches_room(idx.strings.resolve(tid)))
         });
         let acked_by_alias = |n: &str| {
             has_tok(n) || idx.alias_policy.groups.get(n).is_some_and(|g| g.iter().any(|a| has_tok(a)))
@@ -1676,8 +1656,8 @@ pub(crate) fn query_reach_sweep(
             if !frm_name.is_empty() && crate::names::recipient_matches(cf, frm_name) {
                 continue;
             }
-            out.owed_keys.insert(format!("{rid}:{cf}"));
             let shown_fold = canonical(shown).unwrap_or_else(|| shown.to_ascii_lowercase());
+            out.owed_keys.insert(format!("{rid}:{shown_fold}"));
             if is_review {
                 let place = {
                     let n = out.active.entry(cf.clone()).or_default();
@@ -2072,7 +2052,7 @@ mod tests {
             let hook = crate::owedasks::due(store, "bob", || vec!["bob".to_string()], now + 10.0,
                 &crate::owedasks::Settings { after_s: 0, seen_after_s: 0, horizon_s: 86_400, scan_every_s: 0, lock_wait_s: 1.0 })
                 .unwrap().0.into_iter().filter_map(|(id, _)| id).collect::<Vec<_>>();
-            let owed_items = crate::pending::Pending { store, settings: &store.settings() }.owed_asks("alice", now + 10.0);
+            let owed_items = crate::pending::Pending { store, settings: &store.settings() }.owed_asks("alice", now + 10.0).0;
             let owed = owed_items.iter().map(|i| i.id.clone()).collect::<Vec<_>>();
             let mut owed = owed;
             owed.sort();
@@ -2120,10 +2100,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("chat-explicit-{}-{}", std::process::id(), crate::cursor::now_ns()));
         let store = ChatStore::new(root.join("chat"), root.join("global"));
         store.ensure_dirs().unwrap();
-        for row in [
-            json!({"ts":"2026-01-01T00:00:00Z", "from":"b", "text":"@a done", "ack":"aaaaaaaaaaaa"}),
-            json!({"ts":"2026-01-01T00:00:01Z", "from":"b", "text":"@a done", "tagged":[{"tag":"verdict","attrs":{"re":"aaaaaaaaaaaa","is":"answer"}}]}),
-        ] {
+        {
+            let row = json!({"ts":"2026-01-01T00:00:01Z", "from":"b", "text":"@a done", "tagged":[{"tag":"verdict","attrs":{"re":"aaaaaaaaaaaa","is":"answer"}}]});
             let legacy: FoldRow = serde_json::from_value(row.clone()).unwrap();
             assert!(legacy.answer_of().1.contains("a"), "existing rows keep their original meaning");
             let mut posted = serde_json::from_value(row).unwrap();
@@ -2151,21 +2129,22 @@ mod tests {
         let store = ChatStore::new(&dir, &dir);
 
         // Room A: ask1 answered by reply_to, ask2 answered by same-room @mention, ask3 still owed to seat-b,
-        // ask4 withdrawn via inline ack, ask5 answered cross-room in Room B via later commit_key.
+        // ask4 withdrawn in the ack ledger, ask5 answered cross-room in Room B via later commit_key.
         let room_a = concat!(
             "{\"id\":\"a1\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:01:00Z\",\"text\":\"@seat-b q1\"}\n",
             "{\"id\":\"r1\",\"from\":\"seat-b\",\"ts\":\"2026-12-07T00:01:05Z\",\"reply_to\":\"a1\",\"text\":\"done\"}\n",
             "{\"id\":\"a2\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:02:00Z\",\"text\":\"@seat-b q2\"}\n",
             "{\"id\":\"r2\",\"from\":\"seat-b\",\"ts\":\"2026-12-07T00:02:05Z\",\"text\":\"@seat-a handled\"}\n",
             "{\"id\":\"a3\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:03:00Z\",\"text\":\"@seat-b @seat-c q3\"}\n",
-            "{\"id\":\"k3\",\"from\":\"seat-c\",\"ts\":\"2026-12-07T00:03:05Z\",\"ack\":\"a3\",\"ackstate\":\"done\",\"text\":\"ok\"}\n",
             "{\"id\":\"a4\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:04:00Z\",\"text\":\"@seat-b q4\"}\n",
-            "{\"id\":\"w4\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:04:05Z\",\"ack\":\"a4\",\"ackstate\":\"withdrawn\",\"text\":\"cancel\"}\n",
             "{\"id\":\"a5\",\"from\":\"seat-a\",\"ts\":\"2026-12-07T00:05:00Z\",\"text\":\"@seat-d q5\"}\n",
         );
         let room_b = "{\"id\":\"b1\",\"from\":\"seat-d\",\"ts\":\"2026-12-07T00:06:00Z\",\"text\":\"@seat-a answered in room-b\"}\n";
         std::fs::write(store.room_path("room-a"), room_a).unwrap();
         std::fs::write(store.room_path("room-b"), room_b).unwrap();
+        for (seat, row, state) in [("seat-c", "a3", "done"), ("seat-a", "a4", "withdrawn")] {
+            crate::pending::record(&store, "room-a", &crate::pending::Act { seat, keys: &[row.to_string()], state, session: None, note: None, evidence: None }).unwrap();
+        }
 
         let mut faults = Vec::new();
         let mut to_b = BTreeSet::new();

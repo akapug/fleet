@@ -12,7 +12,7 @@ pub const MAX_ARGV: usize = 64;
 pub const MAX_ARGV_TOKEN: usize = 32 * 1024;
 pub const PRODUCTS: [&str; 2] = ["fleet", "fab"];
 
-pub const ALL_OPS: [&str; 12] = [
+pub const ALL_OPS: &[&str] = &[
     "settings.cli_owner",
     "settings.cli_read",
     "settings.cli_write",
@@ -570,16 +570,24 @@ fn invalid(detail: impl Into<String>) -> Value {
 }
 
 fn unknown_key(product: &Product, key: &str, project: Option<&str>) -> Value {
-    let mut detail = match product.cat.absent_why(key) {
-        Some(why) => format!(
-            "{key} is not a {} settings key ({} settings explain lists them; {why})",
-            product.name, product.name
-        ),
-        None => format!("{key} is not a {} settings key ({})", product.name, product.not_a_key(key)),
+    let detail = if let Some(place) = product.cat.read_elsewhere.get(key) {
+        format!(
+            "{key} is still live, read elsewhere (not managed by `{} settings`): {place}",
+            product.name
+        )
+    } else {
+        let mut detail = match product.cat.absent_why(key) {
+            Some(why) => format!(
+                "{key} is not a {} settings key ({} settings explain lists them; {why})",
+                product.name, product.name
+            ),
+            None => format!("{key} is not a {} settings key ({})", product.name, product.not_a_key(key, "set")),
+        };
+        if let Some(note) = product.dead_key_note(key, project) {
+            detail.push_str(&note);
+        }
+        detail
     };
-    if let Some(note) = product.dead_key_note(key, project) {
-        detail.push_str(&note);
-    }
     err_resp("unknown_key", Some(&detail))
 }
 

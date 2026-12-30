@@ -485,6 +485,117 @@ fn find_after_number(text: &str, heads: &[&str]) -> Option<i64> {
 }
 
 
+pub const FOLDER_GONE: &str = "its folder is gone";
+
+/// Whether `text` is a [`FOLDER_GONE`] reading (with or without `: PATH`).
+pub fn is_folder_gone_reading(text: &str) -> bool {
+    text == FOLDER_GONE || text.starts_with(&format!("{FOLDER_GONE}: "))
+}
+
+/// Strip leading whitespace, box-drawing, bullets and warning glyphs from a pane row.
+fn trim_pane_lead(line: &str) -> &str {
+    let lead = |c: char| {
+        c.is_whitespace()
+            || ('\u{2500}'..='\u{259f}').contains(&c)
+            || matches!(c, '\u{2715}' | '\u{2716}' | '\u{2717}' | '\u{2718}' | '\u{26a0}' | '\u{2022}' | '\u{25cf}' | '\u{23bf}' | '\u{fe0f}')
+    };
+    line.trim_start_matches(lead)
+}
+
+/// Whether `line` opens a vendor CLI's own folder-gone turn failure (never chat prose quoting the sentence).
+fn opens_folder_gone(line: &str) -> bool {
+    let low = trim_pane_lead(line).to_ascii_lowercase();
+    low.starts_with("turn failed")
+        || low.starts_with("this session's folder no longer exists")
+        || low.starts_with("session's folder no longer exists")
+        || low.starts_with("error:")
+}
+
+/// Whether `row` is CLI chrome, composer prompt, or shortcut footer allowed below a current folder-gone failure.
+fn is_prompt_or_chrome(row: &str) -> bool {
+    let t = row.trim();
+    t.is_empty()
+        || chrome_rule(t)
+        || is_box_edge(t)
+        || rules_off(t)
+        || is_composer(t)
+        || t.to_ascii_lowercase().starts_with("? for shortcuts")
+        || matches!(t.chars().next(), Some('\u{276d}' | '\u{276f}'))
+}
+
+/// Extract the missing absolute folder path from a folder-gone error block, if the CLI printed one.
+fn extract_gone_path(block: &str) -> Option<String> {
+    fn clean(tok: &str) -> &str {
+        tok.trim_matches(|c: char| matches!(c, '"' | '\'' | '`' | '.' | ',' | ';' | ')' | ']'))
+    }
+    let low = block.to_ascii_lowercase();
+    if let Some(at) = low.rfind("exists:") {
+        let after = block[at + "exists:".len()..].trim();
+        let path: String = after.split_whitespace().next().map(clean).unwrap_or("").to_owned();
+        if path.starts_with('/') && path.len() > 1 {
+            return Some(path);
+        }
+    }
+    block
+        .split_whitespace()
+        .rev()
+        .map(clean)
+        .find(|t| t.starts_with('/') && t.len() > 1)
+        .map(str::to_owned)
+}
+
+pub fn pane_folder_gone(tail: &str) -> Option<String> {
+    const WINDOW: usize = 24;
+    let mut rows: Vec<String> = tail
+        .lines()
+        .rev()
+        .map(strip_ansi)
+        .map(|l| l.trim().to_owned())
+        .filter(|l| !l.is_empty())
+        .take(WINDOW)
+        .collect();
+    rows.reverse();
+    if rows.is_empty() {
+        return None;
+    }
+    let phrase = "session's folder no longer exists";
+    let start = (0..rows.len()).rev().find(|&i| {
+        if !opens_folder_gone(&rows[i]) {
+            return false;
+        }
+        let end = (i + 3).min(rows.len());
+        let joined = rows[i..end].join(" ").to_ascii_lowercase();
+        joined.contains(phrase)
+    })?;
+    // Collect wrapped continuation lines belonging to this error message (until chrome/composer or 4 lines).
+    let mut block_end = start + 1;
+    let mut block = rows[start].clone();
+    while block_end < rows.len() && block_end < start + 4 {
+        let next = &rows[block_end];
+        if is_prompt_or_chrome(next) || is_spinner(next) || is_busy(next) || crate::agy_signin::working_line(next) {
+            break;
+        }
+        let join_tight = block.ends_with('/') || (block.contains("exists:") && !block.ends_with(':') && !next.contains(' ') && !next.starts_with('/'));
+        if !join_tight {
+            block.push(' ');
+        }
+        block.push_str(next);
+        block_end += 1;
+    }
+    let below = &rows[block_end..];
+    if below.iter().any(|r| is_spinner(r) || is_busy(r) || crate::agy_signin::working_line(r)) {
+        return None;
+    }
+    let newer = below.iter().filter(|r| !is_prompt_or_chrome(r)).count();
+    if newer > WALL_WRAP_LINES {
+        return None;
+    }
+    match extract_gone_path(&block) {
+        Some(path) => Some(format!("{FOLDER_GONE}: {path}")),
+        None => Some(FOLDER_GONE.to_owned()),
+    }
+}
+
 fn is_api_error(line: &str) -> bool {
     let lower = line.to_lowercase();
     if let Some(at) = lower.find("api error:") { return line[at + "api error:".len()..].trim_start().chars().next().is_some(); }
@@ -808,6 +919,9 @@ pub fn pane_mark(tail: &str, settings: &PaneSettings) -> Option<(String, String)
         if let Some(why) = agy_pane_login_refusal(tail) {
             return Some(("error".to_owned(), format!("{NEEDS_SIGNIN}: {why}")));
         }
+    }
+    if let Some(why) = pane_folder_gone(tail) {
+        return Some(("error".to_owned(), why));
     }
     let lines: Vec<&str> = tail.lines().filter(|l| !l.trim().is_empty()).collect();
     // AT ITS EMPTY PROMPT: the turn reader's own reader decides first, so no bar under the box is ever the row found.
@@ -1233,6 +1347,19 @@ pub fn request_size(row: &Row) -> Option<i64> {
     got.filter(|n| *n > 0)
 }
 
+pub fn usage_limit(row: &Row) -> bool {
+    let fail = row_fail(row);
+    if fail.and_then(|f| f.get("status_code")).and_then(|s| s.as_i64()) == Some(429) {
+        return true;
+    }
+    fail.and_then(|f| f.get("body"))
+        .and_then(|b| b.as_str())
+        .is_some_and(|b| {
+            let l = b.to_lowercase();
+            l.contains("usage limit") || l.contains("usage_limit") || l.contains("usagelimit")
+        })
+}
+
 pub fn error_sign(row: &Row) -> Option<String> {
     let fail = row_fail(row);
     let status = fail.and_then(|f| f.get("status_code")).and_then(|s| s.as_i64());
@@ -1384,6 +1511,10 @@ pub struct ApiRow {
     pub size: Option<i64>,
     pub session: Option<String>,
     pub held: bool,
+    pub usage_limit: bool,
+    /// The credential label the request drew on (the row's `source`), when it names one: "another account of the
+    /// pool" is judged against the accounts the run's failures used.
+    pub account: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1458,7 +1589,16 @@ impl ApiState {
             }
         }
         let rows = self.seats.entry(seat).or_default();
-        rows.push(ApiRow { at, failed, sign, size, session, held: gated });
+        rows.push(ApiRow {
+            at,
+            failed,
+            sign,
+            size,
+            session,
+            held: gated,
+            usage_limit: failed && usage_limit(row),
+            account: row.get("source").and_then(|s| s.as_str()).filter(|s| !s.is_empty()).map(str::to_owned),
+        });
         if rows.len() > ROWS_PER_SEAT {
             let drop = rows.len() - ROWS_PER_SEAT;
             rows.drain(0..drop);
@@ -1496,6 +1636,8 @@ impl ApiState {
         let mut last_ok = None;
         let mut last_ok_size = None;
         let mut last_ok_session = None;
+        let mut usage_limited = true;
+        let mut accounts: std::collections::BTreeSet<String> = Default::default();
         for row in rows.iter().rev() {
             if row.held {
                 gated += 1;
@@ -1513,6 +1655,8 @@ impl ApiState {
             tried.push(row.at);
             signs.insert(row.sign.clone());
             sessions.insert(row.session.clone());
+            usage_limited &= row.usage_limit;
+            if let Some(account) = &row.account { accounts.insert(account.clone()); }
         }
         let sign = if signs.len() == 1 { signs.into_iter().next().flatten() } else { None };
         let source = if sessions.len() == 1 { sessions.into_iter().next().flatten() } else { None };
@@ -1529,6 +1673,8 @@ impl ApiState {
             last_ok,
             last_ok_size,
             last_ok_session,
+            usage_limited: run > 0 && usage_limited,
+            accounts,
         }
     }
 }
@@ -1546,6 +1692,10 @@ pub struct ApiRun {
     pub last_ok: Option<f64>,
     pub last_ok_size: Option<i64>,
     pub last_ok_session: Option<String>,
+    pub usage_limited: bool,
+    /// The credential labels the run's failed requests drew on (each row's `source`), for "another account of
+    /// the pool".
+    pub accounts: std::collections::BTreeSet<String>,
 }
 
 
@@ -1632,6 +1782,8 @@ pub struct ApiReading {
     pub source_session: Option<String>,
     /// The checkpoint fallback this pass used, if any (`checkpoint`).
     pub checkpoint: Option<String>,
+    pub usage_limited: bool,
+    pub accounts: std::collections::BTreeSet<String>,
 }
 
 impl ApiReading {
@@ -1662,6 +1814,8 @@ impl ApiReading {
             last_ok_size: run.last_ok_size,
             source_session: run.source_session,
             checkpoint: None,
+            usage_limited: false,
+            accounts: Default::default(),
         }
     }
 }
@@ -1828,6 +1982,8 @@ pub fn ledger_reading<'a>(seat: &str, now: f64, input: LedgerInput<'a>) -> ApiRe
         last_ok_size: run.last_ok_size,
         source_session: run.source_session,
         checkpoint: None,
+        usage_limited: run.usage_limited,
+        accounts: run.accounts,
     }
 }
 
@@ -1983,6 +2139,7 @@ pub(crate) struct ScreenEval {
     shown_prompt: Option<crate::cliprompt::Prompt>,
     at_account: Option<bool>,
     at_agy_signin: bool,
+    at_folder_gone: bool,
     permission: Option<crate::cliprompt::Permission>,
 }
 
@@ -2018,10 +2175,11 @@ impl ScreenEval {
             })
         };
         let at_agy_signin = settings.agy_signin && agy_pane_login_refusal(tail).is_some();
+        let at_folder_gone = pane_folder_gone(tail).is_some();
         let permission = (!settings.prompts.is_empty())
             .then(|| crate::cliprompt::permission(tail))
             .flatten();
-        ScreenEval { blank, mark, unknown, asked_prompt, shown_prompt, at_account, at_agy_signin, permission }
+        ScreenEval { blank, mark, unknown, asked_prompt, shown_prompt, at_account, at_agy_signin, at_folder_gone, permission }
     }
 }
 
@@ -2137,6 +2295,7 @@ pub struct PaneSettings {
     /// read though no row is owed to it. None: another CLI's seat, read only with rows owed.
     pub account: Option<(usize, crate::accountpage::Pages)>,
     pub agy_signin: bool,
+    pub vendor_cli: bool,
 }
 
 /// Minimum readable pane width: the widest row the pane grammar must see whole to judge a pane, Claude Code's spinner
@@ -2145,7 +2304,7 @@ pub const MIN_COLS_DEFAULT: usize = 40;
 
 impl Default for PaneSettings {
     fn default() -> Self {
-        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 60.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false }
+        PaneSettings { pane_every_s: 60.0, pane_min_s: 600.0, prompts: Vec::new(), prompt_stall_s: 60.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false, vendor_cli: false }
     }
 }
 
@@ -2198,7 +2357,7 @@ where
         return PaneRecord { firing: None, why: owed_why, ..Default::default() };
     };
     watch.account.remove(seat);
-    let first = (!held && (settings.account.is_some() || settings.agy_signin || !settings.prompts.is_empty())).then(&mut *look);
+    let first = (!held && (settings.account.is_some() || settings.agy_signin || settings.vendor_cli || !settings.prompts.is_empty())).then(&mut *look);
     let mut cached_eval: Option<ScreenEval> = None;
     if let Some((tail, why)) = &first {
         match tail.as_deref() {
@@ -2213,7 +2372,7 @@ where
         }
     }
     let urgent_unowed = cached_eval.as_ref().is_some_and(|ev| {
-        ev.at_account.unwrap_or(false) || ev.at_agy_signin || ev.permission.is_some()
+        ev.at_account.unwrap_or(false) || ev.at_agy_signin || ev.at_folder_gone || ev.permission.is_some()
     });
     if !held && !urgent_unowed {
         if settings.account.is_some() && cached_eval.as_ref().is_some_and(|ev| !ev.blank) {
@@ -2676,7 +2835,7 @@ const COUNTDOWN_RE: &str = r"(?i)\breset\s+in\s+(?P<span>(?:\d+\s*(?:hours?|hrs?
 const COUNTDOWN_UNIT_RE: &str = r"(?i)(\d+)\s*(hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b";
 /// A quota wall that prints NO time, only its window: its reset is the family meter's, never a guess ([`quota_window`]).
 const QUOTA_WINDOW_RE: &str = r"(?i)\byour\s+(daily|weekly|monthly)\s+usage\s+quota\s+has\s+been\s+exhausted";
-const DATED_RESET_RE: &str = r"(?i)resets\s+([A-Z][a-z]{2})\s+(\d{1,2})\s*,\s*(\d{1,2})(?::(\d{2}))?\s*([ap])m\b(?:\s*\(([^)]+)\))?";
+const DATED_RESET_RE: &str = r"(?i)resets\s+([A-Z][a-z]{2})\s+(\d{1,2})(?:\s*(?:,|\bat\b)\s*)(\d{1,2})(?::(\d{2}))?\s*([ap])m\b(?:\s*\(([^)]+)\))?";
 const ZONE_TOKEN_RE: &str = r"^[ \t]*(\([^)]*\)|[A-Za-z][\w/+:-]*|[+-][\d:]+)";
 const ZONEINFO_DIR: &str = "/usr/share/zoneinfo";
 
@@ -2858,10 +3017,12 @@ pub fn pane_reset(tail: &str, now: f64, pattern: Option<&str>, fallback_zone: Op
         return none("the limit line prints no reset clause this reader can read".into(), Some(wall));
     };
     // A clock followed by a bare `UTC`, with no parentheses (grok: `Resets at 5:00 PM UTC.`), names its own zone.
-    if !is_dated && zone.is_none() {
+    if zone.is_none() {
         zone = ztok_rx.captures(&wall[m_end..]).and_then(|c| c.get(1)).map(|t| t.as_str().to_ascii_uppercase()).filter(|t| t == "UTC" || t == "GMT").map(|_| "UTC".to_owned());
     }
-    if !is_dated && zone.is_none() {
+    // A dated clause names no zone the way the undated clock's does (agy: `Resets Dec 29 at 7:45 PM`): it takes the
+    // setting's fallback zone, as the undated one does.
+    if zone.is_none() {
         if let Some(fz) = fallback_zone.filter(|s| !s.trim().is_empty()) {
             if let Some(tok) = ztok_rx.captures(&wall[m_end..]).and_then(|c| c.get(1)) {
                 return none(format!("the reset clause names an unsupported zone ({})", tok.as_str()), Some(wall));
@@ -3197,7 +3358,7 @@ mod prompt_block_tests {
     fn pane_settings() -> PaneSettings {
         PaneSettings {
             pane_every_s: 0.0, pane_min_s: 600.0, prompts: rows(), prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(),
-            idle: crate::cliprompt::markers_for(&idle_words(), Some("devin")), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false,
+            idle: crate::cliprompt::markers_for(&idle_words(), Some("devin")), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false, vendor_cli: false,
         }
     }
 
@@ -3543,7 +3704,7 @@ mod prompt_block_tests {
         assert!(answered.answer.is_some() && named.answer.is_none(), "the fixture rows: {answered:?} {named:?}");
         let settings = PaneSettings {
             pane_every_s: 0.0, pane_min_s: 600.0,
-            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false,
+            prompts: vec![answered, named.clone()], prompt_stall_s: 300.0, prompt_repeat_s: 900.0, page_still_s: 600.0, chrome: PaneChrome::default(), idle: Vec::new(), min_cols: MIN_COLS_DEFAULT, account: None, agy_signin: false, vendor_cli: false,
         };
         let typed = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let log = typed.clone();

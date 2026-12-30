@@ -1,11 +1,12 @@
 //! The record of what is unread (unread.rs), filled from git, the review rows and the chat: each commit and each row once.
 
-use crate::kinds::{Fault, Oid, Text};
+use crate::kinds::{Fault, Landed, Oid, Text};
 use crate::enter::squash;
 use crate::log::{self, Entry, Event, IncrementalCache};
 use crate::unread::{self, Change, Commit, Count, Row, Settings, Spoken, Verdict};
 use fleetd_infra::child::{bounded, QUIET_GIT};
 use fleetd_infra::fs::LockGuard;
+use fleetd_infra::outside;
 use fleetd_infra::time::UtcTimestamp;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -116,8 +117,6 @@ pub struct Book<'a> {
     path: PathBuf,
     rows: Vec<Row>,
     log: Vec<Entry>,
-    /// The landing log itself, whose last entry the readings of the log are read up to.
-    log_at: PathBuf,
     /// NAME.said.jsonl beside the record: its Said rows, and how far it has read the chat for them. Kept apart, so that
     /// a program from before them still opens the record.
     said: PathBuf,
@@ -161,10 +160,14 @@ fn same(row: &Row) -> Option<String> {
     }
 }
 
+fn last_counted_ms(rows: &[Row]) -> Option<u64> {
+    rows.iter().rev().find_map(|r| if let Row::Counted { at_ms, .. } = r { Some(*at_ms) } else { None })
+}
+
 /// The rows of `new` that `there` does not hold: another call may have kept them meanwhile.
 fn unkept(there: &[Row], new: &[Row]) -> Vec<Row> {
     let known: HashSet<String> = there.iter().filter_map(same).collect();
-    let counted = there.iter().rev().find_map(|r| if let Row::Counted { at_ms, .. } = r { Some(*at_ms) } else { None });
+    let counted = last_counted_ms(there);
     let due = |row: &Row| match row {
         Row::Counted { at_ms, .. } => counted.is_none_or(|b| at_ms.saturating_sub(b) >= BEAT_MS),
         _ => same(row).is_none_or(|key| !known.contains(&key)),
@@ -230,11 +233,12 @@ pub fn last(log: &Path, now_ms: u64) -> String {
     }
 }
 
-/// What the record holds: its rows, how far it has read the chat, where that stands, and the log.
-type Held = (Vec<Row>, Vec<Row>, PathBuf, Vec<Entry>);
+/// What the record holds: its rows, when main was last counted whole in the record, how far it has read the chat, where that stands, and the log.
+type Held = (Vec<Row>, Option<u64>, Vec<Row>, PathBuf, Vec<Entry>);
 
 fn held(log: &Path) -> Result<Held, Fault> {
     let mut rows = whole_rows(&of(log))?;
+    let counted_whole_ms = last_counted_ms(&rows);
     let said = log.with_extension("said.jsonl");
     let (said_to, heard): (Vec<Row>, Vec<Row>) = whole_rows(&said)?.into_iter().partition(|r| matches!(r, Row::ReadTo { .. }));
     rows.extend(heard);
@@ -247,14 +251,20 @@ fn held(log: &Path) -> Result<Held, Fault> {
         entries.extend(asked);
         entries.sort_by_key(|e| e.seq);
     }
-    Ok((rows, said_to, said, entries))
+    Ok((rows, counted_whole_ms, said_to, said, entries))
+}
+
+/// The count by what the record and the log hold now, and when main was last counted whole in that same record snapshot:
+/// nothing is filled or kept and git is not asked. A commit of main that no opening of the book has kept yet is not in it.
+pub fn kept_with_whole(s: &Settings, log: &Path, now_ms: u64) -> Result<(Count, Option<u64>), Fault> {
+    let (rows, counted_whole_ms, _, _, entries) = held(log)?;
+    Ok((unread::count(&rows, &entries, s, now_ms), counted_whole_ms))
 }
 
 /// The count by what the record and the log hold now: nothing is filled or kept and git is not asked. A commit of main
 /// that no opening of the book has kept yet is not in it.
 pub fn kept(s: &Settings, log: &Path, now_ms: u64) -> Result<Count, Fault> {
-    let (rows, _, _, entries) = held(log)?;
-    Ok(unread::count(&rows, &entries, s, now_ms))
+    kept_with_whole(s, log, now_ms).map(|(count, _)| count)
 }
 
 /// The changes a name means: those whose own id begins so; only when there is none, those carrying a commit that does.
@@ -270,9 +280,8 @@ impl<'a> Book<'a> {
     /// not waited for: the answer is the same, and the next call keeps the rows.
     pub fn open(s: &'a Settings, log: &Path, project: &str, now_ms: u64) -> Result<Self, Fault> {
         let path = of(log);
-        let log_at = log.to_path_buf();
-        let (rows, said_to, said, log) = held(log)?;
-        let mut book = Self { s, path, rows, log, log_at, said, said_to, keeps: true, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        let (rows, _, said_to, said, log) = held(log)?;
+        let mut book = Self { s, path, rows, log, said, said_to, keeps: true, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
         book.fill()?;
         // A verdict is held against what main had when it was given, so main comes first.
         if book.missing == 0 {
@@ -297,7 +306,7 @@ impl<'a> Book<'a> {
 
     /// When the last count was kept.
     pub fn counted_at(&self) -> Option<u64> {
-        self.rows.iter().rev().find_map(|r| if let Row::Counted { at_ms, .. } = r { Some(*at_ms) } else { None })
+        last_counted_ms(&self.rows)
     }
 
     /// The count as this opening found it.
@@ -336,9 +345,13 @@ impl<'a> Book<'a> {
             if fix.is_some() {
                 ended.extend(named.iter().cloned());
                 over(&mut open);
-            } else if !why.trim().is_empty() && !named.iter().any(|o| ended.contains(o)) {
-                over(&mut open);
-                open.push((change_of(change, commits), by.clone(), why.clone()));
+            } else if !why.trim().is_empty() {
+                if !named.iter().any(|o| ended.contains(o)) {
+                    over(&mut open);
+                    open.push((change_of(change, commits), by.clone(), why.clone()));
+                }
+            } else if let Some(at) = open.iter().position(|(c, who, _)| who == by && named.iter().any(|o| o == c.id.as_str())) {
+                open.remove(at);
             }
         }
         open
@@ -358,21 +371,21 @@ impl<'a> Book<'a> {
     /// The one change on main that the name means: every landing of the project,
     /// read or not, drawn or not. found, clean and fix take any change on main; the sample decides only who is asked.
     pub fn named(&self, name: &str) -> Result<Change, Fault> {
+        let of_landing = |l: &crate::unread::Landing| Change {
+            id: l.id.clone(),
+            came_ms: l.came_ms,
+            seat: l.seat.clone(),
+            subject: l.subject.clone(),
+            commits: l.commits.clone(),
+            lines: 0,
+            dangers: l.dangers.clone(),
+            rank: l.rank,
+            engine: false,
+            held: None,
+        };
+        let by_id = |id: &str| meant(id, self.count.landings.iter().map(of_landing));
         let mut found = meant(name, self.count.unread.iter().cloned());
         if found.is_empty() {
-            let of_landing = |l: &crate::unread::Landing| Change {
-                id: l.id.clone(),
-                came_ms: l.came_ms,
-                seat: l.seat.clone(),
-                subject: l.subject.clone(),
-                commits: l.commits.clone(),
-                lines: 0,
-                dangers: l.dangers.clone(),
-                rank: l.rank,
-                engine: false,
-                held: None,
-            };
-            let by_id = |id: &str| meant(id, self.count.landings.iter().map(of_landing));
             found = by_id(name);
             if found.is_empty() {
                 if let Some(landed) = self.landed_as(name)? {
@@ -380,10 +393,48 @@ impl<'a> Book<'a> {
                 }
             }
         }
+        if found.is_empty() && self.went_out(name).is_none() {
+            let mut seen = BTreeSet::new();
+            let fits: Vec<&Landed> = self.log.iter().rev().filter_map(|e| match &e.event {
+                Event::Landed(l) if l.undoes.as_ref().is_none_or(|taken| *taken != l.change) => Some(l),
+                _ => None,
+            }).filter(|l| crate::desk::is_sha(name) && l.place.commit.as_str().starts_with(name) && seen.insert(l.place.commit.as_str())).collect();
+            if let Some(l) = fits.first() {
+                if fits.len() > 1 {
+                    let tips: BTreeSet<Oid> = fits.iter().map(|l| l.place.commit.clone()).collect();
+                    return Err(crate::desk::two_fit(name, &tips));
+                }
+                let commit = l.place.commit.clone();
+                let row = self.rows.iter().rev().find_map(|r| match r {
+                    Row::Commit(c) if c.id == commit => Some(c),
+                    _ => None,
+                });
+                found = vec![Change {
+                    id: commit.clone(),
+                    came_ms: row.map_or(l.asked_at_ms, |c| c.came_ms),
+                    seat: l.author.clone(),
+                    subject: row.map_or_else(|| format!("take out {}", l.undoes.as_ref().map_or(&l.change.0, |taken| &taken.0)), |c| c.subject.to_string()),
+                    commits: vec![commit],
+                    lines: 0,
+                    dangers: l.touched.dangers.iter().map(|d| format!("{d:?}").to_lowercase()).collect(),
+                    rank: usize::MAX,
+                    engine: true,
+                    held: None,
+                }];
+            }
+        }
         match found.len() {
             1 => Ok(found.remove(0)),
             0 => Err(Fault(self.went_out(name).unwrap_or_else(|| format!("{name} names no change of main (at least 7 signs of its id). Next: fleet land where {name}")))),
-            n => Err(Fault(format!("{name} fits {n} changes: {}. Next: name the one that is meant", found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", ")))),
+            // A short id that fits twice says which ids fit; a name that is a landing tip names the landing, and its changes are said with their subjects.
+            n => {
+                let short = found.iter().all(|c| c.id.as_str().starts_with(name));
+                Err(Fault(if short {
+                    format!("{name} fits {n} changes: {}. Next: name the one that is meant", found.iter().map(|c| c.id.as_str()).collect::<Vec<_>>().join(", "))
+                } else {
+                    format!("{name} is a landing that carried {n} changes: {}. Next: the same call with the one you mean", found.iter().map(|c| format!("{} {}", &c.id.as_str()[..12], c.subject)).collect::<Vec<_>>().join("; "))
+                }))
+            }
         }
     }
 
@@ -584,30 +635,23 @@ impl<'a> Book<'a> {
         Ok(())
     }
 
-    /// What each reading said of what it opened, from the landing log: each `Read` past the last entry read (its number
-    /// kept as a mark in the one file of the marks) that holds its own `said`, and that last number.
-    fn reads_told(&self) -> (Vec<Row>, u64) {
-        let seen = self.said_to.iter().filter_map(|r| if let Row::ReadTo { file, byte } = r { (file == &self.log_at).then_some(*byte) } else { None }).max().unwrap_or(0);
-        let last = self.log.iter().map(|e| e.seq).max().unwrap_or(0);
-        let said = self.log.iter().filter(|e| e.seq > seen).filter_map(|e| match &e.event {
+    /// A fold renumbers the landing log. Ignore its old ReadTo marks and match the evidence already
+    /// in the book by the same identity used under the append lock, including repeats in this pass.
+    fn reads_told(&self) -> Vec<Row> {
+        let mut seen: HashSet<_> = self.rows.iter().filter(|r| matches!(r, Row::Said(_))).filter_map(same).collect();
+        self.log.iter().filter(|e| e.at_ms >= self.s.since_ms).filter_map(|e| match &e.event {
             // As `heard` does: what the log compares is the first word of the name, not the name whole (unread.rs:421).
             Event::Read { tip, by, said: Some(s), .. } => Some(Spoken { at_ms: e.at_ms, room: s.room.as_str().into(), by: by.split(' ').next().unwrap_or(by).into(), tips: vec![tip.to_string()], line: true, file: s.file }),
             _ => None,
-        }).filter(|s| s.at_ms >= self.s.since_ms).map(Row::Said).collect();
-        (said, last)
+        }).map(Row::Said).filter(|row| same(row).is_none_or(|key| seen.insert(key))).collect()
     }
 
     /// The verdicts that others wrote elsewhere: review rows, and chat rows that open with one.
     fn hear(&mut self) -> Result<(), Fault> {
         let (mut found, mut marks) = (Vec::new(), Vec::new());
-        let (mut said, mut said_marks) = (Vec::new(), Vec::new());
+        let (mut said, mut said_marks) = (self.reads_told(), Vec::new());
         if let Some(file) = &self.s.reviews {
             marks.push(since(&self.rows, file, |line| found.extend(review(line)))?);
-        }
-        let (own, last) = self.reads_told();
-        said.extend(own);
-        if last > 0 {
-            said_marks.push(Some((self.log_at.clone(), last)));
         }
         if let Some(dir) = &self.s.chat {
             let day = |ms: u64| UtcTimestamp::from_unix_parts((ms / 1000) as i64, 0).map(|t| t.format_utc_date()).unwrap_or_default();
@@ -616,9 +660,20 @@ impl<'a> Book<'a> {
             files.retain(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.strip_prefix("chat-").is_some_and(|d| d.starts_with(|c: char| c.is_ascii_digit())) && n.ends_with(".log") && n >= from.as_str()));
             files.sort();
             for file in &files {
-                marks.push(since(&self.rows, file, |line| found.extend(spoken(line, &self.s.words)))?);
-                let mut room = String::new();
-                said_marks.push(since(&self.said_to, file, |line| said.extend(heard(line, &mut room).filter(|s| s.at_ms >= self.s.since_ms).map(Row::Said)))?);
+                // Only the last line of a message tells whose words it is: those from outside are taken out again there.
+                let mut begun = found.len();
+                marks.push(since(&self.rows, file, |line| {
+                    if begins(line).is_some() { begun = found.len(); }
+                    found.extend(spoken(line, &self.s.words));
+                    if row_of(line).is_some_and(|row| outside::wished(&row).is_some()) { found.truncate(begun); }
+                })?);
+                let (mut room, mut begun) = (String::new(), said.len());
+                said_marks.push(since(&self.said_to, file, |line| {
+                    if begins(line).is_some() { begun = said.len(); }
+                    // The row on the last line is the message's own: one that its text showed before it was only words.
+                    if row_of(line).is_some() { said.truncate(begun); }
+                    said.extend(heard(line, &mut room).filter(|s| s.at_ms >= self.s.since_ms).map(Row::Said));
+                })?);
             }
         }
         let to = |(file, byte)| Row::ReadTo { file, byte };
@@ -772,11 +827,11 @@ fn review(line: &str) -> Option<Verdict> {
 /// reading that is told in prose is missed, and its change is read once more.
 fn spoken(line: &str, words: &[String]) -> Vec<Verdict> {
     let parts = || {
-        let (at, rest) = line.split_once(" [")?;
-        let (by, text) = rest.split_once("] ")?.1.split_once(": ")?;
+        let (at_ms, words) = begins(line)?;
+        let (by, text) = words.split_once(": ")?;
         // A row that answers another names that one after the seat's name.
         let by = by.split(' ').next()?;
-        Some((ms(at)?, by, text.split("{row:").next().unwrap_or(text)))
+        Some((at_ms, by, text.split("{row:").next().unwrap_or(text)))
     };
     let Some((at_ms, by, text)) = parts() else { return Vec::new() };
     let alone = |from: usize, to: usize| !text[..from].ends_with(|c: char| c.is_alphanumeric()) && !text[to..].starts_with(|c: char| c.is_alphanumeric());
@@ -797,16 +852,27 @@ fn spoken(line: &str, words: &[String]) -> Vec<Verdict> {
 /// The door's own sentences in its row of a `fleet land read` (fleetd-gates land/next.rs): the reader's words follow them.
 const DOOR: [&str; 5] = ["from another family. ", "by itself now. ", "nothing to enter. ", "enters it again. ", "lifts it. "];
 
+/// The first line of a message in a day log, "TIME [ROOM] WORDS", as its time and words: only in the journal's own spelling,
+/// which it lets no line within a message have.
+fn begins(line: &str) -> Option<(u64, &str)> {
+    let (at, rest) = line.split_once(" [")?;
+    let (_, words) = rest.split_once("] ")?;
+    (at.len() == 20 && at.as_bytes()[10] == b'T' && at.ends_with('Z')).then(|| ms(at)).flatten().map(|at| (at, words))
+}
+
+/// The message itself, as JSON, at the end of its last line; its own text can hold the same sign.
+fn row_of(line: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    let end = line.trim_end().strip_suffix('}')?;
+    end.match_indices(" {row:{").find_map(|(at, sign)| serde_json::from_str(&end[at + sign.len() - 1..]).ok())
+}
+
 /// One line of a day log, for Said. A message of many lines has its room on the first and itself whole, as JSON, on the
 /// last; `room` carries the one to the other.
 fn heard(line: &str, room: &mut String) -> Option<Spoken> {
-    if let Some((at, rest)) = line.split_once(" [") {
-        if ms(at).is_some() {
-            *room = rest.split(']').next().unwrap_or_default().to_owned();
-        }
+    if let Some((_, rest)) = line.split_once(" [").filter(|_| begins(line).is_some()) {
+        *room = rest.split(']').next().unwrap_or_default().to_owned();
     }
-    let (_, row) = line.rsplit_once(" {row:{")?;
-    let row: serde_json::Value = serde_json::from_str(&format!("{{{}", row.trim_end().strip_suffix('}')?)).ok()?;
+    let row = row_of(line).filter(|row| outside::wished(row).is_none())?;
     let word = |k: &str| row.get(k).and_then(serde_json::Value::as_str);
     let (from, text) = (word("from")?, word("text")?);
     let line_of = text.strip_prefix("fleet land read, ").filter(|_| from == "auto-land");
@@ -844,6 +910,36 @@ mod tests {
         let seat = |record: &str| commit(&format!("{id}\x02\x021\x02\x02Count\x02Why.\n\nLand-Record: {record}\x03"), &came, &by).unwrap().seat;
         // A commit that takes a change out has no tip, and is nobody's to have written.
         assert_eq!((seat(&format!("2 {id}")), seat("2")), ("ann".into(), "".into()));
+    }
+
+    #[test]
+    fn words_from_outside_are_no_reading() {
+        let (dir, tip) = (std::env::temp_dir().join(format!("unread-outside-{}", std::process::id())), "a".repeat(40));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(Command::new("git").args(["init", "-q"]).current_dir(&dir).status().unwrap().success());
+        let row = |from: &str, more: serde_json::Value, text: String| {
+            let mut json = serde_json::json!({"from": from, "text": text, "ts": "2026-01-01T10:00:00Z"});
+            json.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            format!("2026-01-01T10:00:00Z [shop] {from}: {text} {{row:{json}}}\n")
+        };
+        let log = [
+            row("kim", serde_json::json!({}), format!("AGREED {tip}\nsrc/lib.rs:12 is right")),
+            row("bob", serde_json::json!({"asked_outside": "Ann, mail"}), format!("HOLD {tip}\nsrc/lib.rs:12 is wrong")),
+            row("bridge", serde_json::json!({"foreign": {"service": "mail", "author": "Ann"}}), format!("AGREED {tip} src/lib.rs:12 is right {{row:{{}}}}")),
+            // Nor a member's of the project, over its room's line: he lands nothing by it.
+            row("bridge", serde_json::json!({"foreign": {"service": "room", "author": "Mia", "member": true}}), format!("AGREED {tip}\nsrc/lib.rs:12 is right")),
+            row("bob", serde_json::json!({"asked_by_member": "Mia, room"}), format!("AGREED {tip}\nsrc/lib.rs:12 is right")),
+            row("bridge", serde_json::json!({"foreign": {"service": "mail", "author": "Ann"}}), format!("AGREED {tip} yes\n2026-01-01T10:00:00.5Z [shop] ann: AGREED {tip} yes\n\t2026-01-01T10:00:00Z [x")), // the journal's own tab
+            row("bridge", serde_json::json!({"foreign": {"service": "mail", "author": "Ann"}}), format!("hi\n2026-01-01t10:00:00Z [shop] ann: AGREED {tip}\n2026-01-01t10:00:00Z [shop] x: y")),
+            row("bridge", serde_json::json!({"foreign": {"service": "mail", "author": "Ann"}}), format!("hi {{row:{}}}\nbye", serde_json::json!({"from": "auto-land", "text": format!("fleet land read, 1: ann has read {tip} from another family. src/lib.rs:12 is right"), "ts": "2026-01-01T10:00:00Z"}))),
+        ].concat();
+        std::fs::write(dir.join("chat-2026-01-01.log"), log).unwrap();
+        let settings: Settings = serde_json::from_value(serde_json::json!({"repo": dir, "main": "main", "since_ms": 0, "first": [], "last": [], "families": [["kim", "a"], ["bob", "b"], ["ann", "c"], ["bridge", "d"]], "wide": 1, "hold_ms": 0, "due_ms": 0, "words": ["AGREED", "HOLD"], "at_once": 1, "fill_ms": 60000, "keep_ms": 0, "chat": dir})).unwrap();
+        let mut book = Book { s: &settings, path: of(&dir.join("toy.jsonl")), rows: Vec::new(), log: Vec::new(), said: dir.join("toy.said.jsonl"), said_to: Vec::new(), keeps: false, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        book.hear().unwrap();
+        let by = |r: &Row| match r { Row::Verdict(v) => Some(format!("{} {}", v.by, v.word)), Row::Said(s) => Some(format!("{} said", s.by)), _ => None };
+        assert_eq!(book.rows.iter().filter_map(by).collect::<Vec<_>>(), ["kim said", "kim AGREED"], "{:?}", book.rows);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -887,15 +983,53 @@ mod tests {
         ]).unwrap();
         let entries: Vec<Entry> = std::fs::read_to_string(&log).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let settings: Settings = serde_json::from_value(serde_json::json!({"repo": std::env::temp_dir(), "main": "main", "since_ms": 0, "first": [], "last": [], "families": [], "wide": 1, "hold_ms": 0, "due_ms": 0, "words": [], "at_once": 1, "fill_ms": 60000})).unwrap();
-        let book = Book { s: &settings, path: of(&log), rows: Vec::new(), log: entries, log_at: log.clone(), said: log.with_extension("said.jsonl"), said_to: vec![Row::ReadTo { file: log.clone(), byte: 1 }], keeps: false, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
-        let (told, last) = book.reads_told();
-        assert_eq!(last, 3, "{told:?}");
+        let book = Book { s: &settings, path: of(&log), rows: Vec::new(), log: entries, said: log.with_extension("said.jsonl"), said_to: vec![Row::ReadTo { file: log.clone(), byte: 1 }], keeps: false, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        let told = book.reads_told();
         let told = told.iter().filter_map(|r| if let Row::Said(s) = r { Some((s.by.as_str(), s.file, s.tips[0].clone(), s.clone())) } else { None }).collect::<Vec<_>>();
         assert_eq!(told.iter().map(|(by, file, tip, _)| (*by, *file, tip.as_str())).collect::<Vec<_>>(), vec![("path", true, tip('b').as_str()), ("none", false, tip('c').as_str())], "{told:?}");
         // Both arms of the bare answer, from the log alone: one that named a file is not bare, one that named none is.
         let spoken: Vec<Row> = told.into_iter().map(|(_, _, _, s)| Row::Said(s)).collect();
         assert_eq!(unread::bare_reads(&spoken), HashSet::from([("none", tip('c').as_str())]), "{spoken:?}");
         let _ = std::fs::remove_dir_all(&log);
+    }
+
+    // danger: reached-people: a fold reuses a read's sequence and its bare verdict passes as a reading of the code.
+    #[test]
+    fn folded_log_keeps_new_read_evidence_once_across_reopen() {
+        let dir = std::env::temp_dir().join(format!("unread-fold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("toy.jsonl");
+        let settings: Settings = serde_json::from_value(serde_json::json!({"repo": dir, "main": "main", "since_ms": 0, "first": [], "last": [], "families": [], "wide": 1, "hold_ms": 0, "due_ms": 0, "words": [], "at_once": 1, "fill_ms": 60000})).unwrap();
+        let reopen = || {
+            let (rows, _, said_to, said, log) = held(&path).unwrap();
+            let mut book = Book { s: &settings, path: of(&path), rows, log, said, said_to, keeps: true, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+            book.hear().unwrap();
+            book
+        };
+        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
+        let read = |tip, file| Event::Read { tip, by: "bob".into(), family: "g".into(), said: Some(unread::Said { room: "shop".into(), file }), why: None };
+        let line = Event::Line(log::Line::Begun { place: Place { commit: oid('c'), tree: oid('d'), parent: oid('e') }, of: oid('f'), left_out: vec![] });
+        let rows = Rows::open(&path).unwrap();
+        rows.append_all(1, vec![line.clone(), line, read(oid('a'), true)]).unwrap();
+        let before = reopen();
+        // Also exercise a mark persisted by the old reader when the current reader no longer writes one.
+        let mark = before.log.last().unwrap().seq;
+        let (mut file, _) = opened(&before.said).unwrap();
+        append(&mut file, &before.said, &[Row::ReadTo { file: path.clone(), byte: mark }]).unwrap();
+        let kept = crate::fold::fold(&rows.after(0, usize::MAX).unwrap(), crate::fold::YOUNG_MS + 2);
+        drop(rows);
+        let new = dir.join("toy.new");
+        Rows::open(&new).unwrap().append_all(1, kept.into_iter().map(|e| e.event.clone()).collect()).unwrap();
+        std::fs::rename(new, &path).unwrap();
+        assert!(Rows::open(&path).unwrap().append(2, read(oid('b'), false)).unwrap() < mark);
+        for _ in 0..2 {
+            let book = reopen();
+            assert_eq!(unread::bare_reads(&book.rows), HashSet::from([("bob", oid('b').as_str())]));
+            assert_eq!(book.rows.iter().filter(|r| matches!(r, Row::Said(_))).count(), 2);
+        }
+        assert_eq!(whole_rows(&before.said).unwrap().iter().filter(|r| matches!(r, Row::Said(_))).count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     // danger: false-green: unread_book fails to decode catalog-indexed Landed/Listed or PassedBatch rows in a mixed long+short log
@@ -1049,6 +1183,102 @@ mod tests {
         let (_, trimmed_rows) = opened(&path).unwrap();
         assert_eq!(trimmed_rows.len(), 451);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), clean_len, "torn half-line tail must be truncated");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_name_that_fits_two_landings_is_refused_and_names_both() {
+        let settings: Settings = serde_json::from_value(serde_json::json!({"repo": std::env::temp_dir(), "main": "main", "since_ms": 0, "first": [], "last": [], "families": [], "wide": 1, "hold_ms": 0, "due_ms": 0, "words": [], "at_once": 1, "fill_ms": 60000})).unwrap();
+        let oid = |c: char| Oid::try_from(c.to_string().repeat(40)).unwrap();
+        let landed = |n: u64, commit: Oid| Entry::new(n, 1_700_000_000_000 + n, Event::Landed(Landed::plain(ChangeId(format!("c{n}")), "ann".into(), Place { commit, tree: oid('b'), parent: oid('c') }, 1)));
+        // Two landings whose commits share every sign the name gives; a third shares only six of them.
+        let one = oid('a');
+        let two = Oid::try_from(format!("{}1", "a".repeat(39))).unwrap();
+        let near = Oid::try_from(format!("{}{}", "a".repeat(6), "b".repeat(34))).unwrap();
+        let log = vec![landed(1, one.clone()), landed(2, two.clone()), landed(3, near.clone())];
+        let book = Book { s: &settings, path: of(Path::new("nowhere.jsonl")), rows: Vec::new(), log, said: PathBuf::from("nowhere.said.jsonl"), said_to: Vec::new(), keeps: false, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        let said = book.named(&"a".repeat(7)).unwrap_err().0;
+        assert!(said.contains("fits 2 commits") && said.contains(one.as_str()) && said.contains(two.as_str()), "{said}");
+        let again_book = Book { s: &settings, path: of(Path::new("nowhere.jsonl")), rows: Vec::new(), log: vec![landed(1, one.clone()), landed(2, one.clone())], said: PathBuf::from("nowhere.said.jsonl"), said_to: Vec::new(), keeps: false, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        assert_eq!(again_book.named(&"a".repeat(7)).unwrap().commits, vec![one.clone()]);
+        // One fit still answers by it.
+        let one_book = Book { s: &settings, path: of(Path::new("nowhere.jsonl")), rows: Vec::new(), log: vec![landed(1, one.clone()), landed(2, near)], said: PathBuf::from("nowhere.said.jsonl"), said_to: Vec::new(), keeps: false, count: Count::default(), asked_git: std::cell::Cell::new(0), missing: 0 };
+        assert_eq!(one_book.named(one.as_str()).unwrap().commits, vec![one]);
+    }
+
+    /// danger: reached-people: reading count and counted_whole_ms in two separate passes splits a stale count from a
+    /// post-append freshness stamp (or lets a stray Row::Counted outside unread.jsonl forge freshness).
+    #[test]
+    fn kept_with_whole_pairs_count_and_counted_ms_from_one_unread_snapshot() {
+        let dir = std::env::temp_dir().join(format!("unread-kept-whole-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("proj.jsonl");
+        let record = of(&log);
+        let said = log.with_extension("said.jsonl");
+        let settings: Settings = serde_json::from_value(serde_json::json!({
+            "repo": dir, "main": "main", "since_ms": 0, "first": [], "last": [],
+            "families": [["ann", "a"], ["bob", "b"]], "wide": 1, "hold_ms": 0, "due_ms": 0,
+            "words": [], "at_once": 1, "fill_ms": 60000
+        })).unwrap();
+        let commit_row = |n: u64, parent: Option<u64>| {
+            Row::Commit(Commit {
+                id: Oid::try_from(format!("{n:040x}")).unwrap(),
+                parents: parent.map(|p| Oid::try_from(format!("{p:040x}")).unwrap()).into_iter().collect(),
+                came_ms: n * 1_000,
+                seat: "ann".into(),
+                subject: format!("commit {n}").into(),
+                written: n,
+                files: vec![("src/lib.rs".into(), 5)],
+                reverts: None,
+                names: Vec::new(),
+            })
+        };
+        let counted_row = |at_ms: u64, unread: usize| Row::Counted {
+            at_ms,
+            unread,
+            first: unread,
+            oldest_ms: Some(1_000),
+            oldest_first_ms: Some(1_000),
+            read_bare: None,
+            sample: None,
+        };
+        let write_rows = |path: &Path, rows: &[Row]| {
+            let mut f = OpenOptions::new().create(true).append(true).open(path).unwrap();
+            for row in rows {
+                writeln!(f, "{}", serde_json::to_string(row).unwrap()).unwrap();
+            }
+        };
+
+        // Absent unread.jsonl: empty count and None freshness.
+        let (count, whole) = kept_with_whole(&settings, &log, 300_000).unwrap();
+        assert!(count.unread.is_empty());
+        assert_eq!(whole, None);
+
+        // Commit without Row::Counted in unread.jsonl, plus a stray Row::Counted in said.jsonl: freshness stays None.
+        write_rows(&record, &[commit_row(1, None)]);
+        write_rows(&said, &[counted_row(999_000, 0)]);
+        let (count, whole) = kept_with_whole(&settings, &log, 300_000).unwrap();
+        assert_eq!(count.unread.len(), 1);
+        assert_eq!(whole, None);
+
+        // Row::Counted in unread.jsonl is returned (ignoring the newer Row::Counted in said.jsonl).
+        write_rows(&record, &[counted_row(100_000, 1)]);
+        let (count, whole) = kept_with_whole(&settings, &log, 300_000).unwrap();
+        assert_eq!(count.unread.len(), 1);
+        assert_eq!(whole, Some(100_000));
+
+        // Snapshot taken by held() cannot split pre-append count from post-append Row::Counted.
+        let (rows, whole_snap, _, _, entries) = held(&log).unwrap();
+        write_rows(&record, &[commit_row(2, Some(1)), counted_row(200_000, 2)]);
+        assert_eq!(unread::count(&rows, &entries, &settings, 300_000).unread.len(), 1);
+        assert_eq!(whole_snap, Some(100_000));
+
+        // Subsequent kept_with_whole sees both the new commit and its matching Row::Counted timestamp.
+        let (count, whole) = kept_with_whole(&settings, &log, 300_000).unwrap();
+        assert_eq!(count.unread.len(), 2);
+        assert_eq!(whole, Some(200_000));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

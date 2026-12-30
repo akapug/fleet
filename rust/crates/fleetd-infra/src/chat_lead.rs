@@ -1,6 +1,8 @@
 //! The leading mentions and tags of a chat row, shared by chat and the seat boot brief.
 
-use crate::attribution::py_space;
+use crate::shell::is_py_space as py_space;
+
+type Row = serde_json::Map<String, serde_json::Value>;
 
 pub fn scan_while(t: &[char], mut i: usize, pred: impl Fn(char) -> bool) -> usize {
     while i < t.len() && pred(t[i]) {
@@ -54,6 +56,33 @@ pub fn has_tag(lead: &str, name: &str) -> bool {
 
 /// classify.py FYI_LEAD.
 pub const FYI_LEAD: &str = "FYI, nothing to do: ";
+
+/// Whether a row carries another system's words (`fleet chat post --foreign-*`). A field that is there but malformed still
+/// counts; a JSON null reads as absent.
+pub fn is_foreign(row: &Row) -> bool {
+    row.get("foreign").is_some_and(|v| !v.is_null())
+}
+
+/// The part of `text` a foreign row may speak in Fleet's own form: the `@name`s before its first other word, which are the seats its bridge named.
+pub fn foreign_lead(text: &str) -> &str {
+    let mut i = 0;
+    while let Some(after) = text[i..].strip_prefix('@') {
+        let name = after.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/'))).unwrap_or(after.len());
+        if name == 0 {
+            break;
+        }
+        let rest = after[name..].trim_start_matches(|c| py_space(c) || matches!(c, ',' | ':'));
+        i = text.len() - rest.len();
+    }
+    &text[..i]
+}
+
+/// The text of a row as a reader of Fleet's marks and addresses may take it: the whole of a seat's row, and only
+/// [`foreign_lead`] of a foreign one. What a reader is SHOWN is the row's own `text`, never this.
+pub fn heard(row: &Row) -> Option<&str> {
+    let text = row.get("text")?.as_str()?;
+    Some(if is_foreign(row) { foreign_lead(text) } else { text })
+}
 
 /// classify.declared_act.
 pub fn declared_act(text: &str) -> bool {

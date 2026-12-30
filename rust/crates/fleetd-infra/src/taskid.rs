@@ -30,6 +30,13 @@ pub fn normalize_id(token: &str) -> Option<String> {
     ok.then(|| format!("task/{slug}"))
 }
 
+pub const SECOND_TRY: &str = "-b";
+
+/// `helper-SEAT-task-N` of a second try's `helper-SEAT-task-N-b`, so that both are lanes of row N; any other name as it is.
+pub fn first_try(name: &str) -> &str {
+    name.strip_suffix(SECOND_TRY).filter(|first| first.ends_with(|c: char| c.is_ascii_digit())).unwrap_or(name)
+}
+
 /// The id a token names in either record: [`normalize_id`]'s `task/..`, or a routed row's own `prefix/N`.
 pub fn row_id(token: &str) -> Option<String> {
     normalize_id(token).or_else(|| own_id(token).map(|(prefix, n)| format!("{prefix}/{n}")))

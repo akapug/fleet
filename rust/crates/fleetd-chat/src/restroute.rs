@@ -45,6 +45,10 @@ pub(crate) fn target(store: &ChatStore, settings: &Settings, seat: &str, sender:
     if mode.trim() != "lead" {
         return None;
     }
+    // A stopped agent's rows wait for its start (`fleet stop`): nobody else acts on them.
+    if matches!(crate::look::rest_record(store, settings, seat), fleetd_seats::wake::Reader::Read(rec) if rec.rest.contains_key(fleetd_seats::fleetdrain::STOP_REST_FIELD) && !fleetd_seats::wake::rest::over(&rec, now)) {
+        return None;
+    }
     let record = record();
     // A seat resting for pace answers its asks itself: nothing goes to another seat.
     if fleetd_seats::wake::rest::down_of(&record).is_none() && (!crate::look::rest_of(store, seat, now).0 || crate::look::answers_only(store, settings, seat, now)) {
@@ -64,7 +68,7 @@ pub(crate) fn leads(store: &ChatStore, settings: &Settings, record: &Map<String,
 
 /// Would `row` reach `seat` through its rest?
 pub(crate) fn admits(store: &ChatStore, settings: &Settings, seat: &str, row: &Map<String, Value>, now: f64) -> bool {
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or("");
     let control = text.split(|c: char| !(c.is_alphanumeric() || c == '_')).any(|w| matches!(w, "HOLD" | "STOP"));
     if !control && !crate::address::declared_act(text) {
         return false;

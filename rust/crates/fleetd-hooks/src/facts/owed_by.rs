@@ -1,9 +1,7 @@
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
-
-use serde_json::Value;
+use std::sync::{Arc, Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct OwedCounts {
@@ -34,6 +32,22 @@ pub(crate) struct OwedBy {
 impl OwedBy {
     pub(crate) fn counts(&self) -> OwedCounts {
         OwedCounts { chat_pending: self.owed_rows.len(), melds: self.melds.len() }
+    }
+
+    /// Counts excluding specific `(id8, room)` rows already delivered whole at this prompt.
+    pub(crate) fn counts_excluding(&self, said: &BTreeSet<(String, String)>) -> OwedCounts {
+        let matched = if said.is_empty() {
+            0
+        } else {
+            self.owed_rows
+                .iter()
+                .filter(|row| {
+                    let id8 = row.split_whitespace().next().unwrap_or_default();
+                    said.iter().any(|(id, room)| id == id8 && row.ends_with(&format!(" ({room})")))
+                })
+                .count()
+        };
+        OwedCounts { chat_pending: self.owed_rows.len().saturating_sub(matched), melds: self.melds.len() }
     }
 
     pub(crate) fn count(&self) -> usize {
@@ -81,20 +95,11 @@ fn clip(text: &str, max_chars: usize) -> String {
     }
 }
 
-/// A setting as the call sees it now: the fleet global's `settings.json` (via the shared stat-validated
-/// `live_settings_doc` cache) over the call's loaded settings.
-fn setting(global_dir: &Path, settings: &BTreeMap<String, Value>, key: &str) -> Option<Value> {
-    super::seat::live_settings_doc(global_dir)
-        .and_then(|v| v.get(key).cloned())
-        .or_else(|| settings.get(key).cloned())
-}
+/// Shipped cache TTL (seconds) for owed-by readings per seat and global dir.
+pub(crate) const OWED_CACHE_S: f64 = 60.0;
 
-fn int(global_dir: &Path, settings: &BTreeMap<String, Value>, key: &str, default: i64) -> i64 {
-    setting(global_dir, settings, key).and_then(|v| v.as_i64()).unwrap_or(default)
-}
-
-/// A held reading older than ten times `refocus.owed_cache_s` is not shown at all: a seat that went quiet showed
-/// the state of its last prompt. `refocus.owed_cache_s = 0` never holds a reading.
+/// A held reading older than ten times the cache TTL is not shown at all: a seat that went quiet showed the state
+/// of its last prompt. A TTL of `0.0` never holds a reading.
 const STALE_READING_FACTORS: f64 = 10.0;
 
 fn stale_reading_s(ttl: f64) -> f64 {
@@ -109,16 +114,18 @@ fn cache() -> &'static OwedCache {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// The `[fleet state]` per-command counts: delegates to [`owed_by`] so neither a cold start nor an expired
-/// reading blocks the `UserPromptSubmit` answer path when `refocus.owed_cache_s > 0`.
+/// The `[fleet state]` per-command counts: delegates to [`owed_by_with_ttl`] so neither a cold start nor an expired
+/// reading blocks the `UserPromptSubmit` answer path when the cache TTL is positive.
 pub(crate) fn counts_for_state(
     global_dir: &Path,
     chat_dir: &Path,
-    settings: &BTreeMap<String, Value>,
     seat: &str,
     now: f64,
+    said: &BTreeSet<(String, String)>,
+    ttl_override: Option<f64>,
+    tasks: Option<Arc<fleetd_tasks::Tasks>>,
 ) -> OwedCounts {
-    owed_by(global_dir, chat_dir, settings, seat, now).counts()
+    owed_by_with_ttl(global_dir, chat_dir, seat, now, ttl_override, tasks).counts_excluding(said)
 }
 
 /// The seats whose reading a refresh thread is taking now, so a burst of prompts starts one.
@@ -132,6 +139,7 @@ fn spawn_refresh(
     chat_dir: &Path,
     seat: &str,
     now: f64,
+    tasks: Option<Arc<fleetd_tasks::Tasks>>,
 ) {
     let key = (global_dir.to_path_buf(), seat.to_string());
     let first = refreshing().lock().map(|mut g| g.insert(key.clone())).unwrap_or(false);
@@ -144,7 +152,7 @@ fn spawn_refresh(
         seat.to_string(),
     );
     let spawned = std::thread::Builder::new().name("owed-by-refresh".into()).spawn(move || {
-        let read = fleetd_infra::dutyio::fold("owed-by-refresh", || read_uncached(&g, &c, &seat_owned, now));
+        let read = fleetd_infra::dutyio::fold("owed-by-refresh", || read_uncached(&g, &c, &seat_owned, now, tasks));
         if let Ok(mut held) = cache().lock() {
             if held.len() >= 64 {
                 held.clear();
@@ -162,27 +170,28 @@ fn spawn_refresh(
     }
 }
 
-/// What waits on `seat` at `now` (epoch seconds), reused for `refocus.owed_cache_s` per seat and global dir.
+/// What waits on `seat` at `now` (epoch seconds), reused for [`OWED_CACHE_S`] per seat and global dir.
 ///
-/// When `refocus.owed_cache_s > 0` (the live default), neither a cold cache (after a front restart) nor a
-/// stale entry blocks the `UserPromptSubmit` answer path on synchronous chat and meld work: a held reading is
-/// served while it is younger than ten times `refocus.owed_cache_s` (empty beyond that, or on a cold miss) and a
-/// refresh runs once on `"owed-by-refresh"`. Setting `refocus.owed_cache_s = 0` keeps a synchronous uncached read
-/// for deterministic tests.
-pub(crate) fn owed_by(
+/// With the live 60 s TTL, neither a cold cache (after a front restart) nor a stale entry blocks the
+/// `UserPromptSubmit` answer path on synchronous chat and meld work: a held reading is served while it is younger
+/// than ten times [`OWED_CACHE_S`] (empty beyond that, or on a cold miss) and a refresh runs once on
+/// `"owed-by-refresh"`. Passing `ttl_override = Some(0.0)` keeps a synchronous uncached read for deterministic
+/// in-process tests.
+pub(crate) fn owed_by_with_ttl(
     global_dir: &Path,
     chat_dir: &Path,
-    settings: &BTreeMap<String, Value>,
     seat: &str,
     now: f64,
+    ttl_override: Option<f64>,
+    tasks: Option<Arc<fleetd_tasks::Tasks>>,
 ) -> OwedBy {
     let seat = seat.trim();
     if seat.is_empty() {
         return OwedBy::default();
     }
-    let ttl = int(global_dir, settings, "refocus.owed_cache_s", 60).max(0) as f64;
-    if ttl == 0.0 {
-        return read_uncached(global_dir, chat_dir, seat, now);
+    let ttl = ttl_override.unwrap_or(OWED_CACHE_S);
+    if ttl <= 0.0 {
+        return read_uncached(global_dir, chat_dir, seat, now, tasks);
     }
     let key = (global_dir.to_path_buf(), seat.to_string());
     let held = cache().lock().ok().and_then(|g| g.get(&key).cloned());
@@ -200,15 +209,15 @@ pub(crate) fn owed_by(
         // A reading older than ten times the cache is not this seat's state any more. It stays away for this prompt; the
         // refresh below leaves the next one.
         Some((at, _)) if now - at > stale_reading_s(ttl) => {
-            spawn_refresh(global_dir, chat_dir, seat, now);
+            spawn_refresh(global_dir, chat_dir, seat, now, tasks);
             OwedBy::default()
         }
         Some((_, reading)) => {
-            spawn_refresh(global_dir, chat_dir, seat, now);
+            spawn_refresh(global_dir, chat_dir, seat, now, tasks);
             paid_off(reading)
         }
         None => {
-            spawn_refresh(global_dir, chat_dir, seat, now);
+            spawn_refresh(global_dir, chat_dir, seat, now, tasks);
             OwedBy::default()
         }
     }
@@ -220,8 +229,14 @@ fn chat_waits(reading: &fleetd_tasks::waits::Reading) -> (Vec<String>, Vec<Strin
     (of(fleetd_tasks::waits::Kind::Row), of(fleetd_tasks::waits::Kind::Meld))
 }
 
-pub(crate) fn read_uncached(global_dir: &Path, chat_dir: &Path, seat: &str, now: f64) -> OwedBy {
-    let reading = fleetd_tasks::waits::on_seat(global_dir, chat_dir, seat, now);
+pub(crate) fn read_uncached(
+    global_dir: &Path,
+    chat_dir: &Path,
+    seat: &str,
+    now: f64,
+    tasks: Option<Arc<fleetd_tasks::Tasks>>,
+) -> OwedBy {
+    let reading = fleetd_tasks::waits::on_seat(global_dir, chat_dir, seat, now, tasks.as_deref());
     let (owed_rows, melds) = chat_waits(&reading);
     OwedBy {
         owed_rows,
@@ -255,7 +270,6 @@ mod tests {
     fn a_reading_older_than_ten_times_the_cache_stays_away_once() {
         let (root, global, chat) = estate("g5-owed-stale");
         let now = 1_797_300_000.0;
-        let settings = BTreeMap::from([("refocus.owed_cache_s".to_owned(), json!(60))]);
         let seat = "stale-seat";
         let key = (global.clone(), seat.to_owned());
 
@@ -264,13 +278,13 @@ mod tests {
         cache().lock().unwrap().insert(key.clone(), (now, held.clone()));
 
         // Within the cache: the held reading is shown (the case the cache exists for).
-        let shown = owed_by(&global, &chat, &settings, seat, now + 30.0);
+        let shown = owed_by_with_ttl(&global, &chat, seat, now + 30.0, None, None);
         assert_eq!(shown, held, "a reading inside the cache must be shown as held");
 
         // Past the cache but inside ten times it: the held reading is still given back — a seat whose prompts
-        // come more than `refocus.owed_cache_s` apart would otherwise never see what it is owed.
-        let band = owed_by(&global, &chat, &settings, seat, now + 61.0);
-        assert_eq!(band, held, "a reading inside ten times refocus.owed_cache_s must still be shown as held: {band:?}");
+        // come more than `OWED_CACHE_S` apart would otherwise never see what it is owed.
+        let band = owed_by_with_ttl(&global, &chat, seat, now + 61.0, None, None);
+        assert_eq!(band, held, "a reading inside ten times OWED_CACHE_S must still be shown as held: {band:?}");
 
         // The refresh the band call already ran has landed; hold the stale reading again and ask past ten
         // times the cache: it is not the seat's state any more and stays away for this prompt.
@@ -278,8 +292,8 @@ mod tests {
             cache().lock().unwrap().get(&key).filter(|(at, _)| *at >= now + 61.0).cloned()
         });
         cache().lock().unwrap().insert(key.clone(), (now, held.clone()));
-        let stale = owed_by(&global, &chat, &settings, seat, now + 601.0);
-        assert_eq!(stale, OwedBy::default(), "a reading older than ten times refocus.owed_cache_s must stay away, not be shown: {stale:?}");
+        let stale = owed_by_with_ttl(&global, &chat, seat, now + 601.0, None, None);
+        assert_eq!(stale, OwedBy::default(), "a reading older than ten times OWED_CACHE_S must stay away, not be shown: {stale:?}");
 
         // The event itself: the refresh thread's own completion signal, not a time this test guessed.
         let refilled = crate::testwait::seen(|| {
@@ -302,11 +316,7 @@ mod tests {
     #[test]
     fn a_withdrawn_ask_leaves_the_reading_the_refresh_leaves() {
         let (root, global, chat) = estate("g5-owed-withdraw");
-        std::fs::write(
-            global.join("settings.json"),
-            serde_json::to_vec(&json!({"refocus.owed_cache_s": 60})).unwrap(),
-        )
-        .unwrap();
+        std::fs::write(global.join("settings.json"), b"{}").unwrap();
         let store = ChatStore::new(&chat, &global);
         store.ensure_dirs().unwrap();
         std::fs::write(
@@ -328,23 +338,22 @@ mod tests {
         let room_path = store.room_path("room");
         std::fs::write(&room_path, format!("{}\n", serde_json::to_string(&row).unwrap())).unwrap();
 
-        let settings = BTreeMap::new();
         let seat = "sender";
         let key = (global.clone(), seat.to_owned());
 
         // Cold read: nothing held yet, the refresh runs behind.
-        assert_eq!(owed_by(&global, &chat, &settings, seat, now), OwedBy::default());
+        assert_eq!(owed_by_with_ttl(&global, &chat, seat, now, None, None), OwedBy::default());
         let Some((_, held)) = crate::testwait::seen(|| {
             cache().lock().unwrap().get(&key).filter(|(at, _)| *at >= now).cloned()
         }) else {
             panic!("the owed-by-refresh of {seat} never landed");
         };
         assert_eq!(held.asks.len(), 1, "the fresh reading holds the owed ask: {held:?}");
-        assert_eq!(owed_by(&global, &chat, &settings, seat, now + 1.0).asks.len(), 1, "inside the cache the held reading is served");
+        assert_eq!(owed_by_with_ttl(&global, &chat, seat, now + 1.0, None, None).asks.len(), 1, "inside the cache the held reading is served");
 
         // A debt the held reading names is asked again before it is said: acked since, it is not.
         cache().lock().unwrap().entry(key.clone()).and_modify(|(_, r)| r.owed_rows = vec!["paid since".to_owned()]);
-        assert!(owed_by(&global, &chat, &settings, seat, now + 2.0).owed_rows.is_empty(), "the line says a debt pending no longer lists");
+        assert!(owed_by_with_ttl(&global, &chat, seat, now + 2.0, None, None).owed_rows.is_empty(), "the line says a debt pending no longer lists");
 
         // The sender withdraws it the way `fleet chat pending --withdraw` does.
         let chat_settings = fleetd_chat::settings::Settings::new(&global);
@@ -353,7 +362,7 @@ mod tests {
 
         // Past the cache but inside ten times it the held reading is still given back — the accepted cost of the
         // band: this one prompt can still name the ask the seat just withdrew.
-        let stale = owed_by(&global, &chat, &settings, seat, now + 61.0);
+        let stale = owed_by_with_ttl(&global, &chat, seat, now + 61.0, None, None);
         assert_eq!(stale.asks.len(), 1, "inside ten times the cache the held reading is served as before: {stale:?}");
         assert!(stale.asks[0].starts_with("65b27eab"), "the served reading is the held one, ask id and all: {stale:?}");
 
@@ -364,7 +373,7 @@ mod tests {
             panic!("the post-withdraw owed-by-refresh of {seat} never landed");
         };
         assert!(clean.asks.is_empty(), "the refreshed reading still counts the withdrawn ask: {clean:?}");
-        assert!(owed_by(&global, &chat, &settings, seat, now + 62.0).asks.is_empty(), "the line still counts a withdrawn ask");
+        assert!(owed_by_with_ttl(&global, &chat, seat, now + 62.0, None, None).asks.is_empty(), "the line still counts a withdrawn ask");
 
         let _ = std::fs::remove_dir_all(&root);
     }

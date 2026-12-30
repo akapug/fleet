@@ -612,7 +612,7 @@ impl Core {
     }
 
     fn processes(&self) -> Vec<String> {
-        words(&self.setting, "proxyaddr.processes")
+        crate::proxywatch::PROXY_PROCESSES.iter().map(|s| (*s).to_owned()).collect()
     }
 
     fn tables(&self) -> [PathBuf; 2] {

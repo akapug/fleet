@@ -4,7 +4,7 @@
 //! at filing time (`fab task add --look ... --look-must ...`), and this runner runs it — not the builder — so the
 //! builder never chooses what proves him right.
 //!
-//! NO SHELL, NO ROW TEXT IN A COMMAND (fleet-demoxb-codex's READ FIRST, right on every point): a look is ONE OF A SHORT LIST
+//! NO SHELL, NO ROW TEXT IN A COMMAND (fleet-demobc-codex's READ FIRST, right on every point): a look is ONE OF A SHORT LIST
 //! OF NAMED READINGS, run by the program itself with checked arguments, never by `sh -c` and never from a string the
 //! row carries. A row names a reading with `--look 'KIND ARG'` (the KIND's own checked arguments after it) and the words
 //! its answer must hold with `--look-must WORDS`. The reading is parsed and checked WHEN THE ROW IS WRITTEN; a
@@ -242,7 +242,7 @@ pub fn check_at_write(look: &str, must: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether a must is ONE word of the shape a seat name has (`fleet-demoqc-qwen-2`): one token, lowercase, `[a-z0-9-]` only.
+/// Whether a must is ONE word of the shape a seat name has (`fleet-demotc-qwen-2`): one token, lowercase, `[a-z0-9-]` only.
 /// A phrase is a phrase of the answer and passes; a single such word is a name, and a name of a moment reading is a
 /// state that passes.
 pub fn check_at_write_row(look: &str, must: &str) -> Result<(), String> {
@@ -468,7 +468,7 @@ pub const NO_READER: &str = "no reader of this question is bound in this process
 /// The reader of one `fleet q` question, IN THE PROCESS: the very reader `fleet q` is served by (`fleetd_bones::Bones::cli`),
 /// handed in at the mount beside the other seams. It reads only and needs no seat key, because it never leaves the
 /// process. An `Err` is a look that COULD NOT RUN; an `Ok(Ran)` whose `rc` is not 0 is a run that RAN AND FAILED, and
-/// never a miss of the row's words (fleet-demoxb-codex: native rc 4 carries no error text, so the code alone is not the verdict).
+/// never a miss of the row's words (fleet-demobc-codex: native rc 4 carries no error text, so the code alone is not the verdict).
 pub type QuestionReader = std::sync::Arc<dyn Fn(&str) -> Result<Ran, String> + Send + Sync>;
 
 /// Ask the reader under `timeout`, the same bound a spawned child runs under: the read runs on ONE bounded worker the
@@ -716,10 +716,10 @@ mod tests {
 
     #[test]
     fn a_look_reads_its_kind_and_arguments_and_never_a_shell_line() {
-        let look = look_of(&row("task/1", "setting tasks.liveseen.enabled", "True")).expect("a look");
+        let look = look_of(&row("task/1", "setting tasks.work_default", "probe")).expect("a look");
         assert_eq!(look.kind, "setting");
-        assert_eq!(look.args, vec!["tasks.liveseen.enabled".to_string()]);
-        assert_eq!(look.must, "True");
+        assert_eq!(look.args, vec!["tasks.work_default".to_string()]);
+        assert_eq!(look.must, "probe");
         // A kind that is not one of the named readings reads as no look, so nothing runs it.
         assert!(look_of(&row("task/2", "sh -c rm -rf /", "x")).is_none(), "a shell line is not a reading");
         assert!(look_of(&row("task/3", "", "x")).is_none(), "an empty look reads as none");
@@ -727,8 +727,8 @@ mod tests {
 
     #[test]
     fn argv_is_built_by_the_program_never_from_row_text() {
-        let setting = look_of(&row("task/2", "setting tasks.liveseen.enabled", "True")).expect("a look");
-        assert_eq!(reading_of(&setting), Some(Reading::Cli(vec!["fleet".into(), "settings".into(), "get".into(), "tasks.liveseen.enabled".into()])));
+        let setting = look_of(&row("task/2", "setting tasks.work_default", "probe")).expect("a look");
+        assert_eq!(reading_of(&setting), Some(Reading::Cli(vec!["fleet".into(), "settings".into(), "get".into(), "tasks.work_default".into()])));
         let question = look_of(&row("task/3", "question main", "GREEN")).expect("a look");
         assert_eq!(reading_of(&question), Some(Reading::Question("main".to_owned())));
         for valid in [&setting, &question] {
@@ -737,9 +737,9 @@ mod tests {
         }
         for (raw, must) in [
             ("setting", "x"), ("question", "x"), ("version", "x"),
-            ("setting tasks.liveseen.enabled-dash", "x"), ("question not-a-real-question", "x"),
+            ("setting tasks.work_default-dash", "x"), ("question not-a-real-question", "x"),
             ("version not-a-sha", "x"), ("version 608e0b471d5a830b9308555164c9eb454787d26g", "x"),
-            ("setting tasks.liveseen.enabled extra", "x"), ("question main extra", "x"),
+            ("setting tasks.work_default extra", "x"), ("question main extra", "x"),
             ("version 608e0b471d5a830b9308555164c9eb454787d266 extra", "x"),
             ("question main", "  "), ("", "x"), ("unknown main", "x"),
             ("version 608e0b471d5a830b9308555164c9eb454787d266", "live"),
@@ -748,29 +748,29 @@ mod tests {
             let look = look_of(&row("task/5", raw, must));
             assert!(look.as_ref().and_then(reading_of).is_none(), "ran: {raw:?} {must:?}");
         }
-        assert!(check_at_write("question idle-seat", "fleet-demoqc-qwen-2").is_err(), "a seat name on a moment reading is a state");
-        assert!(check_at_write("question lane-fill", "fleet-demoqc-qwen-2").is_err());
+        assert!(check_at_write("question idle-seat", "fleet-demotc-qwen-2").is_err(), "a seat name on a moment reading is a state");
+        assert!(check_at_write("question lane-fill", "fleet-demotc-qwen-2").is_err());
         assert!(check_at_write("question idle-seat", "seat idle now").is_ok());
-        assert!(check_at_write("question main", "fleet-demoqc-qwen-2").is_ok(), "all other looks are unchanged");
+        assert!(check_at_write("question main", "fleet-demotc-qwen-2").is_ok(), "all other looks are unchanged");
     }
 
     #[test]
     fn a_stored_moment_look_with_a_seat_name_is_not_run() {
         // The writer refuses it (the check the row's own must gets at write).
-        assert!(check_at_write("question idle-seat", "fleet-demoqc-qwen-2").is_err());
-        assert!(check_at_write("question lane-fill", "fleet-demoqc-qwen-2").is_err());
+        assert!(check_at_write("question idle-seat", "fleet-demotc-qwen-2").is_err());
+        assert!(check_at_write("question lane-fill", "fleet-demotc-qwen-2").is_err());
         // The runner does NOT run it: reading_of reads as no reading, so the look is never asked of the reader.
-        let moment = look_of(&row("task/1", "question idle-seat", "fleet-demoqc-qwen-2")).expect("a look");
+        let moment = look_of(&row("task/1", "question idle-seat", "fleet-demotc-qwen-2")).expect("a look");
         assert!(reading_of(&moment).is_none(), "a stored moment look with a seat name must not run");
-        let moment2 = look_of(&row("task/2", "question lane-fill", "fleet-demoqc-qwen-2")).expect("a look");
+        let moment2 = look_of(&row("task/2", "question lane-fill", "fleet-demotc-qwen-2")).expect("a look");
         assert!(reading_of(&moment2).is_none(), "a stored moment look with a seat name must not run");
         // must not change: rows written rightly still run.
         let phrase = look_of(&row("task/3", "question idle-seat", "seat idle now")).expect("a look");
         assert_eq!(reading_of(&phrase), Some(Reading::Question("idle-seat".to_owned())), "a phrase must still run");
-        let other = look_of(&row("task/4", "question main", "fleet-demoqc-qwen-2")).expect("a look");
+        let other = look_of(&row("task/4", "question main", "fleet-demotc-qwen-2")).expect("a look");
         assert_eq!(reading_of(&other), Some(Reading::Question("main".to_owned())), "an all-other look is unchanged");
-        let setting = look_of(&row("task/5", "setting tasks.liveseen.enabled", "True")).expect("a look");
-        assert_eq!(reading_of(&setting), Some(Reading::Cli(vec!["fleet".into(), "settings".into(), "get".into(), "tasks.liveseen.enabled".into()])));
+        let setting = look_of(&row("task/5", "setting tasks.work_default", "probe")).expect("a look");
+        assert_eq!(reading_of(&setting), Some(Reading::Cli(vec!["fleet".into(), "settings".into(), "get".into(), "tasks.work_default".into()])));
     }
 
     #[test]
@@ -787,13 +787,13 @@ mod tests {
 
     #[test]
     fn the_seen_and_the_reason_name_the_reading_not_a_shell_line() {
-        let look = look_of(&row("task/1", "setting tasks.liveseen.enabled", "True")).expect("a look");
-        let ran = Ran { rc: 0, out: "tasks.liveseen.enabled = True".into(), err: String::new() };
+        let look = look_of(&row("task/1", "setting tasks.work_default", "probe")).expect("a look");
+        let ran = Ran { rc: 0, out: "tasks.work_default = probe".into(), err: String::new() };
         let seen = seen_text(&look, &ran);
-        assert!(seen.starts_with("SEEN: I ran setting tasks.liveseen.enabled, it said"), "{seen}");
-        assert!(seen.contains("tasks.liveseen.enabled = True"), "{seen}");
+        assert!(seen.starts_with("SEEN: I ran setting tasks.work_default, it said"), "{seen}");
+        assert!(seen.contains("tasks.work_default = probe"), "{seen}");
         let reason = reason_text(&look, &None, "the answer did not hold");
-        assert!(reason.starts_with("NOT SEEN: the look did not answer: ran setting tasks.liveseen.enabled"), "{reason}");
+        assert!(reason.starts_with("NOT SEEN: the look did not answer: ran setting tasks.work_default"), "{reason}");
         let mood = look_of(&row("task/6", "question mood", "project-b")).expect("a look");
         let long_line = "project-b ".repeat(80);
         let ran = Ran {
@@ -816,10 +816,10 @@ mod tests {
     #[test]
     fn owner_rows_are_never_looked() {
         let owners = vec!["owner-seat".to_string()];
-        let mut mine = row("task/1", "setting tasks.liveseen.enabled", "True");
+        let mut mine = row("task/1", "setting tasks.work_default", "probe");
         mine.insert("owner".into(), json!("owner-seat"));
         assert!(is_owner_row(&mine, &owners));
-        let mut other = row("task/2", "setting tasks.liveseen.enabled", "True");
+        let mut other = row("task/2", "setting tasks.work_default", "probe");
         other.insert("owner".into(), json!("other-seat"));
         assert!(!is_owner_row(&other, &owners));
     }

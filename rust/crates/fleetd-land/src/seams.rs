@@ -125,6 +125,8 @@ pub struct Since {
     pub change: Option<ChangeId>,
     pub commit: Oid,
     pub paths: crate::kinds::Names,
+    /// Who landed it. None: it has no record of its own, as one that came past the door has.
+    pub author: Option<String>,
 }
 
 /// What a take-out for a test is held against at its push: the head its test was last seen red on, and whether what main has
@@ -152,6 +154,15 @@ pub trait Enter: Send + Sync {
     /// The no that still holds this change, if one does. An `Enter` around another one passes this on.
     fn standing_no(&self, _change: &Change) -> Result<Option<crate::words::No>, Fault> {
         Ok(None)
+    }
+    /// Why this commit of a change waits until the push check can read who can see the remote, or with None, why anything does.
+    fn blind(&self, _who: Option<(&ChangeId, &Oid)>) -> Option<String> {
+        None
+    }
+    /// The other reds of the batch that answered `change`, which the pass that ran them carried out. An `Enter` around
+    /// another one passes this on.
+    fn batch_reds(&self, _change: &Change) -> Vec<crate::kinds::Proof> {
+        Vec::new()
     }
     /// Takes one landed change out of main as a new commit. A conflict with later changes is a `Refusal::Conflict` naming them.
     fn undo(&self, change: &ChangeId, because: &Because) -> Result<Entered, Fault>;
@@ -438,6 +449,10 @@ pub struct Choice {
     pub none_owed: Option<NoneOwed>,
 }
 
+/// The name a job of a whole part finds [Carried] under, beside what else it is given.
+pub const CARRIED_FILE: &str = "carried.tsv";
+const CARRIED_HEADER: &str = "land-carried-v1";
+
 /// Passes from earlier rounds that still hold on the current clock and need not be re-run when a part lists the same digest.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Carried {
@@ -454,6 +469,50 @@ pub struct Carried {
 impl Carried {
     pub fn is_empty(&self) -> bool {
         self.tests.is_empty()
+    }
+
+    /// Encodes these passes in compact `land-carried-v1` TSV form (header + `C`/`P`/`T` rows).
+    /// Returns None when empty or no valid entries survive control-char filtering.
+    pub fn tsv(&self) -> Option<Vec<u8>> {
+        if self.is_empty() {
+            return None;
+        }
+        let clean = |s: &str| !s.is_empty() && !s.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r'));
+        let mut dropped_progs: BTreeSet<(&str, &str)> = BTreeSet::new();
+        let mut dropped_crates: BTreeSet<&str> = BTreeSet::new();
+        let mut kept: Vec<(&str, &str, &str, &str)> = Vec::with_capacity(self.tests.len());
+        for (test, digest) in &self.tests {
+            let (part, program, name) = (test.part(), test.program()[1].as_str(), test.name());
+            if clean(part) && clean(program) && clean(name) && clean(digest) {
+                kept.push((part, program, name, digest.as_str()));
+            } else {
+                dropped_progs.insert((part, program));
+                dropped_crates.insert(part);
+            }
+        }
+        if kept.is_empty() {
+            return None;
+        }
+        let mut out = String::with_capacity(kept.len() * 96 + 64);
+        out.push_str(CARRIED_HEADER);
+        out.push('\n');
+        for (part, count) in &self.complete_crates {
+            if *count > 0 && clean(part) && !dropped_crates.contains(part.as_str()) {
+                use std::fmt::Write;
+                let _ = writeln!(out, "C\t{part}\t{count}");
+            }
+        }
+        for ((part, program), count) in &self.complete_programs {
+            if *count > 0 && clean(part) && clean(program) && !dropped_progs.contains(&(part.as_str(), program.as_str())) {
+                use std::fmt::Write;
+                let _ = writeln!(out, "P\t{part}\t{program}\t{count}");
+            }
+        }
+        for (part, program, name, digest) in kept {
+            use std::fmt::Write;
+            let _ = writeln!(out, "T\t{part}\t{program}\t{name}\t{digest}");
+        }
+        Some(out.into_bytes())
     }
 }
 

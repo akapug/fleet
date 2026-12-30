@@ -8,8 +8,8 @@
 
 use crate::door_pages::SIGN_OUT_PAGE;
 use crate::http::{
-    cookie_value, read_http_head, token_equal, url_decode, write_http_response, HeadRead,
-    HttpRequest, HttpResponse, OwnerAuthority,
+    cookie_value, is_doubled_header, parse_request, read_http_head, token_equal, url_decode,
+    write_http_response, HeadRead, HttpRequest, HttpResponse, OwnerAuthority,
 };
 use crate::listen::{host_printable, is_loopback_peer};
 use crate::registry::{KNOWN_GET_API_ENDPOINTS, KNOWN_POST_ENDPOINTS};
@@ -231,13 +231,19 @@ impl OwnerDoor {
     pub fn handle_stream<S: Read + Write>(&self, stream: &mut S, peer: IpAddr) -> io::Result<()> {
         match read_http_head(stream, self.settings.max_header_bytes)? {
             HeadRead::Head { head, leftover } => {
-                let response = {
-                    let mut body_stream = io::Cursor::new(leftover).chain(&mut *stream);
-                    self.answer(&head, &mut body_stream, peer)
-                };
-                match response {
-                    Some(response) => write_http_response(stream, response, true),
-                    None => Ok(()),
+                let request = parse_request(&head);
+                let refused = request.is_err() && is_doubled_header(&head);
+                if refused {
+                    write_http_response(stream, HttpResponse::plain(400, "bad request"), true)
+                } else {
+                    let response = {
+                        let mut body_stream = io::Cursor::new(leftover).chain(&mut *stream);
+                        self.answer(request, &mut body_stream, peer)
+                    };
+                    match response {
+                        Some(response) => write_http_response(stream, response, true),
+                        None => Ok(()),
+                    }
                 }
             }
             HeadRead::TooLarge => write_http_response(stream, json_err(431, "request too large"), true),
@@ -245,8 +251,10 @@ impl OwnerDoor {
         }
     }
 
-    fn answer<S: Read>(&self, head: &[u8], body_stream: &mut S, peer: IpAddr) -> Option<HttpResponse> {
-        let req = parse_door_request(head)?;
+    fn answer<S: Read>(&self, request: Result<HttpRequest, ()>, body_stream: &mut S, peer: IpAddr) -> Option<HttpResponse> {
+        let Ok(req) = request else {
+            return None;
+        };
         let size = match req.header("content-length") {
             None => 0i64,
             Some(raw) => match raw.parse::<i64>() {
@@ -876,43 +884,6 @@ fn route_query(raw: &str, blank: bool) -> Map<String, Value> {
     query
 }
 
-fn parse_door_request(bytes: &[u8]) -> Option<HttpRequest> {
-    let text = String::from_utf8_lossy(bytes);
-    let mut lines = text.split("\r\n");
-    let first = lines.next()?;
-    if first.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    let parts = first.split(' ').collect::<Vec<_>>();
-    if parts.len() != 3 || parts[2] != "HTTP/1.1" {
-        return None;
-    }
-    let mut headers = std::collections::BTreeMap::new();
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if line.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
-            return None;
-        }
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        let key = name.trim().to_ascii_lowercase();
-        let clean = value.trim().to_owned();
-        if key == "host" && headers.contains_key("host") && headers.get("host") != Some(&clean) {
-            headers.insert("host".into(), String::new());
-        } else {
-            headers.insert(key, clean);
-        }
-    }
-    Some(HttpRequest {
-        method: parts[0].to_owned(),
-        target: parts[1].to_owned(),
-        headers,
-    })
-}
-
 fn publish_bootstrap_files(
     state_root: &std::path::Path,
     host: &str,
@@ -1067,10 +1038,14 @@ pub fn validate_post_shape(path: &str, payload: &Map<String, Value>) -> Result<(
         "/api/owner/kudos" => &["seat", "sticker"],
         "/api/owner/land/keep" | "/api/owner/land/take-out" => &["project", "commit"],
         "/api/owner/seat" => &["seat", "action"],
+        "/api/owner/agents" => &["action"],
         "/api/owner/seat/rename" => &["seat", "new"],
         "/api/owner/launch" => &["session"],
         "/api/owner/burn/declare" => &["family", "colour"],
         "/api/owner/projects/state" => &["name", "colour"],
+        "/api/owner/projects/add" => &["folder"],
+        "/api/owner/projects/lead" => &["name"],
+        "/api/owner/projects/account" => &["name", "ask"],
         "/api/owner/projects/team" | "/api/owner/modules/preset" => &["name"],
         "/api/owner/ship/mode" => &["project", "mode"],
         "/api/owner/models"

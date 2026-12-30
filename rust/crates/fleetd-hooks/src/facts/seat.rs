@@ -26,7 +26,8 @@ pub(crate) static READERS: &[(&str, LiveReader)] = &[
     ("interrupts.take", read_interrupts_take), ("beacon.stopped", read_beacon_stopped),
     ("beacon.wake_state", read_beacon_wake_state), ("clock.time", |c, _| Ok(json!(c.now_epoch))),
     ("clock.owner_tomorrow", read_clock_owner_tomorrow), ("mood.checkin", super::mood::read_checkin),
-    ("mood.asked", super::mood::read_asked), ("owedasks.due", read_owedasks_due),
+    ("mood.asked", super::mood::read_asked), ("mood.lead_sentence", super::mood::read_lead_sentence),
+    ("owedasks.due", read_owedasks_due),
     ("owedasks.reviews", read_owed_source), ("owedasks.invites", read_owed_source),
     ("chatdelivery.entry", read_chatdelivery_entry), ("chatdelivery.heads", read_chatdelivery_heads),
     ("chatdelivery.rest", read_chatdelivery_rest), ("saecho.pending", read_saecho_pending),
@@ -43,12 +44,7 @@ fn req_seat<'a>(fact: &str, args: &'a Value) -> Result<&'a str, String> {
 fn read_seat_fresh_start_drain(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     use fleetd_seats::relaunchqueue::{self as rq, FreshStartDrain};
     let seat = req_seat("seat.fresh_start_drain", args)?;
-    let bound_h = ctx
-        .settings
-        .get(rq::FRESH_START_DRAIN_H)
-        .and_then(Value::as_f64)
-        .filter(|h| h.is_finite() && *h >= 0.0)
-        .unwrap_or(rq::FRESH_START_DRAIN_DEFAULT_H);
+    let bound_h = rq::FRESH_START_DRAIN_DEFAULT_H;
     let primary = ctx.front_state_root().join("seats");
     let fallback = ctx.global_dir.join("fleetd-front/seats");
     let Some(doc) = rq::read(&primary, seat)
@@ -508,8 +504,8 @@ pub(crate) fn live_setting(ctx: &LiveFactContext, key: &str) -> Option<Value> {
 }
 
 pub(crate) fn live_carry_settings(global_dir: &Path, loaded: &std::collections::BTreeMap<String, Value>) -> std::collections::BTreeMap<String, Value> {
-    use fleetd_store::grants::{MAX_CHARS_SETTING, RECORDS_SETTING, RULES_MAX_CHARS_SETTING, RULES_SETTING};
-    const LIVE: [&str; 4] = [RECORDS_SETTING, MAX_CHARS_SETTING, RULES_SETTING, RULES_MAX_CHARS_SETTING];
+    use fleetd_store::grants::{RECORDS_SETTING, RULES_MAX_CHARS_SETTING, RULES_SETTING};
+    const LIVE: [&str; 3] = [RECORDS_SETTING, RULES_SETTING, RULES_MAX_CHARS_SETTING];
     let held = ["quote_check.record_file", "chat.owner_names", "seats.native_family"];
     let mut out: std::collections::BTreeMap<String, Value> =
         LIVE.iter().chain(&held).filter_map(|k| Some((k.to_string(), loaded.get(*k)?.clone()))).collect();
@@ -574,7 +570,7 @@ fn typed_pane_block(ctx: &LiveFactContext, room: usize) -> String {
         let Some(at) = item.get("at").and_then(Value::as_str).filter(|t| UtcTimestamp::parse_iso_utc(t).is_some()) else { continue };
         if item.get("cut").and_then(Value::as_bool) == Some(true) { continue; }
         let text = item.get("text").and_then(Value::as_str).unwrap_or("");
-        let text = text.trim_matches(|c: char| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c));
+        let text = text.trim_matches(fleetd_infra::shell::is_py_space);
         if text.is_empty() { continue; }
         // The openers and upkeep wires are fleet's second look; the send ledgers are the first. A ledger that does not read
         // or holds an unreadable send in the line's window is UNKNOWN, and the line stays out.
@@ -813,7 +809,8 @@ fn read_directives_prompt_lines(ctx: &LiveFactContext, _: &Value) -> Result<Valu
 fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> {
     let Some(sid) = ctx.session_id() else { return Ok(json!({ "line": "", "turn_count": 0, "goal_digest": null })); };
     let enabled = live_setting(ctx, "refocus.enabled").and_then(|v| v.as_bool()).unwrap_or(true);
-    let every = live_setting(ctx, "refocus.every_turns").and_then(|v| v.as_i64()).unwrap_or(15);
+    const REFOCUS_EVERY_TURNS: i64 = 15;
+    let every = ctx.refocus_every_turns.unwrap_or(REFOCUS_EVERY_TURNS);
     if !enabled || every <= 0 || ctx.sidechain_agent().is_some() { return Ok(json!({ "line": "", "turn_count": 0, "goal_digest": null })); }
     let seg: String = sid.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
     let cpath = ctx.state_root.join(".state/counters").join(format!("{}.json", match seg.trim_matches('.') { "" => "default", s => s }));
@@ -822,12 +819,23 @@ fn read_refocus_turn(ctx: &LiveFactContext, _: &Value) -> Result<Value, String> 
     let write = json!({ "session": sid, "expect": turns, "value": if due { 0 } else { turns + 1 } });
     if !due { return Ok(json!({ "line": "", "turn_count": turns, "goal_digest": null, "write": write })); }
     let transcript = ctx.payload.get("transcript_path").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let scan = live_setting(ctx, "carry.scan_bytes").and_then(|v| v.as_i64()).unwrap_or(41_943_040).max(0) as u64;
-    let cap = live_setting(ctx, "compaction.owner_last_chars").and_then(|v| v.as_i64()).unwrap_or(2000).max(0) as usize;
+    /// Trailing transcript bytes scanned for carry/refocus; formerly `carry.scan_bytes`.
+    const CARRY_SCAN_BYTES: u64 = 41_943_040;
+    let scan = CARRY_SCAN_BYTES;
+    const OWNER_LAST_CHARS: usize = 2000;
+    let cap = OWNER_LAST_CHARS;
     let resolved = super::refocus_goal::resolve_goal(ctx, sid, transcript, scan, cap);
     let owed = resolved_seat(ctx).and_then(|s| {
         const OWED_LINE_CHARS: usize = 700;
-        super::owed_by::owed_by(&ctx.global_dir, &ctx.chat_dir(), &ctx.settings, &s, ctx.now_epoch).line(OWED_LINE_CHARS)
+        super::owed_by::owed_by_with_ttl(
+            &ctx.global_dir,
+            &ctx.chat_dir(),
+            &s,
+            ctx.now_epoch,
+            ctx.owed_cache_s,
+            ctx.tasks.get().cloned(),
+        )
+        .line(OWED_LINE_CHARS)
     });
     let goal_line = resolved.goal.as_ref().map(|g| g.line.clone());
     let line = [goal_line, owed].into_iter().flatten().collect::<Vec<_>>().join("\n");
@@ -1696,8 +1704,8 @@ mod keeper_step {
             let settings = std::collections::BTreeMap::from([
                 ("inject.enabled".into(), json!(true)),
                 ("compaction.profile_of".into(), of),
-                ("compaction.profiles".into(), json!(["least:compaction.powercompact_tail_tokens=0", "least:compaction.carry_max_pct=1", "least:compaction.carry_days=1",
-                    "least:compaction.powercompact_inline_max_bytes=4000", "least:compaction.rules_chars=0", "least:compaction.practices_chars=0"])),
+                ("compaction.profiles".into(), json!(["least:compaction.powercompact_tail_tokens=0", "least:compaction.carry_max_pct=1",
+                    "least:compaction.rules_chars=0"])),
             ]);
             let environ = std::collections::BTreeMap::from([
                 ("HOME".into(), global.to_string_lossy().into_owned()),
@@ -1792,10 +1800,13 @@ mod keeper_step {
         }
         let settings = std::collections::BTreeMap::from([
             ("inject.enabled".into(), json!(true)),
-            ("compaction.powercompact_inline_max_bytes".into(), json!(2400)),
+            ("powercompact.enabled".into(), json!(false)),
             ("compaction.block_chars".into(), json!(2400)),
             ("skills.front".into(), json!(["away", "commonsense", "generalize", "learn", "meld"])),
         ]);
+        let optin_dir = global.join(".state/powercompact");
+        std::fs::create_dir_all(&optin_dir).unwrap();
+        std::fs::write(optin_dir.join("optin-seats.json"), json!({"oc-seat": {"inline_max_bytes": 2400}}).to_string()).unwrap();
         let env = std::collections::BTreeMap::from([
             ("HOME".into(), global.to_string_lossy().into_owned()),
             ("FLEET_CHAT_NAME".into(), "oc-seat".into()),

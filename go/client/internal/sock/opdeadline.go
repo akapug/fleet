@@ -64,6 +64,7 @@ var DefaultOpDeadlines = map[string]int{
 	"task.handoff":          OpDeadlineWriteMs,
 	"task.observed":         OpDeadlineWriteMs,
 	"task.place":            OpDeadlineWriteMs,
+	"task.reopen":           OpDeadlineWriteMs,
 	"task.report":           OpDeadlineWriteMs,
 	"task.standdown":        OpDeadlineWriteMs,
 	"task.update":           OpDeadlineWriteMs,
@@ -75,32 +76,18 @@ var DefaultOpDeadlines = map[string]int{
 	"work.stash":            OpDeadlineWorkMs,
 }
 
-// OpDeadlineMs is the op's read deadline in ms: the catalog setting client.op_deadline_ms over the compiled
-// default. A named op — one the merged map carries past the "*" rest — is then floored at the handler deadline
-// the same settings files name (fleetd.handler_deadlines_s[op], else fleetd.handler_timeout_s), so a raised
-// handler deadline is never cut by the client's own budget. A route's own deadline_s is no setting; the compiled
+// OpDeadlineMs is the op's read deadline in ms from the compiled DefaultOpDeadlines table.
+// A named op — one DefaultOpDeadlines carries past the "*" rest — is floored at any per-op
+// handler deadline in fleetd.handler_deadlines_s[op], so a raised handler deadline is never
+// cut by the client's own budget. A route's own deadline_s is no setting; the compiled
 // work.* entry covers the ledger's only write routes that carry one.
 func OpDeadlineMs(sockPath, op string) int {
-	settings := opSettings(sockPath)
-	deadlines := make(map[string]int, len(DefaultOpDeadlines)+8)
-	for op, ms := range DefaultOpDeadlines {
-		deadlines[op] = ms
-	}
-	if raw, ok := settings["client.op_deadline_ms"]; ok {
-		var over map[string]int
-		if json.Unmarshal(raw, &over) == nil {
-			for op, ms := range over {
-				if ms > 0 {
-					deadlines[op] = ms
-				}
-			}
-		}
-	}
-	ms, named := deadlines[op]
+	ms, named := DefaultOpDeadlines[op]
 	if !named {
-		ms = deadlines["*"]
+		ms = DefaultOpDeadlines["*"]
 	}
 	if named {
+		settings := opSettings(sockPath)
 		if floor := handlerDeadlineMs(settings, op); floor > ms {
 			ms = floor
 		}
@@ -108,8 +95,8 @@ func OpDeadlineMs(sockPath, op string) int {
 	return ms
 }
 
-// handlerDeadlineMs is the handler deadline the settings files name for op, in ms: its
-// fleetd.handler_deadlines_s entry, else fleetd.handler_timeout_s; 0 when neither parses.
+// handlerDeadlineMs is the per-op handler deadline in fleetd.handler_deadlines_s, in ms;
+// 0 when absent or unparseable.
 func handlerDeadlineMs(settings map[string]json.RawMessage, op string) int {
 	if raw, ok := settings["fleetd.handler_deadlines_s"]; ok {
 		var byOp map[string]float64
@@ -119,14 +106,12 @@ func handlerDeadlineMs(settings map[string]json.RawMessage, op string) int {
 			}
 		}
 	}
-	if raw, ok := settings["fleetd.handler_timeout_s"]; ok {
-		var s float64
-		if json.Unmarshal(raw, &s) == nil && s > 0 {
-			return int(s*1000 + 0.5)
-		}
-	}
 	return 0
 }
+
+// OpSettings is opSettings, for a caller outside this package that gives one of its own calls a wait the settings
+// name (fabd's NodeGC takes node.gc_timeout_s from it).
+func OpSettings(sockPath string) map[string]json.RawMessage { return opSettings(sockPath) }
 
 // opSettings reads the fleet settings the way hookcount does: the folded overrides envelope
 // (<state_root>/settings-overrides.json {"version": N, "values": {...}}) wins over the flat

@@ -35,78 +35,26 @@ func TestChatRetryDoesNotFallbackAfterNativePostConnectDrop(t *testing.T) {
 
 	// Primary mock server (must NEVER be hit after native post-connect drop).
 	primarySock := filepath.Join(dir, "fleetd.sock")
-	primaryLn, err := net.Listen("unix", primarySock)
-	if err != nil {
-		t.Fatalf("listen primary: %v", err)
-	}
 	var primaryHits atomic.Int32
-	primaryDone := make(chan struct{})
-	go func() {
-		defer close(primaryDone)
-		for {
-			c, err := primaryLn.Accept()
-			if err != nil {
-				return
-			}
-			primaryHits.Add(1)
-			go func(conn net.Conn) {
-				defer conn.Close()
-				var h map[string]any
-				if proto.ReadFrame(conn, &h) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.HelloAck{
-					OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-					Server: "primary", DomainID: "test", Challenge: "00112233",
-				})
-				var r map[string]any
-				if proto.ReadFrame(conn, &r) != nil {
-					return
-				}
-				data, _ := json.Marshal(map[string]any{"name": "primary-seat"})
-				_ = proto.WriteFrame(conn, proto.Response{OK: true, Data: data})
-			}(c)
+	_, stopPrimary := mockFront(t, primarySock, "primary", func(conn net.Conn) {
+		primaryHits.Add(1)
+		var r map[string]any
+		if proto.ReadFrame(conn, &r) != nil {
+			return
 		}
-	}()
-	defer func() {
-		primaryLn.Close()
-		<-primaryDone
-	}()
+		data, _ := json.Marshal(map[string]any{"name": "primary-seat"})
+		_ = proto.WriteFrame(conn, proto.Response{OK: true, Data: data})
+	})
+	defer stopPrimary()
 
 	// Native mock server accepts connection, completes hello, then drops on request read.
 	nativeSock := filepath.Join(dir, "fleetd-native.sock")
-	nativeLn, err := net.Listen("unix", nativeSock)
-	if err != nil {
-		t.Fatalf("listen native: %v", err)
-	}
 	var nativeHits atomic.Int32
-	nativeDone := make(chan struct{})
-	go func() {
-		defer close(nativeDone)
-		for {
-			c, err := nativeLn.Accept()
-			if err != nil {
-				return
-			}
-			nativeHits.Add(1)
-			go func(conn net.Conn) {
-				defer conn.Close()
-				var h map[string]any
-				if proto.ReadFrame(conn, &h) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.HelloAck{
-					OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-					Server: "native", DomainID: "test", Challenge: "00112233",
-				})
-				// Drop connection before answering request (post-connect transport drop).
-			}(c)
-		}
-	}()
-	defer func() {
-		nativeLn.Close()
-		<-nativeDone
-	}()
+	_, stopNative := mockFront(t, nativeSock, "native", func(conn net.Conn) {
+		nativeHits.Add(1)
+		// Drop connection before answering request (post-connect transport drop).
+	})
+	defer stopNative()
 
 	t.Setenv(sock.EnvNativeSock, nativeSock)
 	setRouteWords(t, primarySock, "ops", "session.whoami")
@@ -147,81 +95,29 @@ func TestHookCLIUsesNativeEndpointAndNeverFallsBackPostConnect(t *testing.T) {
 	}
 
 	// Primary mock hook server.
-	primaryLn, err := net.Listen("unix", primarySock)
-	if err != nil {
-		t.Fatalf("listen primary: %v", err)
-	}
 	var primaryHits atomic.Int32
-	primaryDone := make(chan struct{})
-	go func() {
-		defer close(primaryDone)
-		for {
-			c, err := primaryLn.Accept()
-			if err != nil {
-				return
-			}
-			primaryHits.Add(1)
-			go func(conn net.Conn) {
-				defer conn.Close()
-				var h map[string]any
-				if proto.ReadFrame(conn, &h) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.HelloAck{
-					OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-					Server: "primary", DomainID: "test", Challenge: "00112233",
-				})
-				var r map[string]any
-				if proto.ReadFrame(conn, &r) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.Response{OK: true, Action: "primary-hook-ok"})
-			}(c)
+	_, stopPrimary := mockFront(t, primarySock, "primary", func(conn net.Conn) {
+		primaryHits.Add(1)
+		var r map[string]any
+		if proto.ReadFrame(conn, &r) != nil {
+			return
 		}
-	}()
-	defer func() {
-		primaryLn.Close()
-		<-primaryDone
-	}()
+		_ = proto.WriteFrame(conn, proto.Response{OK: true, Action: "primary-hook-ok"})
+	})
+	defer stopPrimary()
 
 	// Native mock hook server.
 	nativeSock := filepath.Join(filepath.Dir(primarySock), "fleetd-native.sock")
-	nativeLn, err := net.Listen("unix", nativeSock)
-	if err != nil {
-		t.Fatalf("listen native: %v", err)
-	}
 	var nativeHits atomic.Int32
-	nativeDone := make(chan struct{})
-	go func() {
-		defer close(nativeDone)
-		for {
-			c, err := nativeLn.Accept()
-			if err != nil {
-				return
-			}
-			nativeHits.Add(1)
-			go func(conn net.Conn) {
-				defer conn.Close()
-				var h map[string]any
-				if proto.ReadFrame(conn, &h) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.HelloAck{
-					OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-					Server: "native", DomainID: "test", Challenge: "00112233",
-				})
-				var r map[string]any
-				if proto.ReadFrame(conn, &r) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.Response{OK: true, Action: "native-hook-ok"})
-			}(c)
+	_, stopNative := mockFront(t, nativeSock, "native", func(conn net.Conn) {
+		nativeHits.Add(1)
+		var r map[string]any
+		if proto.ReadFrame(conn, &r) != nil {
+			return
 		}
-	}()
-	defer func() {
-		nativeLn.Close()
-		<-nativeDone
-	}()
+		_ = proto.WriteFrame(conn, proto.Response{OK: true, Action: "native-hook-ok"})
+	})
+	defer stopNative()
 
 	t.Setenv(sock.EnvNativeSock, nativeSock)
 	setRouteWords(t, primarySock, "ops", "hook.policy")
@@ -305,91 +201,39 @@ func TestHookCLIRetriesPrimaryOnNativeZeroSideEffectRefusalOnly(t *testing.T) {
 	// Primary mock Stop guard holds the unread row with exit=2.
 	exit2 := 2
 	var dropPrimary atomic.Bool
-	primaryLn, err := net.Listen("unix", primarySock)
-	if err != nil {
-		t.Fatalf("listen primary: %v", err)
-	}
 	var primaryHits atomic.Int32
-	primaryDone := make(chan struct{})
-	go func() {
-		defer close(primaryDone)
-		for {
-			c, err := primaryLn.Accept()
-			if err != nil {
-				return
-			}
-			primaryHits.Add(1)
-			go func(conn net.Conn) {
-				defer conn.Close()
-				var h map[string]any
-				if proto.ReadFrame(conn, &h) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.HelloAck{
-					OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-					Server: "primary-py", DomainID: "test", Challenge: "00112233",
-				})
-				var r map[string]any
-				if proto.ReadFrame(conn, &r) != nil {
-					return
-				}
-				if dropPrimary.Load() {
-					// Consume the full request before losing its answer.
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.Response{
-					OK:     true,
-					Stderr: "HOLD: unread row on primary\n",
-					Exit:   &exit2,
-				})
-			}(c)
+	_, stopPrimary := mockFront(t, primarySock, "primary-py", func(conn net.Conn) {
+		primaryHits.Add(1)
+		var r map[string]any
+		if proto.ReadFrame(conn, &r) != nil {
+			return
 		}
-	}()
-	defer func() {
-		primaryLn.Close()
-		<-primaryDone
-	}()
+		if dropPrimary.Load() {
+			// Consume the full request before losing its answer.
+			return
+		}
+		_ = proto.WriteFrame(conn, proto.Response{
+			OK:     true,
+			Stderr: "HOLD: unread row on primary\n",
+			Exit:   &exit2,
+		})
+	})
+	defer stopPrimary()
 
 	startNativeRefuser := func(name string, resp *proto.Response) (string, *atomic.Int32, func()) {
 		sockPath := filepath.Join(filepath.Dir(primarySock), name)
-		ln, err := net.Listen("unix", sockPath)
-		if err != nil {
-			t.Fatalf("listen %s: %v", name, err)
-		}
 		var hits atomic.Int32
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				hits.Add(1)
-				go func(conn net.Conn) {
-					defer conn.Close()
-					var h map[string]any
-					if proto.ReadFrame(conn, &h) != nil {
-						return
-					}
-					_ = proto.WriteFrame(conn, proto.HelloAck{
-						OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-						Server: "native-rs", DomainID: "test", Challenge: "00112233",
-					})
-					var r map[string]any
-					if proto.ReadFrame(conn, &r) != nil {
-						return
-					}
-					if resp != nil {
-						_ = proto.WriteFrame(conn, *resp)
-					}
-				}(c)
+		_, stop := mockFront(t, sockPath, "native-rs", func(conn net.Conn) {
+			hits.Add(1)
+			var r map[string]any
+			if proto.ReadFrame(conn, &r) != nil {
+				return
 			}
-		}()
-		return sockPath, &hits, func() {
-			ln.Close()
-			<-done
-		}
+			if resp != nil {
+				_ = proto.WriteFrame(conn, *resp)
+			}
+		})
+		return sockPath, &hits, stop
 	}
 
 	stopStdin := `{"hook_event_name":"Stop"}`
@@ -845,35 +689,16 @@ func TestNativeTransportFailureNeverDenies(t *testing.T) {
 	}()
 	defer primaryLn.Close()
 	nativeSock := filepath.Join(state, "run", "fleetd-native.sock")
-	nativeLn, err := net.Listen("unix", nativeSock)
-	if err != nil {
-		t.Fatal(err)
-	}
 	release := make(chan struct{})
 	defer close(release)
-	go func() {
-		for {
-			c, err := nativeLn.Accept()
-			if err != nil {
-				return
-			}
-			go func(conn net.Conn) {
-				defer conn.Close()
-				var h map[string]any
-				if proto.ReadFrame(conn, &h) != nil {
-					return
-				}
-				_ = proto.WriteFrame(conn, proto.HelloAck{OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-					Server: "native-rs", DomainID: "test", Challenge: "00112233"})
-				var r map[string]any
-				if proto.ReadFrame(conn, &r) != nil {
-					return
-				}
-				<-release // accepted the call and never answers
-			}(c)
+	_, stopNative := mockFront(t, nativeSock, "native-rs", func(conn net.Conn) {
+		var r map[string]any
+		if proto.ReadFrame(conn, &r) != nil {
+			return
 		}
-	}()
-	defer nativeLn.Close()
+		<-release // accepted the call and never answers
+	})
+	defer stopNative()
 	t.Setenv(sock.EnvNativeSock, nativeSock)
 	setRouteWords(t, primarySock, "ops", "hook")
 	setRouteWords(t, primarySock, "events", "PreToolUse")
@@ -925,36 +750,15 @@ func TestHookWaitsOutAFrontRestartInsteadOfRunningTheCallUnchecked(t *testing.T)
 	}
 	t.Setenv("FLEET_HOOK_UNREADY_STEP_MS", "50") // unreadyStepEnv, spelled out so the test builds on a client without it
 	listen := func(path string, answer func(n int32) proto.Response) (*atomic.Int32, func()) {
-		ln, err := net.Listen("unix", path)
-		if err != nil {
-			t.Fatalf("listen %s: %v", path, err)
-		}
 		var hits atomic.Int32
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go func(conn net.Conn) {
-					defer conn.Close()
-					var h map[string]any
-					if proto.ReadFrame(conn, &h) != nil {
-						return
-					}
-					_ = proto.WriteFrame(conn, proto.HelloAck{OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-						Server: "mock", DomainID: "test", Challenge: "00112233"})
-					var r map[string]any
-					if proto.ReadFrame(conn, &r) != nil {
-						return
-					}
-					_ = proto.WriteFrame(conn, answer(hits.Add(1)))
-				}(c)
+		_, stop := mockFront(t, path, "mock", func(conn net.Conn) {
+			var r map[string]any
+			if proto.ReadFrame(conn, &r) != nil {
+				return
 			}
-		}()
-		return &hits, func() { ln.Close(); <-done }
+			_ = proto.WriteFrame(conn, answer(hits.Add(1)))
+		})
+		return &hits, stop
 	}
 	primaryHits, stopPrimary := listen(primarySock, func(int32) proto.Response {
 		return proto.Response{OK: true, Action: "python answered"}
@@ -1039,39 +843,18 @@ func TestEveryCallWithNoAnswerIsCountedWithItsWait(t *testing.T) {
 		t.Fatal(err)
 	}
 	serve := func(path string, answer *proto.Response) func() {
-		ln, err := net.Listen("unix", path)
-		if err != nil {
-			t.Fatalf("listen %s: %v", path, err)
-		}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			for {
-				c, err := ln.Accept()
-				if err != nil {
-					return
-				}
-				go func(conn net.Conn) {
-					defer conn.Close()
-					var h map[string]any
-					if proto.ReadFrame(conn, &h) != nil {
-						return
-					}
-					_ = proto.WriteFrame(conn, proto.HelloAck{OK: true, MinProto: proto.Version, MaxProto: proto.Version,
-						Server: "mock", DomainID: "test", Challenge: "00112233"})
-					var r map[string]any
-					if proto.ReadFrame(conn, &r) != nil {
-						return
-					}
-					if answer == nil {
-						time.Sleep(10 * time.Second) // a front that never answers inside the caller's patience
-						return
-					}
-					_ = proto.WriteFrame(conn, *answer)
-				}(c)
+		_, stop := mockFront(t, path, "mock", func(conn net.Conn) {
+			var r map[string]any
+			if proto.ReadFrame(conn, &r) != nil {
+				return
 			}
-		}()
-		return func() { ln.Close(); <-done }
+			if answer == nil {
+				time.Sleep(10 * time.Second) // a front that never answers inside the caller's patience
+				return
+			}
+			_ = proto.WriteFrame(conn, *answer)
+		})
+		return stop
 	}
 	defer serve(primarySock, nil)()
 	defer serve(filepath.Join(state, "run", "fleetd-native.sock"),

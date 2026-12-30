@@ -9,7 +9,7 @@ use fleetd_infra::time::UtcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const USAGE: &str = "usage: fleet land enter [SHA] [--repo DIR] [--dry] [--read-first] [--message FILE] [--request N]\nPuts HEAD of this folder (or of DIR) on its project's main at once and says the commit and the milliseconds, or why not and the next step. Name as SHA the commit you tested: where HEAD is another one by now, nothing is handed in and both are named. Its tests run behind it; a change that breaks one goes out alone and its author is told. --dry runs the project's own secret scan and type check on HEAD as it is and publishes nothing. --read-first asks the door to hold this change until another model family runs fleet land read SHA, then land it by itself (even under dangers_mode=flag). Exit 0: it is on main. 1: it is refused, or a fault. 3: neither yet; it goes on by itself, and the same words again wait for the same answer. Where a project takes one commit a change (commits: squash), its words are those in FILE (a title line, an empty line, a body), else those of the branch's one own commit. --request N lands pull request N of a project whose row says \"requests\", as it stands on its forge now: it is checked as every change, its title and text are the words, the forge's own squash merge makes it main, and it ends as merged. Its author or the project's lead asks.";
+pub const USAGE: &str = "usage: fleet land enter [SHA] [--repo DIR] [--dry] [--read-first] [--reader SEAT] [--message FILE] [--request N]\nPuts HEAD of this folder (or of DIR) on its project's main at once and says the commit and the milliseconds, or why not and the next step. Name as SHA the commit you tested: where HEAD is another one by now, nothing is handed in and both are named. Its tests run behind it; a change that breaks one goes out alone and its author is told. --dry runs the project's own secret scan and type check on HEAD as it is and publishes nothing. --read-first asks the door to hold this change until another model family runs fleet land read SHA, then land it by itself (even under dangers_mode=flag). --reader SEAT names the ONE seat the door asks to read a change that waits --read-first; it needs --read-first, and without it the door asks by the pair rule as today. Exit 0: it is on main. 1: it is refused, or a fault. 3: neither yet; it goes on by itself, and the same words again wait for the same answer. 5: people keep this project's main (the setting land.main): the lane was checked and is up as a branch, and a person merges it. Where a project takes one commit a change (commits: squash), its words are those in FILE (a title line, an empty line, a body), else those of the branch's one own commit. --request N lands pull request N of a project whose row says \"requests\", as it stands on its forge now: it is checked as every change, its title and text are the words, the forge's own squash merge makes it main, and it ends as merged. Its author or the project's lead asks.";
 
 /// So begins what is said to one whose order has no answer yet. It is no refusal, so it has an exit code of its own.
 pub const NOT_YET: &str = "no answer yet: ";
@@ -69,13 +69,13 @@ pub const UNDO: &str = "usage: fleet land undo CHANGE|SHA [--read-first] WHY... 
 /// Printed under a successful undo when the take-out holds the lane read-first for its next entry.
 pub const UNDO_READ_FIRST: &str = "held read-first: its lane's next entry waits until another family runs fleet land read SHA on the new tip";
 
-pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --no [--not-live] [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway and the project names no reader for its author, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; the seat that holds the hand may give it on to the seat --hand names, and a second seat starting on it is told in one line who has it.\nWith --no --not-live, no version that holds SHA goes live either, whether it is flagged or not, and one still on trial goes back: for a fault that would do harm once it runs. Every other version goes. It ends by itself: with the cure (fleet land unread fix SHA COMMIT WHY names it), with SHA taken out of main, or after 6 hours. A --no without it holds no version back.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
+pub const READ: &str = "usage: fleet land read SHA [--area FOLDER] [WORDS...] [--repo DIR]\n       fleet land read SHA --fix COMMIT WHY... [--repo DIR]   (the cure of SHA, by the same code as fleet land unread fix SHA COMMIT WHY)\n       fleet land read SHA --no [--not-live] [--hand SEAT] WHY... [--repo DIR]\n       fleet land read SHA --hand [--repo DIR]\nWith --no, a seat of another family than the author's holds exactly this commit, and one that is the same change after a merge of main: the door refuses it until there is a newer commit, or a later yes, or, where it is not read first anyway and the project names no reader for its author, its author enters it with --because. On a flagged change already on main, --no records a finding so it stays on console Work until KEEP or TAKE OUT (a cure still goes as a child commit, or fleet land unread fix). Every finding names its hand: the reader cures what it finds by default (or SEAT when --hand SEAT is given), unless another seat — such as the author — already claimed the hand first; the seat that holds the hand may give it on to the seat --hand names, and a second seat starting on it is told in one line who has it.\nWith --no --not-live, no version that holds SHA goes live either, whether it is flagged or not, and one still on trial goes back: for a fault that would do harm once it runs. Every other version goes. It ends by itself: with the cure (fleet land unread fix SHA COMMIT WHY names it), with SHA taken out of main, or after 6 hours. A --no without it holds no version back.\nWith --hand alone, this seat claims the hand to cure findings on SHA (before a finding is posted, or on a landed change); if another seat already has it, it refuses with one line naming who has it.\nWith --area it says that this seat has read that area of the project whole, as it stands at that commit of main. Without, it says, here and with your words in the project's room, that this seat has read exactly this commit, whose failure would be silent or permanent. It counts from a seat of another family than the author's, both by their seat records. Where no record and no \"families\" of the project's row names the author's, two such seats of two different families read it. It may be said before the commit is handed in: then name all 40 signs. A change that was refused only for that then goes in by itself. Say what you opened, as FILE:LINE or \"nothing found in FILE\": words that name no file count all the same, and are recorded as BARE.";
 
 pub const READ_BARE: &str = "it counts, and is recorded as BARE: say what you opened, as fleet land read SHA \"FILE:LINE what you saw\" or \"nothing found in FILE\"";
 
 pub const TRY: &str = "usage: fleet land try [SHA] [--repo DIR]\nSays whether HEAD of this folder (or of DIR), or the commit SHA of it, builds on its project's main as that is now: the landing engine merges it for itself and runs the project's type check in a warm room nobody waits for, one such check at a time. Nothing lands, no row is written, and it counts for nothing when the commit is entered later. No test is run. Exit 0: it builds. 1: it does not, or no answer, and the line says which.";
 
-pub const GIVEUP: &str = "usage: fleet land giveup LANE WHY... [--repo DIR]\nSays that a refused change on LANE is given up, so nobody is rung about it any more. Its author or the project's lead asks. A later fleet land enter on LANE starts a new ask. WHY goes into the log. Any other word that begins with -- is refused; a WHY that needs one is written after a lone --.";
+pub const GIVEUP: &str = "usage: fleet land giveup LANE WHY... [--repo DIR]\nSays that a refused or waiting change on LANE is given up, so nobody is rung about it any more. Its author or the project's lead asks. A later fleet land enter on LANE starts a new ask. WHY goes into the log. Any other word that begins with -- is refused; a WHY that needs one is written after a lone --.";
 
 pub const ROUND: &str = "usage: fleet land round [--repo DIR]\nAsks the landing engine of this folder's project (or of DIR) to begin the next full round behind main now without waiting out apart_ms, and says which head the round will begin on.";
 
@@ -123,12 +123,13 @@ pub fn say_undo(project: &Project, change: &ChangeId, undone: &Entered, with: &[
         }
         Entered::Refused(why) => why,
     };
-    let (what, next) = refusal(&project.trunk, why, "another family reads the undo first", "", false, words);
+    let (what, next) = refusal(&project.trunk, why, "another family reads the undo first", "", false, words, &[]);
     (false, vec![format!("not out: {}: {what}", change.0), format!("next: {next}")])
 }
 
-/// The lines, and whether the change is on main.
-pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words: Words) -> (bool, Vec<String>) {
+/// The lines, and whether the change is on main. `also` are the other reds of the batch that [Entered::Refused] came from:
+/// none of them is the one the refusal names.
+pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words: Words, also: &[Proof]) -> (bool, Vec<String>) {
     let who = format!("{} ({})", change.id.0, change.tip);
     let why = match entered {
         Entered::Landed(l) if l.change != change.id => {
@@ -154,7 +155,8 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
             } else if !l.chosen.is_empty() {
                 out.push(format!("{} chosen tests run behind it", l.chosen_count()));
                 // The author ran it: the likeliest chosen test as one command he can type before main runs it.
-                if let Some(command) = chosen_command(project, &l.chosen) {
+                // Good Times packs its whole test program into the command: 9,500 letters a landing in every reader's room.
+                if let Some(command) = chosen_command(project, &l.chosen).filter(|c| c.len() <= 400) {
                     out.push(format!("to see it before main does: {command}"));
                 }
             } else if !l.touched.dangers.is_empty() {
@@ -170,7 +172,7 @@ pub fn say(project: &Project, change: &Change, entered: &Entered, ms: u64, words
     };
     let read_first = read_first_next(change);
     let reader_named = project.reader_ms(&change.author).is_some();
-    let (what, next) = refusal(&project.trunk, why, &read_first, change.tip.as_str(), reader_named, words);
+    let (what, next) = refusal(&project.trunk, why, &read_first, change.tip.as_str(), reader_named, words, also);
     let mut said = vec![format!("not landed: {who}: {what}"), format!("next: {next}")];
     // One that waits for a read is on its way in. Only a lane has a folder that fab made.
     if let (false, Some(lane)) = (matches!(why, Refusal::ReadFirst(_)), crate::desk::branch_of(&change.id).strip_prefix("lane/")) {
@@ -299,6 +301,30 @@ fn reason(proof: &Proof, words: Words) -> String {
         Check::Secrets | Check::Lints => Vec::new(),
     };
     lines.iter().map(|l| format!("\n  {l}")).collect()
+}
+
+/// The reds of the same batch beside the one already said. What a check printed is quoted of none of them — a look may
+/// hold a secret, a compiler's error a private name — so each is its check's own name and its job, each once.
+fn also_red(also: &[Proof]) -> String {
+    let mut said: Vec<String> = Vec::new();
+    for proof in also {
+        let own = if proof.job.starts_with('/') { proof.job.clone() } else { format!("{} job {}", proof.runner, proof.job) };
+        let line = match &proof.check {
+            Check::Secrets => SECRETS.into(),
+            Check::Types(_) => "the type check".into(),
+            Check::Lints => "the check behind main".into(),
+            Check::Test(test) => format!("the test {test}"),
+        };
+        let line = format!("{line} is red too ({own})");
+        if !said.contains(&line) {
+            said.push(line);
+        }
+    }
+    match said.as_slice() {
+        [] => String::new(),
+        [one] => format!(" Also red: {one}."),
+        many => format!(" Also red: {}.", many.join("; ")),
+    }
 }
 
 /// The legs of the secrets look whose findings hold no secret: they judge what the change adds by its own shape, so what
@@ -449,6 +475,42 @@ fn cut(line: &str) -> String {
     cut_to(line, WIDE)
 }
 
+/// So begins what is said where people keep a project's main: Fleet moves it for nobody.
+pub const KEPT: &str = "main is kept by people here";
+/// How `fleet land enter` ends where the lane is handed to those people as a branch. No 0, for it is not on main; no 1, for nothing
+/// is to be cured; no 3, for nothing goes on by itself.
+pub const HANDED: i32 = 5;
+
+pub fn say_kept(project: &str) -> String {
+    format!("{KEPT} (the setting land.main of {project} is keep), so nothing was put on it and nothing taken out. Next: fleet land enter, from the folder of a change, hands it over as a branch, and a person merges that; what has to leave main a person takes out too")
+}
+
+/// So begins what is said of what waits until the push check can read who can see the remote. It is no refusal.
+pub const BLIND: &str = "waits for GitHub's sign-in: ";
+
+/// By the hook's words: what it could not read. The rest of its line is for a push by hand.
+pub fn say_blind(hook: &str) -> String {
+    let line = hook.lines().find_map(|l| l.split_once(crate::enter_merge::BLIND)).map_or("", |(before, _)| before);
+    let cause = line.split_once("REFUSED").map_or(line, |(_, cause)| cause).trim_matches([':', ' ']);
+    format!("{BLIND}the push check could not read who can see the remote, so it judged nothing: {}. Next: cure nothing; it can go in when `gh auth status` is well again", cut_to(cause, 300))
+}
+
+/// What the author hears of it, once, where an engine goes on with it.
+pub fn say_waits(asked: &Asked, why: &str) -> String {
+    let cause = why.strip_prefix(BLIND).unwrap_or(why).split(" Next: ").next().unwrap_or_default();
+    format!("{BLIND}{} ({}) is accepted and not on main yet: {cause} Nothing is wrong with the change, so cure nothing and do not enter it again: it goes in by itself when the check reads again, and its answer comes then", asked.branch, asked.tip)
+}
+
+/// A text without the lines that credit a tool or name our own records.
+pub fn uncredited(text: &str) -> String {
+    crate::enter::squash::uncredited(text)
+}
+
+/// What is red, and the next step, where no change stands in the log.
+pub fn say_red(trunk: &str, red: &Proof, words: Words) -> (String, String) {
+    refusal(trunk, &Refusal::Red(Box::new(red.clone())), "", "", false, words, &[])
+}
+
 /// Said of a change that main has all of, and no commit of it.
 pub const NOTHING: &str = "it brings nothing that main lacks, so nothing was landed";
 
@@ -464,13 +526,13 @@ pub fn say_taken_back(out: &Oid) -> String {
 }
 
 /// What is wrong, and the next step.
-fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, reader_named: bool, words: Words) -> (String, String) {
+fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, reader_named: bool, words: Words, also: &[Proof]) -> (String, String) {
     match why {
         Refusal::NotAllowed(said) if is_no(why) && reader_named => {
             let by = crate::desk::seat_of(said.split(" of family ").next().unwrap_or_default());
-            (said.clone(), format!("cure it in a newer commit and enter that one; or, where you hold the no to be wrong, ask {by}, who said it, or another reader to read it again: {by}'s fleet land read {tip} lifts it, another family's with words (fleet land read {tip} WORDS)"))
+            (said.clone(), format!("cure it in a newer commit and enter that one (this same commit gets this same answer each time, and goes in by itself once the no is lifted: do not enter it in a loop); or, where you hold the no to be wrong, ask {by}, who said it, or another reader to read it again: {by}'s fleet land read {tip} lifts it, another family's with words (fleet land read {tip} WORDS)"))
         }
-        Refusal::NotAllowed(said) if is_no(why) => (said.clone(), format!("cure it in a newer commit and enter that one; or a seat of a family that wrote no part of it says fleet land read {tip} WORDS after it, and it goes in (where no record names your family: two seats of two families); or, only where it is not read first anyway, enter it again with --because REASON, which is logged and told to who said no")),
+        Refusal::NotAllowed(said) if is_no(why) => (said.clone(), format!("cure it in a newer commit and enter that one (this same commit gets this same answer each time, and goes in by itself once the no is lifted: do not enter it in a loop); or a seat of a family that wrote no part of it says fleet land read {tip} WORDS after it, and it goes in (where no record names your family: two seats of two families); or, only where it is not read first anyway, enter it again with --because REASON, which is logged and told to who said no")),
         Refusal::Conflict { with, paths, words } => {
             let with: Vec<&str> = with.iter().map(|c| c.0.as_str()).collect();
             let with = if with.is_empty() { String::new() } else { format!(" (changed there by {})", with.join(", ")) };
@@ -506,7 +568,8 @@ fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, reader_named
             // name what is missing but not the command to type. The command, and only that, is added here.
             let lock = matches!(&proof.check, Check::Types(_)) && words(proof).is_some_and(|said| said.contains(LOCK_FILE));
             let lock = if lock { " your lane changes a dependency: commit rust/Cargo.lock with it" } else { "" };
-            (format!("{check} is red when merged onto {trunk} at {}; its own words are in {own}{}", proof.place.parent, reason(proof, words)), format!("read {own}, cure it, commit, and enter again{lock}"))
+            let also = also_red(also);
+            (format!("{check} is red when merged onto {trunk} at {}; its own words are in {own}{}{also}", proof.place.parent, reason(proof, words)), format!("read {own}, cure it, commit, and enter again{lock}"))
         }
         Refusal::ReadFirst(dangers) => {
             if dangers.len() == 1 && dangers.contains(&crate::kinds::Danger::Asked) {
@@ -517,7 +580,7 @@ fn refusal(trunk: &str, why: &Refusal, read_first: &str, tip: &str, reader_named
             }
         }
         Refusal::NotAllowed(why) if why == NOTHING => (why.clone(), format!("look at the branch's own diff against {trunk}")),
-        Refusal::NotAllowed(why) if why.starts_with(REQUEST) || why.starts_with(GUARD_GONE) || why.starts_with(TAKEN_BACK) => why.split_once(" Next: ").map_or_else(|| (why.clone(), "look at the request".into()), |(what, next)| (what.to_owned(), next.to_owned())),
+        Refusal::NotAllowed(why) if why.starts_with(REQUEST) || why.starts_with(KEPT) || why.starts_with(GUARD_GONE) || why.starts_with(TAKEN_BACK) => why.split_once(" Next: ").map_or_else(|| (why.clone(), "look at the request".into()), |(what, next)| (what.to_owned(), next.to_owned())),
         Refusal::NotAllowed(why) => (why.clone(), "a seat of that project enters it".into()),
         Refusal::Hook(words) => (format!("the project's pre-push hook refuses it, in its own words:\n{words}"), "cure what it names, commit, and enter again".into()),
     }
@@ -583,7 +646,7 @@ const READ_AS: &str = "read before: ";
 /// Engine-emitted first-rank reader ask when a flagged change lands unread under `dangers_mode = "flag"`.
 pub const READ_ASK: &str = "read asked: ";
 
-pub const READ_HOW: &str = "\n1. Attack each guard, filter, stored state and number in the diff with a concrete input that breaks it: two actors at once or one after the other (the second overwrites the first), absent against empty against unreadable (.ok(), a default, an empty list), a fallback wider than what it stands in for, a position (first word, first match) taken for a meaning, a clamp or an order of steps that throws something away.\n2. Follow every changed field, argument and started program past the diff to its end: callers, callees, the environment it runs in. Where is the value dropped?\n3. Prove the suspicion in the code of that commit before you call it a fault: path:line and the input that reaches it. Style, wording and missing tests are no faults. No guess.\nFound one: fleet land unread found SHA WHY; cured: fleet land unread fix SHA COMMIT WHY.";
+pub const READ_HOW: &str = "\n1. Attack each guard, filter, stored state and number in the diff with a concrete input that breaks it: two actors at once or one after the other (the second overwrites the first), absent against empty against unreadable (.ok(), a default, an empty list), a fallback wider than what it stands in for, a position (first word, first match) taken for a meaning, a clamp or an order of steps that throws something away.\n2. Follow every changed field, argument and started program past the diff to its end: callers, callees, the environment it runs in. Where is the value dropped?\n3. Prove the suspicion in the code of that commit before you call it a fault: path:line and the input that reaches it. Style, wording and missing tests are no faults. No guess.\nFound one: fleet land unread found SHA WHY; cured: fleet land read SHA --fix COMMIT WORDS.";
 
 /// Structured beat line written by the door at landing time when a flagged change lands unread.
 pub fn say_flagged_ask(landed: &Landed) -> String {
@@ -1039,7 +1102,7 @@ pub fn proof_again(did: &str) -> Option<(Oid, ProofAgain, &str)> {
 /// A refused change that nobody took up again.
 pub fn say_left(trunk: &str, reader_named: bool, c: &Change, why: &Refusal, min: u64) -> String {
     let read_first = read_first_next(c);
-    let (what, next) = refusal(trunk, why, &read_first, c.tip.as_str(), reader_named, &|_| None);
+    let (what, next) = refusal(trunk, why, &read_first, c.tip.as_str(), reader_named, &|_| None, &[]);
     let lane = crate::desk::branch_of(&c.id);
     format!("{} ({}) of {} was refused {min} min ago and nobody came back to it: {what}. Next: {next}; or fleet land giveup {lane} WHY", c.id.0, c.tip, c.author)
 }

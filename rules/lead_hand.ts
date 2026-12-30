@@ -17,9 +17,9 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "setting:lead.hand_steer_enabled", "setting:lead.hand_scratch",
     "payload:agent_id", "payload:tool_input", "payload:transcript_path",
     "payload:session_id", "env", "shell.parse", "seat.of", "seat.fresh_start_drain", "state.session", "width.room",
+    "subagents.live", "subagent_cap.limit",
   ],
   effects: ["set_state"],
 };
@@ -92,6 +92,10 @@ function join(base: string, path: string): string {
   return base === "" || base.endsWith("/") ? base + path : base + "/" + path;
 }
 
+const HAND_SCRATCH: readonly string[] = [
+  "/tmp/", "/var/tmp/", "/dev/shm/", "/scratchpad/", "/.claude/", "/.cache/", "/.fleet/", "/.arc/", "/.fab/", "/.helm/",
+];
+
 function scratch(host: Host, path: string, cwd: string | null): boolean {
   let p = path.replace(VAR, (whole: string, name: string) => {
     const value = host.fact("env", name);
@@ -105,8 +109,7 @@ function scratch(host: Host, path: string, cwd: string | null): boolean {
   if (!p.startsWith("/") && cwd) p = join(cwd, p);
   p = normpath(p);
   if (p.startsWith("/dev/")) return true;
-  const fragments = host.fact("setting", "lead.hand_scratch");
-  return Array.isArray(fragments) && fragments.some((s) => typeof s === "string" && (p + "/").includes(s));
+  return HAND_SCRATCH.some((s) => (p + "/").includes(s));
 }
 
 /** Every folder `command` may run in; [null] when none can be said, and then a relative path is no scratch. */
@@ -347,7 +350,7 @@ function unheardStart(host: Host, snap: SessionState): number | null {
 }
 
 export function judge(facts: Facts, host: Host): Verdict {
-  if (!truthy(host.fact("setting", "lead.hand_steer_enabled")) || sidechain(host)) return ABSTAIN;
+  if (sidechain(host)) return ABSTAIN;
   const session = host.fact("payload", "session_id");
   if (!truthy(session)) return ABSTAIN;
   const act = actOf(facts, host);
@@ -411,28 +414,45 @@ export function judge(facts: Facts, host: Host): Verdict {
       const readyShown = room === null ? [] : room.ready.slice(0, Math.max(0, 3 - asksShown.length));
       const work = asksShown.concat(readyShown);
       if (room !== null && past && room.width > 1 && room.free > 0 && work.length > 0) {
-        const minutes = Math.max(1, Math.round((now - (row.since ?? now)) / 60));
-        const held = room.helpers ?? [];
-        const named = held.slice(0, 3).map((h) => `${h.row}${h.age ? ` (${h.age})` : ""}`);
-        const helpers = named.length === 0 ? ""
-          : ` Your headless helpers: ${named.join(", ")}${held.length > named.length ? ` +${held.length - named.length}` : ""}.`;
-        // Those that only wait for a job take no place (the spawn door's count), so they are said beside the free ones.
-        const parked = room.waiting ?? 0;
-        const waiting = parked > 0 ? `, ${parked} wait${parked === 1 ? "s" : ""} for a job` : "";
-        const steer = filled(HAND_STEER, {
-          n: row.own, minutes, free: room.free, width: room.width, running: room.running, rows: work.join(", "), helpers, waiting,
-        });
-        lines.push(steer);
-        row.said = now;
-        row.open = true;
-        row.times += 1;
-        day.said += 1;
-        const urgent = room.urgent ?? [];
-        const holdAsks = asks.map((a) => a.id);
-        const holdRows = readyShown.filter((id) => urgent.includes(id));
-        row.hold = steer !== "" && (holdAsks.length > 0 || holdRows.length > 0)
-          ? { at: now, until: now + ANSWERED_S, asks: holdAsks, rows: holdRows }
-          : null;
+        const lim = host.fact("subagent_cap.limit", of.seat);
+        const cap = "raised" in lim ? null : lim.limit;
+        let free = room.free;
+        let open = true;
+        if (typeof cap === "number") {
+          const census = host.fact("subagents.live", { enough: cap });
+          if (census.live !== null) {
+            const byDoor = cap - census.live;
+            if (byDoor <= 0) {
+              open = false;
+            } else {
+              free = byDoor;
+            }
+          }
+        }
+        if (open) {
+          const minutes = Math.max(1, Math.round((now - (row.since ?? now)) / 60));
+          const held = room.helpers ?? [];
+          const named = held.slice(0, 3).map((h) => `${h.row}${h.age ? ` (${h.age})` : ""}`);
+          const helpers = named.length === 0 ? ""
+            : ` Your headless helpers: ${named.join(", ")}${held.length > named.length ? ` +${held.length - named.length}` : ""}.`;
+          // Those that only wait for a job take no place (the spawn door's count), so they are said beside the free ones.
+          const parked = room.waiting ?? 0;
+          const waiting = parked > 0 ? `, ${parked} wait${parked === 1 ? "s" : ""} for a job` : "";
+          const steer = filled(HAND_STEER, {
+            n: row.own, minutes, free, width: room.width, running: room.running, rows: work.join(", "), helpers, waiting,
+          });
+          lines.push(steer);
+          row.said = now;
+          row.open = true;
+          row.times += 1;
+          day.said += 1;
+          const urgent = room.urgent ?? [];
+          const holdAsks = asks.map((a) => a.id);
+          const holdRows = readyShown.filter((id) => urgent.includes(id));
+          row.hold = steer !== "" && (holdAsks.length > 0 || holdRows.length > 0)
+            ? { at: now, until: now + ANSWERED_S, asks: holdAsks, rows: holdRows }
+            : null;
+        }
       }
     }
   }

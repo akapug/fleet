@@ -10,6 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::settings::read_setting_str;
+
 pub(crate) const MAX_LATCH: usize = 512;
 
 pub(crate) struct RefusalNotice {
@@ -117,6 +119,9 @@ impl RefusalNotice {
                             return Some(self.closing(caller_name));
                         }
                     }
+                    return None;
+                }
+                if is_land_may_question(op, request) {
                     return None;
                 }
                 for field in ["notes", "err", "lines"] {
@@ -371,12 +376,6 @@ impl RefusalNotice {
     }
 }
 
-fn read_setting_str(global: &Path, key: &str) -> Option<String> {
-    let bytes = fleetd_infra::fs::read_regular(&global.join("settings.json")).ok()?;
-    let doc: Value = serde_json::from_slice(&bytes).ok()?;
-    doc.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-}
-
 pub(crate) fn looks_like_missing_right(line: &str) -> bool {
     (line.contains("the team of ") && line.contains(" does not name "))
         || line.contains("holds no ")
@@ -386,6 +385,13 @@ pub(crate) fn looks_like_missing_right(line: &str) -> bool {
         || line.contains("AUTH_DENIED")
         || line.contains("capability_denied")
         || line.contains("is not open to its keeper")
+}
+
+fn is_land_may_question(op: &str, request: &Map<String, Value>) -> bool {
+    op == WORDS_OP
+        && fleetd_infra::duty::words(request).is_some_and(|words| {
+            words.first().map(String::as_str) == Some("land") && words.get(1).map(String::as_str) == Some("may")
+        })
 }
 
 fn parse_team_project(text: &str) -> Option<&str> {
@@ -505,13 +511,6 @@ fn lane_from_request(request: &Map<String, Value>) -> Option<String> {
     (branch.starts_with("lane/") && !branch.contains(char::is_whitespace)).then(|| branch.to_owned())
 }
 
-/// Shown: the leading command words — lower-case letters and `-`, at most three; an option's
-/// name without its value (`--repo /some/path` names `--repo`, `--token=secret` names `--token`);
-/// `task/N`; `lane/NAME`; a commit id's first 12 signs (a key can be 32 or 40 hex signs too); and a registered project's path or a word under it.
-/// Every other word becomes one `…`, so a secret or private words typed as an argument never
-/// reach the lead. Whitespace and control characters collapse to one space first, so a newline
-/// typed as an argument cannot break the one-line notice. The result is capped at 80 characters,
-/// cut at a character boundary so a multi-byte word cannot panic the truncate.
 fn refused_command(global: &Path, op: &str, request: &Map<String, Value>) -> Option<String> {
     if op != WORDS_OP {
         return None;
@@ -521,6 +520,7 @@ fn refused_command(global: &Path, op: &str, request: &Map<String, Value>) -> Opt
     let mut out = String::new();
     let mut leading = true;
     let mut command_words = 0usize;
+    let mut after_option = false;
     for raw in &words {
         let word = collapse_spaces(raw);
         if word.is_empty() {
@@ -528,13 +528,16 @@ fn refused_command(global: &Path, op: &str, request: &Map<String, Value>) -> Opt
         }
         let shown = if word.starts_with('-') {
             leading = false;
+            after_option = !word.contains('=');
             option_name(&word)
         } else if leading && command_words < 3 && is_command_word(&word) {
             command_words += 1;
+            after_option = false;
             Some(word.as_str())
         } else {
             leading = false;
-            if is_commit(&word) {
+            let value_of_option = std::mem::replace(&mut after_option, false);
+            if !value_of_option && is_commit(&word) {
                 word.get(..12).or(Some(word.as_str()))
             } else if is_task_ref(&word) || is_lane_ref(&word) || paths.iter().any(|p| touches_path(&word, p)) {
                 Some(word.as_str())
@@ -878,7 +881,7 @@ mod tests {
         let cmd = refused_command(&global, "cli.run", &long_req).expect("long words name a command");
         assert!(cmd.len() <= 80, "command must be at most 80 characters: {} chars", cmd.len());
 
-        // A multi-byte word crossing byte 80 must cut at a character boundary, not panic (fleet-demowb-claude-32).
+        // A multi-byte word crossing byte 80 must cut at a character boundary, not panic (fleet-demozb-claude-32).
         // A 3-byte char puts byte 79 strictly inside a character, so a naive truncate(79) panics.
         let wide = "日".repeat(40); // 120 bytes, each char 3 bytes
         let wide_req = Map::from_iter([("words".into(), json!(["land", "enter", &wide]))]);
@@ -886,7 +889,7 @@ mod tests {
         assert!(wide_cmd.len() <= 80, "wide command must be at most 80 characters: {}", wide_cmd.len());
         assert!(wide_cmd.is_char_boundary(wide_cmd.len()), "wide command must end on a char boundary");
 
-        // An inline `--option=VALUE` is one word: its value is cut after the `=`, never printed (fleet-demowb-claude-32).
+        // An inline `--option=VALUE` is one word: its value is cut after the `=`, never printed (fleet-demozb-claude-32).
         let inline_req = Map::from_iter([("words".into(), json!(["land", "enter", "--token=supersecret"]))]);
         let inline_cmd = refused_command(&global, "cli.run", &inline_req).expect("inline words name a command");
         assert!(inline_cmd.contains("--token"), "inline option name must be kept: {inline_cmd}");
@@ -942,6 +945,38 @@ mod tests {
     }
 
     #[test]
+    fn a_question_that_is_answered_no_asks_nobody_for_a_right() {
+        let dir = std::env::temp_dir().join(format!("refusal-may-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        let state = global.join("fleetd-front");
+        std::fs::create_dir_all(state.join("seats")).unwrap();
+        std::fs::create_dir_all(state.join("chat")).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"seats.integrator_seat": "integ-seat"}).to_string()).unwrap();
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let sink = Arc::clone(&sent);
+        let notice = RefusalNotice::new(global, state.clone(), state.join("chat")).with_tell(Arc::new(move |to, body, _key| {
+            sink.lock().unwrap().push(format!("{to}: {body}"));
+            Ok(())
+        }));
+        let caller = json!({"name": "seat-out", "seat_id": "seat-o"});
+        let said = "the team of projx does not name seat-out";
+        let run = |words: Value| {
+            let request = Map::from_iter([("words".into(), words)]);
+            let mut answer = Ok(json!({"rc": 1, "lines": [], "notes": [said]}));
+            notice.handle("cli.run", &request, Some(&caller), &mut answer);
+            answer.unwrap()["notes"][0].as_str().unwrap().to_owned()
+        };
+        for words in [json!(["land", "may"]), json!(["land", "may", "/some/folder"])] {
+            assert_eq!(run(words), said, "the answer stays as it is");
+        }
+        assert!(sent.lock().unwrap().is_empty(), "a question asks nobody for a right: {:?}", sent.lock().unwrap());
+        run(json!(["land", "enter"]));
+        assert_eq!(sent.lock().unwrap().len(), 1, "a try that was refused still does");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn refused_command_shows_only_harmless_words() {
         let dir = std::env::temp_dir().join(format!("refusal-shapes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -961,8 +996,11 @@ mod tests {
             ("message text", &["q", "goal", "tests pass, rc=0"], "q goal …"),
             ("task title text", &["task", "comment", "task/25947", "the notice leaks tokens to leads"], "task comment task/25947 …"),
             ("lane name kept", &["land", "undo", "--flag", "lane/x"], "land undo --flag lane/x"),
-            ("commit kept", &["land", "enter", "--commit", "b52875f1fecea"], "land enter --commit b52875f1fece"),
+            ("commit as an option's value cut", &["land", "enter", "--commit", "b52875f1fecea"], "land enter --commit …"),
             ("a key shaped like a commit is cut", &["login", "0123456789abcdef0123456789abcdef"], "login 0123456789ab"),
+            ("password after an option", &["login", "--password", "12345678"], "login --password …"),
+            ("a second password after an option", &["login", "--password", "deadbeefcafe"], "login --password …"),
+            ("a commit after a plain word is kept", &["land", "where", "b52875f1fecea"], "land where b52875f1fece"),
             ("project path kept", &["land", "enter", "--repo", "/home/op/dev/proj-a"], "land enter --repo /home/op/dev/proj-a"),
             ("private path withheld", &["land", "enter", "--repo", "/home/op/dev/secret-nest"], "land enter --repo …"),
         ];

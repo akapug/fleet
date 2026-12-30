@@ -20,7 +20,7 @@ const (
 const landUsageText = "usage: %s where SHA|LANE...   (is it on main, live, taken out, tested)\n" +
 	"       %s enter [--request N] [--because REASON]\n" +
 	"       %s undo NAME WHY\n" +
-	"       %s read SHA [WORDS | --no [--not-live] WHY]\n" +
+	"       %s read SHA [WORDS | --fix COMMIT WHY | --no [--not-live] WHY]\n" +
 	"       %s yes SHA\n" +
 	"       %s unread\n" +
 	"       %s heads\n" +

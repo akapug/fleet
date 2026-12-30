@@ -996,7 +996,7 @@ impl CommitsFold {
                     };
                     why.insert(
                         key,
-                        format!("{label} is not a git checkout (map.commits_repos)"),
+                        format!("{label} is not a git checkout"),
                     );
                 }
                 continue;

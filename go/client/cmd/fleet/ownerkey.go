@@ -15,6 +15,7 @@ import (
 	"github.com/akapug/fleet/client/internal/envhome"
 	"github.com/akapug/fleet/client/internal/ownkey"
 	"github.com/akapug/fleet/client/internal/sock"
+	"github.com/akapug/fleet/client/internal/terminal"
 )
 
 const ownerKeyFile = "owner-key.json"
@@ -71,16 +72,6 @@ func ownerKey(cgroup, global, stateRoot string, getenv func(string) string, term
 	return path
 }
 
-// stdinTerminal: stdin is a terminal, and not the /dev/null an agent's harness hands a command.
-func stdinTerminal() bool {
-	st, err := os.Stdin.Stat()
-	if err != nil || st.Mode()&os.ModeCharDevice == 0 {
-		return false
-	}
-	null, err := os.Stat(os.DevNull)
-	return err != nil || !os.SameFile(st, null)
-}
-
 // ownerIdentity gives the owner's terminal his own key before anything reads FLEETD_KEY_FILE. The front's state root is the
 // socket's (FLEETD_SOCK when set, else the release table's), where fleetd minted the key.
 func ownerIdentity(table *routeTable, product string, args []string) {
@@ -100,7 +91,7 @@ func ownerIdentity(table *routeTable, product string, args []string) {
 		return
 	}
 	raw, _ := os.ReadFile(selfCgroup)
-	if key := ownerKey(string(raw), global, sock.StateRoot(socket), os.Getenv, stdinTerminal()); key != "" {
+	if key := ownerKey(string(raw), global, sock.StateRoot(socket), os.Getenv, terminal.Person()); key != "" {
 		os.Setenv("FLEETD_KEY_FILE", key)
 		os.Setenv("FLEET_KEY_SOURCE", "owner")
 		ownerKeyTaken = key

@@ -60,6 +60,8 @@ func plantPair(t *testing.T, client string, table map[string]any) (estate, entry
 	if err := os.WriteFile(filepath.Join(fresh, routesFile), doc, 0o644); err != nil {
 		t.Fatal(err)
 	}
+	// The dispatch projection a release carries beside the whole table (scripts/routes-client). A fixture
+	// table is already only what the client decodes, so the same bytes serve as its projection.
 	if err := os.WriteFile(filepath.Join(fresh, routesProjection), doc, 0o644); err != nil {
 		t.Fatal(err)
 	}

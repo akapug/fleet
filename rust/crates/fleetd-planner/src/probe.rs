@@ -24,6 +24,9 @@
 mod read_budget;
 #[cfg(test)]
 mod refusal_replay;
+mod walled;
+#[cfg(test)]
+mod walled_replay;
 
 use crate::capverbs;
 use crate::settings::Settings;
@@ -38,6 +41,8 @@ use std::time::Duration;
 pub const PASS_ID: &str = "timer:pass:capacity-probe";
 pub const PASS_DOC: &str = "the capacity probe: the cap rule table over the cached readings, every capacity.probe_interval_s";
 pub const NATIVE_SEATS: &str = "native-seats";
+/// The group target over every seat whose hourly meter walled it (walled.rs).
+pub(crate) const WALLED_SEATS: &str = "walled-seats";
 /// The group target over every seat whose proxy answered in the refusal window, each judged by its own rate refusals.
 pub(crate) const PROXY_SEATS: &str = "proxy-seats";
 const PREMISE: &str = "capacity-rule-";
@@ -66,7 +71,7 @@ struct NativeHistory {
 fn observe(best: &mut BTreeMap<String, Value>, bytes: &[u8]) {
     let Ok(row) = fleetd_infra::json::decode::<Value>(bytes) else { return };
     let Some(acct) = row["account"].as_str().filter(|a| !a.is_empty()) else { return };
-    if row["provider"] != NATIVE_FAMILY { return; }
+    if row["provider"] != NATIVE_FAMILY || row["source"] == crate::statusreading::SOURCE { return; }
     let at = row["probed_at"].as_str().unwrap_or_default();
     if best.get(acct).is_none_or(|held| at > held["probed_at"].as_str().unwrap_or_default()) {
         best.insert(acct.to_owned(), row);
@@ -343,6 +348,13 @@ fn probe_with_inputs(
         // single seat's account. Both read the same mapping `fleet creds` prints (creds::account_seats).
         let mut looks: Vec<Value> = Vec::new();
         let follows = target == NATIVE_SEATS || rule["account"].as_str() == Some("own");
+        if target == WALLED_SEATS {
+            for (r, verdict, measured, detail) in walled::looks(rule, inputs, verb.state_root, &s, verb.now) {
+                push(&mut out, "evaluations", json!({"rule": r["name"], "target": r["target"], "verdict": verdict, "measured": measured, "detail": detail}));
+                by_seat.entry(r["target"].as_str().unwrap_or_default().to_owned()).or_default().push((r, verdict, detail));
+            }
+            continue;
+        }
         if target == PROXY_SEATS {
             let src = rule["source"].as_str().unwrap_or_default().to_owned();
             let premise = format!("{PREMISE}{}", rule["name"].as_str().unwrap_or_default());
@@ -610,7 +622,7 @@ fn probe_with_inputs(
         for (target, w) in inputs.ceilings.iter().filter(|(n, w)| owned(w.premise.as_deref()) && !by_seat.contains_key(*n)) {
             // Only the rule its premise names keeps a ceiling: a renamed or deleted rule frees it.
             let premise = w.premise.as_deref();
-            let why = if !follows(premise, NATIVE_SEATS) && !follows(premise, PROXY_SEATS) {
+            let why = if ![NATIVE_SEATS, PROXY_SEATS, WALLED_SEATS].iter().any(|kind| follows(premise, kind)) {
                 format!("no rule follows {target} any longer")
             } else if w.state == crate::words::State::Expired {
                 format!("the window {target} was held by has reset")

@@ -8,7 +8,7 @@
 //! The command (`seats.guest_wake_argv`, then the seat and its sessions a day) answers at once and never carries the
 //! row's words: the session reads its own inbox. Exit 0: a session started. Exit 75: not now (one runs, the person has the
 //! project open, the day is spent). The judge of "not now" is the machine the session runs on, which alone can see it.
-//! After any answer but 0 the row stays owed and the door is not knocked on again for `seats.guest_retry_s`.
+//! After any answer but 0 the row stays owed and the door is not knocked on again for [`RETRY_DEFAULT_S`] (900 s).
 
 use super::*;
 use std::time::{Duration, Instant};
@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 /// `<seat>=<sessions a day>` words.
 pub const SESSIONS_KEY: &str = "seats.guest_sessions";
 pub const WAKE_ARGV_KEY: &str = "seats.guest_wake_argv";
-pub const RETRY_KEY: &str = "seats.guest_retry_s";
+/// Cooldown (seconds) before re-knocking a guest seat's machine after it declined to start a session (900 s).
+pub const RETRY_DEFAULT_S: f64 = 900.0;
 /// The first words of a started session's receipt, which the waker says in place of its own typed-line words.
 pub const STARTED: &str = "started a session of";
 /// Under the 15 s a pane host call may take: the waker holds its lock for one knock.
@@ -171,7 +172,7 @@ impl SeatsDuty {
         // Held across the knock, so two rows posted together knock once.
         let key = canon.to_ascii_lowercase();
         let mut refusals = self.guest_refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let retry_s = self.guest_setting(RETRY_KEY).and_then(|v| v.as_f64()).unwrap_or(900.0);
+        let retry_s = self.timings.guest_retry_s.unwrap_or(RETRY_DEFAULT_S);
         let running = || crate::guest::turn_runs(&self.global_dir, &canon, fleetd_infra::time::now_epoch());
         let ran = running();
         if let Some((at, then, why)) = refusals.get(&key) {
@@ -224,8 +225,10 @@ mod tests {
             let knock = root.join("knock");
             std::fs::write(&knock, format!("#!/bin/sh\necho \"$*\" >> {0}/calls\necho up\necho busy there >&2\nexit $(cat {0}/rc)\n", root.display())).unwrap();
             std::fs::set_permissions(&knock, std::fs::Permissions::from_mode(0o755)).unwrap();
-            std::fs::write(root.join("settings.json"), json!({SESSIONS_KEY: ["far=5", "broken=x"], WAKE_ARGV_KEY: [knock, "--go"], RETRY_KEY: retry_s}).to_string()).unwrap();
-            let e = Estate { duty: SeatsDuty::new(&root, &root, None), root };
+            std::fs::write(root.join("settings.json"), json!({SESSIONS_KEY: ["far=5", "broken=x"], WAKE_ARGV_KEY: [knock, "--go"]}).to_string()).unwrap();
+            let mut duty = SeatsDuty::new(&root, &root, None);
+            duty.timings.guest_retry_s = Some(retry_s as f64);
+            let e = Estate { duty, root };
             for seat in ["far", "near"] {
                 e.records(json!({"seat": seat, "harness": "vendor-cli", "family": "claude"}));
             }
@@ -296,7 +299,7 @@ mod tests {
         e.answers(75);
         assert!(matches!(e.duty.guest_start("far"), TypeAs::Refused(ref w) if w.contains("starts no session now")));
         e.answers(0);
-        // Case variant must share the same refusal cooldown and must not bypass seats.guest_retry_s.
+        // Case variant must share the same refusal cooldown and must not bypass RETRY_DEFAULT_S.
         assert!(matches!(e.duty.guest_start("FAR"), TypeAs::Refused(ref w) if w.contains("asked again in")));
         assert_eq!(e.calls(), vec!["--go far 5"], "case variant must not bypass retry cooldown: {:?}", e.calls());
 
@@ -318,7 +321,7 @@ mod tests {
         std::fs::write(e.root.join("remote-seat/gates/far.seen.json"), "{}").unwrap();
         std::fs::write(
             e.root.join("settings.json"),
-            json!({SESSIONS_KEY: ["far=5", "far.seen=5", "stranger=5", "near=0", "--flag=5"], WAKE_ARGV_KEY: [knock, "--go"], RETRY_KEY: 900}).to_string(),
+            json!({SESSIONS_KEY: ["far=5", "far.seen=5", "stranger=5", "near=0", "--flag=5"], WAKE_ARGV_KEY: [knock, "--go"]}).to_string(),
         ).unwrap();
         assert_eq!(e.duty.guest_sessions("far"), Some(5));
         for unenrolled in ["far.seen", "stranger", "near", "--flag"] {

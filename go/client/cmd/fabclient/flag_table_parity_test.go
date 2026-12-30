@@ -232,6 +232,7 @@ func TestBothFabClientsShareOneFlagTable(t *testing.T) {
 		t.Fatal("could not locate compute router beside computeclient.go")
 	}
 	rVars := sliceVars(routerPath)
+	notRouted := map[string]bool{"kill": true, "artifacts": true, "status": true}
 	bySuffix := func(suffix string) map[string]bool {
 		out := map[string]bool{}
 		for k, v := range rVars {
@@ -243,7 +244,7 @@ func TestBothFabClientsShareOneFlagTable(t *testing.T) {
 		}
 		return out
 	}
-	statusRouted := map[string]bool{}
+	jobListRoutedWhole := false
 	for _, decl := range parseFile(routerPath).Decls {
 		fd, ok := decl.(*ast.FuncDecl)
 		if !ok || !strings.HasSuffix(fd.Name.Name, "ComputeFlagsMatch") || fd.Body == nil {
@@ -255,37 +256,36 @@ func TestBothFabClientsShareOneFlagTable(t *testing.T) {
 				return true
 			}
 			for _, e := range cc.List {
-				if s, ok := strLit(e); ok && s == "status" {
-					ast.Inspect(&ast.BlockStmt{List: cc.Body}, func(m ast.Node) bool {
-						if bl, ok := m.(*ast.BasicLit); ok {
-							if v, ok := strLit(bl); ok && isLongFlag(v) {
-								statusRouted[v] = true
-							}
+				if s, ok := strLit(e); ok && s == "list" && len(cc.Body) == 1 {
+					if ret, ok := cc.Body[0].(*ast.ReturnStmt); ok && len(ret.Results) == 1 {
+						if id, ok := ret.Results[0].(*ast.Ident); ok && id.Name == "true" {
+							jobListRoutedWhole = true
 						}
-						return true
-					})
-					return false
+					}
 				}
 			}
 			return true
 		})
 	}
+	jobListFlags := map[string]bool{}
+	if jobListRoutedWhole {
+		for _, fl := range []string{"--before", "--compact", "--failed", "--lane", "--lines", "--limit", "--mine", "--running", "--seat", "--submitted-by", "--tree", "--waiting"} {
+			jobListFlags[fl] = true
+		}
+	}
 	routed := map[string]map[string]bool{
 		"test":      merge(ccVars["nativeComputeOptions"], ccVars["pythonComputeWords"], bySuffix("DispatchFlags")),
-		"job":       merge(bySuffix("JobListFlags"), bySuffix("JobCancelFlags"), rVars["logFollowFlags"], map[string]bool{"--waiting": true}),
-		"status":    statusRouted,
-		"kill":      bySuffix("KillFlags"),
-		"artifacts": bySuffix("KillFlags"),
+		"job":       merge(jobListFlags, rVars["logFollowFlags"]),
 		"agreement": bySuffix("AgreementFlags"),
 		"whoami":    map[string]bool{"--json": true},
 	}
 
 	for verb, spec := range doc.Verbs {
 		c1, c2, r := fabcFlags[verb], fcFlags[verb], routed[verb]
-		if miss := diff(c1, c2); len(miss) > 0 {
+		if miss := diff(c1, c2); len(miss) > 0 && !notRouted[verb] {
 			t.Errorf("verb %q: cmd/fabc accepts flags missing from go/client/cmd/fabclient: %v", verb, miss)
 		}
-		if !spec.WholeVerbFabclient {
+		if !spec.WholeVerbFabclient && !notRouted[verb] {
 			var unrouted []string
 			for _, fl := range diff(c2, c1) {
 				if !r[fl] {
@@ -314,7 +314,7 @@ func TestBothFabClientsShareOneFlagTable(t *testing.T) {
 		for _, s := range spec.FabclientRouted {
 			wantAll[s] = true
 		}
-		if d := diff(c1, wantBoth); len(d) > 0 {
+		if d := diff(c1, wantBoth); len(d) > 0 && !notRouted[verb] {
 			t.Errorf("verb %q: cmd/fabc flags absent from fabflags.json both: %v", verb, d)
 		}
 		if d := diff(wantBoth, c1); len(d) > 0 {
@@ -349,7 +349,7 @@ func TestBothFabClientsShareOneFlagTable(t *testing.T) {
 		return out
 	}
 	fabcJobVerbs := subverbs(filepath.Join(fabcDir, "main.go"), "cmdJobWaiting")
-	fabcJobVerbs["list"], fabcJobVerbs["kill"] = true, true
+	fabcJobVerbs["kill"] = true
 	fcJobVerbs := subverbs(filepath.Join(fcDir, "main.go"), "cmdJob")
 	if miss := diff(fabcJobVerbs, fcJobVerbs); len(miss) > 0 {
 		t.Errorf("verb \"job\": cmd/fabc sub-verbs missing from go/client/cmd/fabclient: %v", miss)

@@ -91,7 +91,7 @@ const CV_PAUSED_LOOK_S: f64 = 300.0;
 const COMPUTER_USE_LOOK: Duration = Duration::from_secs(15);
 
 /// `timer:kernel:source:computer-use`: asks the program `computer.use` names "can" (`fleetd_infra::computer_use`) and keeps
-/// the answer for the Switches page, which never starts a program itself. `none`, the shipped word, asks nothing.
+/// the answer for the Switches page, which never starts a program itself. `none` asks nothing.
 pub struct ComputerUseSource {
     global: PathBuf,
     setting: Setting,
@@ -123,6 +123,8 @@ fn cv_listing(every: f64, exe: &str, run: impl FnOnce(&str) -> Result<Vec<Value>
 
 /// Number of sessions listed per cv poll.
 const CV_ROWS: u64 = 200;
+/// Seconds the cv source waits for another cv read's hub lock before refusing HUB_CV_BUSY.
+const CV_LOCK_WAIT_S: f64 = 2.0;
 /// Seconds until the cv source retries after a busy lock refusal.
 const CV_BUSY_RETRY_S: f64 = 60.0;
 /// Minutes main may stay red before the landing probe reads red.
@@ -136,8 +138,7 @@ impl Body for CvSource {
         let exe = fleetd_infra::settings_read::off_if_unread(self.setting.text("sessions.cv_exe"));
         let tmpdir = self.setting.text("sessions.cv_tmpdir");
         let argv = ["ls", "--json", "--limit"].iter().map(|s| (*s).to_owned()).chain([rows.to_string()]).collect::<Vec<_>>();
-        let lock_wait = self.setting.num_or_shipped("bones.cv.lock_wait_s").max(0.0);
-        let read = match cv_listing(every, &exe, |exe| fleetd_seats::sessions::cv_run(exe, &argv, tmpdir.as_deref(), Some(timeout), Some(lock_wait))) {
+        let read = match cv_listing(every, &exe, |exe| fleetd_seats::sessions::cv_run(exe, &argv, tmpdir.as_deref(), Some(timeout), Some(CV_LOCK_WAIT_S))) {
             Ok(read) => read,
             Err(off) => {
                 let mut held = hold(&self.sessions);
@@ -312,6 +313,12 @@ impl fleetd_seats::seatevents::Seams for SeatEventsSeams {
     fn push(&self, body: &str, title: &str, reference: &str) -> Option<Result<bool, String>> {
         Some(Ok((self.roots.push)(body, title, reference)))
     }
+    fn free(&self, seat: &str) -> Result<bool, String> {
+        self.roots.seats.free_hung_turn(seat, fleetd_seats::duty::model::REST_QUIET_DEFAULT_S)
+    }
+    fn tell_go_on(&self, seat: &str) -> Result<bool, String> {
+        self.roots.seats.tell_go_on(seat)
+    }
 }
 
 const SEATEVENTS_PASS_EVERY_S: f64 = 300.0;
@@ -372,6 +379,10 @@ impl fleetd_chat::deafwake::Seams for DeafWakeSeams<'_> {
         // A seat that reads its messages itself on another computer has no pane here: the door's refusal says so.
         if self.roots.seats.guest_sessions(seat) == Some(0) {
             return self.roots.seats.guest_start(seat);
+        }
+        // A seat with no window takes no line: its waiting rows start its turns, once each, by the beacon pass's own waker.
+        if self.roots.seats.records().is_ok_and(|all| all.get(seat).is_some_and(fleetd_seats::recipe::headless)) {
+            return fleetd_seats::duty::TypeAs::Held("it has no window: a waiting message starts its next turn".into());
         }
         fleetd_seats::duty::seat_type_as(&self.roots.seats, seat, fleetd_chat::deafwake::SENDER, text)
     }
@@ -480,7 +491,18 @@ impl fleetd_chat::beaconpass::PaneSide for BeaconPaneSeams<'_> {
         if self.roots.seats.guest_sessions(seat).is_some() {
             return self.roots.seats.guest_start(seat);
         }
+        if self.record(seat).is_some_and(|record| fleetd_seats::recipe::headless(&record)) {
+            return self.roots.seats.headless_turn(seat, line);
+        }
         fleetd_seats::duty::seat_type_as(&self.roots.seats, seat, fleetd_chat::beaconcensus::SENDER, line)
+    }
+    fn turn_runs(&self, seat: &str) -> Option<bool> {
+        let (_, facts) = self.roots.seats.verdict(seat).ok()?;
+        match facts.program.as_word()? {
+            fleetd_seats::state::RUNNING => Some(true),
+            fleetd_seats::state::NOT_RUNNING => Some(false),
+            _ => None,
+        }
     }
     fn setting(&self, key: &str) -> Value {
         self.setting.value(key)
@@ -512,10 +534,16 @@ impl fleetd_chat::beaconpass::PaneSide for PostPaneSeams {
     fn type_line(&self, seat: &str, line: &str) -> fleetd_seats::duty::TypeAs {
         self.seams().type_line(seat, line)
     }
+    fn turn_runs(&self, seat: &str) -> Option<bool> {
+        self.seams().turn_runs(seat)
+    }
     fn setting(&self, key: &str) -> Value {
         self.setting.value(key)
     }
 }
+
+/// A held wake is offered again this often.
+const HELD_EVERY_S: f64 = 15.0;
 
 fn run_beacon_pass_once(
     roots: &Roots,
@@ -577,6 +605,9 @@ fn run_beacon_pass_once(
     }
 }
 
+/// Between two passes a wake that was held at an agent's window, its sender told that it goes in by itself, is offered again
+/// every [`HELD_EVERY_S`]: the window is free again after seconds.
+///
 /// The clock tick dispatches to one dedicated worker thread (`fleetd-beacon-pass`, 1-in-flight, coalesced) so blocking
 /// pane typing (`seat_type_as`, ~3 s per Orca seat) never stalls sibling jobs on the bones clock thread.
 pub struct BeaconPass {
@@ -587,6 +618,9 @@ pub struct BeaconPass {
     chat: Arc<fleetd_chat::ChatDuty>,
     poster: fleetd_bones::Poster,
     worker: PassWorker,
+    /// When the next whole pass is due, and whether the worker's next turn is one.
+    next_pass: f64,
+    whole: Arc<std::sync::atomic::AtomicBool>,
     /// Optional reach seams override (always `None` in production; tests inject a slow `type_wake` seam).
     reach_seams: Option<Arc<dyn fleetd_chat::deafwake::Seams + Send + Sync>>,
     /// Duty 8's dispatch door the review reroute supersedes a stalled row through.
@@ -595,16 +629,27 @@ pub struct BeaconPass {
 
 impl Body for BeaconPass {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let every = fleetd_chat::attendance::PASS_EVERY_S.max(60.0);
-        ctx.wake_in(fleetd_infra::time::safe_duration_secs(every));
+        ctx.wake_in(fleetd_infra::time::safe_duration_secs(HELD_EVERY_S));
         if !fleetd_chat::attendance::PASS_ENABLED {
             return Outcome::Unchanged;
         }
-        let BeaconPass { roots, setting, chat, poster, worker, reach_seams, reroute } = self;
-        worker.turn(fleetd_bones::clock::now_utc().as_unix_f64(), || {
-            let (roots, setting, chat, poster) = (roots.clone(), setting.clone(), Arc::clone(chat), poster.clone());
+        let BeaconPass { roots, setting, chat, poster, worker, next_pass, whole, reach_seams, reroute } = self;
+        let now = fleetd_bones::clock::now_utc().as_unix_f64();
+        // Whoever asks for the pass by name gets the whole of it.
+        if ctx.trigger != "deadline" || now >= *next_pass {
+            *next_pass = now + fleetd_chat::attendance::PASS_EVERY_S.max(60.0);
+            whole.store(true, std::sync::atomic::Ordering::SeqCst);
+        } else if !chat.wakes_held() {
+            return Outcome::Unchanged;
+        }
+        worker.turn(now, || {
+            let (roots, setting, chat, poster, whole) = (roots.clone(), setting.clone(), Arc::clone(chat), poster.clone(), Arc::clone(whole));
             let (override_seams, reroute) = (reach_seams.clone(), reroute.clone());
             move |_| {
+                if !whole.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    chat.offer_held(&BeaconPaneSeams { roots: &roots, setting: &setting, chat: Some(&chat) });
+                    return Ok(());
+                }
                 let default_seams = DeafWakeSeams { roots: &roots, setting: &setting, reroute: reroute.as_ref() };
                 let seams: &dyn fleetd_chat::deafwake::Seams = override_seams.as_deref().map_or(&default_seams, |s| s);
                 run_beacon_pass_once(&roots, &setting, &chat, &poster, seams).map(drop)
@@ -824,7 +869,18 @@ struct IncidentsPass {
     engine: Arc<Mutex<fleetd_housekeeping::incidents::IncidentEngine>>,
     snapshot: fleetd_housekeeping::incidents::SharedIncidentSnapshot,
     global: PathBuf,
-    setting: Setting,
+}
+
+const INCIDENTS_EVERY_S: f64 = 300.0;
+
+fn incidents_every_s(global: &Path) -> f64 {
+    let mut scoped = std::collections::BTreeMap::new();
+    fleetd_infra::scoped_env::apply(global, &mut scoped);
+    scoped
+        .get("FLEETD_TEST_INCIDENTS_EVERY_S")
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(INCIDENTS_EVERY_S)
 }
 
 impl Body for IncidentsPass {
@@ -835,7 +891,7 @@ impl Body for IncidentsPass {
         let settings = fleetd_housekeeping::settings::Settings::load(&self.global);
         const SCHEDULER_FLOOR_S: f64 = 1.0;
         let floor_s = SCHEDULER_FLOOR_S;
-        let every_s = self.setting.num_or_shipped("incidents.every_s").max(floor_s);
+        let every_s = incidents_every_s(&self.global).max(floor_s);
         if !settings.bool("incidents.enabled") {
             if let Ok(mut g) = self.snapshot.lock() {
                 *g = None;
@@ -993,7 +1049,10 @@ pub(crate) fn mount_incidents_pass(
     let restart_setting = setting.clone();
     let restart_residents: Arc<dyn Fn() -> Result<String, String> + Send + Sync> = Arc::new(move || {
         let timeout_s = restart_setting.num_or_shipped("incidents.remedy_timeout_s").clamp(5.0, 300.0);
-        restart_residents_systemd(fleetd_infra::time::safe_duration_secs(timeout_s))
+        restart_residents_systemd(
+            &restart_setting.text_or_shipped("release.follow.front_unit"),
+            fleetd_infra::time::safe_duration_secs(timeout_s),
+        )
     });
 
     let console_enabled = setting.bool_or_shipped("console.enabled");
@@ -1061,11 +1120,9 @@ pub(crate) fn mount_incidents_pass(
         let (pools, _) = fleetd_planner::offboard::drop_pools(pools, &planner);
         Ok(pools
             .into_iter()
-            .map(|p| QuotaRoom {
-                pool: p.name,
-                room_pct: p.remaining_pct,
-                burn_pct_h: p.burn_pct_h,
-                reset_in_s: p.reset_h.map(|h| h * 3600.0),
+            .map(|p| {
+                let waste = fleetd_planner::modes::soonest_waste(&p);
+                QuotaRoom { pool: p.name, waste }
             })
             .collect())
     });
@@ -1242,14 +1299,13 @@ pub(crate) fn mount_incidents_pass(
         }
     }
 
-    let every_s = setting.num_or_shipped("incidents.every_s").max(1.0);
+    let every_s = incidents_every_s(&global).max(1.0);
     let due_in = Some(fleetd_infra::time::safe_duration_secs(every_s));
     let doc = "the resident incident watch: probes 20 estate incidents with 7-rule bounded repair and owner/lead paging".into();
     let pass = IncidentsPass {
         engine: Arc::clone(&engine),
         snapshot,
         global,
-        setting,
     };
     bones
         .mount(
@@ -1335,15 +1391,17 @@ pub fn mount_beacon_pass(bones: &fleetd_bones::Bones, roots: &Roots, chat: Arc<f
     bones
         .mount("timer:pass:beacon-pass", Mount {
             inputs: Vec::new(),
-            due_in: Some(fleetd_infra::time::safe_duration_secs(every)),
+            due_in: Some(fleetd_infra::time::safe_duration_secs(HELD_EVERY_S)),
             at_start: false,
-            doc: "fleet beacons --post on the clock: each seat's reachability onto its roster row, its edge to #seats, its way back typed, and the DEAF wake".into(),
+            doc: "fleet beacons --post on the clock: each seat's reachability onto its roster row, its edge to #seats, its way back typed or its next turn started, and the DEAF wake".into(),
             body: Box::new(BeaconPass {
                 roots: roots.clone(),
                 setting: setting.clone(),
                 chat,
                 poster: bones.poster(),
                 worker: PassWorker::new("beacon-pass"),
+                next_pass: fleetd_bones::clock::now_utc().as_unix_f64() + every,
+                whole: Arc::default(),
                 reach_seams: None,
                 reroute,
             }),
@@ -1511,7 +1569,7 @@ impl fleetd_seats::goalrearm::Seams for GoalRearmSeams<'_> {
     }
     fn idle(&self, seat: &str, session: &str, now: f64) -> (Option<String>, Option<f64>) {
         let global = self.roots.global.as_path();
-        let recent = self.setting.num_or_shipped("seats.hook_recent_s");
+        let recent = fleetd_seats::gather::HOOK_RECENT_DEFAULT_S;
         let record = if self.records.is_empty() {
             self.roots.seats.records().ok().and_then(|mut m| m.remove(seat)).unwrap_or_default()
         } else {
@@ -1555,6 +1613,7 @@ impl fleetd_seats::goalrefresh::Seams for GoalRearmSeams<'_> {
     }
     fn resting(&self, seat: &str, _record: &Map<String, Value>) -> bool {
         matches!(fleetd_seats::record::archive_read(&self.roots.global, seat), Ok(Some(rec)) if rec.get("ended").is_none_or(Value::is_null))
+            || fleetd_seats::walldoor::Door::new(&self.roots.global).owes_credit_turn(seat)
     }
     fn verdicts(&self, seats: &[String]) -> std::collections::BTreeMap<String, Result<String, String>> {
         self.roots.seats.verdicts_now(seats)
@@ -1909,7 +1968,7 @@ mod tests {
 
     // danger: reached-people: a resting fleet lead's stand-in must not outrank the seats keeper, nor duplicate it.
     #[test]
-    fn seat_events_puts_keeper_before_rested_fleet_demojc_stand_in_and_dedups() {
+    fn seat_events_puts_keeper_before_rested_fleet_demolc_stand_in_and_dedups() {
         use fleetd_seats::seatevents::Seams as _;
         let global = scratch("seat-events-keeper-stand-in");
         let state_root = global.join("fleetd-front");
@@ -1927,11 +1986,11 @@ mod tests {
             serde_json::json!({"standin-lead": {}, "seat-keeper": {}, "other-lead": {}}).to_string(),
         )
         .unwrap();
-        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-demojc");
+        let rest = fleetd_seats::lifecycle::rest_path(&global, "fleet-demolc");
         std::fs::create_dir_all(rest.parent().unwrap()).unwrap();
         std::fs::write(
             &rest,
-            serde_json::json!({"v": 1, "seat": "fleet-demojc", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
+            serde_json::json!({"v": 1, "seat": "fleet-demolc", "by": "owner", "because": "standin-lead covers", "at": 1_796_000_000.0}).to_string(),
         )
         .unwrap();
         let home = global.to_string_lossy().into_owned();
@@ -1944,7 +2003,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             global.join("settings.json"),
-            serde_json::json!({"seats.integrator_seat": "fleet-demojc", "alive.notifications": false}).to_string(),
+            serde_json::json!({"seats.integrator_seat": "fleet-demolc", "alive.notifications": false}).to_string(),
         )
         .unwrap();
         let roots = Roots {
@@ -1957,11 +2016,11 @@ mod tests {
         let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&global)));
         let seams = SeatEventsSeams { roots: roots.clone(), setting, reads: Vec::new(), progress: Value::Null };
 
-        // Fleet seat: keeper must precede fleet-demojc's live stand-in.
+        // Fleet seat: keeper must precede fleet-demolc's live stand-in.
         let fleet_rec = serde_json::json!({"project": "noteam"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-fleet", &fleet_rec), vec!["seat-keeper", "standin-lead"]);
 
-        // Other project's seat: its own lead stays first, then seats keeper, then fleet-demojc's stand-in.
+        // Other project's seat: its own lead stays first, then seats keeper, then fleet-demolc's stand-in.
         let other_rec = serde_json::json!({"project": "other", "room": "other"}).as_object().cloned().unwrap();
         assert_eq!(seams.leads("dead-other", &other_rec), vec!["other-lead", "seat-keeper", "standin-lead"]);
 
@@ -2327,7 +2386,6 @@ mod tests {
         store.ensure_dirs().unwrap();
         write_settings(&global, "flush", &serde_json::json!({
             "chat.log_flush_interval_s": 3600,
-            "chat.room_size_cap_bytes": 100_000,
         }));
         let room = store.room_path("ops");
         let old_row = serde_json::json!({
@@ -2347,6 +2405,9 @@ mod tests {
         std::fs::write(&room, format!("{old_row}\n{fresh_row}\n")).unwrap();
         let mut chat = fleetd_chat::ChatDuty::new(&chat_dir, &state_root).with_settings_root(&global);
         chat.store.room_window_min_drop_bytes = 0;
+        fleetd_chat::rotate_flush::log_flush(&chat.store, None, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&room).unwrap().lines().count(), 2);
+        chat.store.room_size_cap_bytes = 4096;
         let chat = Arc::new(chat);
         let bones = fleetd_bones::Bones::start(&global).unwrap();
         mount_chat_flush(&bones, &global, chat).unwrap();
@@ -2354,27 +2415,18 @@ mod tests {
 
         bones.ask(id).unwrap();
         let first = wait_job(&bones, id, 1);
-        assert_eq!(first.last.as_ref().map(|r| &r.outcome), Some(&Outcome::Changed), "first pass flushes both rows");
-        assert_eq!(std::fs::read_to_string(&room).unwrap().lines().count(), 2);
-
-        write_settings(&global, "window", &serde_json::json!({
-            "chat.log_flush_interval_s": 3600,
-            "chat.room_size_cap_bytes": 4096,
-        }));
-        bones.ask(id).unwrap();
-        let second = wait_job(&bones, id, 2);
         let after = std::fs::read_to_string(&room).unwrap();
         assert_eq!(after.lines().count(), 1, "window sweep must trim the aged row: {after}");
         assert!(after.contains("new1") && !after.contains("old1"), "{after}");
         assert_eq!(
-            second.last.as_ref().map(|r| &r.outcome),
+            first.last.as_ref().map(|r| &r.outcome),
             Some(&Outcome::Changed),
             "trimming an already-flushed room must report Outcome::Changed"
         );
 
         bones.ask(id).unwrap();
-        let third = wait_job(&bones, id, 3);
-        assert_eq!(third.last.as_ref().map(|r| &r.outcome), Some(&Outcome::Unchanged), "quiet follow-up pass is Unchanged");
+        let second = wait_job(&bones, id, 2);
+        assert_eq!(second.last.as_ref().map(|r| &r.outcome), Some(&Outcome::Unchanged), "quiet follow-up pass is Unchanged");
 
         bones.stop();
         let _ = std::fs::remove_dir_all(&global);
@@ -2515,6 +2567,32 @@ mod tests {
         // 3. lead resolves through fleetd_seats::lead::lead_for (including seats.integrator_seat).
         assert_eq!(seams.lead("seat-a", &rec), "lead-a");
 
+        // danger: refusal: the door ends the rest before it types; the prepaid try still owns the turn.
+        let path = global.join(".state").join(fleetd_seats::walldoor::RECORD);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let deferred = |seat| fleetd_seats::goalrefresh::Seams::resting(&seams, seat, rec.as_object().unwrap());
+        let mut wall = serde_json::json!({"seat-a": {
+            "reading": "its prepaid credit is used up until renewal", "until": now, "rest_at": now - 60.0,
+            "resume_at": now, "resume_tries": 1, "resume_from": now, "resumed": null, "released": null
+        }});
+        std::fs::write(&path, wall.to_string()).unwrap();
+        assert!(deferred("seat-a"), "goal-refresh must wait for the prepaid answer even without a standing rest");
+        assert!(!deferred("seat-b"));
+        for (field, value) in [
+            ("resumed", serde_json::json!(now + 1.0)),
+            ("released", serde_json::json!(now + 1.0)),
+            ("hand", serde_json::json!("lead-a")),
+            ("reading", serde_json::json!("hourly")),
+        ] {
+            let mut changed = wall.clone();
+            changed["seat-a"][field] = value;
+            std::fs::write(&path, changed.to_string()).unwrap();
+            assert!(!deferred("seat-a"), "{field} must leave goal-refresh alone");
+        }
+        wall["seat-a"]["resume_tries"] = serde_json::json!(0);
+        std::fs::write(&path, wall.to_string()).unwrap();
+        assert!(deferred("seat-a"), "the due wake belongs to the door, too");
+
         let _ = std::fs::remove_dir_all(&global);
     }
 
@@ -2528,6 +2606,11 @@ mod tests {
         let proc_root = global.join("proc");
         std::fs::create_dir_all(&chat_dir).unwrap();
         std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::write(
+            global.join("settings.json"),
+            serde_json::json!({}).to_string(),
+        )
+        .unwrap();
 
         let census_calls = Arc::new(AtomicUsize::new(0));
         let panes_calls = Arc::new(AtomicUsize::new(0));
@@ -2745,6 +2828,8 @@ mod tests {
                         chat,
                         poster: bones.poster(),
                         worker: PassWorker::new("beacon-pass"),
+                        next_pass: 0.0,
+                        whole: Arc::default(),
                         reach_seams: Some(slow_seams),
                         reroute: None,
                     }),

@@ -198,7 +198,9 @@ def first_order(copy, land):
     while not os.path.exists(path + ".said"):
         if time.time() - began > 5400 or stands.poll() is not None:
             raise SystemExit("the first order had no answer")
-        time.sleep(1)
+        # The wait is on the engine's answer, not on a clock: a coarse step here is a guess at how long that takes and pays
+        # that much of it after the answer already stands.
+        time.sleep(0.05)
     said = json.load(open(path + ".said"))
     say(f"warm after {time.time() - began:.0f} s:", said)
     if not said["done"]:
@@ -233,7 +235,7 @@ for n, rung in enumerate(RUNGS):
     checked = {json.loads(row)["event"]["answered"]["place"]["commit"] for row in open(os.path.join(land, "copy.jsonl")) if '"answered"' in row}
     with open(os.path.join(SRC, "climb-out", f"rung{n}-commits.txt"), "w") as f:
         subprocess.run(["git", "-C", os.path.join(land, "copy"), "log", "--stdin", "--first-parent", "--format=%H %P%n%B%x00"], input="\n".join([*checked, "^" + rows[at]["landed_on"]]), env=ENV, stdout=f, text=True)
-    time.sleep(15)
+    time.sleep(float(os.environ.get("CLIMB_SETTLE_S", 15)))
     print(subprocess.run(["grep", "-avE", "^[0-9:]+Z (landed|waited)", os.path.join(KEEP, f"engine{n}.txt")], capture_output=True, text=True).stdout[-3000:], flush=True)
     compiles(copy, run("git", "--git-dir", copy, "rev-parse", "refs/heads/main"), cores * rooms_now, types)
 say("records stay in", KEEP)

@@ -64,7 +64,7 @@ fn rfrom_matches(row: &Row, names: &[String]) -> bool {
 }
 
 fn is_broadcast(settings: &Settings, row: &Row, text: &str) -> bool {
-    broadcast(text, true, owner_message(row, settings))
+    broadcast(text, settings.flag("wake.broadcast_lead_only"), owner_message(row, settings))
 }
 
 /// The `addressees` stamp is one the classifier can read: every entry a JOINED, resolved, named seat.
@@ -138,7 +138,7 @@ pub fn owner_names(settings: &Settings) -> Vec<String> {
 }
 
 /// `classify._text(row)`: the row's text when it is a string, `None` otherwise. An EMPTY string is text.
-pub fn text_of(row: &Row) -> Option<&str> { row.get("text").and_then(Value::as_str) }
+pub fn text_of(row: &Row) -> Option<&str> { fleetd_infra::chat_lead::heard(row) }
 
 /// `_known_names(names)`: a reader identity is a populated list of usable seat names.
 pub fn known_names(names: &[String]) -> bool {
@@ -352,17 +352,122 @@ pub fn seat_event_recovery(row: &Row) -> bool {
     sender_key(row) == SEAT_EVENTS && text_of(row).is_some_and(|t| body_after_lead(t).starts_with(FYI_LEAD))
 }
 
-/// `addressed_elsewhere`: PROVABLY addressed to other seats and not this one.
+/// `addressed_elsewhere`: PROVABLY addressed to other seats and not this one. An [ACT] or urgent row is not read so: it wakes.
 pub fn addressed_elsewhere(settings: &Settings, row: &Row, names: &[String]) -> bool {
+    text_of(row).is_some_and(|text| !declared_act(text)) && !urgent(settings, row) && stamped_elsewhere(settings, row, names)
+}
+
+/// The stamp's own reading of [`addressed_elsewhere`], whatever tag the row leads with: every addressee resolved and none
+/// of them this seat, which the row neither @-names, answers nor shares with everyone; not the owner's row. Its urgent words are its addressee's: "blocked" wakes that seat.
+fn stamped_elsewhere(settings: &Settings, row: &Row, names: &[String]) -> bool {
     if !known_names(names) { return false; }
     let (Some(addrs), Some(text)) = (row.get("addressees").and_then(Value::as_array), text_of(row)) else { return false };
     if addrs.is_empty() || truthy(row.get("dm")) || truthy(row.get("react")) || is_broadcast(settings, row, text)
-        || owner_message(row, settings) || urgent(settings, row) || declared_act(text) || rfrom_matches(row, names)
+        || owner_message(row, settings) || rfrom_matches(row, names)
     {
         return false;
     }
     addrs.iter().all(|a| a.as_object().is_some_and(|a| addr_resolved(a, false) && !addr_matches(a, names)))
         && !mentions_any(text, names)
+}
+
+/// Does `text` (outside code spans and quotes) ask `role` directly: `@<role>` / `@<role>s`, or when the row's
+/// address lead names no other seat, a role-addressing phrase (`for the <role>`, `to the <role>`, `ask the <role>`,
+/// `asking the <role>`, `for <role>:`, `to <role>:`, or a line opening with `<role>:` / `<role>s:`)?
+fn asks_role(clean: &str, raw_text: &str, role: &str) -> bool {
+    let role = role.trim().to_ascii_lowercase();
+    if role.is_empty() {
+        return false;
+    }
+    let plural = format!("{role}s");
+    if mentions(clean, &role) || mentions(clean, &plural) {
+        return true;
+    }
+    if !crate::address::addressed_tokens(raw_text).is_empty() {
+        return false;
+    }
+    let unquoted = crate::ownerorder::unquoted(clean);
+    let contains_phrase = |hay: &str, needle: &str| -> bool {
+        let bytes = hay.as_bytes();
+        let mut from = 0;
+        while let Some(rel) = hay[from..].find(needle) {
+            let start = from + rel;
+            let end = start + needle.len();
+            let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len()
+                || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'-' || bytes[end] == b'_');
+            if left_ok && right_ok {
+                return true;
+            }
+            from = start + 1;
+        }
+        false
+    };
+    for prefix in ["for the ", "to the ", "ask the ", "asking the "] {
+        if contains_phrase(&unquoted, &format!("{prefix}{role}"))
+            || contains_phrase(&unquoted, &format!("{prefix}{plural}"))
+        {
+            return true;
+        }
+    }
+    for prefix in ["for ", "to "] {
+        if contains_phrase(&unquoted, &format!("{prefix}{role}:"))
+            || contains_phrase(&unquoted, &format!("{prefix}{plural}:"))
+        {
+            return true;
+        }
+    }
+    unquoted.lines().any(|line| {
+        let rest = &line[lead_tokens(line).len()..];
+        let trimmed = rest.trim_start();
+        trimmed.starts_with(&format!("{role}:")) || trimmed.starts_with(&format!("{plural}:"))
+    })
+}
+
+pub fn for_seat_at_boundary(settings: &Settings, row: &Row, room: &str, names: &[String], role: Option<&str>) -> bool {
+    if !known_names(names) {
+        return true;
+    }
+    if room.starts_with(crate::store::DM_PREFIX)
+        || truthy(row.get("dm"))
+        || room.starts_with("meld-")
+        || crate::meld::is_pair(room)
+        || owner_message(row, settings)
+        || bears_owner_name(row, &owner_names(settings))
+        || ["TEAM", "OWNER"].iter().any(|tag| from_fleet(settings, row, tag))
+        || never_waits(row, room)
+        || sealed_form(settings, row, names) == Some(RING)
+        || rfrom_matches(row, names)
+        || (truthy(row.get("react"))
+            && row.get("tfrom").is_some_and(|v| names_match(&py_str(v), names.iter())))
+    {
+        return true;
+    }
+    if row
+        .get("addressees")
+        .and_then(Value::as_array)
+        .is_some_and(|addrs| addrs.iter().any(|a| a.as_object().is_some_and(|a| addr_matches(a, names))))
+    {
+        return true;
+    }
+    let Some(text) = text_of(row) else {
+        return !fleetd_infra::chat_lead::is_foreign(row);
+    };
+    if mentions_any(text, names)
+        || crate::deliverable::parent_addressed(row, names)
+        || is_broadcast(settings, row, text)
+    {
+        return true;
+    }
+    let clean = strip_code_spans(text);
+    if mentions(&clean, "here") {
+        return true;
+    }
+    let named = |w: &str| names_match(w.trim_end_matches('.'), names.iter());
+    if clean.split(|c: char| !(is_ident_char(c) || c == '/')).any(|w| !w.is_empty() && named(w)) {
+        return true;
+    }
+    role.is_some_and(|r| asks_role(&clean, text, r))
 }
 
 /// `mentions_any(text, names)`: does the text @-name one of `names`, outside code spans?
@@ -625,7 +730,8 @@ pub fn never_waits(row: &Row, room: &str) -> bool {
 /// ([`orders_nothing`]), no [ACT] or [ASK], no [CLEAR_ASKS] ask and no deadline. Any doubt is `false`.
 fn only_tells(settings: &Settings, row: &Row, room: &str, names: &[String]) -> bool {
     let Some(text) = text_of(row) else { return false };
-    !(meeting_room(room) || (crate::meld::is_pair(room) && !room.starts_with("meld-")))
+    // What another system's words ask is never read, so such a row is never held as one that only tells.
+    !(fleetd_infra::chat_lead::is_foreign(row) || meeting_room(room) || (crate::meld::is_pair(room) && !room.starts_with("meld-")))
         && orders_nothing(settings, row, names)
         && !["ACT", "ASK", "MELD", "LOCK"].iter().any(|tag| has_tag(text, tag))
         && !clear_ask(settings, text, names)
@@ -665,7 +771,7 @@ pub fn needs_act(settings: &Settings, row: &Row, names: &[String]) -> bool {
     if let Some(sealed) = sealed_form(settings, row, names) { return sealed == RING; }
     let text = text_of(row).unwrap_or_default();
     if declared_act(text) && !crate::address::declared_fyi_for(text, names) { return true; }
-    if text_of(row).is_none_or(|t| t.trim().is_empty()) { return true; }
+    if row.get("text").and_then(Value::as_str).is_none_or(|t| t.trim().is_empty()) { return true; }
     if stalebot_sweep(row) || machine_typed_fyi(row) { return false; }
     if settings.flag("chat.lean") && friction_report(row, names).is_some() { return false; }
     if own_fyi_declaration(row) && !is_machine(&from.trim().to_lowercase()) { return urgent_over_fyi(settings, row); }

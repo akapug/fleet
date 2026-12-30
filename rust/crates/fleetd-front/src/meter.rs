@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 /// Latency buckets: bucket i holds calls of i significant bits of microseconds (under 2^i); the last holds the rest.
 const BUCKETS: usize = 32;
+/// Default max age (seconds) an in-flight write attempt may stay running before front health alarms hung.
+const DEFAULT_ATTEMPT_AGE_MAX_S: f64 = 1800.0;
 /// Bounded ring capacity for recent hook and chat page latency samples.
 pub(crate) const SAMPLE_RING: usize = 256;
 
@@ -160,6 +162,8 @@ pub struct Meter {
     census_fault: Mutex<Option<String>>,
     /// Weak handle to the front's live attempts table and settings root for hung-attempt health alarms.
     attempts: Mutex<Option<(std::sync::Weak<crate::calls::Attempts>, std::path::PathBuf)>>,
+    /// Hung-attempt age threshold in seconds (stored as f64 bits).
+    attempt_age_max_s_bits: AtomicU64,
 }
 
 /// One unanswered call: when (monotonic, for the window; wall, for the page), what and why.
@@ -188,6 +192,7 @@ impl Default for Meter {
             refused_at: Mutex::new(VecDeque::with_capacity(SAMPLE_RING)),
             census_fault: Mutex::new(None),
             attempts: Mutex::new(None),
+            attempt_age_max_s_bits: AtomicU64::new(DEFAULT_ATTEMPT_AGE_MAX_S.to_bits()),
         }
     }
 }
@@ -364,9 +369,15 @@ impl Meter {
     }
 
     /// Bind the front's live attempts table and settings root so `FrontHealth::faults` alarms when an attempt
-    /// stays running at or past `front.attempt_age_max_s`.
+    /// stays running at or past the hung-attempt age threshold (1800 s).
     pub(crate) fn bind_attempts(&self, attempts: std::sync::Weak<crate::calls::Attempts>, global: std::path::PathBuf) {
+        self.set_attempt_age_max_s(DEFAULT_ATTEMPT_AGE_MAX_S);
         *self.attempts.lock().unwrap_or_else(|e| e.into_inner()) = Some((attempts, global));
+    }
+
+    /// Set the hung-attempt age threshold in seconds.
+    pub fn set_attempt_age_max_s(&self, secs: f64) {
+        self.attempt_age_max_s_bits.store(secs.to_bits(), Ordering::Relaxed);
     }
 
     /// The heap census's last write: `Some(why)` when its line did not reach its file, None when it did. The health page
@@ -439,18 +450,14 @@ impl FrontHealth for Meter {
         if let Some((weak, global)) = bound {
             out.extend(fleetd_release::release_follower::unpaged(&fleetd_release::release_follower::estate_root(&global)));
             if let Some(oldest) = weak.upgrade().and_then(|a| a.oldest_running_attempt()) {
-                let max_s = crate::settings::Settings::load(&global)
-                    .map_or_else(
-                        |_| crate::settings::Settings::defaults().attempt_age_max.as_secs_f64(),
-                        |s| s.attempt_age_max.as_secs_f64(),
-                    );
+                let max_s = f64::from_bits(self.attempt_age_max_s_bits.load(Ordering::Relaxed));
                 if oldest.age_s >= max_s {
                     let what = match oldest.verb.as_deref().filter(|v| !v.is_empty()) {
                         Some(v) => format!("{} [{v}]", oldest.op),
                         None => oldest.op,
                     };
                     out.push(format!(
-                        "running attempt hung: {what} running {:.1}s >= {max_s:.1}s (front.attempt_age_max_s; {} running)",
+                        "running attempt hung: {what} running {:.1}s >= {max_s:.1}s ({} running)",
                         oldest.age_s, oldest.running
                     ));
                 }

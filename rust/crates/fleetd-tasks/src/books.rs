@@ -400,7 +400,7 @@ pub(crate) fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_
                     pairs.push((canon.to_owned(), raw.to_owned()));
                 }
             }
-        } else if let Some(text) = row.get("text").and_then(Value::as_str) {
+        } else if let Some(text) = fleetd_infra::chat_lead::heard(row) {
             let lead = fleetd_chat::address::lead_tokens(text);
             for tok in fleetd_chat::address::addressee_tokens(&lead) {
                 pairs.push((tok.clone(), tok));
@@ -416,7 +416,7 @@ pub(crate) fn act_recipients(row: &Map<String, Value>, law: &fleetd_chat::needs_
         .unwrap_or("")
         .trim()
         .to_lowercase();
-    let text = row.get("text").and_then(Value::as_str).unwrap_or("");
+    let text = fleetd_infra::chat_lead::heard(row).unwrap_or("");
     let named: Vec<String> = fleetd_chat::address::addressee_tokens(&fleetd_chat::address::lead_tokens(text)).iter().map(|t| t.to_lowercase()).collect();
     let (mut out, mut lead) = (Vec::new(), Vec::new());
     for (name, raw) in pairs {
@@ -550,7 +550,7 @@ struct CachedActRoom {
 fn acts_law_key(law: &fleetd_chat::needs_act::Law<'_>) -> String {
     let encoded = serde_json::json!([
         &law.owners,
-        true,
+        law.settings.flag("wake.broadcast_lead_only"),
         law.settings.flag("chat.lean"),
     ])
     .to_string();
@@ -624,7 +624,7 @@ fn extract_act_event(line_at: u64, raw: &[u8], law: &fleetd_chat::needs_act::Law
         }
         return None;
     }
-    let text = row.get("text").and_then(Value::as_str)?;
+    let text = fleetd_infra::chat_lead::heard(&row)?;
     if crate::owner::truthy(row.get("react"))
         || crate::owner::truthy(row.get("ack"))
         || crate::owner::truthy(row.get("ambient"))
@@ -1286,7 +1286,7 @@ mod one_owed_reading_tests {
         let got: Vec<_> = rows.iter().map(|(id, ..)| (*id, says(id))).collect();
         let want: Vec<_> = rows.iter().map(|(id, _, _, want)| (*id, *want)).collect();
         assert_eq!(got, want, "(pending, wake, reminder)");
-        let asker = Pending { store: &store, settings: &settings }.owed_asks("fay", now);
+        let asker = Pending { store: &store, settings: &settings }.owed_asks("fay", now).0;
         assert!(asker.iter().any(|i| i.id == "a0000007"), "the asker's OUTBOUND closed an ask the asked seat still owes");
         let _ = fs::remove_dir_all(&dir);
     }

@@ -103,12 +103,34 @@ pub fn is_helper_safety_premise(entry: &crate::pinned::PinnedEntry) -> bool {
     is_helper_safety_text(&format!("{}\n{}\n{}", entry.id, entry.gloss, entry.statement))
 }
 
-/// Two short boundary lines delivered to EVERY helper on `SubagentStart` (regardless of agent type, project, or `subagents.count_mode`), keeping well inside the `SubagentStart` token budget.
+/// Two short boundary lines delivered to EVERY helper on `SubagentStart` (regardless of agent type or project), keeping well inside the `SubagentStart` token budget.
 pub fn subagent_helper_lines() -> Vec<String> {
     vec![
         "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.".to_string(),
-        "Ask your parent (a person too): fleet dm SEAT 'TEXT'. Last answer: landed or refused. Own lane: fleet land enter, in its folder.".to_string(),
+        "Ask your parent (a person too): fleet dm SEAT 'TEXT'. A neighbour helper: fleet dm SEAT/helper/ID 'TEXT'. Last answer: landed or refused. Own lane: fleet land enter, in its folder.".to_string(),
     ]
+}
+
+pub fn helper_boundary_key(line: &str) -> Option<&'static str> {
+    if line.starts_with("A person writes?") || line.starts_with("If a person writes to you,") {
+        Some("HELPER_PERSON_WRITES:")
+    } else if line.starts_with("Ask your parent")
+        || line.starts_with("Your parent hears only your last answer")
+        || line.starts_with("Need a person?")
+        || line.starts_with("If your next step needs a person's answer,")
+    {
+        Some("HELPER_ASK_PARENT:")
+    } else if line.starts_with("Your scratch folder is ") {
+        Some("HELPER_SCRATCH:")
+    } else if line.starts_with("Grep all callers,") {
+        Some("HELPER_LESSONS:")
+    } else if line.starts_with("Safety: ") {
+        Some("Safety:")
+    } else if line.starts_with("Repo rules: ") {
+        Some("Repo rules:")
+    } else {
+        None
+    }
 }
 
 /// The one line that says the constitution at `path` covers a helper too. Page one itself is the seat's: it would take most
@@ -117,7 +139,7 @@ pub fn subagent_constitution_line(path: &str) -> String {
     format!("Rainbow Compact: {path}. Ask; someone answers.")
 }
 
-/// Lane priority order for the composed per-turn entry budget (`inject.turn_budget_order`).
+/// Lane priority order for the composed per-turn entry budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum TurnBudgetOrder {
@@ -204,18 +226,10 @@ impl InjectConfig {
         let pos = |k| lookup(k).and_then(|v| v.as_u64()).and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0);
         // Relevance threshold and candidates cap stay at shipped defaults (0.32 / 8);
         // max_candidates is independent (DEFAULT_MAX_CANDIDATES=32) and not read here.
-        if let Some(b) = lookup("subagents.count_mode").and_then(|v| v.as_bool()) { self.subagents_count_mode = b; }
         if let Some(s) = lookup("subagents.count_mode_text").and_then(|v| v.as_str().map(str::to_owned)) { self.subagents_count_mode_text = Some(s); }
-        if let Some(b) = lookup("subagents.pinned_rules").and_then(|v| v.as_bool()) { self.subagents_pinned_rules = b; }
-        if let Some(n) = pos("fleetd.hook_token_chars_per_token") { self.chars_per_token = n; }
-        if let Some(n) = crate::duty::token_budget(lookup("fleetd.hook_token_budget").as_ref(), "SubagentStart").and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0) { self.subagent_token_budget = Some(n); }
+        if let Some(n) = crate::duty::token_budget("SubagentStart").and_then(|n| usize::try_from(n).ok()).filter(|&n| n > 0) { self.subagent_token_budget = Some(n); }
         if let Some(n) = pos("inject.pinned_budget") { self.pinned.pinned_budget = n; }
         if let Some(b) = lookup("inject.pinned_once_per_context").and_then(|v| v.as_bool()) { self.pinned_once_per_context = b; }
-        match lookup("inject.turn_budget_order").as_ref().and_then(Value::as_str) {
-            Some("reflex-first") => self.turn_budget_order = TurnBudgetOrder::ReflexFirst,
-            Some("jit-first") => self.turn_budget_order = TurnBudgetOrder::JitFirst,
-            _ => {}
-        }
         self
     }
 }
@@ -664,6 +678,10 @@ pub fn render_subagent_start(
         .agent_type
         .as_deref()
         .is_some_and(|t| config.read_only_agent_types.iter().any(|ro| ro == t));
+
+    if req.agent_type.as_deref() == Some("explorer") {
+        head.push("The one file your task names for the answer, you do write.".to_string());
+    }
 
     let mut steers: Vec<String> = Vec::new();
     if !is_read_only {
@@ -1131,5 +1149,49 @@ mod tests {
             _ => None,
         });
         assert!(!off.pinned_once_per_context);
+    }
+
+    // danger: refusal: without the explorer start line an explorer helper told to write its one answer file
+    // refuses the write and the row's answer never lands.
+    #[test]
+    fn explorer_start_lines_name_the_one_file_and_others_do_not() {
+        let mut cfg = InjectConfig::default();
+        cfg.subagent_helper_lines = subagent_helper_lines();
+        let explorer = render_subagent_start(
+            &SubagentStartRequest {
+                agent_type: Some("explorer".into()),
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .expect("explorer start guide")
+        .expect("explorer start guide delivered");
+        let ctx = explorer.additional_context;
+        assert!(ctx.contains("The one file your task names for the answer, you do write."));
+
+        let builder = render_subagent_start(
+            &SubagentStartRequest {
+                agent_type: Some("builder".into()),
+                ..Default::default()
+            },
+            &cfg,
+        )
+        .expect("builder start guide")
+        .expect("builder start guide delivered");
+        assert!(!builder.additional_context.contains("The one file your task names for the answer, you do write."));
+    }
+
+    // danger: lost-data: rewording a fixed helper standing-order line without updating helper_boundary_key breaks
+    // helper-orders matching across deploys.
+    #[test]
+    fn helper_boundary_key_covers_every_shipped_helper_line() {
+        let mut keys = BTreeSet::new();
+        for line in subagent_helper_lines()
+            .into_iter()
+            .chain([fleetd_infra::helperplaces::helper_lessons(None), SUBAGENT_OMIT_CLAUDE_MD_SAFETY_LINE.to_owned()])
+        {
+            let key = helper_boundary_key(&line).unwrap_or_else(|| panic!("unclassified helper line: {line}"));
+            assert!(keys.insert(key), "duplicate helper boundary key {key} for {line}");
+        }
     }
 }

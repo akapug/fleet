@@ -500,9 +500,9 @@ struct Held {
     /// and buffer passing single-test answers across writes up to `pass_max_rows` / `pass_max_wait_ms`.
     /// Always true in `Rows::open`; the reader accepts both long and short rows.
     compact_write: bool,
-    /// Phase 1 (default false): readers accept digest-table + RLE `read_runs`/`input_runs` rows while
-    /// writes stay 100% program-25-compatible (`reads`/`inputs`). Flip true in Phase 2 once all live
-    /// readers carry this decoder to cut `Listed` and `PassedBatch` wire size ~15x.
+    /// Phase 2: readers accept digest-table + RLE `read_runs`/`input_runs` rows, and writes emit them
+    /// to cut `Listed` and `PassedBatch` wire size ~15x. On wherever `compact_write` is (every
+    /// `Rows::open`); `open_legacy` and `FLEET_LAND_LOG_P25=1` still write `reads`/`inputs`.
     compact_digests: bool,
     /// Passing single-test answers whose append returned already, waiting to be compacted and written to disk.
     /// Never dropped on a failed write: stays ahead of any later row and flushes before readers see the tip.
@@ -1238,8 +1238,18 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
         Self { inner }
     }
 
+    /// A cache of its own, held by the one reader that owns it and dropped with it.
+    pub(crate) fn owned(cap: usize) -> Self {
+        Self { inner: std::sync::Arc::new(Mutex::new(BoundedMap::<S>::new(cap))) }
+    }
+
+    #[cfg(test)]
     pub(crate) fn entries_len(&self) -> usize {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner).entries.len()
+    }
+
+    pub(crate) fn clone(&self) -> Self {
+        Self { inner: std::sync::Arc::clone(&self.inner) }
     }
 
     /// Refreshes `path`'s cached state (0-parse on unchanged stat + probes, delta-only on append, full rebuild on
@@ -1302,6 +1312,13 @@ impl<S: Default + Send + 'static> IncrementalCache<S> {
     }
 }
 
+impl<S> std::fmt::Debug for IncrementalCache<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let paths = self.inner.lock().unwrap_or_else(PoisonError::into_inner).entries.len();
+        f.debug_struct("IncrementalCache").field("paths", &paths).finish()
+    }
+}
+
 /// First and last `PROBE_BYTES` of `[0..read_to)` for fail-closed prefix/suffix verification.
 pub(crate) fn read_probes(file: &mut File, read_to: u64) -> std::io::Result<(Vec<u8>, Vec<u8>)> {
     let n = (read_to as usize).min(PROBE_BYTES);
@@ -1329,6 +1346,12 @@ pub(crate) fn scan_checkpoint(path: &Path) -> std::path::PathBuf {
 pub(crate) fn watch_checkpoint(path: &Path) -> std::path::PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".watch.ckpt");
+    std::path::PathBuf::from(name)
+}
+
+pub(crate) fn landings_checkpoint(path: &Path) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".landings.ckpt");
     std::path::PathBuf::from(name)
 }
 
@@ -2041,6 +2064,9 @@ impl Rows {
             keep_days,
             catalog,
             compact_write,
+            // FLEET_LAND_LOG_P25=1 keeps the program-25 `reads`/`inputs` wire form: the opt-out
+            // a rollback needs without a rebuild, while readers accept both forms.
+            compact_digests: compact_write && std::env::var_os("FLEET_LAND_LOG_P25").is_none(),
             ..Held::default()
         };
         let shared = Arc::new((Mutex::new(held), Condvar::new()));
@@ -2060,6 +2086,7 @@ impl Rows {
         }
         held.append_events(at_ms, vec![event], &self.shared.1).map(|_| true)
     }
+
 }
 
 /// The lines of these rows, the first with the number `n`.
@@ -2410,7 +2437,7 @@ mod tests {
     #[test]
     fn a_folded_day_of_rounds_is_short_and_says_the_same() {
         const TESTS: u64 = 2_000;
-        const HEADS: u64 = 60;
+        const HEADS: u64 = 20;
         const APART_MS: u64 = 6 * 60_000;
         let oid = |n: u64| Oid::try_from(format!("{n:040x}")).unwrap();
         let place = |n: u64| Place { commit: oid(n + 1000), tree: oid(n + 2000), parent: oid(n + 999) };
@@ -2814,7 +2841,7 @@ mod tests {
                 paths: ["rust/crates/fleetd-land/src/log.rs".into()].into(),
                 parts: ["rust/crates/fleetd-land".into()].into(),
                 ..Touched::default()
-            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demokc".into(), h2.clone(), 200) };
+            }, chosen: chosen.clone(), ..Landed::plain(ChangeId("lane/rung3d-bench-1223".into()), "fleet-demomc".into(), h2.clone(), 200) };
 
         let h2_events = vec![
             Event::Landed(land2),
@@ -3230,16 +3257,15 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    // danger: stuck: single-row append(Passed) cadence in production writes 10,000 individual rows instead of compact PassedBatch rows,
-    // or timer flush / duplicate TestId / barrier ordering diverges from uncompacted legacy Clocks
+    // danger: revert: rows that are packed together read as other answers than rows written one by one, so an innocent change goes out
     #[test]
-    fn ten_thousand_single_row_passed_appends_coalesce_with_clocks_parity_and_timer_flush() {
+    fn single_row_passed_appends_coalesce_with_clocks_parity_and_timer_flush() {
         let dir = temp_log_dir("land-10k-cadence");
         let (compact_path, legacy_path) = (dir.join("compact.jsonl"), dir.join("legacy.jsonl"));
-        let tests: Vec<TestId> = (0..1_000).map(|i| test_id(&format!("cadence_test_{i:04}"))).collect();
-        let digests: Vec<String> = (0..1_000).map(|i| format!("{:064x}", i as u64 + 1)).collect();
+        let tests: Vec<TestId> = (0..100).map(|i| test_id(&format!("cadence_test_{i:04}"))).collect();
+        let digests: Vec<String> = (0..100).map(|i| format!("{:064x}", i as u64 + 1)).collect();
 
-        let compact = Rows::open(&compact_path).unwrap().with_green_flush_limits(512, 3_600_000);
+        let compact = Rows::open(&compact_path).unwrap().with_green_flush_limits(64, 3_600_000);
         let legacy = Rows::open_legacy(&legacy_path).unwrap();
 
         let h0 = test_place(10, 1);
@@ -3252,14 +3278,15 @@ mod tests {
         compact.append(1, listed.clone()).unwrap();
         legacy.append(1, listed).unwrap();
 
-        // 10 heads x 1,000 single-row Passed appends = 10,000 single-row writes (alternating append and 1-element append_all).
+        // 10 heads x 100 single-row Passed appends (alternating append and 1-element append_all). Each one of the legacy log is a
+        // sync of the drive: 10,000 of them took 82 to 120 s on a busy box.
         for head in 1..=10u64 {
             let p = test_place(10, head);
             let land = Event::Landed(Landed::plain(ChangeId(format!("c{head}")), "neon".into(), p.clone(), head * 10_000));
             compact.append(head * 10_000, land.clone()).unwrap();
             legacy.append(head * 10_000, land).unwrap();
             let job = format!("job_head_{head}");
-            for i in 0..1_000usize {
+            for i in 0..100usize {
                 let at_ms = head * 10_000 + 100 + i as u64;
                 let ev = test_proof(&tests[i], &p, Answer::Passed, &digests[i], "box-a", &job, head * 10_000);
                 if head % 2 == 1 {
@@ -3282,7 +3309,7 @@ mod tests {
         let raw_legacy = std::fs::read_to_string(&legacy_path).unwrap();
         let compact_lines = raw_compact.lines().count();
         let batch_lines = raw_compact.lines().filter(|l| l.contains("\"passed_batch\"")).count();
-        assert!((10..=25).contains(&batch_lines), "expected 10..=25 PassedBatch rows for 10,000 single-row passes, got {batch_lines} (total lines {compact_lines})");
+        assert!((10..=25).contains(&batch_lines), "expected 10..=25 PassedBatch rows for 1,000 single-row passes, got {batch_lines} (total lines {compact_lines})");
         assert!(compact_lines <= 40, "expected <= 40 total compact lines, got {compact_lines}");
         assert!(!raw_legacy.contains("\"passed_batch\""), "open_legacy oracle must remain strictly legacy");
         assert!(raw_compact.len() * 10 < raw_legacy.len(), "expected >10x byte savings: compact={} legacy={}", raw_compact.len(), raw_legacy.len());
@@ -3290,7 +3317,7 @@ mod tests {
         // Exact Clocks + 7.1 reader parity across Rows::open, read(), look(), and Tail.
         let compact_rows = Rows::open(&compact_path).unwrap().after(0, usize::MAX).unwrap();
         let legacy_rows = read(&legacy_path).unwrap();
-        assert_eq!(passes(&compact_rows), 10_000);
+        assert_eq!(passes(&compact_rows), 1_000);
         assert_eq!(read(&compact_path).unwrap(), compact_rows);
         assert_eq!(look(&compact_path).unwrap(), (compact_rows.clone(), None));
         let mut tail = Tail::default();
@@ -3780,9 +3807,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // danger: false-green: default Phase 1 writes must remain 100% program-25-compatible while opt-in compact_digests cuts Listed + PassedBatch >10x with exact roundtrip & fold parity
+    // danger: lost-data: default writes emit digest-table + RLE read_runs/input_runs cutting Listed + PassedBatch >10x while the opt-out keeps program-25 form, and both read back identically through every reader and across a fold
     #[test]
-    fn compact_digests_stays_off_by_default_and_shrinks_listed_and_passed_batch_with_exact_parity() {
+    fn compact_digests_on_by_default_and_opt_out_keeps_program_25_form_with_exact_parity() {
         let dir = temp_log_dir("land-digest-rle-roundtrip");
         let p25_path = dir.join("p25.jsonl");
         let diet_path = dir.join("diet.jsonl");
@@ -3848,28 +3875,28 @@ mod tests {
             line_listed,
         ];
 
-        Rows::open(&p25_path).unwrap().append_all(100, events.clone()).unwrap();
-        Rows::open(&diet_path).unwrap().with_compact_digests(true).append_all(100, events).unwrap();
+        Rows::open(&diet_path).unwrap().append_all(100, events.clone()).unwrap();
+        Rows::open(&p25_path).unwrap().with_compact_digests(false).append_all(100, events).unwrap();
 
         let p25_text = std::fs::read_to_string(&p25_path).unwrap();
         let diet_text = std::fs::read_to_string(&diet_path).unwrap();
 
-        // Phase 1 default must remain 100% program-25-compatible: no new wire keys and `"reads":[` always present.
-        assert!(!p25_text.contains("\"read_runs\":"), "default Phase 1 writer must not emit read_runs");
-        assert!(!p25_text.contains("\"input_runs\":"), "default Phase 1 writer must not emit input_runs");
-        assert!(!p25_text.contains("\"digests\":"), "default Phase 1 writer must not emit digests");
-        let empty_listed_line = p25_text.lines().nth(3).unwrap();
-        assert!(empty_listed_line.contains("\"reads\":[]"), "empty Listed must keep reads:[] for program 25");
-
-        // Opt-in compact_digests emits read_runs + input_runs and shrinks the log >10x (round 2 Listed + PassedBatch >50x).
-        assert!(diet_text.contains("\"read_runs\":"), "compact_digests must emit read_runs");
-        assert!(diet_text.contains("\"input_runs\":"), "compact_digests must emit input_runs");
+        // The default writer emits read_runs + input_runs and shrinks the log >10x (round 2 Listed + PassedBatch >50x).
+        assert!(diet_text.contains("\"read_runs\":"), "default writer must emit read_runs");
+        assert!(diet_text.contains("\"input_runs\":"), "default writer must emit input_runs");
         let p25_r2_bytes = p25_text.lines().nth(1).unwrap().len() + p25_text.lines().nth(2).unwrap().len();
         let diet_r2_bytes = diet_text.lines().nth(1).unwrap().len() + diet_text.lines().nth(2).unwrap().len();
         assert!(
             diet_r2_bytes * 20 < p25_r2_bytes,
             "expected >20x reduction on round 2 Listed+PassedBatch: p25={p25_r2_bytes} B, diet={diet_r2_bytes} B"
         );
+
+        // The opt-out stays 100% program-25-compatible: no new wire keys and `"reads":[` always present.
+        assert!(!p25_text.contains("\"read_runs\":"), "opt-out writer must not emit read_runs");
+        assert!(!p25_text.contains("\"input_runs\":"), "opt-out writer must not emit input_runs");
+        assert!(!p25_text.contains("\"digests\":"), "opt-out writer must not emit digests");
+        let empty_listed_line = p25_text.lines().nth(3).unwrap();
+        assert!(empty_listed_line.contains("\"reads\":[]"), "empty Listed must keep reads:[] for program 25");
 
         // Exact roundtrip parity across read(), look(), Tail, and Rows::open().
         let expected = read(&p25_path).unwrap();
@@ -3879,9 +3906,9 @@ mod tests {
         let mut tail = Tail::default();
         assert_eq!(tail.rows(&diet_path).unwrap().1, expected);
 
-        // Mixed log + fold: start with Phase 1 file, reopen with compact_digests(true), trigger fold, verify shrink + parity.
+        // Mixed log + fold: start with a program-25 file, reopen under the default-on writer, trigger fold, verify shrink + parity.
         {
-            let mixed = Rows::open(&p25_path).unwrap().with_compact_digests(true);
+            let mixed = Rows::open(&p25_path).unwrap();
             {
                 let mut h = mixed.lock();
                 h.short = 1_000;

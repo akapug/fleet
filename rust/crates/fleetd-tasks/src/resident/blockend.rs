@@ -64,7 +64,7 @@ fn rx(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
     cell.get_or_init(|| python(pattern).expect("static block regex"))
 }
 
-/// Whether the lowercased `text` names the seat `name` whole: `fleet-demotb-claude` is not `fleet-demowb-claude-32`.
+/// Whether the lowercased `text` names the seat `name` whole: `fleet-demowb-claude` is not `fleet-demozb-claude-32`.
 fn names(text: &str, name: &str) -> bool {
     let part = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     let name = name.trim().to_ascii_lowercase();
@@ -391,18 +391,18 @@ mod tests {
 
     #[test]
     fn a_block_ends_at_the_answer_of_the_one_it_names_or_of_the_lead_and_at_its_bound() {
-        let answered = |later: &[(&str, &str)]| end(&blocked("fleet-demotb-claude must read it", 60.0, later)).map(|(text, _)| text);
-        assert!(answered(&[("fleet-demotb-claude", "read: fine")]).unwrap().starts_with("UNBLOCKED: fleet-demotb-claude has answered: \"read: fine\""));
+        let answered = |later: &[(&str, &str)]| end(&blocked("fleet-demowb-claude must read it", 60.0, later)).map(|(text, _)| text);
+        assert!(answered(&[("fleet-demowb-claude", "read: fine")]).unwrap().starts_with("UNBLOCKED: fleet-demowb-claude has answered: \"read: fine\""));
         assert!(answered(&[("lead-seat", "end it")]).is_some());
-        let mut told = blocked("fleet-demotb-claude must read it", 60.0, &[("lead-seat", "end it, no deletion is in it")]);
+        let mut told = blocked("fleet-demowb-claude must read it", 60.0, &[("lead-seat", "end it, no deletion is in it")]);
         told.insert("note".into(), json!("end it, no deletion is in it"));
         assert!(end(&told).is_some());
-        for nobody in [("fleet-demowb-claude-32", "read"), ("seat-a", "a note of its own"), ("fleetd", "free"), ("fleet-demotb-claude", "Still waiting for a machine")] {
+        for nobody in [("fleet-demozb-claude-32", "read"), ("seat-a", "a note of its own"), ("fleetd", "free"), ("fleet-demowb-claude", "Still waiting for a machine")] {
             assert_eq!(answered(&[nobody]), None, "{nobody:?}");
         }
-        assert_eq!(end(&blocked("fleet-demotb-claude must read it", 3500.0, &[])), None);
-        let first = end(&blocked("fleet-demotb-claude must read it", 3700.0, &[])).unwrap();
-        assert!(first.1 == Act::Trial && first.0.contains("fleet-demotb-claude must read it"), "{first:?}");
+        assert_eq!(end(&blocked("fleet-demowb-claude must read it", 3500.0, &[])), None);
+        let first = end(&blocked("fleet-demowb-claude must read it", 3700.0, &[])).unwrap();
+        assert!(first.1 == Act::Trial && first.0.contains("fleet-demowb-claude must read it"), "{first:?}");
     }
 
     #[test]
@@ -410,7 +410,7 @@ mod tests {
         let owners = ["sam".to_owned()];
         let is_lead = |by: &str| by == "lead-seat";
         let around = around(&owners, &is_lead);
-        let mut r = blocked("fleet-demotb-claude must read it", 50_000.0, &[]);
+        let mut r = blocked("fleet-demowb-claude must read it", 50_000.0, &[]);
         let say = |r: &mut Row, by: &str, ago: f64, text: &str| r["comments"].as_array_mut().unwrap().push(json!({"by": by, "at": NOW - ago, "text": text}));
         let first = end(&r).unwrap().0;
         say(&mut r, "fleetd", 40_000.0, &first);
@@ -418,12 +418,12 @@ mod tests {
         assert_eq!(back_of(&r, Some(NOW - 45_000.0), &around), None, "that helper came before the trial");
         say(&mut r, "seat-a", 38_000.0, "nothing to do here");
         let back = back_of(&r, Some(NOW - 39_000.0), &around).unwrap();
-        assert!(back.starts_with("BLOCKED: fleet-demotb-claude must read it\n") && back.contains("nothing to do here"), "{back}");
+        assert!(back.starts_with("BLOCKED: fleet-demowb-claude must read it\n") && back.contains("nothing to do here"), "{back}");
         let mut answered = r.clone();
-        say(&mut answered, "fleet-demotb-claude", 37_000.0, "read: fine");
+        say(&mut answered, "fleet-demowb-claude", 37_000.0, "read: fine");
         assert_eq!(back_of(&answered, Some(NOW - 39_000.0), &around), None);
         // One that was the owner's own comes back at once, with no helper; once it is lifted by a word, nothing brings it back.
-        let mut his = blocked("the refund", 50_000.0, &[("fleetd", &first.replace("fleet-demotb-claude must read it", "the refund"))]);
+        let mut his = blocked("the refund", 50_000.0, &[("fleetd", &first.replace("fleet-demowb-claude must read it", "the refund"))]);
         assert!(back_of(&his, None, &around).unwrap().starts_with("BLOCKED: the refund\n"));
         say(&mut his, "sam", 10.0, "UNBLOCKED: it is paid");
         assert_eq!(back_of(&his, None, &around), None);
@@ -433,7 +433,7 @@ mod tests {
         say(&mut young, "fleetd", 14_300.0, &back);
         say(&mut young, "seat-a", 100.0, "a note of its own");
         assert_eq!(end(&young), None);
-        say(&mut young, "fleet-demotb-claude", 50.0, "read: fine");
+        say(&mut young, "fleet-demowb-claude", 50.0, "read: fine");
         assert_eq!(end(&young).unwrap().1, Act::Answered);
         say(&mut r, "fleetd", 14_500.0, &back);
         assert_eq!(end(&r).unwrap().1, Act::Trial);
@@ -443,6 +443,6 @@ mod tests {
             say(&mut r, "fleetd", ago - 500.0, &back);
         }
         let (line, act) = end(&r).unwrap();
-        assert!(act == Act::Asks && line.contains("3 helpers") && line.contains("fleet-demotb-claude must read it"), "{line}");
+        assert!(act == Act::Asks && line.contains("3 helpers") && line.contains("fleet-demowb-claude must read it"), "{line}");
     }
 }

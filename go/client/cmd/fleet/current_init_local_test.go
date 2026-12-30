@@ -65,6 +65,34 @@ func TestRegistryProjectReadsTheCheckoutsRegisteredName(t *testing.T) {
 	}
 }
 
+// A captured first setup prints the choice without applying it. An explicit yes still applies it.
+func TestInitLocalFitWithoutAnAnswer(t *testing.T) {
+	oldRun, stdin := initLocalRun, os.Stdin
+	null, err := os.Open(os.DevNull)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer null.Close()
+	os.Stdin = null
+	defer func() { initLocalRun, os.Stdin = oldRun, stdin }()
+	var calls []string
+	initLocalRun = func(_ []string, name string, args ...string) (string, error) {
+		calls = append(calls, strings.Join(args, " "))
+		return `{"lines":["reserve two cores"],"sets":{}}`, nil
+	}
+	var out strings.Builder
+	initLocalFit("/opt/a b/fabd", "/work/a b", false, &out, io.Discard)
+	if strings.Join(calls, ";") != "fit" || !strings.Contains(out.String(), "reserve two cores") ||
+		!strings.Contains(out.String(), "Fab keeps its own defaults") || !strings.Contains(out.String(), "'/opt/a b/fabd' fit --state-root '/work/a b' --apply") {
+		t.Fatalf("without an answer: %v %s", calls, out.String())
+	}
+	calls = nil
+	initLocalFit("/opt/a b/fabd", "/work/a b", true, io.Discard, io.Discard)
+	if strings.Join(calls, ";") != "fit;fit --state-root /work/a b --apply" {
+		t.Fatalf("with --yes: %v", calls)
+	}
+}
+
 // TestInitLocalSetsUpOnceAndARerunChangesNothing drives the command with fabd's operator steps faked: the first
 // run does init, serve, project.add, repo.add, client-init, principal.add, grant.add and proves whoami; the
 // second run starts nothing and sends no admin write.
@@ -150,7 +178,7 @@ func TestInitLocalSetsUpOnceAndARerunChangesNothing(t *testing.T) {
 	if code := initLocal(nil, &out, &errw); code != 0 {
 		t.Fatalf("first run: %d %s %s", code, out.String(), errw.String())
 	}
-	want := []string{"--state-root " + stateRoot + " init --if-absent", "admin stats {}", "admin stats {}", `admin project.add {"name":"scratch"}`,
+	want := []string{"--state-root " + stateRoot + " init --if-absent", "fit", "admin stats {}", "admin stats {}", `admin project.add {"name":"scratch"}`,
 		`admin repo.add {"project":"scratch","name":"scratch"}`,
 		"client-init " + filepath.Join(fabHome, "scratch", "fabd-client") + " --socket " + filepath.Join(stateRoot, "run", "fabd.sock") + " --project scratch --repo scratch",
 		`admin principal.add {"fleet":"local","name":` + `"` + principalName(loginUser()) + `","public_key":"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFakeKey"}`,

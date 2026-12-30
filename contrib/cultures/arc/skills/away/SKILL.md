@@ -18,8 +18,10 @@ references/presence.md.
 
 - A turn answering him, or a row from his own rail addressed to you, answers him fully and ends normally.
 - Every other turn ends with the CONFIGURED ending (`away.ending_mode`, modes in references/presence.md) and no text
-  between tool calls. Past `away.quiet_after_h` without his word: marker, `.` only. Detail goes to fleet chat, dispatch
+  between tool calls. Past 12h without his word: marker, `.` only. Detail goes to fleet chat, dispatch
   or tasks, never the pane, and a harness nudge grants no exemption. The stop guard enforces it.
+- Once a card or ask is open on the owner's page, its card there is enough: never repeat or remind him of it in pane
+  text, headlines, or another ask.
 
 ## On activation
 
@@ -43,6 +45,8 @@ references/presence.md.
   When the news is a post in a team chat outside fleet (a room he is in), @-mention his handle there in that
   post: that app's native push is the primary rail. `fleet chat post --room seats` + `fleet notify push --kind K`
   (decision, release, login, storm or milestone) is the backup, and the rail for fleet-internal news. Never @-mention the operator in a fleet chat room.
+  Route shared hub/estate logins (GitHub, CLI accounts, shared keys) to `fleet-demolc` instead of pushing or asking the
+  owner directly from a project seat so one card goes out; never repeat an already-open card.
 - Before stopping, `fleet chat read` your addressed rows and act on them.
 - No surprises: he returns to completed work, active work with durable state,
   or a clearly surfaced blocker - never a half state behind green local

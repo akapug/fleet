@@ -4,6 +4,7 @@ use super::{git, homes, job, repogate, select, Push, RungSettings, Said, Unit};
 use super::git::PINNED_GIT;
 use fleetd_infra::crypto::{random_bytes, sha256_hex};
 use fleetd_infra::fs::{read_no_follow, replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::notary_receipt;
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
@@ -91,7 +92,6 @@ pub fn keep_verdict_with_parts(
     v: &StoredVerdict,
     parts: Option<&std::collections::BTreeMap<String, super::tree_verdict::PartVerdict>>,
 ) -> Result<PathBuf, String> {
-    use fleetd_infra::notary_receipt;
     use fleetd_infra::pyjson::{self, PyJson};
 
     if !git::is_oid(&v.base) || !git::is_oid(&v.head) {
@@ -196,9 +196,7 @@ fn runtime(s: &RungSettings) -> Option<String> {
 }
 
 fn ancestor(root: &Path, old: &str, new: &str) -> Option<bool> {
-    match git::run(root, &["merge-base", "--is-ancestor", old, new], BOUND, &PINNED_GIT).code {
-        0 => Some(true), 1 => Some(false), _ => None,
-    }
+    git::ancestor(root, old, new, BOUND, &PINNED_GIT).ok()
 }
 
 fn related(root: &Path, base: &str, old: &str, head: &str) -> Option<bool> {
@@ -260,7 +258,7 @@ fn read(path: &Path, home: &Path, scope: &str) -> Option<Vec<Value>> {
     let doc: Value = serde_json::from_slice(&bytes).ok()?;
     if doc["scope"] != scope { return None; }
     let key = repogate::host_verdict_key(home).ok()?;
-    let expected = repogate::receipt_mac(&key, doc.as_object()?);
+    let expected = notary_receipt::legacy_mac(&key, doc.as_object()?);
     if !repogate::constant_time_eq(expected.as_bytes(), doc["mac"].as_str()?.as_bytes()) { return None; }
     Some(doc["refusals"].as_array()?.clone())
 }
@@ -372,7 +370,7 @@ impl Retry {
         self.history.truncate(CANDIDATES);
         let mut doc = json!({"scope": self.scope, "refusals": self.history});
         let key = repogate::host_verdict_key(s.fab_home.as_deref()?).ok()?;
-        doc["mac"] = json!(repogate::receipt_mac(&key, doc.as_object()?));
+        doc["mac"] = json!(notary_receipt::legacy_mac(&key, doc.as_object()?));
         let bytes = serde_json::to_vec(&doc).ok()?;
         if bytes.len() as u64 > MAX_BYTES { return None; }
         let _guard = lock(&self.path, PARTIALS_LOCK_WAIT)?;

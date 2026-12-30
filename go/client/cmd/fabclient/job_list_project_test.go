@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"maps"
 	"net"
 	"path/filepath"
 	"strings"
@@ -64,5 +65,100 @@ func TestJobListNamesTheProjectItLists(t *testing.T) {
 	}
 	if !strings.Contains(errOut, "project chosen") {
 		t.Fatalf("--project does not win in the first line: %q", errOut)
+	}
+
+	code1, out1, err1 := captureRun([]string{"job", "list", "--limit", "2", "--client-root", rootDir})
+	code2, out2, err2 := captureRun([]string{"job", "list", "--limit", "2", "--before", "41", "--client-root", rootDir})
+	if code1 != 0 || code2 != 0 {
+		t.Fatalf("paged job list: code1=%d err1=%q code2=%d err2=%q", code1, err1, code2, err2)
+	}
+	if out1 != out2 {
+		t.Fatalf("page 1 and --before page differ:\npage1:\n%s\npage2:\n%s", out1, out2)
+	}
+	if strings.Count(strings.TrimSpace(out1), "\n") < 2 {
+		t.Fatalf("plain job list printed as one long line instead of over many lines: %q", out1)
+	}
+	if code, _, errOut := captureRun([]string{"job", "list", "job_x", "--client-root", rootDir}); code == 0 || !strings.Contains(errOut, "job_x") {
+		t.Fatalf("job list job_x should be refused: code=%d err=%q", code, errOut)
+	}
+	for _, bad := range [][]string{{"job", "list", "--live"}, {"job", "list", "--runing"}, {"job", "list", "--nope"}, {"job", "list", "--before", "-1"}} {
+		if code, _, _ := captureRun(append(bad, "--client-root", rootDir)); code == 0 {
+			t.Fatalf("%v should be refused", bad)
+		}
+	}
+
+	// Cut lines (next_before and held_since) and --running / --before wire fields live on the one job list client.
+	cutRoot := filepath.Join(t.TempDir(), "cut-root")
+	var cutMu sync.Mutex
+	var cutReply map[string]any
+	var cutReqs []map[string]any
+	startFakeServer(t, cutRoot, "project-p", "repo", func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		cutMu.Lock()
+		cutReqs = append(cutReqs, req)
+		rep := map[string]any{
+			"ok": true,
+			"jobs": []any{
+				map[string]any{
+					"job_id":    "job_a",
+					"state":     "ACCEPTED",
+					"reason":    "a is held; b is interactive",
+					"resources": map[string]any{"cpu_millicores": 24000, "memory_bytes": 123456},
+					"placement": map[string]any{"host": "fixture"},
+					"queue":     map[string]any{"waited_s": 100, "next_attempt_at": 230, "placement_eta_s": nil},
+				},
+				map[string]any{"job_id": "job_b", "state": "SUCCEEDED", "terminal": true, "exit_code": 0},
+			},
+		}
+		maps.Copy(rep, cutReply)
+		cutMu.Unlock()
+		return rep, true
+	})
+	for _, c := range []struct {
+		what  string
+		reply map[string]any
+		argv  []string
+		want  string
+	}{
+		{"a page short of the limit", map[string]any{"next_before": 41}, []string{"--limit", "2500"}, "cut at 2 jobs, the most one answer holds (read.page_rows); older ones: --before 41"},
+		{"a page with no limit asked", map[string]any{"next_before": 41}, nil, "--before 41"},
+		{"the end of fabd's record", map[string]any{"next_before": nil, "held_since": 1797882980.5, "held_where": "retention"}, []string{"--limit", "2500"}, "the record of finished jobs begins at 2026-12-21T19:56:21Z; older ones are not listed here. What fabd keeps of them: retention under its state root."},
+		{"the end of the record with no keeper named", map[string]any{"next_before": nil, "held_since": 1797882980.5}, []string{"--limit", "2500"}, "the record of finished jobs begins at 2026-12-21T19:56:21Z; older ones are not listed here. No copy of them is named"},
+		{"the end of the record held by the load bound", map[string]any{"next_before": nil, "held_since": 1797882980.5, "held_where": "fabd.sqlite3"}, []string{"--limit", "2500"}, "the record of finished jobs begins at 2026-12-21T19:56:21Z; older ones are not listed here. What fabd keeps of them: fabd.sqlite3 under its state root."},
+		{"all that was asked, and more exist", map[string]any{"next_before": 41}, []string{"--limit", "2"}, "cut at 2 jobs, the --limit asked; older ones: --before 41"},
+		{"every job there is", map[string]any{"next_before": nil}, []string{"--limit", "2500"}, ""},
+	} {
+		cutMu.Lock()
+		cutReply = c.reply
+		cutMu.Unlock()
+		code, out, errout := captureRun(append(append([]string{"job", "list"}, c.argv...), "--client-root", cutRoot))
+		if code != 0 || !strings.Contains(out, "job_b") || strings.Contains(out, "cut") {
+			t.Fatalf("%s: code=%d out=%q", c.what, code, out)
+		}
+		for _, wantMeta := range []string{"a is held; b is interactive", "placement_eta_s", "null", "next_attempt_at", "cpu_millicores", "24000"} {
+			if !strings.Contains(out, wantMeta) {
+				t.Fatalf("%s: lost %q in %s", c.what, wantMeta, out)
+			}
+		}
+		if !strings.Contains(errout, "project ") {
+			t.Fatalf("%s: stderr lacks project line: %q", c.what, errout)
+		}
+		if c.want != "" && !strings.Contains(errout, c.want) {
+			t.Fatalf("%s: stderr %q, want %q", c.what, errout, c.want)
+		}
+		if c.want == "" && strings.Contains(errout, "cut") {
+			t.Fatalf("%s: stderr carries unexpected cut line: %q", c.what, errout)
+		}
+	}
+	cutMu.Lock()
+	cutReply = nil
+	cutMu.Unlock()
+	if code, _, errOut := captureRun([]string{"job", "list", "--running", "--before", "41", "--client-root", cutRoot}); code != 0 {
+		t.Fatalf("--running --before 41: code=%d err=%q", code, errOut)
+	}
+	cutMu.Lock()
+	last := cutReqs[len(cutReqs)-1]
+	cutMu.Unlock()
+	if last["live"] != true || last["before"] != float64(41) {
+		t.Fatalf("--running --before 41 sent %v", last)
 	}
 }

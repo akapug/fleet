@@ -156,10 +156,6 @@ fn setting<'a>(settings: &'a BTreeMap<String, Value>, key: &str) -> Result<&'a V
     settings.get(key).ok_or_else(|| ("KeyError", key.to_owned()))
 }
 
-fn number(settings: &BTreeMap<String, Value>, key: &str) -> Result<f64, Fault> {
-    setting(settings, key)?.as_f64().ok_or_else(|| ("TypeError", format!("{key} is not a number")))
-}
-
 fn actuators_on(settings: &BTreeMap<String, Value>) -> Result<bool, Fault> {
     let v = setting(settings, "actuators.enabled")?;
     Ok(v == &Value::Bool(true) || v.as_f64() == Some(1.0))
@@ -253,7 +249,7 @@ pub fn slice_turn(
     let over: Vec<String> = overridden.into_iter().collect();
     let mut db = open_store(global_dir)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db_fault)?;
-    let out = apply_turn(&tx, &known, settings, &id, observed, &used, &over)?;
+    let out = apply_turn(&tx, &known, &id, observed, &used, &over)?;
     tx.commit().map_err(db_fault)?;
     Ok(Some(out))
 }
@@ -294,7 +290,6 @@ fn open_store(global_dir: &Path) -> Result<Connection, Fault> {
 fn apply_turn(
     db: &Connection,
     known: &[(String, String)],
-    settings: &BTreeMap<String, Value>,
     id: &str,
     observed: bool,
     used: &[String],
@@ -313,7 +308,9 @@ fn apply_turn(
             .map_err(db_fault)?;
         return Ok(json!({"status": "UNKNOWN", "reason": "slice use unmeasured"}));
     }
-    let threshold = number(settings, "actuators.slice_calibration.threshold")?;
+    /// Consecutive measured unused/overridden turns before proposing retirement.
+    const SLICE_CALIBRATION_THRESHOLD: f64 = 20.0;
+    let threshold = SLICE_CALIBRATION_THRESHOLD;
     let prior = match db.query_row("SELECT value FROM meta WHERE key=?", ["slice"], |r| r.get::<_, String>(0)).optional() {
         Ok(Some(text)) => serde_json::from_str(&text).map_err(|e| ("JSONDecodeError", e.to_string()))?,
         Ok(None) => json!({}),
@@ -444,16 +441,10 @@ pub fn seat_learn(global_dir: &Path, caps: Option<&BTreeSet<String>>, args: &[St
     }
 }
 
-/// An absent key takes its catalog default (`shipped_fleet.json`: `actuators.friction.window_s` 3600,
-/// `.threshold` 3); a key that is present but not a number REFUSES rather than being silently defaulted.
-fn num_or_default(settings: &BTreeMap<String, Value>, key: &str) -> Result<f64, Fault> {
-    match setting(settings, key) {
-        Ok(v) => v
-            .as_f64()
-            .ok_or_else(|| ("TypeError", format!("{key} is not a number"))),
-        Err(_) => Ok(fleetd_infra::settings_read::fleet_default_f64(key)),
-    }
-}
+/// Bucket width (seconds) for friction refusal counting (`int(at // window_s)`).
+const FRICTION_WINDOW_S: f64 = 3600.0;
+/// Refusals of one check inside one bucket before a friction proposal is emitted.
+const FRICTION_THRESHOLD: f64 = 3.0;
 
 pub fn friction_refusal(
     global_dir: &Path,
@@ -465,15 +456,8 @@ pub fn friction_refusal(
     if !actuators_on(settings)? {
         return Ok(Some(json!({"status": "disabled"})));
     }
-    let window_s = num_or_default(settings, "actuators.friction.window_s")?;
-    let threshold = num_or_default(settings, "actuators.friction.threshold")?;
-    // NaN-safe without a negated comparison: `x <= 0.0` is false for NaN, so is_nan() has to carry it.
-    if window_s.is_nan() || window_s <= 0.0 || threshold.is_nan() || threshold <= 0.0 {
-        return Err((
-            "ValueError",
-            format!("actuators.friction.window_s and .threshold must be positive, got {window_s} and {threshold}"),
-        ));
-    }
+    let window_s = FRICTION_WINDOW_S;
+    let threshold = FRICTION_THRESHOLD;
     if event_id.is_empty() {
         return Err(("ValueError", "friction_refusal needs a stable, non-empty event id".into()));
     }

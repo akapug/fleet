@@ -458,9 +458,12 @@ fn fold_row(
         None
     };
     if let Some(len) = cold_len {
+        let keep_owner_ref = crate::record::has_owner_word_ref(&row);
         let mut slim = Row::new();
         for (k, v) in row {
-            if CLOSED_HOT_FIELDS.contains(&k.as_str()) {
+            let keep = CLOSED_HOT_FIELDS.contains(&k.as_str())
+                || (keep_owner_ref && matches!(k.as_str(), "refs" | "closed_reason" | "closed_commit"));
+            if keep {
                 slim.insert(k, v);
             }
         }

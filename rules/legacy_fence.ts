@@ -8,10 +8,6 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "setting:legacy_fence.enabled",
-    "setting:legacy_fence.door_verbs",
-    "setting:legacy_fence.tree_markers",
-    "setting:legacy_fence.units",
-    "setting:legacy_fence.instead",
     "shell.parse",
     "path.realpath",
     "path.stat",
@@ -53,21 +49,17 @@ const COPY_TEXT_MAX = 8000;
 const COPY_PATHS_MAX = 24;
 const PY = /^python[0-9.]*$/;
 
+/** The legacy release door verbs refused (select a release and re-render hub units). */
+const DOOR_VERBS: readonly string[] = ["deploy", "hotfix", "promote", "rollback"];
+/** Paths every directory holds to count as a legacy tree (current checkouts and releases hold neither). */
+const TREE_MARKERS: readonly string[] = ["scripts/deploy.py", "fabd/releasefollow.py"];
+/** The retired follower's systemd user units refused to start, restart or enable by hand. */
+const UNITS: readonly string[] = ["fab-release-follow.service", "fab-release-follow.timer"];
+/** Fleet release path named in place of the retired legacy door. */
+const INSTEAD = "`fab release door deploy|hotfix|promote|rollback <sha>` from the fleet fab on PATH (`fab release door status` reads it), or leave it to the release follower's timer (`fleetd tick release follow run --channel current --timer`)";
+
 type Hit = { readonly spelled: string; readonly root: string; readonly what: string };
 type Unsettled = { readonly spelled: string; readonly why: string };
-
-function words(host: Host, key: string): readonly string[] {
-  const value: Json = host.fact("setting", key);
-  if (!Array.isArray(value)) return [];
-  const out: string[] = [];
-  for (const item of value) if (typeof item === "string" && item.trim() !== "") out.push(item.trim());
-  return out;
-}
-
-function text(host: Host, key: string): string {
-  const value: Json = host.fact("setting", key);
-  return typeof value === "string" ? value.trim() : "";
-}
 
 /** A path made absolute and lexically normal (no `.`, `..` or doubled slash), or null when it cannot be. */
 function absolute(word: string, cwd: string | null, home: string | null): string | null {
@@ -376,14 +368,13 @@ function judgeDoor(facts: Facts, host: Host): Verdict {
         "list. Report the settled line to your parent; reading the list is open.",
     );
   }
-  const units = words(host, "legacy_fence.units");
-  if (!TRIGGERS.some((t) => command.includes(t)) && !units.some((u) => command.includes(u))) return ABSTAIN;
+  if (!TRIGGERS.some((t) => command.includes(t)) && !UNITS.some((u) => command.includes(u))) return ABSTAIN;
   if (host.fact("setting", "legacy_fence.enabled") === false) return ABSTAIN;
   const cfg = {
-    door: words(host, "legacy_fence.door_verbs"),
+    door: DOOR_VERBS,
     follow: ["run", "--break-glass"],
-    markers: words(host, "legacy_fence.tree_markers"),
-    units,
+    markers: TREE_MARKERS,
+    units: UNITS,
   };
   const homeRaw = host.fact("env", "HOME");
   const home = typeof homeRaw === "string" && homeRaw !== "" ? homeRaw : null;
@@ -394,11 +385,10 @@ function judgeDoor(facts: Facts, host: Host): Verdict {
   }
   if (hits.length > 0) {
     const hit = hits[0];
-    const instead = text(host, "legacy_fence.instead");
     return refuse(
       TAG + " REFUSED before exec: `" + hit.spelled + "` runs " + hit.what + " (" + hit.root + "). That release tree takes no more " +
         "deploys: its door re-renders every hub timer unit onto a retired release and turns fab-release-follow and fab-ci-trunk " +
-        "back on. Use fleet's release path instead" + (instead !== "" ? ": " + instead : "") + ". Reading the retired tree (git log, cat, " +
+        "back on. Use fleet's release path instead: " + INSTEAD + ". Reading the retired tree (git log, cat, " +
         "--help, --dry-run) is not refused. Off switch: legacy_fence.enabled false.",
     );
   }

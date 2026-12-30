@@ -4,9 +4,8 @@
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-/// A pane host's kind is the part before its node (`tmux@node-a`); an empty word is Orca, the shipped default.
 fn is_orca(host: &str) -> bool {
-    host.is_empty() || host.split('@').next() == Some("orca")
+    host.is_empty() || host == "auto" || host.split('@').next() == Some("orca")
 }
 
 /// The one folder the seat records are in: `front` (`planner.front_seats_dir`) where it stands under `root`, else `seats`

@@ -20,11 +20,13 @@ fn empty_settings_map() -> std::sync::Arc<Map<String, Value>> {
 
 /// The settings file as a reader resolves it now: an `--until` dose whose deadline passed reads as the value it
 /// replaced, or absent (fleetd_infra::settings_until::until_view, the read `fleet settings get` applies). The
-/// stat-keyed cache below holds the raw file, since a deadline passing moves no stamp.
+/// stat-keyed cache below holds the raw file, since a deadline passing moves no stamp. The three lists that keep an
+/// account and a project apart hold the words of every project bound to an account of its own too
+/// ([`crate::ownaccount::counted`]).
 pub(crate) fn read_settings_cached(global: &Path) -> Result<std::sync::Arc<Map<String, Value>>, String> {
     let raw = read_settings_file(global)?;
     let now = fleetd_infra::time::UtcTimestamp::now().map_or(f64::NAN, fleetd_infra::time::UtcTimestamp::as_unix_f64);
-    Ok(resolve_settings_at(raw, now))
+    Ok(crate::ownaccount::counted(global, resolve_settings_at(raw, now)))
 }
 
 /// The `[valid_from, valid_until)` half-open interval around `now` during which no `_settings_until`
@@ -170,6 +172,34 @@ impl crate::host::Settings for DutyHostSettings<'_> {
     }
 }
 
+/// [`DutyHostSettings`] carrying optional per-duty timing overrides for tests.
+pub(crate) struct TimedHostSettings<'a> {
+    pub(crate) inner: DutyHostSettings<'a>,
+    pub(crate) pane_tail_ttl_s: Option<f64>,
+    pub(crate) submit_settle_s: Option<f64>,
+}
+impl crate::host::Settings for TimedHostSettings<'_> {
+    fn get(&self, key: &str) -> Result<Value, String> {
+        self.inner.get(key)
+    }
+
+    fn get_authority(&self, key: &str) -> Result<Value, String> {
+        self.inner.get_authority(key)
+    }
+
+    fn typed_record(&self) -> Option<PathBuf> {
+        self.inner.typed_record()
+    }
+
+    fn pane_tail_ttl_s(&self) -> f64 {
+        self.pane_tail_ttl_s.unwrap_or(crate::host::PANE_TAIL_TTL_DEFAULT_S)
+    }
+
+    fn submit_settle_s(&self) -> f64 {
+        self.submit_settle_s.unwrap_or(crate::host::SUBMIT_SETTLE_S_DEFAULT)
+    }
+}
+
 /// One look at the panes of the pane host in effect ([`crate::host::detect_for`], [`crate::host::PaneCensus`]) and at the homes
 /// of the registered seats, for a duty that removes rooms: `word` is the caller's own [`crate::host::METAHARNESS_ENV`].
 pub fn pane_census(global: &Path, state_root: &Path, word: &str) -> Result<crate::host::PaneCensus, String> {
@@ -177,7 +207,21 @@ pub fn pane_census(global: &Path, state_root: &Path, word: &str) -> Result<crate
     let census = crate::host::PaneCensus::read(found, word)?;
     let register = crate::record::Register::new(state_root.join("seats"), global.join("seats")).with_global_dir(global);
     let seats = register.members_map().map_err(|why| format!("the seat register did not read ({why}); seat homes UNKNOWN"))?;
-    Ok(census.with_homes(seats.into_iter().filter_map(|(seat, rec)| Some((seat, rec.get("worktree")?.as_str()?.to_owned())))))
+    let kept = seats
+        .into_iter()
+        .filter(|(seat, _)| !passed_test_seat(global, seat))
+        .filter_map(|(seat, rec)| Some((seat, rec.get("worktree")?.as_str()?.to_owned())));
+    Ok(census.with_homes(kept))
+}
+
+fn passed_test_seat(global: &Path, seat: &str) -> bool {
+    match crate::record::archive_live(global, seat) {
+        Ok((Some(rec), None)) => rec
+            .get("because")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|why| why.starts_with("test seat until passed")),
+        _ => false,
+    }
 }
 
 /// The seat facts' settings over one read of the settings file, resolved as [`DutyHostSettings`] resolves them: unbound
@@ -250,6 +294,10 @@ fn hook_settings_in(mut map: Map<String, Value>, global_dir: &Path, running: Opt
         Some(on) => map.insert(crate::seathooks::STATUSLINE_KEY.to_owned(), on),
         None => map.remove(crate::seathooks::STATUSLINE_KEY),
     };
+    match fleet_setting(&map, crate::seathooks::DEVIN_SHOW_OUTPUT_KEY, global_dir).ok().filter(Value::is_boolean) {
+        Some(show) => map.insert(crate::seathooks::DEVIN_SHOW_OUTPUT_KEY.to_owned(), show),
+        None => map.remove(crate::seathooks::DEVIN_SHOW_OUTPUT_KEY),
+    };
     let statusline_dir = global_dir.join(fleetd_infra::STATUSLINE_DIR_REL);
     map.insert(crate::seathooks::STATUSLINE_DIR.to_owned(), json!(statusline_dir.to_string_lossy()));
     // Where the planner keeps them (planner.slots_dir; its default, `.state`, is no catalog row).
@@ -313,7 +361,7 @@ pub fn live_estate_root(global_dir: &Path) -> Option<PathBuf> {
 
 /// What the fabd binary is built from: its crate and those it links (a test reads its manifest), the shipped settings
 /// compiled into it, and the workspace's pins.
-const FABD_FROM: [&str; 6] = ["rust/crates/fleetd-fab", "rust/crates/fleetd-infra", "rust/crates/fleetd-judge", "rust/crates/fleetd-store/src/settings", "rust/Cargo.toml", "rust/Cargo.lock"];
+const FABD_FROM: [&str; 5] = ["rust/crates/fleetd-fab", "rust/crates/fleetd-infra", "rust/crates/fleetd-store/src/settings", "rust/Cargo.toml", "rust/Cargo.lock"];
 
 /// What is said of a live `commit` of `repo` that the fabd beside the front does not hold yet and that changed what fabd is
 /// built from: fabd restarts at most once in fabd_node.restart_min_interval_s. None: it holds it, the change is none of
@@ -326,9 +374,17 @@ pub fn fabd_follows(global_dir: &Path, repo: &Path, commit: &str) -> Option<Stri
         let row: Value = serde_json::from_str(line).ok()?;
         Some((fleetd_infra::time::UtcTimestamp::parse_rfc3339(row["at"].as_str()?)?.unix_parts().0, row["now"].as_str()?.to_owned()))
     })?;
-    let git = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(repo).args(args).env_remove("GIT_DIR").output().ok()?.status.code();
-    // 1 is git's "no" to the one and "they differ" to the other; anything else is no reading.
-    if git(&["merge-base", "--is-ancestor", commit, &runs]) != Some(1) || git(&[&["diff", "--quiet", &format!("{commit}^1"), commit, "--"], &FABD_FROM[..]].concat()) != Some(1) {
+    let run = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(repo).args(args).env_remove("GIT_DIR").output().ok();
+    let code = |args: &[&str]| run(args).and_then(|o| o.status.code());
+    if code(&["merge-base", "--is-ancestor", commit, &runs]) != Some(1) {
+        return None;
+    }
+    // A landing (a merge on main's own line) is asked for what it brought itself: the wide question also holds what everybody
+    // else landed since fabd started, and nearly every landing would wait for a restart that is none of its business.
+    let landing = run(&["rev-list", "--first-parent", "--min-parents=2", &format!("{runs}..HEAD")])
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|sha| sha == commit));
+    let range = if landing { format!("{commit}^1..{commit}") } else { format!("{runs}...{commit}") };
+    if code(&[&["diff", "--quiet", &range, "--"], &FABD_FROM[..]].concat()) != Some(1) {
         return None;
     }
     let due = at + fleet_setting(&file, "fabd_node.restart_min_interval_s", global_dir).ok()?.as_i64()?;
@@ -530,23 +586,6 @@ fn shipped_fleet_catalog() -> &'static str {
     fleetd_infra::tree_text!(include_str!("../../../fleetd-store/src/settings/shipped_fleet.json"))
 }
 
-/// The shipped catalog's own entry for a key (`min`, `max`, `default` and friends), read from the one table the front
-/// ships: a per-call override of a setting (`fleet seat fold
-/// --keep-recent-s` over `compaction.fold_keep_recent_s`) is held to the bounds the setting ITSELF has, never to a
-/// second hand-kept pair. `None` when the catalog carries no such key.
-pub(crate) fn shipped_entry(key: &str) -> Option<&'static Value> {
-    let catalog = fleetd_infra::json::compiled_in(shipped_fleet_catalog());
-    catalog.get("keys").and_then(Value::as_object)?.get(key)
-}
-
-/// A shipped key's catalog bounds (`min`, `max`): a per-call override of a setting is held to the bounds the setting
-/// itself has. A key the catalog carries but names no bound for, and a key it carries no row for, are both `None`: the
-/// caller's own floor, if it has one, is what holds.
-pub(crate) fn shipped_bounds(key: &str) -> (Option<f64>, Option<f64>) {
-    let Some(entry) = shipped_entry(key) else { return (None, None) };
-    (entry.get("min").and_then(Value::as_f64), entry.get("max").and_then(Value::as_f64))
-}
-
 fn shipped_was() -> &'static std::collections::BTreeMap<String, Vec<String>> {
     static WAS: std::sync::OnceLock<std::collections::BTreeMap<String, Vec<String>>> = std::sync::OnceLock::new();
     WAS.get_or_init(|| {
@@ -645,6 +684,12 @@ pub(super) fn setting_words(map: &Map<String, Value>, key: &str) -> Vec<String> 
     map.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default()
 }
 
+/// A words setting through the host settings (the shipped catalog under the host override); one that does not read is empty.
+pub(super) fn setting_words_of(hs: &DutyHostSettings<'_>, key: &str) -> Vec<String> {
+    use crate::host::Settings;
+    hs.get(key).ok().and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect())).unwrap_or_default()
+}
+
 pub(crate) fn skills_hub_dir(global_dir: &Path) -> Option<PathBuf> {
     std::env::var_os("FLEET_SKILLS_CANONICAL").map(PathBuf::from).filter(|p| p.is_dir())
         .or_else(|| { let p = global_dir.join("skills-hub"); p.is_dir().then_some(p) })
@@ -662,13 +707,20 @@ pub(super) fn positive_int_val(v: Option<&Value>) -> Option<i64> {
 }
 
 pub(super) fn pane_host_setting(global: &Path) -> String {
-    read_settings_map(global).ok()
+    let raw = read_settings_map(global).ok()
         .and_then(|map| map.get("seats.pane_host").and_then(Value::as_str).map(str::to_owned))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "orca".to_owned())
+        .filter(|s| !s.trim().is_empty());
+    match raw.as_deref().map(str::trim) {
+        None | Some(crate::host::AUTO_HOST) => {
+            crate::host::auto_pick(&DutyHostSettings { global, state_root: global })
+                .map(|(name, _)| name)
+                .unwrap_or_else(|_| "headless".to_owned())
+        }
+        Some(explicit) => explicit.to_owned(),
+    }
 }
 
-pub(super) fn words_from_setting(file: &Map<String, Value>, key: &str, global_dir: &Path) -> Vec<String> {
+fn words_from_setting(file: &Map<String, Value>, key: &str, global_dir: &Path) -> Vec<String> {
     fleet_setting(file, key, global_dir).ok()
         .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect()))
         .unwrap_or_default()

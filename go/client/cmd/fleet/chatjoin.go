@@ -41,7 +41,7 @@ func runChatJoin(args []string) {
 	fs.Parse(args)
 	noPositional(fs, "usage: fleet chat join [--seat S] [--room R]")
 	fields := chatJoinFields(*seat, *room, "explicit")
-	data := chatCall(*sockPath, *keyFile, *timeoutMs, "chat.join", fields)
+	data := chatCall(*sockPath, *keyFile, *timeoutMs, "chat.join", fields, false)
 	chatPrint(data)
 	os.Exit(data.RC)
 }
@@ -98,7 +98,7 @@ func runChatSeat(args []string) {
 		fmt.Fprintln(os.Stderr, "fleet chat seat: unsupported native identity operation\n"+chatSeatUsage)
 		os.Exit(2)
 	}
-	data := chatCall(t.sock, t.keyFile, int(t.callTimeout(t.sock, "chat."+verb).Milliseconds()), "chat."+verb, fields)
+	data := chatCall(t.sock, t.keyFile, int(t.callTimeout(t.sock, "chat."+verb).Milliseconds()), "chat."+verb, fields, false)
 	chatPrint(data)
 	os.Exit(data.RC)
 }

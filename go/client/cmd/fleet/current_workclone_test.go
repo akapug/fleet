@@ -11,6 +11,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/workverbs"
 )
 
 // cloneFixture is a source checkout with one commit, a fleet and fab home of its own, and an all-disk mount table: the
@@ -25,7 +27,7 @@ type cloneFixture struct {
 func newCloneFixture(t *testing.T) *cloneFixture {
 	t.Helper()
 	base := t.TempDir()
-	f := &cloneFixture{t: t, base: base, src: filepath.Join(base, "src"), store: filepath.Join(base, "store")}
+	f := &cloneFixture{t: t, base: base, src: filepath.Join(base, "src"), store: filepath.Join(base, "fab", "_global", ".state", "store")}
 	disk := filepath.Join(base, "disk-mounts")
 	if err := os.WriteFile(disk, []byte("/dev/root / ext4 rw 0 0\n"), 0o644); err != nil {
 		t.Fatal(err)
@@ -46,7 +48,6 @@ func newCloneFixture(t *testing.T) *cloneFixture {
 	t.Setenv("FLEET_HOME", filepath.Join(base, "fleet"))
 	t.Setenv("FAB_HOME", filepath.Join(base, "fab"))
 	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
-	f.write(filepath.Join(base, "fab/_global/settings.json"), `{"fab.store.root": "`+f.store+`"}`)
 	f.git(base, "init", "-q", "-b", "main", f.src)
 	f.git(f.src, "config", "user.name", "fixture")
 	f.git(f.src, "config", "user.email", "fixture@example.invalid")
@@ -104,6 +105,46 @@ func TestWorkCloneRoutesToTheNativeVerbNotAScript(t *testing.T) {
 	got := runtime.FuncForPC(reflect.ValueOf(handler).Pointer()).Name()
 	if !strings.HasSuffix(got, ".serveWorkClone") {
 		t.Fatalf("fab work clone is served by %s, not serveWorkClone", got)
+	}
+}
+
+func TestWorkCloneHelpWordAnswersTheCloneUsage(t *testing.T) {
+	if usage := localUsage("fab work clone"); !strings.HasPrefix(usage, workCloneUsage) {
+		t.Fatalf("localUsage(\"fab work clone\") = %q, want it to begin with %q", usage, workCloneUsage)
+	}
+	if !commandUsage("fab work clone", []string{"--help"}) {
+		t.Fatal("commandUsage(\"fab work clone\", [\"--help\"]) returned false")
+	}
+	// The route table's clone row is this native verb, so a help ask never falls to the read parser: the
+	// front's nativeReadHelp refuses it and the commandUsage above answers it.
+	table := shippedTable(t)
+	verb, _ := table.route("fab", []string{"work", "clone", "--help"})
+	if verb != "fab work clone" {
+		t.Fatalf("route = %q, want fab work clone", verb)
+	}
+	if table.nativeReadHelp("fab", []string{"work", "clone", "--help"}) {
+		t.Fatal("fab work clone --help was selected for the read parser, which answers unsupported read verb")
+	}
+	// The path the product takes: the front answers the help word itself, and the read client (planted here as
+	// a stub that says it ran) is never reached.
+	client := buildClient(t)
+	table2 := testTable("new")
+	table2["routes"] = map[string]string{"fab work": "new", "fab work clone": "new"}
+	estate, entry := plantPair(t, client, table2)
+	fab := filepath.Join(filepath.Dir(entry), "fab")
+	if err := os.WriteFile(filepath.Join(estate, "releases", testNew, fabcBinary), []byte("#!/bin/sh\necho \"fabc $*\" >&2\nexit 2\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	for _, help := range []string{"--help", "-h"} {
+		out, stderr, code := runEntry(t, home, fab, helpHomeEnv(home), "work", "clone", help)
+		if code != 0 || !strings.HasPrefix(out, workCloneUsage) || strings.Contains(stderr, "fabc") || strings.Contains(stderr+out, "unsupported read verb") {
+			t.Errorf("fab work clone %s: code %d out %q stderr %q", help, code, out, stderr)
+		}
+	}
+	// The usage page `fab work --help` answers names clone, the verb the same table's index row lists.
+	if page := workverbs.HelpPage(); !strings.Contains(page, "clone SRC [DST]") {
+		t.Errorf("the work usage page does not name clone:\n%s", page)
 	}
 }
 
@@ -327,8 +368,7 @@ func viewRelease(t *testing.T) string {
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build ./cmd/fabc: %v: %s", err, out)
 	}
-	catalog := `{"keys": {
- "fab.store.root": {"type": "text", "default": "{state}/store"}}}
+	catalog := `{"keys": {}}
 `
 	if err := os.MkdirAll(filepath.Join(dir, "fleetd"), 0o755); err != nil {
 		t.Fatal(err)

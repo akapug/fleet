@@ -717,6 +717,9 @@ pub enum QueueHold<'a> {
     Pin { host: &'a str, node: &'a str, owner: &'a str },
     /// Hard-pinned (strict) to a host by its caller.
     Hard { host: &'a str },
+    /// Only its caller's own exclusions keep it from a box that takes work: fabd's answer on the row
+    /// (`JobEngine::kept_by_its_exclusions`). A row without it is fab's wait.
+    Excluded,
 }
 
 pub fn queue_hold(q: &Value) -> QueueHold<'_> {
@@ -727,6 +730,8 @@ pub fn queue_hold(q: &Value) -> QueueHold<'_> {
         QueueHold::Pin { host: s_or("host", "None"), node: s_or("node", "held"), owner: s_or("owner", "owner unknown") }
     } else if let Some(host) = hard_pin(q) {
         QueueHold::Hard { host }
+    } else if q.pointer("/placement/kept_by_exclusions").and_then(Value::as_bool) == Some(true) {
+        QueueHold::Excluded
     } else { QueueHold::Fab }
 }
 
@@ -769,6 +774,7 @@ pub fn summarize_fab(reply: &Value) -> FabSummary {
                 let e = hards.entry(host.to_string()).or_insert((0, 0.0));
                 e.0 += 1; e.1 = e.1.max(wait);
             }
+            QueueHold::Excluded => {}
             QueueHold::Fab => { queued += 1; oldest_wait_s = oldest_wait_s.max(wait); }
         }
     }

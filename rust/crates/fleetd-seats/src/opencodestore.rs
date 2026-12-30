@@ -3,16 +3,14 @@
 //! naming its outcome, and a refused one its error and the wait it asks ([`wall`]). The store is "<data home>/opencode/opencode.db", the data home the
 //! launch line's "XDG_DATA_HOME" names, else the folder fleet's own launch line gives the seat.
 
+use crate::connpool::{self, CachedStore, Pool};
 use crate::health::WallReset;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-/// How long a read waits on a store its writer holds.
-const STORE_BUSY: std::time::Duration = std::time::Duration::from_secs(2);
 /// How many of a session's newest rows are searched for the end of its newest turn: a compaction or an instruction change
 /// writes rows after it.
 const ROWS_BACK: i64 = 16;
@@ -30,7 +28,16 @@ pub struct Ended {
     pub prompt: Option<String>,
     /// When the refused turn may be tried again, to the second, by the wait its error names.
     pub retry_at: Option<f64>,
+    /// When the failed turn got its prompt.
+    pub began: Option<f64>,
+    /// The words of the refusal, where the server that refused wrote them for whoever asked ([`SAID_FOR_PEOPLE`]).
+    pub for_people: Option<String>,
 }
+
+/// The `error.type` of a model server that writes its refusals for whoever asked the agent: a hosted project's model door,
+/// which says there why it may not be asked. What any other server says stays on this computer, for it may name accounts,
+/// addresses or parts of a key.
+const SAID_FOR_PEOPLE: &str = "for_the_asker";
 
 struct CachedOpencodeDb {
     ino: (u64, u64),
@@ -42,24 +49,8 @@ struct CachedOpencodeDb {
 }
 
 impl CachedOpencodeDb {
-    fn new(ino: (u64, u64), conn: Connection) -> Self {
-        Self {
-            ino,
-            conn,
-            data_version: None,
-            holds: BTreeMap::new(),
-            ended: BTreeMap::new(),
-            tick: 0,
-        }
-    }
-
     fn query_count(&self) -> usize {
         self.holds.len() + self.ended.len()
-    }
-
-    fn clear_queries(&mut self) {
-        self.holds.clear();
-        self.ended.clear();
     }
 
     fn trim_queries_for_insert(&mut self) {
@@ -70,86 +61,70 @@ impl CachedOpencodeDb {
 
 }
 
-#[derive(Default)]
-struct OpencodeConnPool {
-    tick: u64,
-    entries: BTreeMap<PathBuf, CachedOpencodeDb>,
+impl CachedStore for CachedOpencodeDb {
+    fn new(ino: (u64, u64), conn: Connection) -> Self {
+        Self { ino, conn, data_version: None, holds: BTreeMap::new(), ended: BTreeMap::new(), tick: 0 }
+    }
+
+    fn conn(&mut self) -> &mut Connection {
+        &mut self.conn
+    }
+
+    fn ino(&self) -> (u64, u64) {
+        self.ino
+    }
+
+    fn data_version(&self) -> Option<i64> {
+        self.data_version
+    }
+
+    fn set_data_version(&mut self, dv: i64) {
+        self.data_version = Some(dv);
+    }
+
+    fn tick(&self) -> u64 {
+        self.tick
+    }
+
+    fn set_tick(&mut self, tick: u64) {
+        self.tick = tick;
+    }
+
+    fn clear_queries(&mut self) {
+        self.holds.clear();
+        self.ended.clear();
+    }
+
+    fn not_regular(store: &Path) -> String {
+        format!("{} is not a regular file", store.display())
+    }
+
+    fn stat_error(store: &Path, e: &std::io::Error) -> String {
+        format!("{} did not read ({e})", store.display())
+    }
+
+    fn read_error(store: &Path, e: &rusqlite::Error) -> String {
+        format!("{} did not read ({e})", store.display())
+    }
 }
 
-static OPENCODE_CONNS: OnceLock<Mutex<OpencodeConnPool>> = OnceLock::new();
+static OPENCODE_CONNS: OnceLock<Mutex<Pool<CachedOpencodeDb>>> = OnceLock::new();
 
-fn opencode_conns() -> &'static Mutex<OpencodeConnPool> {
+fn opencode_conns() -> &'static Mutex<Pool<CachedOpencodeDb>> {
     OPENCODE_CONNS.get_or_init(Default::default)
 }
 
-fn stat_regular_ino(store: &Path) -> Result<(u64, u64), String> {
+fn open(store: &Path) -> Result<Connection, String> {
     let shown = store.display();
-    match std::fs::symlink_metadata(store) {
-        Ok(m) if m.file_type().is_file() => Ok((m.dev(), m.ino())),
-        Ok(_) => Err(format!("{shown} is not a regular file")),
-        Err(e) => Err(format!("{shown} did not read ({e})")),
-    }
-}
-
-fn open(store: &Path) -> rusqlite::Result<Connection> {
-    let con = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
-    con.busy_timeout(STORE_BUSY)?;
+    let con = Connection::open_with_flags(store, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+        .map_err(|e| format!("{shown} did not read ({e})"))?;
+    con.busy_timeout(connpool::STORE_BUSY).map_err(|e| format!("{shown} did not read ({e})"))?;
     Ok(con)
 }
 
-/// Run a read-only query against a pooled, `(dev, ino)` + `PRAGMA data_version`-validated SQLite handle.
-/// Checks out the handle so the pool lock is never held across SQLite I/O; drops the handle on any error.
+/// Run a read-only query against this store's pooled, `(dev, ino)` + `PRAGMA data_version`-validated handle.
 fn with_cached_db<T>(store: &Path, f: impl FnOnce(&mut CachedOpencodeDb) -> Result<T, String>) -> Result<T, String> {
-    let key = PathBuf::from(crate::pytext::abs_normpath(&store.to_string_lossy()));
-    let ino = match stat_regular_ino(store) {
-        Ok(ino) => ino,
-        Err(err) => {
-            if let Ok(mut pool) = opencode_conns().lock() {
-                pool.entries.remove(&key);
-            }
-            return Err(err);
-        }
-    };
-    let cached = opencode_conns().lock().ok().and_then(|mut pool| {
-        let matches = pool.entries.get(&key).is_some_and(|e| e.ino == ino);
-        if matches {
-            pool.entries.remove(&key)
-        } else {
-            pool.entries.remove(&key);
-            None
-        }
-    });
-    let shown = store.display();
-    let mut db = match cached {
-        Some(db) => db,
-        None => CachedOpencodeDb::new(
-            ino,
-            open(store).map_err(|e| format!("{shown} did not read ({e})"))?,
-        ),
-    };
-    let dv = db
-        .conn
-        .query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-        .map_err(|e| format!("{shown} did not read ({e})"))?;
-    if db.data_version != Some(dv) {
-        db.clear_queries();
-        db.data_version = Some(dv);
-    }
-    let out = f(&mut db)?;
-    if let Ok(mut pool) = opencode_conns().lock() {
-        if !pool.entries.contains_key(&key) {
-            while pool.entries.len() >= OPENCODE_CONN_CAP {
-                let Some(oldest) = pool.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                    break;
-                };
-                pool.entries.remove(&oldest);
-            }
-        }
-        pool.tick = pool.tick.wrapping_add(1);
-        db.tick = pool.tick;
-        pool.entries.insert(key, db);
-    }
-    Ok(out)
+    connpool::with_cached_db(opencode_conns(), OPENCODE_CONN_CAP, store, open, f)
 }
 
 /// Where a seat folder holds the store, by fleet's own launch line.
@@ -249,13 +224,18 @@ pub fn last_ended(store: &Path, session: &str) -> Result<Option<Ended>, String> 
         }
         let result = match ended {
             None => None,
-            Some((_, _, false)) => Some(Ended { error: None, prompt: None, retry_at: None }),
+            Some((_, _, false)) => Some(Ended { error: None, prompt: None, retry_at: None, began: None, for_people: None }),
             Some((end, at, true)) => {
                 let word = |key: &str| end["error"][key].as_str().unwrap_or("unnamed");
-                let prompt = rows.find(|(kind, ..)| kind == "user")
-                    .and_then(|(_, data, _)| serde_json::from_str::<Value>(data).ok()?["text"].as_str().map(str::to_owned));
+                let asked = rows.find(|(kind, ..)| kind == "user");
+                let prompt = asked.and_then(|(_, data, _)| serde_json::from_str::<Value>(data).ok()?["text"].as_str().map(str::to_owned));
+                let began = asked.map(|(.., at)| *at);
+                let for_people = end["error"]["response"]["body"].as_str().and_then(|body| {
+                    let said = serde_json::from_str::<Value>(body).ok()?;
+                    (said["error"]["type"] == SAID_FOR_PEOPLE).then(|| said["error"]["message"].as_str().map(str::to_owned))?
+                });
                 let retry_at = end["error"]["retryAfterMs"].as_f64().filter(|ms| *ms > 0.0).map(|ms| at + ms / 1000.0);
-                Some(Ended { retry_at, error: Some(format!("{}: {}", word("type"), word("message"))), prompt })
+                Some(Ended { retry_at, error: Some(format!("{}: {}", word("type"), word("message"))), prompt, began, for_people })
             }
         };
         db.trim_queries_for_insert();

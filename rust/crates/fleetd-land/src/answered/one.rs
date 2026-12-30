@@ -10,11 +10,12 @@ use super::{closed_ms, render_answered, scan_answered_delta, AnsweredState, Requ
 use super::{CHECK_LINTS, CHECK_SECRETS, CHECK_TYPES};
 use crate::danger::{self, Pattern};
 use crate::fold::YOUNG_MS;
-use crate::kinds::{Answer, Check, Fault, Landed, Oid, Project, Proof};
+use crate::kinds::{Answer, Check, Fault, Landed, Oid, Project, Proof, TestId};
 use crate::log::{Ending, Event, Tail};
 use crate::watch::SILENT_MS;
+use fleetd_infra::crypto::sha256_hex;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::File;
 use std::path::Path;
 
@@ -103,6 +104,16 @@ pub struct One {
     /// The type check, the lints and the secret scan: `passed`, `red`, `unanswered`, or `none` where the project has no such check.
     pub checks: BTreeMap<&'static str, &'static str>,
     pub parts: BTreeMap<String, PartOf>,
+    /// The files of the answered tests as one digest, for a reader who makes the same from the commit: a sum does not show one file
+    /// missing and another one twice. It is the sha256, in small hex letters, of the paths as the commit's tree names them, sorted by
+    /// their bytes, each once, a newline after every one, the last too: `printf '%s\n' PATHS | LC_ALL=C sort | sha256sum`. A test that ran
+    /// there, is carried or is red is in it; one without an answer is not. No field: two listed tests have one path, git did not name
+    /// the tree, or no test of a file is answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests_sha256: Option<String>,
+    /// The listed tests that are no file of that tree, like a command: the digest cannot hold them. No field: git did not name the tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tests_no_file: Option<Vec<String>>,
     /// When its tests were listed, when the newest answer that counts for it was told and when the oldest was; the newest row of the
     /// log; and when this was read. Milliseconds since 1970, 0: none.
     pub listed_ms: u64,
@@ -130,6 +141,8 @@ impl One {
             skipped: vec![],
             checks: BTreeMap::new(),
             parts: BTreeMap::new(),
+            tests_sha256: None,
+            tests_no_file: None,
             listed_ms: 0,
             answered_ms: 0,
             oldest_answer_ms: 0,
@@ -204,13 +217,35 @@ fn read(log: &Path, whole_on: &[Pattern]) -> Result<AnsweredState, Fault> {
     Err(Fault(format!("{}: its last line is cut, at byte {read_to}", log.display())))
 }
 
-/// [`One`] of `commit`, or with None of the newest head that stands green, by the log at `log` of this project.
-pub fn one(log: &Path, project: &Project, commit: Option<&Oid>, now_ms: u64) -> One {
-    let named = commit.map_or("", Oid::as_str);
-    told(log, project, commit, now_ms).unwrap_or_else(|why| One::not(&project.name, named, State::LogUnreadable, why.0, now_ms))
+/// The files of a commit, as git names them. None: it did not.
+type FilesAt<'a> = &'a dyn Fn(&Oid) -> Option<HashSet<String>>;
+
+/// [`One::tests_sha256`] and [`One::tests_no_file`] of the listed tests, each with whether it is answered.
+fn files_told<'a>(tests: impl Iterator<Item = (&'a TestId, bool)>, tree: &HashSet<String>) -> (Option<String>, Vec<String>) {
+    let (mut listed, mut answered, mut no_file, mut twice) = (HashSet::new(), BTreeSet::new(), vec![], false);
+    for (test, has_answer) in tests {
+        let path = format!("{}/{}", test.part(), test.name());
+        if !tree.contains(&path) {
+            no_file.push(test.to_string());
+            continue;
+        }
+        if has_answer {
+            answered.insert(format!("{path}\n"));
+        }
+        twice |= !listed.insert(path);
+    }
+    no_file.sort();
+    let text: String = answered.into_iter().collect();
+    ((!twice && !text.is_empty()).then(|| sha256_hex(text.as_bytes())), no_file)
 }
 
-fn told(log: &Path, project: &Project, commit: Option<&Oid>, now_ms: u64) -> Result<One, Fault> {
+/// [`One`] of `commit`, or with None of the newest head that stands green, by the log at `log` of this project.
+pub fn one(log: &Path, project: &Project, commit: Option<&Oid>, files_at: FilesAt, now_ms: u64) -> One {
+    let named = commit.map_or("", Oid::as_str);
+    told(log, project, commit, files_at, now_ms).unwrap_or_else(|why| One::not(&project.name, named, State::LogUnreadable, why.0, now_ms))
+}
+
+fn told(log: &Path, project: &Project, commit: Option<&Oid>, files_at: FilesAt, now_ms: u64) -> Result<One, Fault> {
     let state = read(log, &project.tests_whole_on)?;
     let last_ms = state.close.as_ref().map_or(0, |c| c.last_ms);
     let not = |commit: &str, s: State, why: String| One { log_ms: last_ms, ..One::not(&project.name, commit, s, why, now_ms) };
@@ -224,12 +259,12 @@ fn told(log: &Path, project: &Project, commit: Option<&Oid>, now_ms: u64) -> Res
         let Some(green) = newest(log, &state, required)? else {
             return Ok(not("", State::NoneGreen, format!("none of the newest {HEADS_BACK} listed heads of {} has every answer and none red", project.name)));
         };
-        return told_of(log, &state, project, &green, not);
+        return told_of(log, &state, project, &green, files_at, not);
     };
     if silent {
         return Ok(not(commit.as_str(), State::EngineNotRunning, still()));
     }
-    told_of(log, &state, project, commit, not)
+    told_of(log, &state, project, commit, files_at, not)
 }
 
 /// The newest listed head of main that has every answer and none red.
@@ -248,7 +283,7 @@ pub(crate) fn newest_green(log: &Path, project: Option<&Project>) -> Result<Opti
     newest(log, &state, project.map(RequiredChecks::from_project).unwrap_or_default())
 }
 
-fn told_of(log: &Path, state: &AnsweredState, project: &Project, commit: &Oid, not: impl Fn(&str, State, String) -> One) -> Result<One, Fault> {
+fn told_of(log: &Path, state: &AnsweredState, project: &Project, commit: &Oid, files_at: FilesAt, not: impl Fn(&str, State, String) -> One) -> Result<One, Fault> {
     let sha = commit.as_str();
     let required = RequiredChecks::from_project(project);
     let said = render_answered(log, state, &[sha.to_owned()], required, &[])?;
@@ -327,6 +362,12 @@ fn told_of(log: &Path, state: &AnsweredState, project: &Project, commit: &Oid, n
     one.unanswered_names = open.into_iter().take(NAMED).cloned().collect();
     one.skipped = state.reads_at(last).into_keys().filter(|t| skips.get(t) == Some(&true)).map(|t| state.tests[t as usize].to_string()).filter(|n| stand.open.binary_search(n).is_ok()).collect();
     one.skipped.sort();
+    if let Some(tree) = files_at(commit) {
+        let answered = |t: &TestId| stand.open.binary_search(&t.to_string()).is_err();
+        let listed = state.reads_at(last);
+        let (digest, no_file) = files_told(listed.keys().map(|t| &state.tests[*t as usize]).map(|t| (t, answered(t))), &tree);
+        (one.tests_sha256, one.tests_no_file) = (digest, Some(no_file));
+    }
     one.complete = stand.open.is_empty();
     one.state = match (one.complete, stand.red.is_empty()) {
         (true, true) => State::Green,
@@ -457,6 +498,52 @@ mod tests {
         // The number, the names and the words say one thing: a check is no test.
         assert!(one.unanswered == 0 && one.unanswered_names.is_empty(), "{one:?}");
         assert!(one.why.contains(" 0 without an answer") && one.why.contains("its type check has no answer yet"), "{one:?}");
+    }
+
+    /// danger: release: one file is missing among the answered tests and another is counted twice, the sum is right and it ships
+    #[test]
+    fn the_digest_is_that_of_the_answered_files_or_is_not_there() {
+        // The paths of the toy's tests are PART/NAME; "web_a" has no file in the first tree.
+        let sum = |paths: &[&str]| Some(sha256_hex(paths.iter().map(|p| format!("{p}\n")).collect::<String>().as_bytes()));
+        let toy = Toy::new("digest", &first_green());
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(toy.0.join("toy")).args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"]).args(args).output().unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8(out.stdout).unwrap().trim().to_owned()
+        };
+        assert_eq!((toy.at(1).tests_sha256, toy.at(1).tests_no_file), (None, None), "no store, no digest");
+        std::fs::create_dir_all(toy.0.join("toy/api")).unwrap();
+        git(&["init", "-q"]);
+        for name in ["two", "one", "no test"] {
+            std::fs::write(toy.0.join("toy/api").join(name), "").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "one"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        // The log speaks of that commit now.
+        let on_head = |rows: &[Value]| {
+            toy.write(rows);
+            let text = std::fs::read_to_string(toy.log()).unwrap().replace(&sha(1), &head);
+            std::fs::write(toy.log(), text).unwrap();
+            heads::at(&toy.0.join("toy.json"), Some(&head.clone().try_into().unwrap()), NOW)
+        };
+        let one = on_head(&first_green());
+        assert_eq!((one.state, &one.tests_sha256, one.tests_no_file), (State::Green, &sum(&["api/one", "api/two"]), Some(vec!["web s web_a".to_owned()])));
+        // A test that is listed alone is not in it, a red one is.
+        let mut rows = vec![landed(1, &["api/a"]), listed(1, &[("one", "d1"), ("two", "d2")]), ran(1, "two", "d2", "failed")];
+        rows.extend(checks(1));
+        let one = on_head(&rows);
+        assert_eq!((one.unanswered, one.red.len(), one.tests_sha256), (1, 1, sum(&["api/two"])), "{}", one.why);
+        // Two programs over one file: the digest cannot say that both answered.
+        let other = json!(["api", "other", "one"]);
+        let mut rows = first_green();
+        rows[1]["listed"]["reads"].as_array_mut().unwrap().push(json!([other, "d1"]));
+        rows.push(said(1, json!({"test": other}), "passed", Some("d1")));
+        let one = on_head(&rows);
+        assert_eq!((one.state, one.tests, one.tests_sha256), (State::Green, 4, None));
+        // Git does not know the commit.
+        toy.write(&first_green());
+        assert_eq!((toy.at(1).state, toy.at(1).tests_sha256), (State::Green, None));
     }
 
     /// danger: release: a red whose change stays on main on somebody's word is passed over as known, and it ships

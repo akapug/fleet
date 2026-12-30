@@ -1758,13 +1758,13 @@ mod tests {
             // Fleet keys in hooks_catalog() still resolve as present on a bound release.
             assert_eq!(tables_hold(&running, "state_claim.enabled", true, None), Ok(Some("setting")));
             // Fab keys omitted by hooks_catalog() MUST report settings catalog unread when fab-defaults.json is absent,
-            // never Ok(None) (which would let a false "work.spare_rooms does not exist" claim pass).
+            // never Ok(None) (which would let a false "work.gone_room_h does not exist" claim pass).
             assert_eq!(
-                tables_hold(&running, "work.spare_rooms", true, None),
+                tables_hold(&running, "work.gone_room_h", true, None),
                 Err("settings catalog".to_string()),
                 "bound release missing fab-defaults.json must mark settings catalog unread"
             );
-            let got = read_exists(&ctx_at(&fixture, None), "work.spare_rooms", None).unwrap();
+            let got = read_exists(&ctx_at(&fixture, None), "work.gone_room_h", None).unwrap();
             assert_eq!(got["holds"], Value::Null, "{got}");
             assert!(got["source"].as_str().unwrap_or("").contains("settings catalog"), "{got}");
             return;

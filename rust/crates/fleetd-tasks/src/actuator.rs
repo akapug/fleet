@@ -2163,7 +2163,11 @@ pub fn row_reason_in(row: &Value, seat: &str, global: Option<&Path>) -> Result<O
 
 /// Same as [`row_reason_in`], reading a row map in place without cloning into a `Value`.
 pub fn row_reason_map_in(row: &Map<String, Value>, seat: &str, global: Option<&Path>) -> Result<Option<(String, bool)>, &'static str> {
-    if let Some(hold) = row_hold_map_in(row, Some(seat), global)? {
+    row_reason_map_in_at(row, seat, global, f64::NAN)
+}
+
+pub fn row_reason_map_in_at(row: &Map<String, Value>, seat: &str, global: Option<&Path>, now: f64) -> Result<Option<(String, bool)>, &'static str> {
+    if let Some(hold) = row_hold_map_in_at(row, Some(seat), global, now)? {
         return Ok(Some(hold));
     }
     let owner = row.get("owner").map(py_str).unwrap_or_default();
@@ -2175,15 +2179,15 @@ pub fn row_reason_map_in(row: &Map<String, Value>, seat: &str, global: Option<&P
 
 /// Why no seat may be offered the row, None when one may. The lead checks work before proposing an owner: no claim (even the
 /// current holder's) can be reused, and an unread blocker is not evidence of readiness.
-pub(crate) fn offer_hold_in(row: &Value, global: Option<&Path>) -> Option<String> {
+pub(crate) fn offer_hold_in_at(row: &Value, global: Option<&Path>, now: f64) -> Option<String> {
     let map = row.as_object()?;
-    match row_hold_map_in(map, None, global) {
+    match row_hold_map_in_at(map, None, global, now) {
         Ok(hold) => hold.map(|(why, _)| why),
         Err(why) => Some(why.to_owned()),
     }
 }
 
-pub(crate) fn row_hold_map_in(row: &Map<String, Value>, seat: Option<&str>, global: Option<&Path>) -> Result<Option<(String, bool)>, &'static str> {
+pub(crate) fn row_hold_map_in_at(row: &Map<String, Value>, seat: Option<&str>, global: Option<&Path>, now: f64) -> Result<Option<(String, bool)>, &'static str> {
     let refs: Vec<&str> = row.get("refs").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     for &r in &refs {
         if let Some(holder) = r.strip_prefix("claimed:") {
@@ -2208,15 +2212,18 @@ pub(crate) fn row_hold_map_in(row: &Map<String, Value>, seat: Option<&str>, glob
             return Ok(Some((format!("waiting on lane {lane}"), false)));
         }
     }
-    if let Some((why, unknown)) = row_block_map_at(row, global).map_err(|()| "row ownership or blocker schema unread")? {
+    if let Some((why, unknown)) = row_block_map_at_now(row, global, now).map_err(|()| "row ownership or blocker schema unread")? {
         return Ok(Some((format!("blocked ({why})"), unknown)));
     }
     Ok(None)
 }
 
-/// Wrapper over [`row_block_at`] returning `Option<(why, unknown)>` without a unit `Err`.
-pub fn row_blocker_in(row: &Value, global: Option<&Path>) -> Option<(String, bool)> {
-    row_block_at(row, global).ok().flatten()
+/// Wrapper over [`row_block_map_at_now`] returning `Option<(why, unknown)>` without a unit `Err`.
+pub fn row_blocker_in(row: &Value, global: Option<&Path>, now: Option<f64>) -> Option<(String, bool)> {
+    match row.as_object() {
+        Some(map) => row_block_map_at_now(map, global, now.unwrap_or(f64::NAN)).ok().flatten(),
+        None => None,
+    }
 }
 
 pub(crate) fn row_block(row: &Value) -> Result<Option<(String, bool)>, ()> {
@@ -2231,7 +2238,11 @@ pub(crate) fn row_block_at(row: &Value, global: Option<&Path>) -> Result<Option<
 }
 
 pub(crate) fn row_block_map_at(row: &Map<String, Value>, global: Option<&Path>) -> Result<Option<(String, bool)>, ()> {
-    row_block_map_in(row, global, crate::archive::home_dir)
+    row_block_map_at_now(row, global, f64::NAN)
+}
+
+pub(crate) fn row_block_map_at_now(row: &Map<String, Value>, global: Option<&Path>, now: f64) -> Result<Option<(String, bool)>, ()> {
+    row_block_map_in_at(row, global, crate::archive::home_dir, now)
 }
 
 fn fleet_global_dir() -> Option<PathBuf> {
@@ -2241,15 +2252,16 @@ fn fleet_global_dir() -> Option<PathBuf> {
 #[cfg(test)]
 fn row_block_in(row: &Value, archives: impl FnOnce() -> Option<PathBuf>) -> Result<Option<(String, bool)>, ()> {
     match row.as_object() {
-        Some(map) => row_block_map_in(map, None, archives),
+        Some(map) => row_block_map_in_at(map, None, archives, f64::NAN),
         None => Ok(None),
     }
 }
 
-fn row_block_map_in(
+fn row_block_map_in_at(
     row: &Map<String, Value>,
     global: Option<&Path>,
     archives: impl FnOnce() -> Option<PathBuf>,
+    now: f64,
 ) -> Result<Option<(String, bool)>, ()> {
     let empty = Vec::new();
     let blockers = match row.get("operation_blockers") {
@@ -2286,9 +2298,9 @@ fn row_block_map_in(
         }
     }
     let found = match block_words(row, global, archives) {
-        Ok((archived_events, extra)) => fleetd_bones::row_block::active_row_block(row, &archived_events, |by| {
+        Ok((archived_events, extra)) => fleetd_bones::row_block::active_row_block_at(row, &archived_events, |by| {
             fleetd_bones::row_block::is_row_owner_or_extra(row, by, &extra)
-        }),
+        }, now),
         Err(why) => return Ok(Some((why, true))),
     };
     Ok(found.map(|reason| (format!("blocked: {reason}"), false)))
@@ -3198,7 +3210,7 @@ mod work_status_tests {
         for authorized in ["alpha-lead", "integrator-a", "Boss"] {
             let row = make(authorized);
             assert_eq!(
-                row_block_map_in(row.as_object().unwrap(), Some(&fleet_global), || Some(fab_archives.clone())).unwrap(),
+                row_block_map_in_at(row.as_object().unwrap(), Some(&fleet_global), || Some(fab_archives.clone()), f64::NAN).unwrap(),
                 None,
                 "row_block_map_in must resolve {authorized} from fleet_global even when archives live under fab_global"
             );
@@ -3251,9 +3263,9 @@ mod work_status_tests {
             "id": "task/4", "owner": "seat-a",
             "comments": [{"by": "seat-a", "at": 100.0, "text": "BLOCKED: waits on owner approval"}]
         });
-        assert!(row_blocker_in(&own_cap, None).is_none());
-        assert!(row_blocker_in(&unblocked_by_owner, None).is_none());
-        assert!(row_blocker_in(&handoff_after_block, None).is_none());
-        assert!(row_blocker_in(&control_real_block, None).is_some());
+        assert!(row_blocker_in(&own_cap, None, None).is_none());
+        assert!(row_blocker_in(&unblocked_by_owner, None, None).is_none());
+        assert!(row_blocker_in(&handoff_after_block, None, None).is_none());
+        assert!(row_blocker_in(&control_real_block, None, None).is_some());
     }
 }

@@ -9,13 +9,14 @@
 //! A cursor is `(epoch, projects, seq)`. Past it, an answer carries the changed bodies, at most
 //! 4 MB of them. A cursor from another epoch, another project set, or no cursor at
 //! all gets the manifest instead (`{item: sha256}`), and the node asks for the bodies it lacks by
-//! name (`want`). With nothing new the call holds, looking again every `replica.tick_ms`, until
+//! name (`want`). With nothing new the call holds, looking again every 1000 ms, until
 //! the default hold of 25s (clamped to four fifths of the handler deadline). The route table marks this op
 //! `waits`, so a held call parks out of the call pool.
+//!
+//! Every item below uses the feed's built-in constants (`STATE_RECORDS`, `DEFAULT_PAGE_BYTES`,
+//! `DEFAULT_HOLD_MS`, `DEFAULT_TICK_MS`); `projects` defaults to empty unless the caller asks for
+//! specific projects in the request.
 
-use crate::settings::catalog::Catalog;
-use crate::settings::products::Product;
-use crate::settings::val;
 use crate::store_model::{scoped_roots, StoreRoot};
 use crate::time;
 use base64ct::{Base64, Encoding};
@@ -32,11 +33,8 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// The op this duty answers; its route row is duty 11's in the route table.
-pub const OPS: [&str; 1] = ["replica.since"];
+pub const OPS: &[&str] = &["replica.since"];
 
-/// The settings this feed reads (`fleetd/defaults.d/fleetd.json`): every number a team might change.
-const TICK_KEY: &str = "replica.tick_ms";
-const PROJECTS_KEY: &str = "replica.projects";
 const STATE_RECORDS: &[&str] = &[
     "burn-flags.json",
     "even-pace.json",
@@ -202,7 +200,6 @@ enum AnswerPlan {
 /// Duty 11's replica feed: `replica.since` over one state root.
 pub struct ReplicaDuty {
     state_root: PathBuf,
-    fleet: Product,
     fab_home: Option<PathBuf>,
     epoch: String,
     /// Serializes disk inventory walks and file hashes so concurrent refreshes never apply stale
@@ -211,6 +208,7 @@ pub struct ReplicaDuty {
     held: Mutex<Held>,
     held_entries: AtomicUsize,
     held_bytes: AtomicU64,
+    tick_ms: u64,
 }
 
 // Only the single-caller regression test can attribute contention to the reader itself.
@@ -234,48 +232,28 @@ impl ReplicaDuty {
 
     /// As `new`, with fab's home named explicitly (its `_global/settings.json` is `settings/fab.json`).
     pub fn with_fab_home(state_root: &Path, fab_home: Option<&Path>) -> Self {
-        let (fleet_cat, _) = Catalog::shipped_merged_arcs();
         Self {
             state_root: state_root.to_path_buf(),
-            fleet: Product::fleet(state_root, fab_home, fleet_cat),
             fab_home: fab_home.map(Path::to_path_buf),
             epoch: crypto::hex_encode(&crypto::random_bytes::<16>().unwrap_or([0; 16])),
             refresh_lock: Mutex::new(()),
             held: Mutex::new(Held::default()),
             held_entries: AtomicUsize::new(0),
             held_bytes: AtomicU64::new(0),
+            tick_ms: DEFAULT_TICK_MS,
         }
+        .with_tick_ms(DEFAULT_TICK_MS)
+    }
+
+    /// Set the hold poll interval (in milliseconds).
+    pub fn with_tick_ms(mut self, ms: u64) -> Self {
+        self.tick_ms = ms.max(1);
+        self
     }
 
     fn sync_snapshot(&self, held: &Held) {
         self.held_entries.store(held.rows.len(), Ordering::Relaxed);
         self.held_bytes.store(held.heap_bytes(), Ordering::Relaxed);
-    }
-
-    /// `feed.setting(key)`: the fleet fold's lookup over the host override and the shipped catalog.
-    fn setting(&self, key: &str) -> Option<val::Value> {
-        self.fleet.lookup(key, None).map(|(v, _)| v)
-    }
-
-    fn setting_u64(&self, key: &str, fallback: u64) -> u64 {
-        self.setting(key)
-            .and_then(|v| val::as_i64(&v))
-            .filter(|n| *n > 0)
-            .map(|n| n as u64)
-            .unwrap_or(fallback)
-    }
-
-    fn words(&self, key: &str) -> Vec<String> {
-        let value = self.setting(key);
-        let Some(rows) = value.as_ref().and_then(val::as_list) else {
-            return Vec::new();
-        };
-        rows.iter()
-            .filter_map(|v| match v {
-                val::Value::Str(s) => Some(s.clone()),
-                _ => None,
-            })
-            .collect()
     }
 
     fn settings_files(&self) -> Vec<(&'static str, PathBuf)> {
@@ -637,7 +615,7 @@ impl Duty for ReplicaDuty {
     }
 
     fn ops(&self) -> &[&'static str] {
-        &OPS
+        OPS
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -651,7 +629,7 @@ impl Duty for ReplicaDuty {
             Some(_) => return Err(invalid()),
         };
         let projects: Vec<String> = match request.get("projects") {
-            None | Some(Value::Null) => self.words(PROJECTS_KEY),
+            None | Some(Value::Null) => Vec::new(),
             Some(Value::Array(rows)) if rows.iter().all(|p| p.as_str().is_some_and(segment_ok)) => {
                 let mut got: Vec<String> = rows
                     .iter()
@@ -682,7 +660,7 @@ impl Duty for ReplicaDuty {
             },
         };
         let page = DEFAULT_PAGE_BYTES;
-        let tick = Duration::from_millis(self.setting_u64(TICK_KEY, DEFAULT_TICK_MS));
+        let tick = Duration::from_millis(self.tick_ms);
         let hold = Duration::from_millis(hold_ms).min(call.left().mul_f64(0.8));
         let deadline = Instant::now() + hold;
         let before_seq = cursor.and_then(|c| c.get("seq").and_then(Value::as_u64));

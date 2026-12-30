@@ -1,0 +1,155 @@
+diff --git a/src/devices/src/virtio/vsock/tsi_dgram/mod.rs b/src/devices/src/virtio/vsock/tsi_dgram/mod.rs
+index 1f2e87a..558a894 100644
+--- a/src/devices/src/virtio/vsock/tsi_dgram/mod.rs
++++ b/src/devices/src/virtio/vsock/tsi_dgram/mod.rs
+@@ -50,6 +50,9 @@ pub struct TsiDgramProxy {
+     pub status: ProxyStatus,
+     pub(crate) pending_error: AtomicI32,
+     pub(crate) listening: bool,
++    /// own-kernel: where the guest has sent to. Only those are heard: nobody else reaches a UDP socket of the guest.
++    #[cfg(unix)]
++    pub(crate) asked: std::collections::HashSet<(std::net::IpAddr, u16)>,
+     pub(crate) family: AddressFamily,
+     pub(crate) protocol: u32,
+     /// The guest RX queue ran dry while the host socket may still be
+diff --git a/src/devices/src/virtio/vsock/tsi_dgram/unix.rs b/src/devices/src/virtio/vsock/tsi_dgram/unix.rs
+index 1b915a6..444e56a 100644
+--- a/src/devices/src/virtio/vsock/tsi_dgram/unix.rs
++++ b/src/devices/src/virtio/vsock/tsi_dgram/unix.rs
+@@ -139,6 +139,7 @@ pub(crate) fn create(
+         status: ProxyStatus::Idle,
+         pending_error: std::sync::atomic::AtomicI32::new(0),
+         listening: false,
++        asked: Default::default(),
+         family,
+         protocol: req.protocol,
+         rx_starved: false,
+@@ -183,6 +184,31 @@ fn record_socket_error(proxy: &super::TsiDgramProxy, error: Errno) {
+     record_socket_error_at(&proxy.pending_error, error);
+ }
+ 
++/// own-kernel: an address as `asked` keeps it. To send to the unspecified address is to send to this computer.
++fn peer(a: &SockaddrStorage) -> Option<(std::net::IpAddr, u16)> {
++    let (ip, port): (std::net::IpAddr, u16) = if let Some(v4) = a.as_sockaddr_in() {
++        (v4.ip().into(), v4.port())
++    } else {
++        let v6 = a.as_sockaddr_in6()?;
++        (v6.ip().into(), v6.port())
++    };
++    let ip = match ip {
++        std::net::IpAddr::V4(v4) if v4.is_unspecified() => Ipv4Addr::LOCALHOST.into(),
++        std::net::IpAddr::V6(v6) if v6.is_unspecified() => std::net::Ipv6Addr::LOCALHOST.into(),
++        other => other,
++    };
++    Some((ip, port))
++}
++
++fn remember(proxy: &mut super::TsiDgramProxy, a: &SockaddrStorage) {
++    if let Some(who) = peer(a) {
++        if proxy.asked.len() >= 4096 {
++            proxy.asked.clear();
++        }
++        proxy.asked.insert(who);
++    }
++}
++
+ /// Receive one datagram from the host socket into the proxy scratch buffer,
+ /// prefixed with its TSI datagram header. Returns the frame length on
+ /// success; `RecvPkt::Error` when the socket holds nothing readable.
+@@ -278,6 +304,12 @@ pub(crate) fn recv_datagram(proxy: &mut super::TsiDgramProxy) -> RecvPkt {
+             }
+         }
+     };
++    // own-kernel: UDP from somebody the guest never sent to is dropped (ping's sockets get only their own answers).
++    if matches!(proxy.protocol, 0 | 17)
++        && !address.as_ref().and_then(peer).is_some_and(|who| proxy.asked.contains(&who))
++    {
++        return RecvPkt::Error;
++    }
+     finish_receive(buf, count, truncated, address, info)
+ }
+ 
+@@ -346,27 +378,22 @@ pub(crate) fn bind_datagram(
+     req: TsiBindReq,
+     host_port_map: &Option<HashMap<u16, u16>>,
+ ) -> Result<ProxyUpdate, i32> {
++    let _ = host_port_map; // ping's identifier (ICMP) is not such a name and stays
+     let addr: SockaddrStorage = if let Some(inet) = req.addr.as_sockaddr_in() {
+         if proxy.family != AddressFamily::Inet {
+             return Err(-super::super::tsi_wire::EAFNOSUPPORT);
+         }
+-        let port = host_port_map
+-            .as_ref()
+-            .filter(|_| matches!(proxy.protocol, 0 | 17))
+-            .and_then(|map| map.get(&inet.port()))
+-            .copied()
+-            .unwrap_or(inet.port());
++        // own-kernel: a port the guest names is never taken on the host, so none of its UDP servers stands there under a
++        // name anybody knows. The guest keeps the name; what it sends goes out from a port the host picks.
++        let port = if matches!(proxy.protocol, 0 | 17) { 0 } else { inet.port() };
+         SocketAddrV4::new(inet.ip(), port).into()
+     } else if let Some(inet) = req.addr.as_sockaddr_in6() {
+         if proxy.family != AddressFamily::Inet6 {
+             return Err(-super::super::tsi_wire::EAFNOSUPPORT);
+         }
+-        let port = host_port_map
+-            .as_ref()
+-            .filter(|_| matches!(proxy.protocol, 0 | 17))
+-            .and_then(|map| map.get(&inet.port()))
+-            .copied()
+-            .unwrap_or(inet.port());
++        // own-kernel: a port the guest names is never taken on the host, so none of its UDP servers stands there under a
++        // name anybody knows. The guest keeps the name; what it sends goes out from a port the host picks.
++        let port = if matches!(proxy.protocol, 0 | 17) { 0 } else { inet.port() };
+         SocketAddrV6::new(inet.ip(), port, inet.flowinfo(), inet.scope_id()).into()
+     } else {
+         return Err(-super::super::tsi_wire::EOPNOTSUPP);
+@@ -394,6 +421,7 @@ pub(crate) fn do_connect(
+     req: TsiConnectReq,
+ ) -> ProxyUpdate {
+     debug!("connect: addr={}", req.addr);
++    remember(proxy, &req.addr);
+     let res = match connect(proxy.fd.as_raw_fd(), &req.addr) {
+         Ok(()) => {
+             debug!("connect: Connected");
+@@ -554,6 +582,7 @@ pub(crate) fn send_datagram(
+             return ProxyUpdate::default();
+         }
+     }
++    remember(proxy, &addr);
+     #[cfg(target_os = "macos")]
+     let flags = MsgFlags::empty();
+     #[cfg(target_os = "linux")]
+diff --git a/src/devices/src/virtio/vsock/tsi_stream/unix.rs b/src/devices/src/virtio/vsock/tsi_stream/unix.rs
+index 0fca141..a90ad4f 100644
+--- a/src/devices/src/virtio/vsock/tsi_stream/unix.rs
++++ b/src/devices/src/virtio/vsock/tsi_stream/unix.rs
+@@ -225,6 +225,12 @@ fn try_listen(
+         return 0;
+     }
+ 
++    // own-kernel: nothing the guest listens on over IP is opened on the host. EPERM is the answer the guest kernel takes
++    // as "listen here, inside only" (docs/tsi-protocol.md, TCP host publication).
++    if req.addr.as_sockaddr_in().is_some() || req.addr.as_sockaddr_in6().is_some() {
++        return -libc::EPERM;
++    }
++
+     let addr: SockaddrStorage = if let Some(port_map) = host_port_map {
+         match remap_listen_addr(&req.addr, port_map) {
+             Ok(addr) => addr,
+diff --git a/src/devices/src/virtio/fs/linux/passthrough.rs b/src/devices/src/virtio/fs/linux/passthrough.rs
+index 54a5b3e..e05a87a 100644
+--- a/src/devices/src/virtio/fs/linux/passthrough.rs
++++ b/src/devices/src/virtio/fs/linux/passthrough.rs
+@@ -940,7 +940,9 @@ impl FileSystem for PassthroughFs {
+             self.writeback.store(true, Ordering::Relaxed);
+         }
+ 
+-        if capable.contains(FsOptions::SUBMOUNTS) {
++        // own-kernel -r: the host's mounts are not announced. The guest would hang an automount on each, and its overlayfs
++        // answers "Object is remote" for one in a lower folder. Without -r they are: files of two mounts stay apart.
++        if capable.contains(FsOptions::SUBMOUNTS) && std::env::var_os("OWN_KERNEL_ONE_FS").is_none() {
+             opts |= FsOptions::SUBMOUNTS;
+             self.announce_submounts.store(true, Ordering::Relaxed);
+         }
+     }

@@ -49,9 +49,7 @@ fn blind(why: &str) -> Option<&'static str> {
     }
 }
 
-fn is_sha(s: &str) -> bool {
-    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
+use fleetd_infra::crypto::is_full_sha as is_sha;
 
 fn short(s: &str) -> &str {
     &s[..s.len().min(12)]
@@ -474,7 +472,7 @@ fn trailer_refusal(label: &str, evidence: Result<Option<String>, String>, visibi
             } else {
                 ""
             };
-            format!("is not proven private ({cause}){next}")
+            format!("is not proven private ({cause}){}{next}", hostpath::blind(&cause))
         }
     };
     Some(format!("{TRAILERS} REFUSED: outgoing commit {} carries a Fleet-* line; {label} {why}", short(&sha)))
@@ -843,10 +841,16 @@ fn judge_push(global: Option<&Path>, repo: &Repo, name: &str, url: Option<&str>,
 }
 
 /// `fleetd commit-guard shared-history [--catch-up-timeout=SECONDS] [remote [url]]`, the pre-push ref lines on stdin. `argv` reads
-/// the git push this runs under (`push_argv` in a hook; a test hands its own).
+/// the git push this runs under (`push_argv` in a hook; a test hands its own). The live door is `with_modes` through dispatch;
+/// this no-global entry serves the tests.
+#[doc(hidden)]
 pub fn main(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write, argv: &dyn Fn() -> Option<Vec<String>>) -> i32 {
     with_modes(args, repo, stdin, err, argv, None)
 }
+
+/// The answer of a refusal that is only for want of who can see the remote. It is a no like any other; but the hook goes on to its
+/// other rungs, so that a finding which no reading cures is said in the same push, and refuses at its end.
+pub(super) const NOT_READ: i32 = 75;
 
 pub(super) fn with_modes(args: &[String], repo: &Repo, stdin: &mut dyn Read, err: &mut dyn Write, argv: &dyn Fn() -> Option<Vec<String>>, global: Option<&Path>) -> i32 {
     let mut args = args.to_vec();
@@ -886,10 +890,11 @@ pub(super) fn with_modes(args: &[String], repo: &Repo, stdin: &mut dyn Read, err
     let found = argv();
     match judge_push(global, repo, args.first().map_or("", String::as_str), args.get(1).map(String::as_str), &pushes, catch_up_s, found.as_deref(), &probe_path) {
         Ok((refused, lines)) => {
+            let only_unread = refused && fleetd_land::enter_merge::only_blind(&lines.join("\n"));
             for l in lines {
                 let _ = writeln!(err, "{l}");
             }
-            i32::from(refused)
+            if only_unread { NOT_READ } else { i32::from(refused) }
         }
         Err(why) => {
             let _ = writeln!(err, "{TAG} REFUSED: history check failed — {why}");
@@ -938,9 +943,9 @@ mod tests {
         let said = |state, why: &str| trailer_refusal("origin", tagged(), || (state, why.to_owned()));
         assert!(said("PUBLIC", "").unwrap().contains("is PUBLIC"));
         let failed = said("UNKNOWN", "gh repo view timed out after 30s, twice").unwrap();
-        assert!(failed.contains("not proven private (gh repo view timed out after 30s, twice)") && failed.contains("same `git push` again"), "{failed}");
+        assert!(failed.contains("not proven private (gh repo view timed out after 30s, twice)") && failed.contains("same `git push` again") && fleetd_land::enter_merge::only_blind(&failed), "{failed}");
         let elsewhere = said("UNKNOWN", hostpath::NOT_GITHUB).unwrap();
-        assert!(elsewhere.contains("not proven private") && elsewhere.contains("`git fetch origin <branch>`"), "{elsewhere}");
+        assert!(elsewhere.contains("not proven private") && elsewhere.contains("`git fetch origin <branch>`") && !fleetd_land::enter_merge::only_blind(&elsewhere), "{elsewhere}");
         assert!(said("PRIVATE", "").is_none());
         let unexpected = || panic!("visibility should not be queried without a positive message finding");
         assert!(trailer_refusal("origin", Ok(None), unexpected).is_none());

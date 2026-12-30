@@ -9,6 +9,11 @@
   ],
   "guards": [
     {
+      "id": "foreign-turn",
+      "purpose": "Lets a turn that somebody outside asked for do only what stands on a short list",
+      "lost": "a guest could have an agent delete, spend or read keys"
+    },
+    {
       "id": "hub-cost",
       "purpose": "Stops heavy commands on the shared computer",
       "lost": "one heavy command can slow the computer for every agent",
@@ -159,6 +164,11 @@
       "id": "public-push/no-such-remote",
       "purpose": "Refuses a push to an unknown address",
       "lost": "a push can go to an address nobody knows"
+    },
+    {
+      "id": "public-push/kept-main",
+      "purpose": "Stops agents merging where people keep main",
+      "lost": "an agent can merge a request that you wanted to merge yourself"
     },
     {
       "id": "class-brief/angles",

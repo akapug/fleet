@@ -32,13 +32,48 @@ fn is_row_number(t: &str) -> bool {
     t.bytes().all(|b| b.is_ascii_digit()) && t.len() < ID_SHOWN
 }
 
+fn could_be_a_made_up_end(t: &str) -> bool {
+    t.len() > ID_SHOWN && t.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn scan_tails(store: &ChatStore, tids: &[String], hits: &Hits, faults: &BTreeSet<String>) -> BTreeMap<String, Option<String>> {
+    let mut tails: BTreeMap<String, Option<String>> = BTreeMap::new();
+    if !faults.is_empty() {
+        return tails;
+    }
+    let stands_nowhere = |t: &str| hits.get(t).map(Vec::is_empty).unwrap_or(true);
+    let prefixes: Vec<String> = tids.iter()
+        .filter(|t| could_be_a_made_up_end(t) && stands_nowhere(t))
+        .map(|t| t[..ID_SHOWN].to_string())
+        .collect();
+    if prefixes.is_empty() {
+        return tails;
+    }
+    let (second, second_faults) = scan(store, &prefixes, false);
+    if !second_faults.is_empty() {
+        return tails;
+    }
+    for t in tids.iter().filter(|t| could_be_a_made_up_end(t) && stands_nowhere(t)) {
+        let begins: BTreeSet<&String> = second.get(&t[..ID_SHOWN])
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+            .iter()
+            .map(|h| &h.0)
+            .collect();
+        let one: Vec<String> = begins.iter().copied().cloned().collect();
+        tails.insert(t.clone(), if one.len() == 1 { one.into_iter().next() } else { None });
+    }
+    tails
+}
+
 /// (row id, room) or the refusal sentence, one per id in order.
 pub fn locate_rows(store: &ChatStore, ids: &[String], verb: &str) -> Vec<Result<(String, String), String>> {
     let tids: Vec<String> = ids.iter().map(|t| t.trim().to_string()).collect();
     let (hits, faults) = scan(store, &tids, false);
+    let tails = scan_tails(store, &tids, &hits, &faults);
     tids.iter()
         .map(|t| {
-            resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)
+            resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb, &tails)
                 .map(|(rid, rooms)| (rid, rooms.into_iter().next().unwrap_or_default()))
         })
         .collect()
@@ -109,10 +144,11 @@ pub(crate) fn locate_rows_for_seat(
 ) -> Vec<Result<(String, String), String>> {
     let tids: Vec<String> = ids.iter().map(|t| t.trim().to_string()).collect();
     let (hits, faults) = scan(store, &tids, false);
+    let tails = scan_tails(store, &tids, &hits, &faults);
     let mut scope: Option<(BTreeSet<String>, BTreeSet<String>)> = None;
     tids.iter()
         .map(|t| {
-            let (rid, rooms) = resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)?;
+            let (rid, rooms) = resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb, &tails)?;
             if rooms.len() <= 1 || seat.trim().is_empty() {
                 return Ok((rid, rooms.into_iter().next().unwrap_or_default()));
             }
@@ -136,9 +172,10 @@ pub(crate) fn locate_rows_for_ack(
 ) -> Vec<Result<(String, String), String>> {
     let tids: Vec<String> = ids.iter().map(|t| t.trim().to_string()).collect();
     let (hits, faults) = scan(store, &tids, false);
+    let tails = scan_tails(store, &tids, &hits, &faults);
     tids.iter()
         .map(|t| {
-            let (rid, rooms) = resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb)?;
+            let (rid, rooms) = resolve_rooms(t, hits.get(t).map(Vec::as_slice).unwrap_or(&[]), &faults, verb, &tails)?;
             if rooms.len() <= 1 || seat.trim().is_empty() {
                 return Ok((rid, rooms.into_iter().next().unwrap_or_default()));
             }
@@ -226,6 +263,7 @@ fn resolve_rooms(
     hits: &[(String, String, bool)],
     faults: &BTreeSet<String>,
     verb: &str,
+    tails: &BTreeMap<String, Option<String>>,
 ) -> Result<(String, Vec<String>), String> {
     if tid.is_empty() {
         return Err(format!("{verb} needs a message id (fleet chat read shows ids)"));
@@ -241,7 +279,10 @@ fn resolve_rooms(
     let chosen: Vec<&(String, String, bool)> = if exact.is_empty() { hits.iter().collect() } else { exact };
     if chosen.is_empty() {
         return Err(if faults.is_empty() {
-            no_match(tid)
+            match tails.get(tid).and_then(Option::as_ref) {
+                Some(full) => format!("{}; the row that begins so is {}", no_match(tid), full),
+                None => no_match(tid),
+            }
         } else {
             format!("cannot prove {} is absent \u{2014} {} could not be read; repair that and retry rather than re-typing the id", py_quote(tid), kinds())
         });

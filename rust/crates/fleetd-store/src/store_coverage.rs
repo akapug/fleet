@@ -85,7 +85,7 @@ fn setting_strings(settings: &Product, key: &str, now: f64) -> Vec<String> {
 
 /// `store.coverage_files`, those that are there and those that are not. `{repo}` is the checkout the caller stands in, or
 /// its directory outside one.
-fn default_paths(_settings: &Product, cwd: &str, _now: f64) -> (Vec<String>, Vec<String>) {
+fn default_paths(cwd: &str) -> (Vec<String>, Vec<String>) {
     let home = store_obs::home_dir().unwrap_or_default();
     let checkout = Path::new(cwd).ancestors().find(|d| d.join(".git").exists()).unwrap_or(Path::new(cwd));
     ["{repo}/AGENTS.md"]
@@ -327,7 +327,7 @@ fn lens_of(path: &str, project: Option<&str>, registry: &RegistryLens) -> Option
 fn build_lane(state_root: &Path, lens: Option<&str>, now: f64) -> LaneView {
     let lane = store_jit::lane(state_root, lens, now);
     let census = Census::load(state_root);
-    let rank_multi = store_resolve::rank_multi(state_root);
+    let rank_multi = store_resolve::RANK_MULTI;
     // live = load_all(project=lens, scope_fence=bool(lens)): injectable + unexpired + dormant kept
     let live: Vec<StoreEntry> = store_model::load_all_rows(state_root, lens, now)
         .into_iter()
@@ -428,7 +428,6 @@ struct ClauseReport {
 
 fn coverage(
     state_root: &Path,
-    settings: &Product,
     registry: &RegistryLens,
     paths: &[String],
     project: Option<&str>,
@@ -436,7 +435,7 @@ fn coverage(
     now: f64,
 ) -> Result<ClauseReport, Refusal> {
     let (paths, absent) = if paths.is_empty() {
-        default_paths(settings, cwd, now)
+        default_paths(cwd)
     } else {
         (paths.iter().map(|p| Path::new(cwd).join(p).to_string_lossy().into_owned()).collect(), Vec::new())
     };
@@ -810,7 +809,7 @@ pub fn cmd_coverage(
             }
         })
     } else {
-        coverage(state_root, settings, registry, &ns.pos, project, cwd, now)
+        coverage(state_root, registry, &ns.pos, project, cwd, now)
             .and_then(|report| Ok((report, door_silent(&population(state_root, now)?, state_root, settings, now))))
             .map(|(report, silent)| {
             if as_json {

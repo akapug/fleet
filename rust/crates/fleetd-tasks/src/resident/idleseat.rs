@@ -1,9 +1,9 @@
-//!   tick `idle-seat`        every `bones.idleseat.look_s`: each registered seat's state verdict, project and role (duty 2),
+//!   tick `idle-seat`        every 60 s: each registered seat's state verdict, project and role (duty 2),
 //!   its held and oldest unclaimed rows of its project (the task rows, one index a pass), as
 //!   `seat.idle`; then, when a seat is idle, its free lanes (duty 10's headroom) and the rows a
 //!   wake would name, as the brief.
 //!   projection `idle-seat`  `fleet q idle-seat`: each seat Listening with zero claimed rows, its role, since when.
-//!   sub `idle-seat-wake`    each such worker seat past `bones.idleseat.after_min` with room and a row to name opens
+//!   sub `idle-seat-wake`    each such worker seat past 5 min with room and a row to name opens
 //!   `idle-seat/<seat>@<since>` on itself, due at once, once per empty stretch.
 //!   remedy `idle-seat-wake` the seat's one DM; each stale claim offered beside it tells its holder in one line.
 //!
@@ -34,7 +34,6 @@ pub const REMEDY: &str = "idle-seat-wake";
 const LISTENING: &str = "Listening";
 const UNKNOWN: &str = "Unknown";
 
-pub const ADVISORY_KEY: &str = "bones.idleseat.advisory_modes";
 pub const ADVISORY_DEFAULT: [&str; 1] = ["codex=SIP"];
 /// The mode word of a pool whose mode did not read; the order stays in force on it.
 pub const MODE_UNREAD: &str = "UNKNOWN";
@@ -488,22 +487,28 @@ struct Knobs {
     row_limit: usize,
     stale_s: Option<f64>,
     retry_s: f64,
-    /// `bones.idleseat.advisory_modes` words as `(family, modes)`; empty is no advisory order.
+    /// Advisory-mode rules (`ADVISORY_DEFAULT`) as `(family, modes)`.
     advisory: Vec<(String, Vec<String>)>,
     /// `idleassigned::STANDDOWN_LIFT_S`, as [`crate::actuator::standdown_hold`] takes it: the one bound
     /// the idle-assigned sweep and the lane-fill door read for the same hold (task/6062).
     lift_s: f64,
-    /// `bones.lanefill.stop_after_unchanged`: max unchanged under-cap wakes before stopping and paging the lead once (0 = off).
+    /// Max unchanged under-cap wakes before stopping and paging the lead once (2).
     stop_after: u64,
 }
 
+/// Minutes a seat may stand idle with free lanes before idle-seat wakes it.
+const IDLESEAT_AFTER_MIN: u64 = 5;
+/// Seconds between idle-seat Tick reads.
+const IDLESEAT_LOOK_S: f64 = 60.0;
+/// Unchanged under-cap wakes before stopping and paging the seat's lead once.
+const STOP_AFTER_UNCHANGED: u64 = 2;
 /// Hours without progress before a claimed task counts as stale (2 h).
 const STALE_CLAIM_H: f64 = 2.0;
 
 impl Knobs {
     fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
-        use crate::settings::{count, list, number, switch};
-        let advisory = list(v, ADVISORY_KEY, &ADVISORY_DEFAULT)?
+        use crate::settings::{number, switch};
+        let advisory = ADVISORY_DEFAULT
             .iter()
             .filter_map(|w| {
                 let (family, modes) = w.split_once('=')?;
@@ -515,14 +520,14 @@ impl Knobs {
             .collect();
         Ok(Knobs {
             enabled: switch(v, "bones.idleseat.enabled", true)?,
-            after_min: count(v, "bones.idleseat.after_min", 5, 1, 1440)?,
-            look_s: count(v, "bones.idleseat.look_s", 60, 10, 3600)? as f64,
+            after_min: IDLESEAT_AFTER_MIN,
+            look_s: IDLESEAT_LOOK_S,
             row_limit: 5,
             stale_s: Some(STALE_CLAIM_H * 3600.0),
             retry_s: number(v, "bones.idleseat.retry_s", 60.0, 1.0, 86_400.0)?,
             advisory,
             lift_s: super::idleassigned::STANDDOWN_LIFT_S,
-            stop_after: count(v, "bones.lanefill.stop_after_unchanged", 2, 0, 100)?,
+            stop_after: STOP_AFTER_UNCHANGED,
         })
     }
 
@@ -758,7 +763,7 @@ impl Body for Tick {
         };
         let offer_rules = super::offer::Rules::of_root(root).with_lift_s(k.lift_s);
         let stood_down = |rid: &str| {
-            row_of(rid).is_some_and(|row| offer_rules.held_why(row, now).is_some())
+            row_of(rid).is_some_and(|row| offer_rules.held_why(row, now).is_some() || super::offer::date_why(row, now).is_some())
         };
         let mut candidates = BTreeSet::new();
         let mut w = hold(&self.watch);
@@ -769,10 +774,8 @@ impl Body for Tick {
             };
             let (held, rows, why) = match index {
                 Some(ix) => {
-                    // An advisory seat reads every candidate so the filter can keep the read-only ones within row_limit.
-                    let lim = if advisory(seat) { usize::MAX } else { k.row_limit };
-                    let (held, all) = ix.unclaimed(seat, lim, facts.project.as_deref());
-                    let rows = all.into_iter().filter(|rid| takes(seat, rid)).take(k.row_limit).collect();
+                    let (held, all) = ix.unclaimed(seat, usize::MAX, facts.project.as_deref());
+                    let rows = all.into_iter().filter(|rid| takes(seat, rid) && !stood_down(rid)).take(k.row_limit).collect();
                     (Some(held), rows, None)
                 }
                 None => (None, Vec::new(), Some("the task fold answered nothing")),
@@ -1348,7 +1351,7 @@ pub fn mount_with_acks(
 }
 
 /// As `mount_with_scopes`, with the seat's lead resolver (`lead_for`) so an unchanged under-cap wake
-/// stops after `bones.lanefill.stop_after_unchanged` sends and pages the seat's lead once.
+/// stops after 2 sends and pages the seat's lead once.
 #[allow(clippy::too_many_arguments)]
 pub fn mount_with_lead(
     bones: &Bones,
@@ -1387,7 +1390,7 @@ pub fn mount_with_lead(
     };
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each idle worker seat with room and rows opens idle-seat/<seat>@<since>", Box::new(sub)))?;
     let tick = Tick { watch, say: bones.say_book(), seats, rows, headroom, root, half, clock, acks, scopes, cached_index: None };
-    bones.mount(TICK, mount(Vec::new(), true, "each seat's state, held rows and the rows it could take, every bones.idleseat.look_s", Box::new(tick)))
+    bones.mount(TICK, mount(Vec::new(), true, "each seat's state, held rows and the rows it could take, every 60 s", Box::new(tick)))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -26,6 +26,10 @@ pub struct PostOptions {
     /// He types it in his signed-in console, or says it by phone: kept in the record of his words before the row is written, so whoever is woken by
     /// the row finds it proven (`ownerproof::typed_record`).
     pub typed: Option<Typed>,
+    /// Where another system's words come from; what it does to a row stands in `foreign_row`.
+    pub foreign: Option<serde_json::Value>,
+    /// Where he wrote it, on his row from a shared room of this Fleet ([`his_row`]): told to the reader (`render::shared_note`), and no proof of anything.
+    pub shared: Option<serde_json::Value>,
 }
 
 /// Where a message he types in his console goes and comes from, as `ownerproof::keep_typed` keeps it.
@@ -141,6 +145,55 @@ pub(crate) fn commit_row(
     out
 }
 
+/// The operation key of the chat row that his message in a room this Fleet keeps itself becomes, by the `fresh` of its id there.
+fn home_key(fresh: &str) -> String { format!("shared-room/{fresh}") }
+/// The `fresh` that ends the id of a row this home made, `e12-FRESH`.
+fn fresh_of(event: &str) -> Option<&str> {
+    let (n, fresh) = event.strip_prefix('e')?.split_once('-')?;
+    (!n.is_empty() && !fresh.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(fresh)
+}
+/// The id that his message `event` of a shared room has as a chat row here; the record of his words names it by that.
+pub fn home_row_id(owner: &str, event: &str) -> Option<String> { Some(keyed_id(&owner.to_lowercase(), &home_key(fresh_of(event)?))) }
+
+/// He types `text` into `room`, which this Fleet keeps itself. `say` asks the room for a row under `fresh`, and says with its
+/// answer whether that row stands, or may. The record holds his words before the room does, as in [`commit_row`], for a line
+/// may bring them to an agent at once; it is taken back when the row does not stand. After a kill in between it stands alone
+/// and proves no row: `fresh` is gone with the program, and the record does not tell it.
+pub fn typed_at_home<T>(store: &ChatStore, owner: &str, room: &str, text: &str, typed: &Typed, fresh: &str, say: impl FnOnce() -> (T, bool)) -> T {
+    let (settings, id) = (store.settings(), keyed_id(&owner.to_lowercase(), &home_key(fresh)));
+    let row = ChatRow { id: Some(id.clone()), ..ChatRow::new(now_ts(), owner, text) };
+    let kept = crate::ownerproof::keep_typed(store, &settings, &row, room, text, typed) == Ok(true);
+    let (said, stands) = say();
+    if kept && !stands {
+        if let Err(why) = crate::ownerproof::withdraw_typed(store, &settings, &id) {
+            eprintln!("chat: the message {id} was not written, and the record of the owner's words still holds it: {why}");
+        }
+    }
+    said
+}
+
+/// The owner's name, and the key of his row here, when the record on this disk holds that he typed these very `words` in `room`
+/// on a signed-in device of his, as the row `event` of the home this Fleet keeps. Ask it only for what came over the line to
+/// ourselves: another home can give a row any id.
+pub fn his_words(store: &ChatStore, room: &str, event: &str, words: &str) -> Option<(String, String)> {
+    let (settings, key) = (store.settings(), home_key(fresh_of(event)?));
+    let mut owners = crate::needs_act::owner_names(&settings).into_iter();
+    owners.find(|owner| crate::ownerproof::typed_at(&settings, &keyed_id(owner, &key), words, Some(room)).is_some()).map(|owner| (owner, key))
+}
+
+/// The row an agent here gets for [`his_words`], in `place`: the one that an ordinary room would hold, once, whomever of ours
+/// he called with it. Its id is the one the record names, so every reader proves it as it proves what he types there.
+/// `shared`: the room and project he wrote in, and what he answered (`render::shared_note`).
+pub fn his_row(store: &ChatStore, place: &str, (owner, key): (String, String), words: &str, shared: serde_json::Value) -> Result<ChatRow> {
+    post(store, place, &owner, words, &PostOptions { origin: Some("web".into()), row_key: Some(key), shared: Some(shared), ..PostOptions::default() })
+}
+
+/// Whether `row` asks an agent here something from a room elsewhere: what fleetd-line writes, by [`foreign_row`] or [`his_row`].
+pub(crate) fn from_a_room_elsewhere(row: &crate::render::Row) -> bool {
+    let relayed = row.get("from").and_then(serde_json::Value::as_str) == Some(RELAY) && row.get("foreign").is_some_and(|f| f["service"] == "room");
+    relayed || row.contains_key("shared")
+}
+
 /// The locked half of [`commit_row`].
 fn write_row(store: &ChatStore, resolved: &str, mut row: ChatRow, opts: &PostOptions) -> Result<ChatRow> {
     let lock = store.room_lock(resolved)?;
@@ -210,43 +263,7 @@ pub fn post(
     text: &str,
     opts: &PostOptions,
 ) -> Result<ChatRow> {
-    let from = from.trim();
-    if from.is_empty() {
-        return Err(ChatError::InvalidInput("sender `from` cannot be empty".into()));
-    }
-    if text.trim().is_empty() {
-        return Err(ChatError::InvalidInput("message `text` cannot be empty".into()));
-    }
-
-    let resolved = store.resolve_dm_target(room)?;
-
-    let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
-    let mut row = ChatRow::new(&ts, from, text);
-    row.id = Some(match &opts.row_key {
-        Some(key) => keyed_id_for_room(&resolved, from, key),
-        None => make_row_id(&resolved, &ts, from, text),
-    });
-    let mentions = extract_mentions(text);
-    if !mentions.is_empty() {
-        row.to = Some(mentions);
-    }
-    row.origin = opts.origin.clone();
-    row.idem_key = opts.idem_key.clone();
-    if let Some(next) = &opts.next {
-        row.extra
-            .insert("next".into(), serde_json::Value::String(next.clone()));
-    }
-    if let Some(tagged) = &opts.tagged {
-        row.extra.insert(crate::tags::FIELD.into(), tagged.clone());
-    }
-    if opts.ambient {
-        row.extra.insert("ambient".into(), serde_json::Value::Bool(true));
-    }
-    if let Some(kind) = &opts.kind {
-        row.extra.insert("kind".into(), serde_json::Value::String(kind.clone()));
-    }
-
-    commit_row(store, &resolved, row, opts)
+    post_with_meld_marker(store, room, from, text, opts, None)
 }
 
 fn post_with_meld_marker(
@@ -265,6 +282,25 @@ fn post_with_meld_marker(
         return Err(ChatError::InvalidInput("message `text` cannot be empty".into()));
     }
     let resolved = store.resolve_dm_target(room)?;
+    match crate::shared_rooms::room_status(&store.settings(), &resolved) {
+        crate::shared_rooms::RoomStatus::Bad(why) => return Err(ChatError::InvalidInput(why)),
+        crate::shared_rooms::RoomStatus::Shared(_) => {
+            if meld_marker.is_some() {
+                return Err(ChatError::InvalidInput(format!(
+                    "fleet chat: #{resolved} is a shared room; meld rows are not allowed in shared rooms."
+                )));
+            }
+            if is_machine(from) {
+                return Err(ChatError::InvalidInput(format!(
+                    "fleet chat: #{resolved} is a shared room; machine rows are not allowed in shared rooms."
+                )));
+            }
+            return Err(ChatError::InvalidInput(format!(
+                "fleet chat: #{resolved} is a shared room; posts must go through the shared-room gate."
+            )));
+        }
+        crate::shared_rooms::RoomStatus::Ordinary => {}
+    }
     let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
     let mut row = ChatRow::new(&ts, from, text);
     row.id = Some(match &opts.row_key {
@@ -276,6 +312,7 @@ fn post_with_meld_marker(
         row.to = Some(mentions);
     }
     row.origin = opts.origin.clone();
+    row.foreign = opts.foreign.clone();
     row.idem_key = opts.idem_key.clone();
     if let Some(next) = &opts.next {
         row.extra
@@ -283,6 +320,9 @@ fn post_with_meld_marker(
     }
     if let Some(tagged) = &opts.tagged {
         row.extra.insert(crate::tags::FIELD.into(), tagged.clone());
+    }
+    if let Some(shared) = &opts.shared {
+        row.extra.insert("shared".into(), shared.clone());
     }
     if opts.ambient {
         row.extra.insert("ambient".into(), serde_json::Value::Bool(true));
@@ -295,6 +335,29 @@ fn post_with_meld_marker(
             .insert("meld_marker".into(), serde_json::Value::String(marker.to_owned()));
     }
     commit_row(store, &resolved, row, opts)
+}
+
+/// The row `reference` names in room `resolved`, also when a rotation has cut it from the room's file.
+fn standing_row(store: &ChatStore, resolved: &str, reference: &str) -> Result<Option<ChatRow>> {
+    let held = crate::span_index::find_reply_target_path(&store.room_path(resolved), reference)?;
+    Ok(held.or_else(|| crate::rotate::find_rotated_reply_target(store, resolved, reference)))
+}
+
+/// Who writes the rows of a room that lives on another computer (fleetd-line).
+pub const RELAY: &str = "room-relay";
+
+/// The row that `who` wrote in `room` under its operation key `key`, if it stands.
+pub fn keyed_row(store: &ChatStore, room: &str, who: &str, key: &str) -> Result<Option<ChatRow>> {
+    let resolved = store.resolve_dm_target(room)?;
+    standing_row(store, &resolved, &keyed_id_for_room(&resolved, who, key))
+}
+
+/// A person's words from a room of another computer, written by [`RELAY`] and signed by this machine. `foreign` says where
+/// they come from, as `fleet chat post --foreign-*` does: every reader takes them for a quotation, never for an agent's or
+/// the owner's own.
+pub fn foreign_row(store: &ChatStore, room: &str, text: &str, machine_seed: &[u8; 32], key: &str, foreign: serde_json::Value) -> Result<ChatRow> {
+    let opts = PostOptions { foreign: Some(foreign), ..machine_options(RELAY, Some(machine_seed), Some(key), None)? };
+    post(store, room, RELAY, text, &opts)
 }
 
 /// Reply to an existing row (by row ID or timestamp) in `room`.
@@ -314,12 +377,17 @@ pub fn reply(
         return Err(ChatError::InvalidInput("message `text` cannot be empty".into()));
     }
     let resolved = store.resolve_dm_target(room)?;
-    let target = match crate::span_index::find_reply_target_path(&store.room_path(&resolved), reply_to_id)? {
-        Some(row) => row,
-        None => crate::rotate::find_rotated_reply_target(store, &resolved, reply_to_id).ok_or_else(|| {
-            ChatError::NotFound(format!("reply target {reply_to_id} not found in {resolved}"))
-        })?,
-    };
+    match crate::shared_rooms::room_status(&store.settings(), &resolved) {
+        crate::shared_rooms::RoomStatus::Bad(why) => return Err(ChatError::InvalidInput(why)),
+        crate::shared_rooms::RoomStatus::Shared(_) => {
+            return Err(ChatError::InvalidInput(format!(
+                "fleet chat: #{resolved} is a shared room; replies must go through the shared-room gate."
+            )));
+        }
+        crate::shared_rooms::RoomStatus::Ordinary => {}
+    }
+    let target = standing_row(store, &resolved, reply_to_id)?
+        .ok_or_else(|| ChatError::NotFound(format!("reply target {reply_to_id} not found in {resolved}")))?;
 
     let ts = opts.ts_override.clone().unwrap_or_else(now_ts);
     let mut row = ChatRow::new(&ts, from, text);
@@ -540,6 +608,13 @@ pub fn owner_react(
     code: &str,
     who: &str,
 ) -> std::result::Result<serde_json::Value, String> {
+    match crate::shared_rooms::room_status(&store.settings(), room) {
+        crate::shared_rooms::RoomStatus::Bad(why) => return Err(why),
+        crate::shared_rooms::RoomStatus::Shared(_) => {
+            return Err(format!("fleet chat: #{} is a shared room; reactions are not allowed in shared rooms.", crate::store::slug(room)));
+        }
+        crate::shared_rooms::RoomStatus::Ordinary => {}
+    }
     let e = expand_emoji(code)?;
     let guard = store.room_lock(room).map_err(|err| format!("room lock: {err}"))?;
     let (target, on) = match crate::span_index::owner_react_target_and_state_path(

@@ -400,6 +400,12 @@ fn is_claude(comm: &str, exe: Option<&str>) -> Option<bool> {
     }
 }
 
+/// Whether `pid` is Claude Code's own program now ([`is_claude`]); one that does not read is not.
+pub(crate) fn claude_process(proc: &dyn ProcFs, pid: i32) -> bool {
+    let Ok(Some(stat)) = proc.stat(pid) else { return false };
+    is_claude(&stat.comm, proc.link(pid, "exe").ok().as_deref()) == Some(true)
+}
+
 fn vendor_opaque(exe: Option<&str>, argv0: Option<&str>, vendored: &BTreeSet<String>) -> bool {
     let mut words: BTreeSet<&str> = BTreeSet::new();
     if let Some(first) = argv0 {
@@ -742,6 +748,26 @@ pub trait ProcFs {
     }
 }
 
+/// Linux `PF_EXITING`, a bit of `/proc/<pid>/stat`'s flags (field 9).
+const PF_EXITING: u64 = 0x4;
+
+/// Whether the process a pass read as `starttime` has ended, asked when one of its other reads fails: gone, a zombie,
+/// its pid reused, or exiting. An exiting one has already given up its memory, so `environ` answers EACCES or nothing,
+/// while its state still reads running until it is a zombie. A stat that will not read proves nothing.
+fn ended(proc: &dyn ProcFs, pid: i32, starttime: u64) -> bool {
+    match proc.stat(pid) {
+        Ok(Some(now)) if now.starttime == starttime => proc.file(pid, "stat").is_ok_and(|raw| {
+            raw.iter()
+                .rposition(|byte| *byte == b')')
+                .and_then(|right| std::str::from_utf8(&raw[right + 1..]).ok())
+                .and_then(|rest| rest.split_ascii_whitespace().nth(6)?.parse::<u64>().ok())
+                .is_some_and(|flags| flags & PF_EXITING != 0)
+        }),
+        Ok(_) => true,
+        Err(err) => is_pid_gone(&err),
+    }
+}
+
 /// Whether a process whose `/proc/<pid>/environ` returned `PermissionDenied` (Linux `PR_SET_DUMPABLE=0`,
 /// e.g. `systemd --user`, `(sd-pam)`, `ssh-agent`, `sshd-session`, `zypak-sandbox`) is proven not to be a
 /// harness, shell, opaque runtime, waiter, or known family CLI. Any error reading `stat` or any matching
@@ -753,6 +779,9 @@ fn skip_nondumpable_environ(proc: &dyn ProcFs, pid: i32, options: &WalkOptions) 
         Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(3) => return Ok(true),
         Err(e) => return Err(format!("pid {pid}'s stat would not read ({})", e.kind())),
     };
+    if ended(proc, pid, stat.starttime) {
+        return Ok(true);
+    }
     let cmdline_words = match read_cmdline(proc, pid) {
         Ok(Some(words)) => words,
         Ok(None) => return Ok(true),
@@ -1074,6 +1103,11 @@ fn environ_home(env: &BTreeMap<String, String>, own: &std::path::Path) -> (Serve
     (serves, named.is_empty())
 }
 
+/// Whether an environ names the fleet home `global_dir` lies in; a home that is not told is not it.
+pub(crate) fn of_fleet_home(env: &BTreeMap<String, String>, global_dir: &std::path::Path) -> bool {
+    own_fleet_home(Some(global_dir)).is_some_and(|own| matches!(harness_home(env, own), Serves::Ours))
+}
+
 /// The fleet home a harness that carries a seat's name serves. A start hands every seat its `FLEET_HOME`, and a CLI may be
 /// given a `HOME` of its own, so the default of another `HOME` alone proves no other fleet home.
 fn harness_home(env: &BTreeMap<String, String>, own: &std::path::Path) -> Serves {
@@ -1226,6 +1260,9 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
         );
         match kind {
             Kind::Unread => {
+                if ended(proc, pid, stat.starttime) {
+                    continue; // an ending process loses its exe: it is out, not unread.
+                }
                 census.fail(Source::Exe, format!("pid {pid} exe would not read"));
                 failed.insert(pid);
                 continue;
@@ -1308,16 +1345,17 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
                     cached_env = Some(parsed.clone());
                     Some(parsed)
                 }
-                // An empty environ is the exec window, not an absent seat: re-read next pass, UNKNOWN now.
-                Ok(_) => {
-                    let why = format!("pid {pid} environ was empty");
-                    census.fail(Source::Environ, why.clone());
-                    failed.insert(pid);
-                    census.env_unreadable.push((pid, why, kind.clone()));
-                    None
+                // An ending process answers EACCES, ESRCH or nothing: it is out of this census.
+                _ if ended(proc, pid, stat.starttime) => {
+                    proc_rows.pop();
+                    continue;
                 }
-                Err(err) => {
-                    let why = format!("pid {pid} environ would not read: {err}");
+                // A living one's empty environ is the exec window, not an absent seat: re-read next pass, UNKNOWN now.
+                unread => {
+                    let why = match unread {
+                        Ok(_) => format!("pid {pid} environ was empty"),
+                        Err(err) => format!("pid {pid} environ would not read: {err}"),
+                    };
                     census.fail(Source::Environ, why.clone());
                     failed.insert(pid);
                     census.env_unreadable.push((pid, why, kind.clone()));
@@ -1369,6 +1407,10 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
         }
         let cwd = match proc.link(pid, "cwd") {
             Ok(cwd) => Some(cwd),
+            Err(_) if ended(proc, pid, stat.starttime) => {
+                proc_rows.pop();
+                continue;
+            }
             Err(err) => {
                 census.fail(Source::Cwd, format!("pid {pid} cwd would not read: {err}"));
                 failed.insert(pid);
@@ -1459,7 +1501,7 @@ fn walk_inner(proc: &dyn ProcFs, options: &WalkOptions, cache: Option<&mut WalkP
                 .or_else(|| options.pane_of.as_ref().and_then(|pane_of| pane_of(pid, (stat.session > 0).then_some(stat.session)))),
             leader: (stat.session > 0).then_some(stat.session),
             parent_pid: None,
-            headless: headless(&cmdline_words, if headless_pane.is_some() && !helper { None } else { stdin.as_deref() }),
+            headless: (headless_pane.is_none() || helper) && headless(&cmdline_words, stdin.as_deref()),
             // A headless helper is its seat's child agent, as its hooks read it ([`HELPER_AGENT_ENV`]): fleetd starts it, so
             // no harness stands above it for [`ancestry`] to find, and every reader of a seat's main took it for one.
             child: helper,
@@ -1638,16 +1680,7 @@ fn waiter_candidate_cached(
     Some((seat?, waiters::follower(&words)))
 }
 
-pub fn seat_waiter(proc: &dyn ProcFs, seat: &str) -> io::Result<Option<(i32, u64)>> {
-    seat_waiter_with_options(proc, seat, &WalkOptions::default())
-}
-
-/// `seat_waiter` with the walk's own bindings ([`WalkOptions::vendored`]): a vendor-cli seat's main (agy, devin) is a row only when the walk is told the registered vendor comms, so without them `by_seat` is empty, [`waiter_sink`] reads the terminal waiter DEAF, and a LIVE waiter answers as none — a false "No beacon armed" Stop hold.
-pub fn seat_waiter_with_options(proc: &dyn ProcFs, seat: &str, options: &WalkOptions) -> io::Result<Option<(i32, u64)>> {
-    seat_waiter_inner(proc, seat, None, options.global_dir.as_deref(), || std::borrow::Cow::Borrowed(options))
-}
-
-/// Like [`seat_waiter_with_options`], evaluating `options` lazily only when a candidate waiter
+/// `options` is evaluated lazily only when a candidate waiter
 /// prints to a terminal (`FdKind::Char`) and actually requires a census walk for its pty sink proof. `global_dir` names
 /// the fleet home every candidate must wait on ([`waiter_home`]), known without reading the register.
 pub fn seat_waiter_with_lazy_options<F>(

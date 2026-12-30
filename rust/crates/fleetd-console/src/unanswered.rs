@@ -4,6 +4,7 @@
 //! without rereading unchanged bytes.
 
 use crate::backing::open_read;
+use crate::render::clip;
 use fleetd_infra::fs::{fadvise_dontneed_range, COLD_FADVISE_BYTES};
 use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Map, Value};
@@ -22,10 +23,6 @@ const TAIL_PROBE_BYTES: usize = 64;
 pub const SOCKET_TIMEOUT: &str = "i/o timeout";
 
 pub const CLIENT_REFUSED: &str = "client_refused";
-
-fn clip(s: &str, n: usize) -> String {
-    s.chars().take(n).collect()
-}
 
 #[derive(Clone, Debug)]
 struct UnansweredRow {

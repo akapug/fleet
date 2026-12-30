@@ -6,7 +6,8 @@ use std::path::Path;
 /// The opt-in override file under the global dir (relative path).
 pub const OPTIN_SEATS: &str = ".state/powercompact/optin-seats.json";
 /// The catalog key naming the default carry bound words, `<family>=<bytes>` with `*` for any family.
-pub const OPTIN_BYTES_KEY: &str = "powercompact.optin_default_bytes";
+/// Default carry bound for carrying seats (bytes); formerly `powercompact.optin_default_bytes` (`*=65536`).
+pub const DEFAULT_OPTIN_CARRY_BYTES: i64 = 65_536;
 
 /// Whether `harness` is a Claude harness that power compaction writes into by default.
 pub fn claude_harness(harness: &str) -> bool {
@@ -119,7 +120,8 @@ pub fn entry_bound(entry: Option<&Value>) -> Option<i64> {
 
 /// The default carry bound for `family` from `powercompact.optin_default_bytes` words: the family's own word, else the `*`
 /// word. None when neither names a positive whole number.
-pub fn bound_from_words(words: Option<&Value>, family: Option<&str>) -> Option<i64> {
+#[cfg(test)]
+fn bound_from_words(words: Option<&Value>, family: Option<&str>) -> Option<i64> {
     let words = words?.as_array()?.iter().filter_map(Value::as_str);
     fleetd_infra::scoped_words::pick(words, fleetd_infra::scoped_words::Who { family, ..Default::default() }, |n| n.parse::<i64>().ok().filter(|v| *v > 0))
 }

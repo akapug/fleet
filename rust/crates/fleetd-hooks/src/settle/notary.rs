@@ -1,5 +1,5 @@
 //! All crypto, locking, symlink checks, and fail-closed file handling live in
-//! `fleetd_infra::notary_chain`. Failures never break the tool call.
+//! `crate::notary_chain`. Failures never break the tool call.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -181,9 +181,9 @@ pub(crate) fn record(
     };
     let interval_s = sign_interval_s(settings);
     let res = if interval_s <= 0.0 {
-        fleetd_infra::notary_chain::append_for_non_proxy_seat(global_dir, seat, body, at)
+        crate::notary_chain::append_for_non_proxy_seat(global_dir, seat, body, at)
     } else {
-        fleetd_infra::notary_chain::append_for_non_proxy_seat_with_cadence(global_dir, seat, body, at, interval_s)
+        crate::notary_chain::append_for_non_proxy_seat_with_cadence(global_dir, seat, body, at, interval_s)
     };
     if let Err(err) = res {
         eprintln!("fleetd-hooks: notary record skipped for {seat}: {err}");

@@ -13,7 +13,7 @@ const labUsage = "usage: lab eval status --campaign NAME [--json]\n       lab ev
 func runLabEval(args []string) {
 	sockPath, timeoutMs, keyFile, tail := sock.SplitClientFlags(args)
 	data := chatCall(*sockPath, chatKeyPath(*keyFile), *timeoutMs,
-		"eval.cmd", map[string]any{"args": tail})
+		"eval.cmd", map[string]any{"args": tail}, true)
 	chatPrint(data)
 	os.Exit(data.RC)
 }

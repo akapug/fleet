@@ -173,6 +173,11 @@ fn named_redaction(op: Option<&str>, fields: &Map<String, Value>) -> Option<Stri
     if p.op.is_match(op) {
         return Some("the op's name says it handles a credential".into());
     }
+    // The key of `fleet projects account NAME --api-key` and of `fleet room join` comes beside the words, and may stand among them by mistake.
+    let words = fields.get("words").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+    if [["projects", "account"], ["room", "join"]].iter().any(|verb| words.len() >= 2 && words.iter().zip(verb).all(|(w, v)| w == v)) {
+        return Some("the call may carry a project's key".into());
+    }
     for name in VERB_MEMBERS {
         let words: Vec<&Value> = match fields.get(name) {
             Some(Value::String(_)) => fields.get(name).into_iter().collect(),
@@ -1602,6 +1607,10 @@ mod tests {
         assert!(redaction(Some("chat.post"), &with("authorization", Value::from("x")), &answer).is_some());
         assert!(redaction(Some("chat.post"), &with("author", Value::from("x")), &answer).is_none());
         assert!(redaction(Some("chat.post"), &with("authenticated", Value::from("x")), &answer).is_none());
+        // A key given to a project is kept in no shape, whatever stands beside it.
+        assert!(redaction(Some("cli.run"), &with("words", serde_json::json!(["projects", "account", "alpha", "--api-key", "--apply"])), &answer).is_some());
+        assert!(redaction(Some("cli.run"), &with("words", serde_json::json!(["room", "join", "https://home.example.org", "alpha"])), &answer).is_some());
+        assert!(redaction(Some("cli.run"), &with("words", serde_json::json!(["room", "fleets"])), &answer).is_none());
         let planted = format!("sk-planted{}", "Q".repeat(24));
         assert!(redaction(Some("chat.post"), &with("text", Value::from(planted)), &answer).is_some());
         assert!(redaction(Some("chat.rows"), &empty, &serde_json::json!({"ok": true, "data": {"seed_hex": "00"}})).is_some());

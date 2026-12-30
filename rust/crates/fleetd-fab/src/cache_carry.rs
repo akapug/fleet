@@ -95,6 +95,8 @@ fn plan(nodes: &BTreeMap<String, Held>, takes: &BTreeSet<String>, sent: &Sent, m
 
 /// What the pass did, if anything, and whether more waits than it may carry.
 fn pass(runner: &NodeRunner, hosts: &[String], takes: &BTreeSet<String>, sent: &mut Sent, most: u64, stopped: &dyn Fn() -> bool) -> (Option<String>, bool) {
+    // Every entry of plan() goes to a node of `takes`: with none, the listing below is read by nothing.
+    if takes.is_empty() { return (None, false); }
     let began = Instant::now();
     sent.retain(|_, at| at.elapsed() < SENT_FOR);
     let nodes: BTreeMap<String, Held> = std::thread::scope(|s| {
@@ -172,6 +174,37 @@ pub(crate) fn spawn(book: &Arc<NodeGcBook>, store: Arc<Mutex<Box<dyn FabStore>>>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// How many times the pass dials ssh, and what it copies, counted at the node's end.
+    // danger: money: 8 boxes over ssh every 30 s is work whose result is thrown away, and no one reads it.
+    #[test]
+    fn the_pass_dials_only_when_a_box_takes() {
+        let dir = std::env::temp_dir().join(format!("cache-carry-dial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("dials");
+        std::fs::write(dir.join("ssh"), format!("#!/bin/sh\nprintf 'DIAL %s %s\\n' \"$1\" \"$#\" >> {}\n", log.display())).unwrap();
+        std::fs::set_permissions(dir.join("ssh"), std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let mut cfg = crate::node_runner::NodeRunnerConfig::from_fab_config(&crate::FabConfig::for_dir(dir.join("state")));
+        cfg.node_root = dir.to_string_lossy().into_owned();
+        cfg.ssh_cmd = vec![dir.join("ssh").to_string_lossy().into_owned()];
+        cfg.ssh_timeout = Duration::from_secs(5);
+        cfg.node_watch_calls = false;
+        let runner = crate::node_runner::NodeRunner::new(cfg);
+        let hosts: Vec<String> = ["n1", "n2", "n3"].iter().map(|h| (*h).to_owned()).collect();
+        let takes = |hs: &[&str]| hs.iter().map(|h| (*h).to_owned()).collect::<BTreeSet<_>>();
+        let pass_with = |takes: &BTreeSet<String>| {
+            std::fs::write(&log, "").unwrap();
+            let (said, more) = pass(&runner, &hosts, takes, &mut Sent::new(), PASS_MB << 20, &|| false);
+            let dials = std::fs::read_to_string(&log).unwrap();
+            (dials.lines().count(), said.is_some(), more)
+        };
+        let (dials, said, more) = pass_with(&takes(&[]));
+        assert_eq!((dials, said, more), (0, false, false), "no box takes: {dials} dials, said {said:?}, more {more}");
+        let (dials, _, _) = pass_with(&takes(&["n1"]));
+        assert_eq!(dials, 3, "a box takes: every box is listed, {} dials", dials);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// Two projects on two nodes, one entry name in both: what one lacks comes from its own project's folder only, and the
     /// node's end sees that folder alone, whatever a job left in it.

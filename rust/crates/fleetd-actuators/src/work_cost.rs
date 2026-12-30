@@ -22,7 +22,7 @@ use crate::score::{git, registry_entry, Setting};
 use crate::suite_cost::{self, median, Reason, Run, Speeds};
 use fleetd_land::kinds::{Answer, Check};
 use fleetd_land::log::{Entry, Event};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -675,6 +675,21 @@ fn day_row(r: &Reading, at: f64) -> Value {
     json!({"at": at, "coverage": r.coverage, "landings": r.landings, "numbers": numbers})
 }
 
+/// Apply the same observation boundary to cached costs as to a new pass.
+/// Keep historical limits and accepted reasons, but never page on history.
+pub(crate) fn retire_missing_suites(costs: &mut Value) {
+    let at = costs["at"].as_f64();
+    if let Some(suites) = costs.get_mut("suites") {
+        suite_cost::retire_missing(suites, at);
+    }
+    if let Some(mut pages) = costs.get_mut("pages").and_then(Value::as_array_mut).map(std::mem::take) {
+        // Program counts share the suite: prefix but are not CPU samples. Remove only a retired sample's page.
+        pages.retain(|p| p["key"].as_str().and_then(|k| k.strip_prefix("suite:"))
+            .is_none_or(|name| costs["suites"][name]["status"] != "not observed"));
+        costs["pages"] = Value::Array(pages);
+    }
+}
+
 /// One pass: the last 24 h read, the limits moved and each number judged. `old` is the snapshot's last `costs`. None: read
 /// within the hour, so the last one stands.
 pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -> Result<Facts, String>) -> Option<Value> {
@@ -686,8 +701,9 @@ pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -
     let mut own = if same { old["days"].as_object().cloned().unwrap_or_default() } else { Default::default() };
     let mut doc = json!({"at": now, "project": d.project});
     let (mut suites, mut programs, mut warnings, mut speeds) = (old["suites"].clone(), old["programs"].clone(), Vec::new(), old["speeds"].clone());
+    suite_cost::retire_missing(&mut suites, old["at"].as_f64());
     let reading = window(now - DAY, now).map(|f| {
-        (suites, warnings) = suite_cost::pass(&old["suites"], &f.runs, &f.speeds, &f.reasons, now);
+        (suites, warnings) = suite_cost::pass(&suites, &f.runs, &f.speeds, &f.reasons, now);
         let more;
         (programs, more) = suite_cost::programs(&old["programs"], &f.programs, &f.reasons, now);
         warnings.extend(more);
@@ -697,6 +713,7 @@ pub fn pass(old: &Value, d: &Dials, now: f64, window: &mut dyn FnMut(f64, f64) -
     let (reading, unread) = match reading {
         Ok(r) => (r, None),
         Err(why) => {
+            suite_cost::retire_missing(&mut suites, None);
             let numbers = NUMBERS.iter().map(|(k, _, _)| (*k, Num { unknown: vec![why.clone()], ..Num::default() })).collect();
             (Reading { numbers, ..Reading::default() }, Some(why))
         }
@@ -782,7 +799,7 @@ pub fn lines(doc: &Value) -> Vec<String> {
         out.push(format!("  the seats' own jobs of it, in core-h: {}", seats.iter().take(6).map(|(k, v)| format!("{k} {}", short(*v))).collect::<Vec<_>>().join(", ")));
     }
     out.push(format!("  compiling: {} of the {} core-h of the jobs that say what their steps used", num(&doc["compiling"]["compile_h"]), num(&doc["compiling"]["used_h"])));
-    out.extend(suite_cost::lines(&doc["suites"]));
+    out.extend(suite_cost::lines(&doc["suites"], at));
     out.extend(suite_cost::program_line(&doc["programs"]));
     out.push(format!("  other projects used {} core-h in the same time (no limit)", num(&doc["others_h"])));
     out
@@ -918,24 +935,47 @@ fn landings(repo: &str, from: f64, to: f64) -> Result<(usize, usize), String> {
     Ok((blocks.len(), crates))
 }
 
+fn repo_ids(db: &Connection, why: &dyn Fn(rusqlite::Error) -> String, name: &str) -> Result<HashSet<String>, String> {
+    let mut q = db.prepare("SELECT project_id FROM repos WHERE display_name = ?1").map_err(&why)?;
+    let mut ours: HashSet<String> = HashSet::new();
+    for id in q.query_map([name], |r| r.get::<_, String>(0)).map_err(&why)? {
+        ours.insert(id.map_err(&why)?);
+    }
+    // The project's own row names it by its current word; record_extras holds what it was called before (server.rs
+    // op_project_rename writes FORMER_KEY there). Read it by the id the current name resolves to, so the old name is
+    // followed even when the repos row was never moved to the new one.
+    let mut p = db.prepare("SELECT project_id FROM projects WHERE display_name = ?1").map_err(&why)?;
+    let ids: Vec<String> = p.query_map([name], |r| r.get::<_, String>(0)).map_err(&why)?.collect::<Result<_, _>>().map_err(&why)?;
+    for id in &ids {
+        let mut e = db.prepare("SELECT doc FROM record_extras WHERE kind = 'project' AND id = ?1").map_err(&why)?;
+        let doc: Option<String> = e.query_row([id], |r| r.get::<_, String>(0)).optional().map_err(&why)?;
+        let Some(text) = doc else { continue };
+        let parsed: Result<Value, serde_json::Error> = serde_json::from_str(&text);
+        let Value::Object(doc) = parsed.map_err(|e| format!("fabd's record did not read: {e}"))? else { continue };
+        for old in doc.get("former_names").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if old.is_empty() || old == name { continue; }
+            for id in q.query_map([old], |r| r.get::<_, String>(0)).map_err(&why)? {
+                ours.insert(id.map_err(&why)?);
+            }
+        }
+    }
+    Ok(ours)
+}
+
 /// Every job that ended in the window, and with them those of this project asked before its end and still open then. The ids
 /// come from fabd's small finished_jobs table; each spec is then its own short read, so no snapshot is held over the whole pass and fabd's checkpoints are never kept waiting.
 fn jobs(db: &Path, record_key: &str, project: &str, suites: &Map<String, Value>, from: f64, to: f64, now: f64) -> Result<(Vec<Job>, Vec<Job>), String> {
     let why = |e: rusqlite::Error| format!("fabd's record did not read: {e}");
     let db = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(why)?;
     db.busy_timeout(Duration::from_secs(5)).map_err(why)?;
-    let mut ours: HashSet<String> = HashSet::new();
-    let mut q = db.prepare("SELECT project_id FROM repos WHERE display_name = ?1").map_err(why)?;
-    for id in q.query_map([project], |r| r.get::<_, String>(0)).map_err(why)? {
-        ours.insert(id.map_err(why)?);
-    }
+    let ours: HashSet<String> = repo_ids(&db, &why, project)?;
     if ours.is_empty() {
         return Err(format!("fabd knows no repo named {project}"));
     }
     // Each project's suites by id: the name a run is kept under, and the words of its command that say it is one.
     let mut named: HashMap<String, Vec<(String, &str)>> = HashMap::new();
     for (project, of) in suites {
-        let ids: Vec<String> = q.query_map([project], |r| r.get(0)).map_err(why)?.collect::<Result<_, _>>().map_err(why)?;
+        let ids: Vec<String> = repo_ids(&db, &why, project)?.into_iter().collect();
         let words: Vec<(String, &str)> = of.as_object().into_iter().flatten().filter_map(|(suite, words)| Some((format!("{project}/{suite}"), words.as_str().filter(|w| !w.is_empty())?))).collect();
         named.extend(ids.into_iter().map(|id| (id, words.clone())));
     }
@@ -1023,6 +1063,43 @@ mod tests {
             doc = pass(&doc, d, now, &mut read).expect("an hour later is read");
         }
         doc
+    }
+
+    #[test]
+    fn missing_suite_keeps_its_limit_but_not_its_warning() {
+        let row = json!({"at": NOW - DAY, "lowest_s": 431, "set_at": NOW - DAY, "raised": {"sha":"abc"}, "spent":["abc"],
+            "last_s":561, "times":1.30, "runs":60, "status":"dearer", "readings":16});
+        let mut old = json!({"at": NOW, "suites":{"staging":row, "fleet/live":row}, "pages":[{"key":"suite:staging"},{"key":"suite:fleet/live"}]});
+        old["suites"]["fleet/live"]["at"] = json!(NOW);
+        let board = |costs: &Value| crate::score::score_lines(&json!({"metrics":{}, "costs":costs}), NOW).join("\n");
+        let text = board(&old);
+        assert!(!text.contains("staging: 561 s") && text.contains("fleet/live: 561 s"), "{text}");
+        let mut cached = old.clone();
+        retire_missing_suites(&mut cached);
+        assert_eq!(cached["pages"], json!([{"key":"suite:fleet/live"}]));
+        assert_eq!(cached["suites"]["staging"]["status"], "not observed");
+        assert!(cached["suites"]["staging"]["last_s"].is_null());
+        let sample = |before: &Value, at, suite: &str| pass(before, &dials(), at, &mut |from, _| {
+            let mut f = day(from, 30, 0.0, 0);
+            f.runs = vec![Run { suite: suite.into(), node: "unit".into(), at, cpu_s: 561.0 }; 10];
+            f.speeds = Speeds::read(&f.runs, &Value::Null);
+            Ok(f)
+        }).unwrap();
+        let next = sample(&old, NOW + HOUR, "fleet/live");
+        let absent = &next["suites"]["staging"];
+        assert!(absent["last_s"].is_null() && absent["times"].is_null());
+        assert_eq!(absent["readings"], 0);
+        for key in ["lowest_s", "set_at", "raised", "spent", "at"] {
+            assert_eq!(absent[key], row[key]);
+        }
+        assert_eq!(next["pages"][0]["key"], "suite:fleet/live");
+        let unread = pass(&next, &dials(), NOW + 2.0 * HOUR, &mut |_, _| Err("not read".into())).unwrap();
+        assert_eq!(unread["suites"]["fleet/live"]["readings"], 0);
+        for before in [&old, &unread] {
+            let back = sample(before, NOW + 3.0 * HOUR, "staging");
+            assert_eq!(back["suites"]["staging"]["readings"], 1);
+            assert_eq!(back["pages"], json!([]));
+        }
     }
 
     /// What this is for: one more check on every change is paged with that check named and its owner woken, after two
@@ -1198,4 +1275,46 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn a_renamed_project_is_found_once_under_its_new_name() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE projects (project_id TEXT PRIMARY KEY, team_id TEXT, display_name TEXT);
+             CREATE TABLE repos (project_id TEXT, repo_id TEXT, display_name TEXT);
+             CREATE TABLE record_extras (kind TEXT, id TEXT, doc TEXT);
+             INSERT INTO projects VALUES ('prj_1', 'team', 'new');
+             INSERT INTO repos VALUES ('prj_1', 'rep_1', 'old');
+             INSERT INTO record_extras VALUES ('project', 'prj_1', '{\"former_names\":[\"old\"]}');"
+        ).unwrap();
+        let why = |e: rusqlite::Error| format!("fabd's record did not read: {e}");
+        let ours = repo_ids(&db, &why, "new").expect("the new name resolves through the old one");
+        assert_eq!(ours.iter().collect::<Vec<_>>(), vec!["prj_1"], "found once, under the new name");
+        // The old name alone also resolves (the repos row still holds it), and so does an unknown name.
+        assert_eq!(repo_ids(&db, &why, "old").expect("old resolves"), HashSet::from(["prj_1".to_string()]));
+        assert!(repo_ids(&db, &why, "no-such-project").unwrap().is_empty(), "an unknown name finds nothing");
+        // A project with no former_names row is found by its current name alone, never as "no former name" said.
+        db.execute_batch("INSERT INTO projects VALUES ('prj_2', 'team', 'plain'); INSERT INTO repos VALUES ('prj_2', 'rep_2', 'plain');").unwrap();
+        assert_eq!(repo_ids(&db, &why, "plain").expect("plain resolves"), HashSet::from(["prj_2".to_string()]));
+    }
+}
+
+#[test]
+fn brief17137_same_jobs_do_not_confirm_a_rise() {
+    let start = 1_800_000_000.0;
+    let old = json!({"toy/check": {"lowest_s":100, "set_at": start, "at": start, "readings":0}});
+    let mut runs: Vec<_> = (0..10).map(|i| Run { suite:"toy/check".into(), node:"unit".into(), at:start + f64::from(i), cpu_s:130.0 }).collect();
+    let speed = Speeds::read(&runs, &Value::Null);
+    let read = |doc: &Value, rs: &[Run], hours: f64| suite_cost::pass(doc, rs, &speed, &[], start + hours * HOUR);
+    let (first, p1) = read(&old, &runs, 1.0);
+    assert!(p1.is_empty());
+    assert_eq!(first["toy/check"]["readings"], 1);
+    let (again, p2) = read(&first, &runs, 2.0);
+    assert!(p2.is_empty(), "the same ten jobs confirmed themselves: {again}");
+    runs.push(Run { at:start + 2.5 * HOUR, ..runs[0].clone() });
+    let (confirmed, p3) = read(&again, &runs, 3.0);
+    assert_eq!(p3.len(), 1);
+    assert_eq!(p3[0]["key"], "suite:toy/check");
+    let (_, p4) = read(&confirmed, &runs, 4.0);
+    assert_eq!(p4, p3, "keep the outstanding page so the alarm does not clear and post twice");
 }

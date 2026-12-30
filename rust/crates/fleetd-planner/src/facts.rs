@@ -86,6 +86,51 @@ pub fn fact(inputs: &Inputs, name: &str, seat: &str) -> Option<Value> {
     })
 }
 
+pub(crate) const OWN_LOSS_LANES: u64 = 8;
+/// How near its refill a project's own account is told of, and held by no earlier count.
+const OWN_LOSS_WITHIN_H: f64 = 48.0;
+
+/// Whether the pool itself read this round: its quota known, unspent, no floor, and measured in the last half hour.
+fn read_this_round(p: &crate::pools::Pool, now: f64) -> bool {
+    let read_at = p.measured_at.or_else(|| p.age_s.map(|a| now - a));
+    p.quota_known && !p.spent && p.floor().is_none() && read_at.is_some_and(|t| t.is_finite() && now - t <= 1800.0)
+}
+
+/// A project's own account (`capacity.homed_pools`) that would lose more than `REFILL_WASTE_PCT` of its week (more than
+/// its hard reserve, where that is larger) at a refill within [`OWN_LOSS_WITHIN_H`]: what the spawn door (`Inputs::measured_under`) and the lead's row (planlead) read.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct OwnLoss {
+    pub pool: String,
+    pub project: String,
+    /// The pool's family word: only a seat of it spends the account.
+    pub family: String,
+    pub left_pct: f64,
+    pub lost_pct: f64,
+    /// The same loss in the pool's points, beside its size.
+    pub points: f64,
+    pub capacity_pct: f64,
+    pub refill_at: f64,
+}
+
+/// Every own account of `pools` about to lose its week. A pool whose percent did not read itself is in no answer.
+pub(crate) fn own_losses(pools: &[crate::pools::Pool], s: &crate::settings::Settings, now: f64) -> Vec<OwnLoss> {
+    pools.iter().filter_map(|p| {
+        if !p.homed || p.why.is_some() || !read_this_round(p, now) { return None; }
+        let project = p.project.clone()?;
+        let left_pct = p.remaining_pct?;
+        let capacity_pct = p.capacity_pct.filter(|c| c.is_finite() && *c > 0.0)?;
+        let (points, refill_at, _) = refill_waste(&crate::reading::room_json(p))?;
+        let to_refill_h = (refill_at - now) / 3600.0;
+        let lost_pct = 100.0 * points / capacity_pct;
+        // What a hard reserve holds back is meant to be left.
+        let kept = crate::modes::hard_reserve(&p.family, s).unwrap_or_default().max(crate::modes::REFILL_WASTE_PCT);
+        (to_refill_h > 0.0 && to_refill_h <= OWN_LOSS_WITHIN_H && lost_pct > kept).then(|| OwnLoss {
+            pool: p.name.clone(), project, family: crate::modes::family_word(&p.family, s), left_pct, lost_pct, points,
+            capacity_pct, refill_at,
+        })
+    }).collect()
+}
+
 /// Live `homed.waste` over the resident's held inputs and room (`Resident::fact`): evaluates `homed_waste` against the
 /// seat's own family's homed pool rows, honoring `capacity.homed_pools`, `capacity.mode.refill_waste_pct`,
 /// `capacity.mode.refill_waste_within_h`, `capacity.mode.refill_waste_max_age_s`, `capacity.mode.short_wall_h`, and the
@@ -110,7 +155,6 @@ pub fn homed_waste_for(inputs: &Inputs, room: &crate::reading::Room, seat: &str,
     }
     let share = crate::modes::REFILL_WASTE_PCT;
     let within_h = crate::modes::REFILL_WASTE_WITHIN_H;
-    let max_age_s = 1800.0_f64;
     let short_wall_s = crate::modes::MODE_SHORT_WALL_H * 3600.0;
     let default_rate = crate::modes::DEFAULT_BURN_PCT_PER_LANE_H;
     let modes = crate::reading::look_modes(inputs, room, now).unwrap_or_default();
@@ -124,9 +168,7 @@ pub fn homed_waste_for(inputs: &Inputs, room: &crate::reading::Room, seat: &str,
     };
     for p in pools {
         if crate::modes::family_word(&p.family, s) != seat_family { continue; }
-        if !p.quota_known || p.spent || p.floor().is_some() { continue; }
-        let read_at = p.measured_at.or_else(|| p.age_s.map(|a| now - a));
-        if read_at.is_none_or(|t| !t.is_finite() || now - t > max_age_s) { continue; }
+        if !read_this_round(p, now) { continue; }
         if p.forecast.dry_at.is_some_and(|d| p.forecast.through.is_none_or(|t| d < t && t - d > short_wall_s)) { continue; }
         let mode = modes.values().find(|m| m.pool == p.name);
         if let Some(m) = mode {

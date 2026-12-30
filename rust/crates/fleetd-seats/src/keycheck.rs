@@ -177,30 +177,27 @@ pub fn recorded_lending_facts(global_dir: &Path, state_root: &Path, seat: &str) 
     }))
 }
 
-/// What ends the wait of a seat whose key is made on another node: the command that enrols that key's public half here.
-/// The setting holding the seat-key check's command line, the words routes.json's timers `seat_keys` row renders into
-/// fleet-seat-keys.service's ExecStart (fleetd-release route_units).
-pub const ARGV_SETTING: &str = "seats.key_check_argv";
-/// The seconds systemd lets one seat-key check run (the same row's TimeoutStartSec).
-pub const TIMEOUT_SETTING: &str = "seats.key_check_timeout_s";
+/// The seat-key check's command line, rendered into `fleet-seat-keys.service`'s `ExecStart` from
+/// `routes.json` `timers.seat_keys.argv` (inlined constant).
+pub const CHECK_ARGV: &[&str] = &["{release}/bin/fleetd", "tick", "seat_keys", "--enrol-missing", "--apply"];
+/// Cadence of the seat-key check timer (`routes.json` `timers.seat_keys.every`: `"15min"`).
+pub const CHECK_EVERY: &str = "15min";
+/// Seconds systemd lets one seat-key check run (`routes.json` `timers.seat_keys.timeout_s`: 600 s).
+pub const TIMEOUT_S: u64 = 600;
 
-/// The seat-key check's command line as a seat runs it by hand, read from the setting the timer unit renders ([`ARGV_SETTING`]), never a copy of it: `{release}` is the release this binary runs from (its `bin/`'s parent) and `{fleet_home}` is `fleet_home`.
-pub fn check_command(setting: &dyn Fn(&str) -> Option<Value>, fleet_home: &Path) -> String {
+/// The seat-key check's command line as a seat runs it by hand, built from [`CHECK_ARGV`] (the words the timer unit
+/// runs): `{release}` is the release this binary runs from (its `bin/`'s parent) and `{fleet_home}` is `fleet_home`.
+/// Bounded by [`TIMEOUT_S`] (600 s) as the unit bounds it, so a hand run that waits on a front that never answers ends
+/// where the timer's run would.
+pub fn check_command(fleet_home: &Path) -> String {
     let exe = crate::duty::fleetd_word();
     let release = Path::new(&exe).parent().and_then(Path::parent).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
     let home = fleet_home.to_string_lossy();
-    let words: Vec<String> = setting(ARGV_SETTING)
-        .as_ref()
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(|w| w.replace("{release}", &release).replace("{fleet_home}", &home)).collect())
-        .unwrap_or_default();
-    if words.is_empty() {
-        return format!("the seat-key check ({ARGV_SETTING} names no command here)");
-    }
-    match setting(TIMEOUT_SETTING).as_ref().and_then(Value::as_u64) {
-        Some(s) => format!("timeout {s} {}", words.join(" ")),
-        None => words.join(" "),
-    }
+    let words: Vec<String> = CHECK_ARGV
+        .iter()
+        .map(|w| w.replace("{release}", &release).replace("{fleet_home}", &home))
+        .collect();
+    format!("timeout {TIMEOUT_S} {}", words.join(" "))
 }
 
 pub(crate) fn half_command(seat: &str) -> String {
@@ -217,13 +214,10 @@ pub(crate) fn half_kept(key_dir: &Path, seat: &str) -> Result<bool, String> {
 enum Custody {
     /// Its file stands in the key directory, whatever it holds.
     Here,
-    /// On another machine or in an isolated OS principal's private home, and its public half is kept here.
+    /// On another machine, and its public half is kept here.
     Half,
     /// On this other node, which the seat's record names, and this front has neither the key nor its half.
     Node(String),
-    /// Enrolled in `seats.isolated_seats`: its private key lives in the OS principal's private home
-    /// (0600 in 0700), never minted in the daemon key directory, and its public half is not kept yet.
-    Isolated,
     /// Nowhere yet: this front's box makes it.
     Unmade,
 }
@@ -280,7 +274,7 @@ impl Check<'_> {
         if self.apply && crate::enrolstamp::may_skip(record.as_ref(), &now_stamp, now, bound) {
             let since = record.as_ref().map(|r| r.at).unwrap_or(0.0);
             let dir = self.key_dir()?;
-            let owed: Vec<&str> = names.iter().filter(|seat| matches!(self.custody(&dir, seat), Ok(Custody::Node(_) | Custody::Isolated))).map(String::as_str).collect();
+            let owed: Vec<&str> = names.iter().filter(|seat| matches!(self.custody(&dir, seat), Ok(Custody::Node(_)))).map(String::as_str).collect();
             let _ = writeln!(out, "seat keys: {} catalog seats, unchanged since {} ({:.0}s of {:.0}s); no seat asked{}",
                 names.len(), crate::enrolstamp::stamp_line(since), now - since, bound, owed_count(&owed));
             return Ok(());
@@ -353,7 +347,6 @@ impl Check<'_> {
                 let half = key.with_file_name(HALF_DIR).join(format!("{seat}.json"));
                 let node = match self.custody(&key_dir, seat) {
                     Ok(Custody::Node(node)) => format!("|node={node}"),
-                    Ok(Custody::Isolated) => "|isolated".to_owned(),
                     _ => String::new(),
                 };
                 // What the seat's roles give is an input too, so a role change (its record, the team, seats.integrator_seat,
@@ -491,7 +484,7 @@ impl Check<'_> {
     }
 
     fn custody(&self, key_dir: &Path, seat: &str) -> Result<Custody, String> {
-        custody_at(key_dir, seat, || is_isolated_seat(self.setting, seat), || (self.node)(seat))
+        custody_at(key_dir, seat, || (self.node)(seat))
     }
 
     fn ensure(&mut self, seat: &str, names: &[String], budget: &Budget) -> Result<Outcome, String> {
@@ -502,11 +495,10 @@ impl Check<'_> {
         let key_dir = self.key_dir()?;
         let key = key_dir.join(format!("{seat}.json"));
         let minted = match self.custody(&key_dir, seat).map_err(|why| format!("{why}; nothing was minted"))? {
-            Custody::Half => return Ok(Outcome::Held(format!("KEY ELSEWHERE: {seat}'s key lives on another machine or isolated home and its public half is kept here; \
+            Custody::Half => return Ok(Outcome::Held(format!("KEY ELSEWHERE: {seat}'s key lives on another machine and its public half is kept here; \
                 nothing minted (--enrol-only --public-half FILE enrols it)"))),
             Custody::Node(node) => return Ok(Outcome::Owed(format!("KEY OWED: {seat}'s record puts it on node {node}, so its key is made there and nothing \
                 was minted here; enrol that key's public half with {}", half_command(seat)))),
-            Custody::Isolated => return Ok(Outcome::Owed(format!("KEY OWED: {seat} is enrolled in seats.isolated_seats, so its private key is minted in its own OS user's private home (0600 in 0700), never in the daemon key dir; enrol its public half with {}", half_command(seat)))),
             Custody::Here => false,
             Custody::Unmade => true,
         };
@@ -877,30 +869,13 @@ pub(crate) fn shared_key(global_dir: &Path, setting: &dyn Fn(&str) -> Value, sea
     Ok(None)
 }
 
-fn is_isolated_seat(setting: &dyn Fn(&str) -> Value, seat: &str) -> Result<bool, String> {
-    let mut map = Map::new();
-    map.insert(
-        fleetd_infra::os_user::ISOLATED_SEATS_KEY.into(),
-        setting(fleetd_infra::os_user::ISOLATED_SEATS_KEY),
-    );
-    let policy = fleetd_infra::os_user::IsolationPolicy::from_settings_map(&map)?;
-    Ok(policy.is_isolated(seat))
-}
-
-/// Where `seat`'s key is, by isolation enrollment, its files in `key_dir`, and then the other node `node` reads from
+/// Where `seat`'s key is, by its files in `key_dir`, and then the other node `node` reads from
 /// its record. What cannot be read is an error, never "not there".
 fn custody_at(
     key_dir: &Path,
     seat: &str,
-    isolated: impl FnOnce() -> Result<bool, String>,
     node: impl FnOnce() -> Result<Option<String>, String>,
 ) -> Result<Custody, String> {
-    if isolated()? {
-        if half_kept(key_dir, seat)? {
-            return Ok(Custody::Half);
-        }
-        return Ok(Custody::Isolated);
-    }
     if stands(&key_dir.join(format!("{seat}.json")))? {
         return Ok(Custody::Here);
     }
@@ -915,12 +890,11 @@ fn custody_at(
 /// Nothing is read but names: no key file is opened.
 pub(crate) fn add_plan(global_dir: &Path, setting: &dyn Fn(&str) -> Value, proc_root: &Path, seat: &str, record: &Map<String, Value>) -> String {
     let custody = key_dir_at(global_dir, setting)
-        .and_then(|dir| custody_at(&dir, seat, || is_isolated_seat(setting, seat), || other_node(seat, record, setting, proc_root)).map(|custody| (dir, custody)));
+        .and_then(|dir| custody_at(&dir, seat, || other_node(seat, record, setting, proc_root)).map(|custody| (dir, custody)));
     match custody {
         Ok((dir, Custody::Here)) => format!("signing key: already held at {}; nothing minted", dir.join(format!("{seat}.json")).display()),
-        Ok((_, Custody::Half)) => "signing key: held on another machine or isolated home, whose public half is kept here; nothing minted".into(),
+        Ok((_, Custody::Half)) => "signing key: held on another machine, whose public half is kept here; nothing minted".into(),
         Ok((_, Custody::Node(node))) => format!("signing key: made on node {node}, where its record puts it; nothing minted here (enrol its public half with {})", half_command(seat)),
-        Ok((_, Custody::Isolated)) => format!("signing key: minted in {seat}'s isolated OS user's private home (never by daemon); enrol its public half with {}", half_command(seat)),
         Ok((_, Custody::Unmade)) => "signing key: minted after the add (seat_keys --enrol-only)".into(),
         Err(why) => format!("signing key: not known before the add ({why}); the seat_keys pass after the add decides"),
     }
@@ -945,19 +919,13 @@ pub(crate) fn ensure_local_seat_key(
     let get = |k: &str| settings.get(k).cloned().unwrap_or(Value::Null);
     let key_dir = key_dir_at(global_dir, &get)?;
     let key = key_dir.join(format!("{seat}.json"));
-    let minted = match custody_at(&key_dir, seat, || is_isolated_seat(&get, seat), || other_node(seat, record, &get, proc_root))
+    let minted = match custody_at(&key_dir, seat, || other_node(seat, record, &get, proc_root))
         .map_err(|why| format!("{why}; nothing was minted"))?
     {
         Custody::Half => return Ok(None),
         Custody::Node(node) => {
             return Err(format!(
                 "{seat}'s record puts it on node {node}, so its key is made there and nothing was minted here; enrol that key's public half with {}",
-                half_command(seat)
-            ));
-        }
-        Custody::Isolated => {
-            return Err(format!(
-                "{seat} is enrolled in seats.isolated_seats, so its private key is minted in its own OS user's private home (0600 in 0700), never by the daemon; enrol its public half with {}",
                 half_command(seat)
             ));
         }
@@ -1142,7 +1110,7 @@ fn keep_half(path: &Path, seat: &str, public: &str) -> Result<(), String> {
     }
 }
 
-fn mint_own_key(path: &Path) -> Result<(), String> {
+pub(crate) fn mint_own_key(path: &Path) -> Result<(), String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     use fleetd_infra::crypto::{dregg_seed_key, ed25519_public_key, hex_encode, random_bytes, SDK_KEY_PATH};
@@ -1252,50 +1220,5 @@ mod hardening_w3_tests {
         assert!(err.contains("the front's canonical seat catalog did not answer"), "{err}");
         assert!(err.ends_with("; nothing enrolled"), "{err}");
         assert!(err.contains("dial /tmp/x: AF_UNIX path too long"), "the refusal must name the real error: {err}");
-    }
-
-    // danger: refusal: daemon seat_keys must never mint a daemon-owned 0600 key in `<global>/keys/` for a seat enrolled in `seats.isolated_seats`, because the isolated OS user cannot read daemon-owned 0600 files without forbidden permission widening.
-    #[test]
-    fn isolated_seat_is_never_minted_in_daemon_key_dir_and_enrols_public_half() {
-        use fleetd_infra::crypto::{dregg_seed_key, ed25519_public_key, hex_encode, SDK_KEY_PATH};
-        struct CatalogFront(std::collections::BTreeSet<String>);
-        impl Front for CatalogFront {
-            fn call(&mut self, _: &Path, req: Value, _: Duration) -> Result<Value, String> {
-                match req["op"].as_str() {
-                    Some("cli.run") => Ok(json!({"ok": true, "data": {"rc": 0, "lines": [json!({"families": [{"seats": ["seat-a"]}]}).to_string()]}})),
-                    Some("identity.add") => Ok(json!({"ok": true, "data": {"unchanged": !self.0.insert(req["public_key"].as_str().unwrap_or("").to_owned())}})),
-                    other => Err(format!("unexpected op {other:?}")),
-                }
-            }
-        }
-        let base = std::env::temp_dir().join(format!("fleetd-seats-iso-keycheck-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let global = base.join("global");
-        std::fs::create_dir_all(global.join("keys")).unwrap();
-        let setting = |k: &str| match k {
-            "seats.key_dir" => json!("keys"),
-            "seats.move_front_ready_s" => json!(5.0),
-            "seats.move_seat_grants" => json!([]),
-            "seats.isolated_seats" => json!(["seat-a"]),
-            _ => Value::Null,
-        };
-        let mut front = CatalogFront(Default::default());
-        let (mut out, mut out_half) = (Vec::new(), Vec::new());
-        let mut check = Check { front: &mut front, admin_key: base.join("admin.json"), global_dir: global.clone(), fab_global: base.join("fab"), setting: &setting, node: &|_| Ok(None), role: &|_| Ok(None), ready_bounds: (1.0, 60.0), sock: None, release: "rel".into(), apply: true, now: 1000.0 };
-        check.run(&mut out).expect("seat_keys run succeeds");
-        let text = String::from_utf8_lossy(&out);
-        assert!(!global.join("keys/seat-a.json").exists() && text.contains("KEY OWED") && text.contains("--public-half"), "{text}");
-        let (half_in, pub_hex) = (base.join("seat-a-pub.json"), hex_encode(&ed25519_public_key(&dregg_seed_key(&[7u8; 64], SDK_KEY_PATH))));
-        std::fs::write(&half_in, json!({"public_key_hex": pub_hex, "seat": "seat-a"}).to_string()).unwrap();
-        check.run_public_half("seat-a", &half_in, &mut out_half).expect("public half enrols");
-        assert!(global.join("keys/public/seat-a.json").exists() && !global.join("keys/seat-a.json").exists());
-        // Delta-object form from `fleet settings set seats.isolated_seats --add seat-a` must also classify as isolated.
-        let delta_setting = |k: &str| match k {
-            "seats.isolated_seats" => json!({"add": ["seat-a"], "drop": []}),
-            _ => Value::Null,
-        };
-        assert!(is_isolated_seat(&delta_setting, "seat-a").unwrap());
-        assert!(!is_isolated_seat(&delta_setting, "seat-b").unwrap());
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

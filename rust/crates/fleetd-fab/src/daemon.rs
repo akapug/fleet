@@ -454,6 +454,14 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                     cfg.input_blob_store_max_bytes = n;
                 }
             }
+            // Where the input store lives, an absolute path; "" is data_dir/inputs.
+            "input.store_dir" => {
+                match v.as_str() {
+                    Some("") => cfg.input_store_dir = None,
+                    Some(dir) if Path::new(dir).is_absolute() => cfg.input_store_dir = Some(dir.into()),
+                    _ => return Err(format!("input.store_dir takes an absolute path or \"\", not {v}")),
+                }
+            }
             "input.retention_min" => {
                 if let Some(n) = value_u64(v) {
                     cfg.input_retention_min = n;
@@ -512,11 +520,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "fab.node_quarantine_ms" | "node_quarantine_ms" => {
                 if let Some(n) = value_u64(v) {
                     cfg.node_quarantine_ms = n;
-                }
-            }
-            "node.scheduler_reserve_threads" | "scheduler_reserve_threads" => {
-                if let Some(n) = value_u32(v) {
-                    cfg.scheduler_reserve_threads = n;
                 }
             }
             "fab.scheduler_host" | "scheduler_host" => {
@@ -680,9 +683,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 let mut seen = std::collections::BTreeSet::new();
                 cfg.client_keep_kinds = arr.iter().map(|w| w.as_str().filter(|s| !s.is_empty() && seen.insert(*s)).map(str::to_owned).ok_or_else(|| "policy.client.keep_kinds must list distinct job class names".to_owned())).collect::<Result<Vec<_>, _>>()?;
             }
-            "dispatch.max_inflight" => if let Some(n) = value_usize(v).filter(|n| *n > 0) { cfg.dispatch_caps.max_inflight = n; }
-            "dispatch.max_inflight_per_project" => if let Some(n) = value_usize(v).filter(|n| *n > 0) { cfg.dispatch_caps.max_inflight_per_project = n; }
-            "dispatch.max_inflight_per_caller" => if let Some(n) = value_usize(v).filter(|n| *n > 0) { cfg.dispatch_caps.max_inflight_per_caller = n; }
             "dispatch.launch_workers" => if let Some(n) = value_usize(v).filter(|n| *n > 0) { cfg.dispatch_caps.launch_workers = n; }
             "dispatch.class_first" | "dispatch_class_first" => if let Some(arr) = v.as_array() {
                 let mut classes = Vec::with_capacity(arr.len());
@@ -695,11 +695,11 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             "placement.host_io_pressure_max_pct" => { cfg.host_io_pressure_max_pct = v.as_f64().filter(|f| f.is_finite() && (0.0..=100.0).contains(f))
                 .ok_or_else(|| format!("policy.{k} must be a percent from 0 to 100 (0: the host's I/O stall never counts under scope fab)"))?; }
             "node.watch_calls" | "node_watch_calls" => if let Some(b) = v.as_bool() { cfg.node_watch_calls = b; }
-            crate::engine::LEARNED_CLAIMS | crate::engine::LEARN_BY_TESTS | crate::engine::LEARNED_CLAIM_MARGIN_CORES
-            | crate::engine::LEARNED_CLAIM_PRIOR_RUNS | crate::engine::LEARNED_CLAIM_PRIOR_FRESH_S => {
+            crate::engine::LEARNED_CLAIMS | crate::engine::LEARN_BY_TESTS | crate::engine::LEARNED_CLAIM_PRIOR_RUNS => {
                 crate::engine::validate_learned_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
             }
+            "placement.learned_claim_margin_cores" | "placement.learned_claim_prior_fresh_s" => {}
             "placement.admit_by_measured_idle" | "placement.measured_idle_hosts" | "placement.busy_from_proc_stat"
             | "placement.stretch_exact_asks" | "placement.overcommit_kinds" | "placement.grant_lent_load" | "placement.grant_within_load"
             | "placement.learned_claim_max_factor" => {}
@@ -781,6 +781,9 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
                 let n = v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds"))?;
                 cfg.extra.insert(crate::engine::SPILL_WARM_WAIT_S.to_owned(), Value::from(n));
             }
+            crate::engine::WARM_KIND_EXTRA_MAX_S => {
+                cfg.extra.insert(k.to_owned(), Value::from(v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number of seconds"))?));
+            }
             crate::engine::SPILL_IDLE_WARM | crate::engine::SPILL_FREES_SLOT | crate::engine::SLOT_PICK_WARM => {
                 cfg.extra.insert(k.to_owned(), Value::Bool(v.as_bool().ok_or_else(|| format!("policy.{k} must be a boolean"))?));
             }
@@ -822,7 +825,6 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             // JobEngine::job_tmp_on reads them live (snap.settings, else cfg.extra).
             crate::job_tmp::MAX_GB | crate::job_tmp::NODE_PCT | crate::job_tmp::FULL_HOLD_S => { crate::job_tmp::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // JobEngine::unplaceable_cores reads them live (snap.settings, else cfg.extra).
-            crate::engine::UNASKED_MAX_CORES => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::LOCAL_MAX_CORES => { v.as_u64().ok_or_else(|| format!("policy.{k} must be a whole number (0: no bound)"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::REQUIRE_REPO_TOOLCHAIN | crate::engine::REQUIRE_TEST_NEEDS => { v.as_bool().ok_or_else(|| format!("policy.{k} must be true or false"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::incremental::SETTING => { crate::incremental::validate(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
@@ -936,7 +938,8 @@ fn apply_policy_entry(cfg: &mut FabConfig, k: &str, v: &Value) -> Result<(), Str
             }
             "node.log_stream_poll_ms" => { v.as_u64().filter(|n| *n >= 1).ok_or_else(|| format!("policy.{k} must be a whole number >= 1"))?; cfg.extra.insert(k.to_owned(), v.clone()); }
             // GatewayConfig::from_fab_config reads them from cfg.extra when the door starts.
-            crate::door_bridge::MAX_STARTUPS | crate::door_bridge::LOG_LEVEL => { crate::door_bridge::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::door_bridge::MAX_STARTUPS => { crate::door_bridge::validate(k, v).unwrap_or(Ok(()))?; cfg.extra.insert(k.to_owned(), v.clone()); }
+            crate::claim_pool::MEMORY_CLAIM_SHARE => { crate::claim_pool::validate_memory_claim_share(v)?; cfg.extra.insert(k.to_owned(), v.clone()); }
             crate::engine::MEASURED_CLAIM | crate::engine::CLAIM_SETTLE | crate::engine::CLAIM_GROWTH | crate::engine::CLAIM_GROWTH_MAX_GB | crate::engine::CREDITS_WRITTEN => {
                 crate::engine::validate_claim_setting(k, v)?;
                 cfg.extra.insert(k.to_owned(), v.clone());
@@ -1027,6 +1030,8 @@ pub(crate) fn built_in(key: &str) -> Option<Value> {
         "placement.finish_wait_max_s" => json!(d.finish_wait_max_s), "placement.finish_runs_min" => json!(d.finish_runs_min),
         "placement.admit_io_pressure_max_pct" => json!(d.admit_io_pressure_max_pct),
         "placement.learned_claim_runs" => json!(b.learned_claim_runs), "placement.job_tmp_min_mb" => json!(d.job_tmp_min_mb),
+        // Read live by a const, not by a config field: engine learned_width, which falls back to its own default.
+        e::LEARN_BY_TESTS => json!(e::DEFAULT_LEARN_BY_TESTS),
         "placement.learned_memory" => json!(b.learned_memory), "placement.memory_family_prior" => json!(b.memory_family_prior),
         "placement.scratch_family_prior" => json!(b.scratch_family_prior), cu::BASH_COLD_KINDS => json!(b.scratch_bash_cold_prior_kinds), cu::BASH_COLD_SCOPE => json!(b.scratch_bash_cold_scoped_prior),
         cu::MEMORY_OWN_RUNS => json!(b.memory_own_sampled_runs), cu::MEMORY_OWN_HEADROOM => json!(b.memory_own_headroom_pct),
@@ -1462,9 +1467,10 @@ fn load_inventory_nodes(
     let lent = crate::lent::rows(cfg);
     if !lent.is_empty() { read.insert(crate::lent::EXECUTOR.to_owned(), true); }
     for (host, row) in lent {
+        let (reserve, capabilities) = (row.reserve(), row.capabilities());
         by_host.entry(host.clone()).or_insert_with(|| InventoryNodeSpec {
             host, executor: crate::lent::EXECUTOR.to_owned(), node_root: Some(row.root), threads: Some(row.cores), catalog_speed_milli: None, ram_gb: Some(row.ram_gb),
-            disk_free_gb: Some(row.disk_free_gb), tmp_tmpfs_mb: None, reserve: Default::default(), hot_dir: None, capabilities: None, volumes: None, login: None,
+            disk_free_gb: Some(row.disk_free_gb), tmp_tmpfs_mb: None, reserve, hot_dir: None, capabilities, volumes: None, login: None,
         });
     }
     Ok((by_host.into_values().collect(), read))
@@ -1871,87 +1877,6 @@ fn listening(sock: &Path) -> bool {
     fleetd_infra::accept::connect(sock).is_ok()
 }
 
-fn validate_socket_dir(dir: &Path, allow_group_traverse: bool) -> Result<(), String> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let uid = fleetd_infra::peer::effective_uid();
-    if !allow_group_traverse
-        && meta.is_dir()
-        && !meta.file_type().is_symlink()
-        && meta.uid() == uid
-        && (meta.mode() & 0o067 == 0)
-        && (meta.mode() & 0o010 != 0)
-        && std::fs::canonicalize(dir).ok().as_deref() == Some(dir)
-    {
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(meta.mode() & !0o010));
-    }
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let forbidden = if allow_group_traverse { 0o067 } else { 0o077 };
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & forbidden != 0 {
-        let expected = if allow_group_traverse { "mode 0700 or 0710" } else { "mode 0700" };
-        return Err(format!("{} must be a directory owned by uid {uid} with {expected}", dir.display()));
-    }
-    if std::fs::canonicalize(dir).map_err(|e| format!("{}: {e}", dir.display()))? != dir {
-        return Err(format!("{} has a symlink on its path", dir.display()));
-    }
-    Ok(())
-}
-
-pub(crate) fn resolve_serve_socket_path(
-    cfg: &FabConfig,
-    socket_override: Option<&Path>,
-) -> Result<PathBuf, String> {
-    if socket_override.is_some() {
-        return Ok(cfg.socket_path.clone());
-    }
-    let Some(settings_path) = cfg.fleet_settings.as_deref() else {
-        return Ok(cfg.socket_path.clone());
-    };
-    let sock_dir = match fleetd_infra::os_user::socket_dir_for_settings_file(settings_path) {
-        Ok(dir) => dir,
-        Err(why) => {
-            eprintln!("fabd: front.socket_dir ignored because settings did not read ({why}); using default socket dir");
-            None
-        }
-    };
-    let Some(dir) = sock_dir else {
-        return Ok(cfg.socket_path.clone());
-    };
-    let allow_group_traverse =
-        fleetd_infra::os_user::socket_mode_for_settings_file(settings_path) == fleetd_infra::os_user::SOCKET_MODE_ISOLATED;
-    validate_socket_dir(&dir, allow_group_traverse)?;
-    Ok(dir.join(DEFAULT_SOCKET_FILE_NAME))
-}
-
-/// Lay `<state_root>/run/fabd.sock -> <sock_path>` when `fabd.sock` is bound in `front.socket_dir`,
-/// so server-side tools pointing at the default `<state_root>/run/fabd.sock` keep working while
-/// `<state_root>` stays `0700` private.
-fn lay_legacy_socket_alias(root: &Path, sock_path: &Path) {
-    use std::os::unix::fs::DirBuilderExt;
-    let legacy = root.join(DEFAULT_SOCKET_REL);
-    if legacy == sock_path {
-        return;
-    }
-    if let Some(parent) = legacy.parent() {
-        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
-    }
-    match std::fs::symlink_metadata(&legacy) {
-        Ok(m) if m.file_type().is_symlink() => {
-            if std::fs::read_link(&legacy).ok().as_deref() == Some(sock_path) {
-                return;
-            }
-            let _ = std::fs::remove_file(&legacy);
-        }
-        Ok(_) if !listening(&legacy) => {
-            let _ = std::fs::remove_file(&legacy);
-        }
-        Ok(_) => return,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return,
-    }
-    let _ = std::os::unix::fs::symlink(sock_path, &legacy);
-}
-
 fn cmd_serve(
     root: &Path,
     socket_override: Option<&Path>,
@@ -1967,7 +1892,6 @@ fn cmd_serve(
     cfg.settings_ledger = fab_home.as_ref().map(|h| h.join(crate::policy_file::LEDGER_REL));
     cfg.fleet_settings = fleetd_infra::fabhome::fleet_home_in(&|k| std::env::var(k).ok()).map(|h| h.join("_global/settings.json"));
     cfg.site_settings = fab_home.map(|h| h.join(crate::site_settings::FILE_REL));
-    cfg.socket_path = resolve_serve_socket_path(&cfg, socket_override)?;
     for line in crate::site_settings::at_start(&mut cfg) { eprintln!("fabd: fab settings: {line}"); }
     // Its own soft limit only: its children get back what it was started with.
     let open_files = fleetd_infra::nofile::DEFAULT_TARGET;
@@ -1987,8 +1911,7 @@ fn cmd_serve(
         }
     }
     let sock_path = cfg.socket_path.clone();
-    // bridge.sock always stays private inside <state_root>/run/, never in shared front.socket_dir.
-    let bridge_sock = root.join("run").join("bridge.sock");
+    let bridge_sock = sock_path.parent().unwrap_or(root).join("bridge.sock");
     let gw_cfg = crate::door_bridge::GatewayConfig::from_fab_config(&cfg, bridge_sock.clone(), crate::door_bridge::BRIDGE_PROBE_TIMEOUT)
         .map_err(|e| format!("fabd: gateway: {e}"))?;
     // Validate inventory.toml fail-closed before binding sockets or spawning threads.
@@ -2107,8 +2030,6 @@ fn cmd_serve(
             return Err(format!("fabd: gateway start: {e}"));
         }
     }
-
-    lay_legacy_socket_alias(root, &sock_path);
 
     println!(
         "fabd: domain {domain_id} epoch {epoch} on {}",
@@ -2269,13 +2190,14 @@ pub fn run_argv(argv: &[String]) -> i32 {
     match argv.first().map(String::as_str) {
         Some("admin") => return crate::client_cli::cmd_admin(&argv[1..]),
         Some("client-init") => return crate::client_cli::cmd_client_init(&argv[1..]),
+        Some("fit") => return crate::fit::cmd(&argv[1..]),
         Some("gc-classes") => return crate::node_gc_classes::cmd(&argv[1..]),
         Some("src") => {
             let cfg = match crate::mirror::MirrorConfig::from_env_or(&FabConfig::default().data_dir) {
                 Ok(c) => c,
                 Err(e) => { eprintln!("fab src: {e}"); return 1; }
             };
-            let seat = ["FLEET_CHAT_NAME", "FAB_CHAT_NAME"].iter().find_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty())).unwrap_or_default();
+            let seat = crate::seat_lineage::src_seat_in(&|k| std::env::var(k).ok());
             let got = crate::mirror::cmd_src(&cfg, &argv[1..], &seat, None, None);
             print!("{}", got.stdout);
             eprint!("{}{}", got.stderr, if got.stderr.is_empty() || got.stderr.ends_with('\n') { "" } else { "\n" });
@@ -2828,61 +2750,5 @@ mod capability_probe_inventory_tests {
         refresh_from_inventory(&mut node, &spec(json!({"threads": 8, "probe": ["vm"]})));
         assert_eq!(crate::requirements::evidence(&node, "probe=tool"), crate::requirements::Evidence::Supported);
         assert_eq!(crate::requirements::evidence(&node, "probe=vm"), crate::requirements::Evidence::Unsupported);
-    }
-
-    // danger: refusal: fabd honors front.socket_dir when set (0700 or 0710 under isolated_seats), tightens leftover
-    // 0710 back to 0700 after unenroll, and refuses world/group-readable or symlinked socket dirs.
-    #[test]
-    fn resolve_serve_socket_path_honors_front_socket_dir_and_refuses_wide_dir() {
-        use std::os::unix::fs::PermissionsExt;
-        let base = std::env::temp_dir().join(format!("fabd-sockdir-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let root = base.join("state");
-        let settings = base.join("settings.json");
-        let sock_dir = base.join("runtime-sockets");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&sock_dir).unwrap();
-        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o710)).unwrap();
-
-        let mut cfg = FabConfig::for_dir(&root);
-        cfg.socket_path = root.join(DEFAULT_SOCKET_REL);
-        cfg.fleet_settings = Some(settings.clone());
-
-        // Isolated seat active: 0710 socket_dir resolves to <sock_dir>/fabd.sock.
-        std::fs::write(
-            &settings,
-            json!({
-                "front.socket_dir": sock_dir,
-                "seats.isolated_seats": ["seat-a"],
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let resolved = resolve_serve_socket_path(&cfg, None).expect("0710 allowed with isolated_seats");
-        assert_eq!(resolved, sock_dir.join(DEFAULT_SOCKET_FILE_NAME));
-
-        // Explicit --socket override always wins over front.socket_dir.
-        let explicit = base.join("custom.sock");
-        cfg.socket_path = explicit.clone();
-        assert_eq!(resolve_serve_socket_path(&cfg, Some(&explicit)).unwrap(), explicit);
-        cfg.socket_path = root.join(DEFAULT_SOCKET_REL);
-
-        // Unenrolled (isolated_seats empty): leftover 0710 is tightened back to 0700.
-        std::fs::write(&settings, json!({"front.socket_dir": sock_dir, "seats.isolated_seats": []}).to_string()).unwrap();
-        assert_eq!(resolve_serve_socket_path(&cfg, None).unwrap(), sock_dir.join(DEFAULT_SOCKET_FILE_NAME));
-        assert_eq!(std::fs::symlink_metadata(&sock_dir).unwrap().permissions().mode() & 0o777, 0o700);
-
-        // Wide directory (0755) must be refused fail-closed.
-        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(resolve_serve_socket_path(&cfg, None).is_err(), "0755 socket_dir must be refused");
-
-        // Symlinked directory must be refused fail-closed.
-        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let link = base.join("sock-link");
-        std::os::unix::fs::symlink(&sock_dir, &link).unwrap();
-        std::fs::write(&settings, json!({"front.socket_dir": link}).to_string()).unwrap();
-        assert!(resolve_serve_socket_path(&cfg, None).is_err(), "symlinked socket_dir must be refused");
-
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

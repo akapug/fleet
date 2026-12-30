@@ -8,7 +8,7 @@
 set -euo pipefail
 LIBKRUN=2.0.0 LIBKRUN_COMMIT=35010041be248e17d662730b1869d249151918e2          # github.com/containers/libkrun, Apache-2.0
 FW=6.1.1 FW_SHA256=bbe49a97488feeda3fbec9fed5cac2193ee022e352ab2745f709ed64d5d622db   # its guest kernel, github.com/containers/libkrunfw
-VERSION=$LIBKRUN-1        # the last number is ours: raise it with own-kernel.c
+VERSION=$LIBKRUN-4        # the last number is ours: raise it with own-kernel.c or inside.patch
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 say() { echo "own-kernel build: $*" >&2; }
 
@@ -26,6 +26,7 @@ make_it() {
   trap 'chmod -R u+w "$work"; rm -rf "$work"' EXIT
   echo "$FW_SHA256  $from/krunfw.tgz" | sha256sum -c --quiet
   cp -r "$from/libkrun" "$work/src"; chmod -R u+w "$work/src"; cd "$work/src"
+  git apply "$here/inside.patch"    # what the guest listens on stays in the guest
   mkdir -p .cargo
   printf '[source.crates-io]\nreplace-with="v"\n[source.v]\ndirectory="%s/vendor"\n[net]\noffline=true\n[target."cfg(target_env = \\"musl\\")"]\nrustflags = ["--cfg", "musl_v1_2_3"]\n' "$PWD" > .cargo/config.toml
   unset CARGO_BUILD_BUILD_DIR CARGO_BUILD_TARGET_DIR; CARGO_TARGET_DIR=$PWD/target make -j"$(nproc)" >"$work/log" 2>&1 || { tail -40 "$work/log" >&2; exit 1; }

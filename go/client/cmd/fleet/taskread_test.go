@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -225,5 +226,105 @@ func TestTaskReadWithoutASeatKeyIsDeclined(t *testing.T) {
 		if got.served || got.miss != nil {
 			t.Fatalf("%s with no key: %+v, want a plain decline", verb, got)
 		}
+	}
+}
+
+func runFleetTaskUnavailable(t *testing.T, entry, key, detail string, args ...string) (string, string, int) {
+	t.Helper()
+	home, err := os.MkdirTemp("", "task")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(home)
+	socket := filepath.Join(home, "_global", "fleetd-front", "run", "fleetd.sock")
+	if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
+		t.Fatal(err)
+	}
+	seen := frameFront(t, socket, `,"domain_id":"toy","challenge":"test"`, 1<<20, proto.Response{Error: "task_unavailable", Detail: detail})
+	out, stderr, code := runEntry(t, home, entry, []string{"FLEETD_KEY_FILE=" + key}, append([]string{"task"}, args...)...)
+	if call := <-seen; call.err != nil || string(call.req["op"]) != `"task.`+args[0]+`"` {
+		t.Fatalf("unexpected operation %s: %v", call.req["op"], call.err)
+	}
+	return out, stderr, code
+}
+
+func TestFleetTaskUnavailable(t *testing.T) {
+	table := testTable("new")
+	table["aliases"] = map[string][]string{"fleet task": {"fab", "task"}}
+	table["routes"] = map[string]string{"fab task list": "new", "fab task show": "new", "fab task add": "new"}
+	table["domains"] = map[string]any{"task": map[string]any{"prefix": "fab task", "writer": "new", "reads": []string{"fab task list", "fab task show"}}}
+	_, entry := plantPair(t, buildClient(t), table)
+	key := writeSeatKey(t)
+	const detail = "the native task record could not be read safely (causal chain ledger identity changed or truncated)"
+	for _, args := range [][]string{{"list"}, {"show", "task/1"}, {"add", "paint the shed"}, {"list", "--json"}, {"add", "--", "--json"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			out, stderr, code := runFleetTaskUnavailable(t, entry, key, detail, args...)
+			t.Logf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+			machine := slices.Equal(args, []string{"list", "--json"})
+			product := "fleet"
+			if machine {
+				product = "fab" // Preserve the existing machine-mode diagnostic verbatim.
+			}
+			want := product + " task " + args[0] + ": task_unavailable: " + detail
+			if code != 2 || out != "" || !strings.HasPrefix(stderr, want) {
+				t.Fatal("lost the refusal")
+			}
+			if machine {
+				if stderr != want+"\n" {
+					t.Fatal("machine mode changed")
+				}
+			} else if !strings.Contains(stderr, "ask the operator") {
+				t.Fatal("no next step")
+			}
+		})
+	}
+}
+
+func TestFleetTaskUnavailableTransientVsCorrupt(t *testing.T) {
+	table := testTable("new")
+	table["aliases"] = map[string][]string{"fleet task": {"fab", "task"}}
+	table["routes"] = map[string]string{"fab task list": "new", "fab task show": "new"}
+	table["domains"] = map[string]any{"task": map[string]any{"prefix": "fab task", "writer": "new", "reads": []string{"fab task list", "fab task show"}}}
+	_, entry := plantPair(t, buildClient(t), table)
+	key := writeSeatKey(t)
+	cases := []struct {
+		name       string
+		detail     string
+		wantWarn   bool
+		wantSubstr string
+	}{
+		{
+			name:       "warming_after_new_version",
+			detail:     "the task list is being read in after a new version, about 15 s; run it again",
+			wantWarn:   false,
+			wantSubstr: "being read in after a new version, about 15 s; run it again",
+		},
+		{
+			name:       "busy_fold_lock",
+			detail:     "the native task record could not be read safely (UNKNOWN: task record fold lock busy past read lock wait (1000ms); seat-a has held it since 2026-12-30T00:00:00Z (1.2s); run it again)",
+			wantWarn:   false,
+			wantSubstr: "fold lock busy",
+		},
+		{
+			name:       "corrupt_ledger",
+			detail:     "the native task record could not be read safely (causal chain ledger identity changed or truncated)",
+			wantWarn:   true,
+			wantSubstr: "keep the task files intact and ask the operator to verify the task record before retrying",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, stderr, code := runFleetTaskUnavailable(t, entry, key, tc.detail, "list")
+			if code != 2 || out != "" {
+				t.Fatalf("code=%d out=%q stderr=%q, want exit 2 and empty stdout", code, out, stderr)
+			}
+			if !strings.Contains(stderr, tc.wantSubstr) {
+				t.Fatalf("stderr=%q missing %q", stderr, tc.wantSubstr)
+			}
+			hasWarn := strings.Contains(stderr, "ask the operator to verify") || strings.Contains(stderr, "keep the task files intact")
+			if hasWarn != tc.wantWarn {
+				t.Fatalf("stderr=%q hasWarn=%v, want %v", stderr, hasWarn, tc.wantWarn)
+			}
+		})
 	}
 }

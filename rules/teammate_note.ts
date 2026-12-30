@@ -9,7 +9,6 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "seat.of", "payload:tool_input", "payload:cwd", "capacity.read", "capacity.seat_record", "registry.cwd_project",
-    "setting:capacity.teammate_steer",
     "width.owing",
     "homed.waste",
   ],
@@ -28,12 +27,6 @@ function text(value: Json | undefined): string {
   return typeof value === "string" ? value : "";
 }
 
-/** A setting, or `fallback` where it reads null. */
-function setting(host: Host, key: string, fallback: Json): Json {
-  const value = host.fact("setting", key);
-  return value === null ? fallback : value;
-}
-
 function seatsOf(reading: Map): Map[] {
   const room = dict(reading["seats_room"] ?? null);
   const listed = room === null ? null : room["seats"];
@@ -47,7 +40,6 @@ function numberOf(value: Json | undefined): number {
 const SPAWN_LINE = new RegExp("(?<![^\\n])[ \\t]*(?:[-*][ \\t]+)?`?SPAWN`?[ \\t]*:[ \\t]*[^\\t-\\r\\x1c-\\x20\\x85\\xa0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]", "iu");
 
 export function judge(_facts: Facts, host: Host): Verdict {
-  if (setting(host, "capacity.teammate_steer", true) === false) return ABSTAIN;
   const of = host.fact("seat.of");
   if ("not_moved" in of) return ABSTAIN;
   const seat = of.seat;

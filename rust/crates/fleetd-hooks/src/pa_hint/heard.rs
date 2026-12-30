@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use fleetd_land::kinds::{Answer, Check, Landed, Proof};
-use fleetd_land::log::{Event, Tail};
+use fleetd_land::kinds::{Answer, Because, ChangeId, Check, Landed, Oid, Proof, TestId};
+use fleetd_land::log::{Ending, Event, Tail};
 
 /// One test on one commit, the second of the last answer. None: red and green there.
 /// 12 bytes each so bounded per-test history stays compact.
@@ -80,6 +80,8 @@ pub(super) struct Index {
     /// What landed, by whom: for whose red a red of main is.
     lands: Vec<Landing>,
     seats: Names,
+    /// The change the last hunt named guilty of a `(test, part)`'s red.
+    named: HashMap<(Box<str>, u16), Named>,
     max_at_s: u32,
     pending_inserts: usize,
 }
@@ -91,6 +93,27 @@ struct Landing {
     at_s: u32,
     who: u32,
     task: u32,
+}
+
+/// A guilty change that stands on main, with the first red, or one taken out, with the commit that did it.
+#[derive(Clone)]
+pub(super) struct Named {
+    pub(super) change: ChangeId,
+    pub(super) at: Oid,
+    pub(super) out: bool,
+    at_s: u32,
+}
+
+/// Whom a row names guilty of which test. None: its hunt ended and names nobody.
+fn names(event: &Event, at_ms: u64) -> Option<(TestId, Option<Named>)> {
+    let named = |change: &ChangeId, at: &Oid, out| Named { change: change.clone(), at: at.clone(), out, at_s: u32::try_from(at_ms / 1000).unwrap_or(u32::MAX) };
+    match event {
+        // The row of the taking out, just before, has the name.
+        Event::Hunted { end: Ending::TookOut, .. } => None,
+        Event::Hunted { test, first_red, guilty, .. } => Some((test.clone(), guilty.as_ref().map(|g| named(g, first_red, false)))),
+        Event::TakenOut { change, commit, because: Because::Test(test), .. } => Some((test.clone(), Some(named(change, commit, true)))),
+        _ => None,
+    }
 }
 
 fn task_of(change: &str) -> u32 {
@@ -147,6 +170,20 @@ impl Index {
         self.max_at_s = self.max_at_s.max(at_s);
         let landing = Landing { sha: self.shas.id(landed.place.commit.as_str()), at_s, who: self.seats.id(&landed.author), task: task_of(&landed.change.0) };
         self.lands.push(landing);
+    }
+
+    fn name(&mut self, (test, named): (TestId, Option<Named>)) {
+        let [part, _, test]: [String; 3] = test.into();
+        let key = (test.into(), u16::try_from(self.parts.id(&part)).unwrap_or(u16::MAX));
+        match named {
+            Some(named) => drop(self.named.insert(key, named)),
+            None => drop(self.named.remove(&key)),
+        }
+    }
+
+    /// Whom the engine named guilty of a test's red, by part of the workspace.
+    pub(super) fn named<'a>(&'a self, test: &'a str) -> impl Iterator<Item = (&'a str, &'a Named)> {
+        self.named.iter().filter(move |((t, _), _)| **t == *test).map(|((_, part), named)| (self.parts.of((*part).into()), named))
     }
 
     /// The landings held: the commit, the author, the task.
@@ -226,6 +263,7 @@ impl Index {
         });
         self.jobs.retain(|_, (at, _)| *at >= cutoff);
         self.lands.retain(|l| l.at_s >= cutoff);
+        self.named.retain(|_, n| n.at_s >= cutoff);
         if self.jobs.len() > max_jobs {
             let mut ages: Vec<u32> = self.jobs.values().map(|(at, _)| *at).collect();
             let keep_idx = ages.len().saturating_sub(max_jobs);
@@ -338,10 +376,13 @@ impl Index {
         let jobs_vecs: usize = self.jobs.values().map(|(_, v)| v.capacity() * std::mem::size_of::<u32>()).sum();
         let red_jobs_map = self.red_jobs.capacity() * (std::mem::size_of::<((Box<str>, u16, u32), Box<str>)>() + 1);
         let red_jobs_strings: usize = self.red_jobs.iter().map(|((t, _, _), j)| t.len() + j.len()).sum();
-        names + tests_map + tests_keys + tests_vecs + jobs_map + jobs_keys + jobs_vecs + red_jobs_map + red_jobs_strings + self.seats.bytes() + self.lands.capacity() * std::mem::size_of::<Landing>()
+        let named: usize = self.named.iter().map(|((test, _), n)| std::mem::size_of::<((Box<str>, u16), Named)>() + test.len() + n.change.0.len() + n.at.as_str().len()).sum();
+        names + named + tests_map + tests_keys + tests_vecs + jobs_map + jobs_keys + jobs_vecs + red_jobs_map + red_jobs_strings + self.seats.bytes() + self.lands.capacity() * std::mem::size_of::<Landing>()
     }
 }
 
+/// Not StatCache: eviction is a fixed cap (`MAX_LOGS` = 8) that must protect one named path from
+/// eviction (`evict_over_cap(protect)`) — StatCache evicts by LRU with no per-key protection.
 #[derive(Default)]
 struct Logs {
     tick: u64,
@@ -375,12 +416,15 @@ pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
     let (entry_tick, tail, index) = logs.entries.entry(log.to_owned()).or_default();
     *entry_tick = tick;
     // Another file under the name voids what was held, and that is known only after its first row.
-    let (mut new, mut landed) = (Vec::new(), Vec::new());
+    let (mut new, mut landed, mut named) = (Vec::new(), Vec::new(), Vec::new());
     let whole = index.jobs.is_empty() && index.lands.is_empty();
     let read = tail.fold(log, |entry| match &entry.event {
         Event::Landed(l) if whole => index.land(l, entry.at_ms),
         Event::Landed(l) => landed.push((l.clone(), entry.at_ms)),
-        event => event.for_each_proof(|proof| if whole { index.take(&proof) } else { new.push(proof) }),
+        event => {
+            named.extend(names(event, entry.at_ms));
+            event.for_each_proof(|proof| if whole { index.take(&proof) } else { new.push(proof) });
+        }
     });
     match read {
         Ok((anew, _)) => {
@@ -389,6 +433,7 @@ pub(super) fn with<T>(log: &Path, ask: impl FnOnce(&Index) -> T) -> Option<T> {
             }
             new.iter().for_each(|proof| index.take(proof));
             landed.iter().for_each(|(l, at_ms)| index.land(l, *at_ms));
+            named.into_iter().for_each(|n| index.name(n));
             if whole || !new.is_empty() || index.bytes() > MAX_LOG_BYTES {
                 index.compact();
             }

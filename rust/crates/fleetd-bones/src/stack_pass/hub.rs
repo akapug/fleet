@@ -72,7 +72,10 @@ impl Bars {
                 const HUB_LOAD_PER_CORE: f64 = 1.5;
                 HUB_LOAD_PER_CORE
             },
-            psi_cpu_pct: num("stack.hub.psi_cpu_pct")?,
+            psi_cpu_pct: {
+                const PSI_CPU_PCT: f64 = 40.0;
+                PSI_CPU_PCT
+            },
             psi_memory_pct: PSI_MEMORY_PCT,
             mem_available_min_pct: {
                 const MEM_AVAILABLE_MIN_PCT: f64 = 10.0;
@@ -577,7 +580,7 @@ pub const PASS_STALE_MULTIPLE: f64 = 2.0;
 /// Seconds after the front starts whose whole bones.cost window is read as the start's cost.
 const FRONT_START_GRACE_S: f64 = 600.0;
 
-/// `bones.cost.window_s`, `bones.cost.share_pct` and `bones.cost.tick_ms`, read at each look.
+/// `bones.cost.window_s` (600 s), core CPU share cap (5%) and `bones.cost.tick_ms`, read at each look.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CostSettings {
     pub window_s: f64,
@@ -593,14 +596,15 @@ pub struct CostSettings {
 
 impl CostSettings {
     pub fn read(values: &Map<String, Value>) -> Result<CostSettings, String> {
-        let num = |key: &str| value(values, key).map(|v| v.as_f64().unwrap_or_default());
         let tick_ms = match values.get("bones.cost.tick_ms").and_then(Value::as_object) {
             Some(m) if !m.is_empty() => m.iter().filter_map(|(k, v)| v.as_f64().map(|v| (k.clone(), v))).collect(),
             _ => BTreeMap::from([("*".to_owned(), 250.0)]),
         };
+        /// Most % of one core the bones clock thread may spend over the 600 s cost window.
+        const COST_SHARE_PCT: f64 = 5.0;
         /// Calls a job or an obligation family needs inside the window before its cost per call is judged.
         const FAMILY_CALLS: u64 = 5;
-        Ok(CostSettings { window_s: 600.0, share_pct: num("bones.cost.share_pct")?, start_grace_s: FRONT_START_GRACE_S, tick_ms, family_calls: FAMILY_CALLS })
+        Ok(CostSettings { window_s: 600.0, share_pct: COST_SHARE_PCT, start_grace_s: FRONT_START_GRACE_S, tick_ms, family_calls: FAMILY_CALLS })
     }
 
     /// A job's CPU ms a call: the budget its job id (an obligation's family) names, else its legacy `fleet q clock` alias
@@ -941,7 +945,7 @@ pub fn console_pages_item(bars: &Bars, pages: Option<&[ConsolePageSample]>) -> S
             // A total since the console started: said with its builds, or it reads as one draw's.
             p.reads
                 .as_ref()
-                .filter(|r| r.measured > 0)
+                .filter(|r| r.measured > 0 || r.bytes > 0)
                 .map(|r| (r.bytes, format!("{} {} in {} builds", p.page, fmt_read_bytes(r.bytes), r.measured)))
         })
         .collect();

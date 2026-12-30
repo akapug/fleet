@@ -81,6 +81,18 @@ pub trait Settings {
         None
     }
 
+    /// How old a held pane screen [`PaneHost::tail_held`] may answer from, in seconds (60 s; 0 reads every time).
+    /// Overridable by test fixtures via `Settings::pane_tail_ttl_s` or [`crate::duty::DutyTimings::pane_tail_ttl_s`].
+    fn pane_tail_ttl_s(&self) -> f64 {
+        PANE_TAIL_TTL_DEFAULT_S
+    }
+
+    /// Seconds after a typed line's Enter (and after each extra Enter) before reading the screen to confirm submission,
+    /// and the maximum wait for `fleet seat key` to read the updated menu cursor (1 s; 0 skips settle waits).
+    fn submit_settle_s(&self) -> f64 {
+        SUBMIT_SETTLE_S_DEFAULT
+    }
+
     fn words(&self, key: &str) -> Result<Vec<String>, HostError> {
         match self.get(key) {
             Ok(serde_json::Value::Array(items)) => items
@@ -99,6 +111,9 @@ pub trait Settings {
         }
     }
 }
+
+/// How long a pane tail read for a seat's limit line is held in Orca's process screen cache (60 s).
+pub const PANE_TAIL_TTL_DEFAULT_S: f64 = 60.0;
 
 // ---------------------------------------------------------------------------------------------
 // Errors
@@ -432,7 +447,7 @@ pub trait PaneHost {
     fn tail(&self, handle: &str, lines: usize) -> Result<String, HostError>;
 
     /// The pane's last `lines` lines for a look that types nothing (a tick's sensor, a walk's wall line): a host whose
-    /// screen read is costly answers from a read up to `seats.pane_tail_ttl_s` old that any caller in this process made
+    /// screen read is costly answers from a read up to [`PANE_TAIL_TTL_DEFAULT_S`] (60 s) old that any caller in this process made
     /// ([`orca::Orca`]'s screen cache); a host whose read is cheap reads now. A write into the pane drops its held screen.
     fn tail_held(&self, handle: &str, lines: usize) -> Result<String, HostError> {
         self.tail(handle, lines)
@@ -732,8 +747,29 @@ pub fn registry() -> BTreeMap<&'static str, Build> {
     map
 }
 
+pub const AUTO_HOST: &str = "auto";
+/// Windowed pane hosts probed in priority order when `seats.pane_host` is `"auto"`.
+pub const AUTO_WINDOW_HOSTS: [&str; 3] = ["orca", "herdr", "tmux"];
+
+/// Resolve `"auto"` by probing each windowed adapter's `present()` in [`AUTO_WINDOW_HOSTS`] order,
+/// falling back to `"headless"` when none is installed on this box.
+pub fn auto_pick(settings: &dyn Settings) -> Result<DetectedHost, HostError> {
+    for candidate in AUTO_WINDOW_HOSTS {
+        if let Ok(host) = host_of(settings, candidate) {
+            if host.present() {
+                return Ok((candidate.to_owned(), host));
+            }
+        }
+    }
+    let headless = host_of(settings, "headless")?;
+    Ok(("headless".to_owned(), headless))
+}
+
 /// Build the host a setting or a record's `pane_host` names.
 pub fn host_of(settings: &dyn Settings, name: &str) -> Result<Box<dyn PaneHost>, HostError> {
+    if name.trim() == AUTO_HOST {
+        return auto_pick(settings).map(|(_, host)| host);
+    }
     let (adapter, node) = split(name);
     if !valid_name(adapter) {
         return Err(HostError::not_found(format!("no pane host named {name:?}")));
@@ -784,6 +820,9 @@ pub fn detect_for(settings: &dyn Settings, word: &str) -> Result<Option<Detected
     let word = word.trim().to_ascii_lowercase();
     if turned_off(&word) { return Ok(None); }
     let name = if word.is_empty() { settings.text("seats.pane_host").map_err(|_| "cli.run.harness.setting")? } else { word };
+    if name.trim() == AUTO_HOST {
+        return auto_pick(settings).map(Some).map_err(|_| "cli.run.harness.host");
+    }
     if name.contains('@') { return Err("cli.run.harness.remote_host"); }
     match host_of(settings, &name) {
         Ok(built) => Ok(built.present().then_some((name, built))),
@@ -806,7 +845,11 @@ impl PaneCensus {
     /// one lets a room be deleted; only a word that turns the metaharness off answers empty with no host.
     pub fn read(found: Option<DetectedHost>, word: &str) -> Result<PaneCensus, String> {
         let Some((_name, host)) = found else {
-            return if turned_off(word) { Ok(PaneCensus::default()) } else { Err("metaharness CLI identity unavailable; pane inventory UNKNOWN".to_owned()) };
+            return if turned_off(word) {
+                Ok(PaneCensus::default())
+            } else {
+                Err("metaharness CLI identity unavailable; pane inventory UNKNOWN (install orca-ide, herdr, or tmux, or set seats.pane_host)".to_owned())
+            };
         };
         let mut rows = Vec::new();
         for (handle, cwd) in host.worktree_inventory().map_err(|why| format!("metaharness pane list unavailable: {why}"))? {
@@ -1004,8 +1047,8 @@ impl PaneHost for Typing {
     fn remove_project(&self, id: &str) -> Result<(), HostError> { self.inner.remove_project(id) }
 }
 
-/// How a typed line is confirmed submitted ([`submitted`]): `settle_s` (`seats.submit_settle_s`) is how long after its
-/// Enter the screen is read, and again after each extra Enter; `enters` (`seats.submit_enters`) is how many extra Enters
+/// How a typed line is confirmed submitted ([`submitted`]): `settle_s` (default 1 s) is how long after its
+/// Enter the screen is read, and again after each extra Enter; `enters` (default 1) is how many extra Enters
 /// a line that still sits in the box is given. A `settle_s` of 0 confirms nothing.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Submit {
@@ -1013,8 +1056,8 @@ pub struct Submit {
     pub enters: u32,
 }
 
-/// `seats.submit_settle_s` and `seats.submit_enters`'s shipped values, held when a key does not read.
-const SUBMIT_SETTLE_S_DEFAULT: f64 = 1.0;
+/// Default submit-confirmation settle seconds and extra Enters.
+pub const SUBMIT_SETTLE_S_DEFAULT: f64 = 1.0;
 const SUBMIT_ENTERS_DEFAULT: u32 = 1;
 /// The screen rows read for the input box: a box holding a 1400-character line wraps to about 15 rows, and the footer
 /// under it (model, mode, background tasks) is up to about 10 more.
@@ -1031,10 +1074,10 @@ fn whole_page(screen: String, read: impl FnOnce(usize) -> Result<String, HostErr
 const SUBMIT_HEAD_CHARS: usize = 32;
 
 impl Submit {
-    /// The bounds from settings; a key that does not read (a settings layer that cannot name it) holds its shipped value,
-    /// and an out-of-range value is clamped into the setting's own range.
+    /// The bounds from settings; out-of-range values are clamped into `[0, 30]`.
     pub fn from_settings(settings: &dyn Settings) -> Self {
-        let settle_s = settings.number("seats.submit_settle_s").ok().filter(|s| s.is_finite()).map_or(SUBMIT_SETTLE_S_DEFAULT, |s| s.clamp(0.0, 30.0));
+        let s = settings.submit_settle_s();
+        let settle_s = if s.is_finite() { s.clamp(0.0, 30.0) } else { SUBMIT_SETTLE_S_DEFAULT };
         Submit { settle_s, enters: SUBMIT_ENTERS_DEFAULT }
     }
 }
@@ -1184,6 +1227,14 @@ pub fn holds_line(screen: &str, line: &str) -> Option<bool> {
     Some(text_is_line(&held, line))
 }
 
+/// Whether the input box on `screen` holds `line` and nothing else: every character in it is the line's (or it is the paste
+/// placeholder), so an Enter there sends no words of a person's.
+pub(crate) fn box_is_only(screen: &str, line: &str) -> bool {
+    let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let Some(held) = claude_box(screen).or_else(|| orca::screen_box(screen)) else { return false };
+    text_is_line(&held, line) && (squeeze(&held).starts_with("[Pastedtext#") || squeeze(line).contains(&squeeze(&held)))
+}
+
 /// Whether `held`, a box's text, is `line` or the program's paste placeholder for it.
 fn text_is_line(held: &str, line: &str) -> bool {
     let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
@@ -1214,6 +1265,9 @@ pub type DetectedHost = (String, Box<dyn PaneHost>);
 
 pub fn detect(settings: &dyn Settings) -> Result<Option<DetectedHost>, HostError> {
     let name = settings.text("seats.pane_host")?;
+    if name.trim() == AUTO_HOST {
+        return auto_pick(settings).map(Some);
+    }
     match host_of(settings, &name) {
         Ok(host) => Ok(host.present().then_some((name, host))),
         Err(HostError::NotFound(_)) => Ok(None),
@@ -1289,6 +1343,8 @@ pub fn holds_text(draft: &str) -> bool {
 
 /// The words of a refusal at a box nothing proves: the reach alarm waits `chat.reach_no_box_s` on it.
 pub const BOX_UNKNOWN: &str = "the pane's input box is unknown";
+/// Why it is, at an OpenCode window whose model row is still blank or names none it can use.
+pub const NO_MODEL_YET: &str = "its program has no model ready, so a line sent now would be lost";
 
 /// The one decision every fleet send makes before it types: may this send be blind?
 ///
@@ -1432,7 +1488,7 @@ pub struct BoxClock<'a> {
 }
 
 /// Why a send refused on text at rest in the box that is not the program's grey suggestion: a person's unsent line (or a
-/// line a send left there), which nothing types over. The waker counts how long it stands (`seats.box_stuck_s`) by these
+/// line a send left there), which nothing types over. The waker counts how long it stands (600 s limit) by these
 /// words.
 pub const PERSONS_LINE: &str = "a person's line is in the box";
 
@@ -1831,6 +1887,12 @@ impl<'a> Gated<'a> {
         if let Hold::Held { why, episode } = hold_gate(self.holds, seat) { return Typed::Held { why, episode }; }
         let agent = self.agent_in(handle);
         let counts = draft_counts(agent.as_deref());
+        // OPENCODE DRAWS ITS BOX SECONDS BEFORE IT KNOWS ITS MODEL, and an Enter in between is lost: the line stands
+        // unsent, or a page "Connect an integration" opens over it, and from then on it reads as somebody's draft and
+        // holds every other line. Its own commands (`/exit`) need no model.
+        if counts && !text.starts_with('/') && self.host.tail(handle, SUBMIT_TAIL_LINES).is_ok_and(|screen| orca::waits_for_model(&screen)) {
+            return Typed::Refused(format!("{BOX_UNKNOWN} ({NO_MODEL_YET})"));
+        }
         // Before the probe's own key, and once more as the last look before the line.
         if let Some(refused) = (self.automatic && !counts).then(|| self.no_box(handle, clock)).flatten() { return refused; }
         let mut read = || -> Draft { self.host.draft(handle).unwrap_or(Err(HostError::unreadable("no draft slot"))) };
@@ -1983,6 +2045,44 @@ pub(crate) fn stderr_or<'a>(stdout: &'a str, stderr: &'a str) -> String {
 }
 
 pub(crate) use fleetd_infra::shell::quote as shlex_quote;
+
+/// Fleet's state folder as a pane host reads it: the setting `seats.state_root`, else the process's own
+/// `FLEETD_STATE_ROOT`. None: the caller has none, and no folder is guessed.
+pub(crate) fn state_root_word(settings: &dyn Settings, env: impl Fn(&str) -> Option<String>) -> Option<String> {
+    let full = |word: &String| !word.trim().is_empty();
+    settings.text("seats.state_root").ok().filter(full).or_else(|| env("FLEETD_STATE_ROOT").filter(full)) // fail-open-allow: an unread setting falls to the environment's root; with neither, the writer refuses
+}
+
+/// The longest start line typed as it is.
+pub(crate) const TYPED_LINE_MAX: usize = 1000;
+
+/// A start line kept in a file of this user alone, for a host that would have to type one too long to be typed: a
+/// shell runs the file, and its first line removes it. One file per start, under `<state root>/start-lines`. The line
+/// holds what the seat is given, so no refusal quotes it.
+// writes: fleet's own
+pub(crate) fn line_file(state_root: Option<&std::path::Path>, line: &str) -> Result<std::path::PathBuf, HostError> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let refused = |why: String| HostError::refused(format!("the start line is too long to type and cannot be kept in a file: {why}; nothing was typed"));
+    let dir = state_root.ok_or_else(|| refused("this caller has no state root".to_owned()))?.join("start-lines");
+    fleetd_infra::fs::create_private_dirs(&dir).map_err(|e| refused(format!("{}: {e}", dir.display())))?;
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = dir.join(format!("{}-{nanos}-{seq}.sh", std::process::id()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path) // fail-open-allow: a write open; its error refuses the start
+        .map_err(|e| refused(format!("{}: {e}", path.display())))?;
+    let text = format!("rm -f -- {}\n{line}\n", shlex_quote(&path.to_string_lossy()));
+    if let Err(e) = file.write_all(text.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(refused(format!("{}: {e}", path.display())));
+    }
+    Ok(path)
+}
 
 const MAX_HOST_DURATION_S: f64 = 86_400.0 * 365.0;
 
@@ -2197,7 +2297,7 @@ pub mod orca {
         same_pane: samepane::SamePane,
         /// `seats.orca_pane_min_cols`: a pane a start made narrower is given a readable grid ([`fit`]).
         fit: fit::Fit,
-        /// `seats.pane_tail_ttl_s`: how old a held screen [`PaneHost::tail_held`] may answer from (0 reads every time).
+        /// How old a held screen [`PaneHost::tail_held`] may answer from (default 60 s; 0 reads every time).
         pane_tail_ttl_s: f64,
         /// `seats.pane_tail_cache_entries`: how many panes' screens the process's screen cache holds.
         screen_entries: usize,
@@ -2241,8 +2341,7 @@ pub mod orca {
                 landings: std::sync::Mutex::new(BTreeMap::new()),
                 same_pane: samepane::SamePane::read(settings),
                 fit: fit::Fit::read(settings),
-                // An unreadable TTL holds nothing (every look reads now), never a screen held forever.
-                pane_tail_ttl_s: settings.number("seats.pane_tail_ttl_s").map_or(0.0, |s| s.max(0.0)),
+                pane_tail_ttl_s: settings.pane_tail_ttl_s().max(0.0),
                 screen_entries: super::tail_cache_entries(settings)?,
                 spawn_alarm_per_min: SPAWN_ALARM_PER_MIN_DEFAULT,
                 retry_wait_submit_s: RETRY_WAIT_SUBMIT_S_DEFAULT,
@@ -4077,9 +4176,29 @@ pub mod orca {
 
     const BAR_EDGE: &str = "\u{2579}\u{2580}";
 
-    fn barred_draft(rows: &[String], glyph: char, within: usize, placeholders: &[&str]) -> Option<String> {
+    /// The row and column of a barred box's bottom edge, among the screen's last `within` non-blank rows.
+    fn bar_edge(rows: &[String], within: usize) -> Option<(usize, usize)> {
         let bottom = *tail_rows(rows, within).iter().rev().find(|&&i| rows[i].trim_start().starts_with(BAR_EDGE))?;
-        let col = rows[bottom].chars().count() - rows[bottom].trim_start().chars().count();
+        Some((bottom, rows[bottom].chars().count() - rows[bottom].trim_start().chars().count()))
+    }
+
+    /// Whether the screen shows OpenCode's box over a model row that is blank, or says it has no provider or that its
+    /// model is unavailable.
+    pub fn waits_for_model(screen: &str) -> bool {
+        let rows: Vec<String> = screen.lines().map(|line| crate::health::strip_ansi(line).trim_end().to_owned()).collect();
+        screen_composers().iter().any(|spec| {
+            let ScreenBox::Barred { glyph, within, .. } = spec else { return false };
+            let Some((bottom, col)) = bar_edge(&rows, *within) else { return false };
+            // The box's own columns: a sidebar may stand on its right.
+            let wide = rows[bottom].chars().skip(col + 1).take_while(|c| *c == '\u{2580}').count();
+            let Some(row) = bottom.checked_sub(1).map(|i| &rows[i]) else { return false };
+            let model: String = row.chars().skip(col + 1).take(wide).collect();
+            row.chars().nth(col) == Some(*glyph) && (model.trim().is_empty() || ["No provider selected", "(unavailable)"].iter().any(|word| model.contains(word)))
+        })
+    }
+
+    fn barred_draft(rows: &[String], glyph: char, within: usize, placeholders: &[&str]) -> Option<String> {
+        let (bottom, col) = bar_edge(rows, within)?;
         let barred = |row: &str| {
             let mut chars = row.chars();
             let lead: String = chars.by_ref().take(col).collect();
@@ -4089,7 +4208,9 @@ pub mod orca {
         while top > 0 && barred(&rows[top - 1]) {
             top -= 1;
         }
-        let inner: Vec<String> = rows[top..bottom].iter().map(|r| r.chars().skip(col + 1).collect::<String>().trim().to_owned()).collect();
+        let mut inner: Vec<String> = rows[top..bottom].iter().map(|r| r.chars().skip(col + 1).collect::<String>().trim().to_owned()).collect();
+        // A message nobody answered stands right on the box where the host drops empty rows.
+        inner.drain(..fleetd_bones::seat_passes::box_top(&inner, !rows.iter().any(|r| r.trim().is_empty())));
         if inner.len() < 3 || !inner[0].is_empty() {
             return None;
         }
@@ -4517,6 +4638,7 @@ pub mod tmux {
         scope_runner: Option<std::path::PathBuf>,
     }
 
+pub const TMUX_SESSION_PREFIX: &str = "seat-";
 const TMUX_WIDTH: i64 = 220;
 const TMUX_HEIGHT: i64 = 50;
 const TMUX_START_SETTLE_S: f64 = 1.5;
@@ -4526,7 +4648,7 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
         pub fn new(settings: &dyn Settings, node: Option<&str>) -> Result<Self, HostError> {
             Ok(Self {
                 exe: settings.text("seats.tmux_exe")?,
-                prefix: settings.text("seats.tmux_session_prefix")?,
+                prefix: TMUX_SESSION_PREFIX.to_owned(),
                 width: TMUX_WIDTH,
                 height: TMUX_HEIGHT,
                 host_timeout_s: settings.number("seats.host_timeout_s")?,
@@ -4801,21 +4923,19 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
 
         fn list(&self, timeout: Option<f64>) -> Result<Vec<Pane>, HostError> {
             let format = LIST_FIELDS.join(":");
-            // A server that closes while it is asked (its last session just ended) says so and answers nothing. The next
-            // ask reads what is there now; one that keeps exiting stays an error.
-            let ask = || self.call(&["list-panes", "-a", "-F", &format], timeout, false);
-            let closing = |r: &Result<String, HostError>| r.as_ref().is_err_and(|e| e.to_string().contains("server exited unexpectedly"));
-            let mut said = ask();
-            for _ in 0..2 {
-                if !closing(&said) { break; }
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                said = ask();
-            }
-            let out = match said {
-                Ok(out) => out,
-                Err(err) => return no_server_or(err, true).map(|_: Option<()>| Vec::new()),
-            };
-            self.list_rows(&out)
+            self.list_rows(&self.every_pane(&format, timeout)?)
+        }
+
+        /// Every pane of the server, a person's own beside the seats': one standing in a room keeps it, whoever opened it.
+        fn worktree_inventory(&self) -> Result<Vec<(String, Option<String>)>, HostError> {
+            let bad = |line: &str| HostError::unreadable(format!("tmux list-panes: a pane names no folder ({:?})", crate::pytext::clip(line, 200)));
+            let out = self.every_pane("#{pane_dead}:#{session_name}:#{pane_id}:#{pane_current_path}", None)?;
+            out.lines().filter(|line| !line.is_empty()).map(|line| {
+                let mut parts = line.splitn(4, ':');
+                let (Some(dead), Some(name), Some(pane), Some(cwd)) = (parts.next(), parts.next(), parts.next(), parts.next()) else { return Err(bad(line)) };
+                if cwd.is_empty() && dead != "1" { return Err(bad(line)); }
+                Ok((format!("{name} {pane}"), (!cwd.is_empty()).then(|| cwd.to_owned())))
+            }).collect()
         }
 
         fn start(&self, start: &Start) -> Result<String, HostError> {
@@ -5030,6 +5150,22 @@ const TMUX_START_SETTLE_S: f64 = 1.5;
                      (`fleet seat relaunch SEAT`), never from this box"
                 ))),
             }
+        }
+
+        /// What `list-panes -a` says in `format`; no server running is no pane.
+        ///
+        /// A server that closes while it is asked (its last session just ended) says so and answers nothing. The next
+        /// ask reads what is there now; one that keeps exiting stays an error.
+        fn every_pane(&self, format: &str, timeout: Option<f64>) -> Result<String, HostError> {
+            let ask = || self.call(&["list-panes", "-a", "-F", format], timeout, false);
+            let closing = |r: &Result<String, HostError>| r.as_ref().is_err_and(|e| e.to_string().contains("server exited unexpectedly"));
+            let mut said = ask();
+            for _ in 0..2 {
+                if !closing(&said) { break; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                said = ask();
+            }
+            said.or_else(|err| no_server_or(err, true).map(|_: Option<()>| String::new()))
         }
 
         /// `exec` preserves both pid and session. Only a local pane's pid can be resolved in this host's
@@ -5552,8 +5688,7 @@ pub mod headless {
                     .filter(|s| !s.trim().is_empty())
             };
             let root = non_empty("seats.headless_state_root")
-                .or_else(|| non_empty("seats.state_root"))
-                .or_else(|| env("FLEETD_STATE_ROOT").filter(|s| !s.trim().is_empty()))
+                .or_else(|| state_root_word(settings, &env))
                 .ok_or_else(|| {
                     HostError::refused(
                         "the headless host keeps its panes under a state root, and this caller has none",
@@ -5595,19 +5730,6 @@ pub mod headless {
             let _ = run_capped(&mut stop, self.unit_timeout_s);
         }
 
-        /// Directory the daemon itself enters before spawning `start.line`. For an isolated OS-user start whose
-        /// `start.cwd` is absolute and whose wrapped command already `cd`s inside the isolated user
-        /// (`has_isolated_inner_chdir`), spawn from neutral `/` while keeping `start.cwd` in the pane record.
-        /// Non-isolated starts keep `start.cwd` and fail closed if untraversable or absent.
-        fn spawn_cwd(start: &Start) -> &std::path::Path {
-            let cwd = std::path::Path::new(&start.cwd);
-            if cwd.is_absolute() && crate::recipe::has_isolated_inner_chdir(&start.line) {
-                std::path::Path::new("/")
-            } else {
-                cwd
-            }
-        }
-
         /// Returns `Ok(Some((pid, born)))` when started via systemd, `Ok(None)` when `systemd-run` failed
         /// before starting the unit (caller falls back to direct child spawn), or `Err` when the unit started
         /// but its PID/start-time could not be verified (unit is stopped so nothing runs unrecorded).
@@ -5626,7 +5748,7 @@ pub mod headless {
                 }
             };
             let Some(log_abs) = resolve(log) else { return Ok(None) };
-            let Some(cwd_abs) = resolve(Self::spawn_cwd(start)) else { return Ok(None) };
+            let Some(cwd_abs) = resolve(std::path::Path::new(&start.cwd)) else { return Ok(None) };
             let slice = headless_slice(&start.seat);
             let unit = format!("fleet-headless-{handle}");
             let unit_svc = format!("{unit}.service");
@@ -5925,7 +6047,7 @@ pub mod headless {
                 let mut cmd = std::process::Command::new(SHELL);
                 cmd.arg("-c")
                     .arg(&start.line)
-                    .current_dir(Self::spawn_cwd(start))
+                    .current_dir(&start.cwd)
                     .env(crate::census::HEADLESS_HANDLE_ENV, &handle)
                     .stdin(std::process::Stdio::null())
                     .stdout(out)
@@ -6005,7 +6127,7 @@ pub mod headless {
         fn send(&self, handle: &str, _text: &str, _enter: bool) -> Result<(), HostError> {
             self.record(handle)?;
             Err(HostError::refused(format!(
-                "a headless pane reads no typed input: its stdin is closed at start, so {handle} takes no send"
+                "a headless pane reads no typed input: its stdin is closed at start, so {handle} takes no send; a chat message to its seat starts its next turn"
             )))
         }
 
@@ -6155,8 +6277,8 @@ mod typing_tests {
             let tmux = script("tmux", "exit 0\n".to_owned());
             let runner = script("systemd-run", if works { "while [ \"$1\" != -- ]; do shift; done\nshift\nexec \"$@\"\n" } else { "exit 1\n" }.to_owned());
             let keys: std::collections::BTreeMap<String, serde_json::Value> = [
-                ("seats.tmux_exe", serde_json::json!(tmux.to_string_lossy())), ("seats.tmux_session_prefix", serde_json::json!("seat-")),
-                ("seats.tmux_width", serde_json::json!(80)), ("seats.tmux_height", serde_json::json!(24)), ("seats.host_timeout_s", serde_json::json!(15)),
+                ("seats.tmux_exe", serde_json::json!(tmux.to_string_lossy())),
+                ("seats.host_timeout_s", serde_json::json!(15)),
             ].into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
             struct Of(std::collections::BTreeMap<String, serde_json::Value>);
             impl Settings for Of {
@@ -6192,16 +6314,33 @@ mod typing_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // danger: lost-data: the remover of lane folders asks this list, and a pane it does not see lets a folder in use be deleted.
+    #[test]
+    fn tmux_names_every_pane_and_its_folder_to_the_remover_of_rooms_or_refuses() {
+        let dir = std::env::temp_dir().join(format!("tmux-rooms-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let census = |says: &str| {
+            let tmux = dir.join("tmux");
+            fleetd_infra::fs::replace_unsynced(&tmux, format!("#!/bin/sh\n{says}\n").as_bytes(), fleetd_infra::fs::ReplaceOptions { mode: 0o755 }).unwrap();
+            let host: Box<dyn PaneHost> = Box::new(tmux::Tmux::new(&Closed(tmux.to_string_lossy().into_owned()), None).unwrap());
+            PaneCensus::read(Some(("tmux".into(), host)), "tmux")
+        };
+        let two = census("printf '0:seat-a:%%1:/r/wt/x\\n0:mine:%%7:/r/wt/y/a:b\\n1:seat-b:%%9:\\n'").unwrap();
+        assert_eq!((two.at(std::path::Path::new("/r/wt/x")), two.at(std::path::Path::new("/r/wt/y"))), (vec!["seat-a %1".to_owned()], vec!["mine %7".to_owned()]));
+        assert!(two.at(std::path::Path::new("/r/wt/z")).is_empty());
+        for (says, why) in [("printf '0:seat-a:%%1:\\n'", "names no folder"), ("printf 'what\\n'", "names no folder"), ("echo 'lost server' >&2; exit 1", "lost server")] {
+            assert!(census(says).unwrap_err().contains(why), "{says}");
+        }
+        assert!(census("echo 'no server running on /tmp/tmux-0/default' >&2; exit 1").unwrap().at(std::path::Path::new("/")).is_empty(), "no server, no pane");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     struct Closed(String);
     impl Settings for Closed {
         fn get(&self, key: &str) -> Result<serde_json::Value, String> {
             Ok(match key {
                 "seats.tmux_exe" => serde_json::json!(self.0),
-                "seats.tmux_session_prefix" => serde_json::json!("seat-"),
-                "seats.tmux_width" => serde_json::json!(80),
-                "seats.tmux_height" => serde_json::json!(24),
                 "seats.host_timeout_s" => serde_json::json!(15),
-                "seats.tmux_start_settle_s" => serde_json::json!(0.01),
                 _ => return Err(format!("{key} is not set")),
             })
         }
@@ -6209,7 +6348,7 @@ mod typing_tests {
 
     #[test]
     fn headless_start_launches_in_transient_service_and_falls_back_on_runner_error() {
-        assert_eq!(headless::headless_slice("fleet-demokc"), "agents-fleet_demokc.slice");
+        assert_eq!(headless::headless_slice("fleet-demomc"), "agents-fleet_demomc.slice");
         assert_eq!(headless::headless_slice("Seat.1"), "agents-seat_1.slice");
         assert_eq!(headless::headless_slice(""), "agents.slice");
         assert_eq!(headless::headless_slice("---"), "agents.slice");
@@ -6217,7 +6356,7 @@ mod typing_tests {
             "0::/user.slice/user-1000.slice/user@1000.service/fleet.slice/fleet-fleetd-current.service\n"
         ));
         assert!(!headless::running_in_resident_service(
-            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demokc.slice/fleet-headless-pane_1.service\n"
+            "0::/user.slice/user-1000.slice/user@1000.service/agents.slice/agents-fleet_demomc.slice/fleet-headless-pane_1.service\n"
         ));
         assert!(!headless::running_in_resident_service(
             "0::/user.slice/user-1000.slice/user@1000.service/fleet-checks.slice/fleet-check-1.service\n"
@@ -6290,10 +6429,10 @@ mod typing_tests {
             let start = Start {
                 cwd: dir.to_string_lossy().into_owned(),
                 place: None,
-                title: "fleet-demokc helper task/24093".into(),
+                title: "fleet-demomc helper task/24093".into(),
                 line: "echo isolated-ok; sleep 30".into(),
                 folder: None,
-                seat: "fleet-demokc".into(),
+                seat: "fleet-demomc".into(),
                 had: None,
             };
             let handle = host.start(&start).unwrap();
@@ -6301,7 +6440,7 @@ mod typing_tests {
             assert_eq!(calls.lines().count(), 1, "systemd-run must be attempted once: {calls}");
             let line = calls.lines().next().unwrap();
             assert!(line.contains("--user --collect --quiet --expand-environment=no"), "{line}");
-            assert!(line.contains("--slice=agents-fleet_demokc.slice"), "{line}");
+            assert!(line.contains("--slice=agents-fleet_demomc.slice"), "{line}");
             assert!(line.contains(&format!("--unit=fleet-headless-{handle}")), "{line}");
             assert!(line.contains("-p Type=exec"), "{line}");
             assert!(line.contains("-p StandardInput=null"), "{line}");
@@ -6614,12 +6753,10 @@ mod typing_tests {
     struct Shipped(std::path::PathBuf);
     impl Settings for Shipped {
         fn get(&self, key: &str) -> Result<serde_json::Value, String> {
-            match key {
-                "seats.submit_settle_s" => Ok(serde_json::json!(0)),
-                _ => crate::duty::shipped_defaults().get(key).cloned().ok_or_else(|| format!("{key} is not set")),
-            }
+            crate::duty::shipped_defaults().get(key).cloned().ok_or_else(|| format!("{key} is not set"))
         }
         fn typed_record(&self) -> Option<std::path::PathBuf> { Some(self.0.clone()) }
+        fn submit_settle_s(&self) -> f64 { 0.0 }
     }
 
     /// THE GUARD: the account switch left four Claude seats at "This session belongs to another account", and fleet
@@ -7063,10 +7200,10 @@ mod typing_tests {
         let (root, state, panes, self_pid, self_start) = headless_test_setup("headless-cache");
         let pad = "x".repeat(320);
         for i in 0..200usize {
-            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demoqc-qwen-2 helper task/{} {pad}", 10000 + i));
+            write_test_headless_pane(&panes, &format!("pane_dead_{i:04}"), 999_999_000 + i as i64, 12345, &format!("fleet-demotc-qwen-2 helper task/{} {pad}", 10000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demoqc-qwen-2 helper task/20000");
-        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demoqc-qwen-2 helper task/20001");
+        write_test_headless_pane(&panes, "pane_live_0", self_pid, self_start, "fleet-demotc-qwen-2 helper task/20000");
+        write_test_headless_pane(&panes, "pane_live_1", self_pid, self_start, "fleet-demotc-qwen-2 helper task/20001");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7096,7 +7233,7 @@ mod typing_tests {
         assert_eq!(alive_decodes, 0, "60 warm headless_helper_alive() calls must perform 0 JSON decodes (got {alive_decodes})");
 
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demoqc-qwen-2 helper task/20099");
+        write_test_headless_pane(&panes, "pane_live_new", self_pid, self_start, "fleet-demotc-qwen-2 helper task/20099");
         assert!(crate::duty::headless_helper_alive(&duty, "pane_live_new"));
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 3);
         let _ = std::fs::remove_dir_all(&root);
@@ -7112,9 +7249,9 @@ mod typing_tests {
         assert_ne!(stale_start, self_start);
         // 60 settled panes whose PID is live (recycled) with a mismatched start time -> proven dead forever.
         for i in 0..60usize {
-            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demoqc-qwen-2 helper task/{}", 30000 + i));
+            write_test_headless_pane(&panes, &format!("pane_recycled_{i:04}"), self_pid, stale_start, &format!("fleet-demotc-qwen-2 helper task/{}", 30000 + i));
         }
-        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demoqc-qwen-2 helper task/39999");
+        write_test_headless_pane(&panes, "pane_live_only", self_pid, self_start, "fleet-demotc-qwen-2 helper task/39999");
 
         let _settled = fleetd_infra::time::advance_test_clock(std::time::Duration::from_secs(10));
         let host = open_test_headless_host(&state);
@@ -7136,8 +7273,22 @@ mod typing_tests {
 
         // Rewriting a dead pane record with live (pid, start) must invalidate proven_dead immediately.
         drop(_settled);
-        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demoqc-qwen-2 helper task/30000");
+        write_test_headless_pane(&panes, "pane_recycled_0000", self_pid, self_start, "fleet-demotc-qwen-2 helper task/30000");
         assert_eq!(host.list(None).unwrap().iter().filter(|p| p.alive).count(), 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod box_is_only_tests {
+    /// OpenCode 2.5.1 with a line typed into its box and no Enter, as `tmux capture-pane` drew it: under a talk, and on
+    /// the page of a new one.
+    #[test]
+    fn an_opencode_box_that_holds_only_our_line_is_read_so() {
+        let line = "You are box-qwen, an agent of the project box. Its room is #box: people and agents write to you there. Read it once now with fleet chat read --room box, answer there what begins with @box-qwen, and stop. Later, when a line here says that a room has a message for you, read it with the command it names.";
+        for screen in ["\n     Build · qwen4-35b-a3b · 15.6s · 120.5 tok/s\n\n  ┃\n  ┃  You are box-qwen, an agent of the project box. Its room is #box: people and agents write to you there. Read it once now with fleet chat read --room box, answer there\n  ┃  what begins with @box-qwen, and stop. Later, when a line here says that a room has a message for you, read it with the command it names.\n  ┃\n  ┃  Build auto · qwen4-35b-a3b Local\n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n  ~/box:main                                                                                                                                          5.9K (5%)  ctrl+p commands    ~/box:main", "▄\n                                                                                           █▀▀█ █▀▀█ █▀▀█ █▀▀▄ █▀▀▀ █▀▀█ █▀▀█ █▀▀█\n                                                                                           █  █ █  █ █▀▀▀ █  █ █    █  █ █  █ █▀▀▀\n                                                                                           ▀▀▀▀ █▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀ ▀▀▀▀\n\n                                                                                                  /update to install v2.7.0\n\n                                                                         ┃\n                                                                         ┃  You are box-qwen, an agent of the project box. Its room is #box:\n                                                                         ┃  people and agents write to you there. Read it once now with fleet chat\n                                                                         ┃  read --room box, answer there what begins with @box-qwen, and stop.\n                                                                         ┃  Later, when a line here says that a room has a message for you, read\n                                                                         ┃  it with the command it names.\n                                                                         ┃\n                                                                         ┃  Build · qwen4-35b-a3b Local\n                                                                         ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n                                                                         ~/box:main                                shift+tab agents  ctrl+p commands\n\n                                                                                                                                                                                                                     2.5.1"] {
+            assert!(super::box_is_only(screen, line), "our line stands there and was not read: {screen}");
+            assert!(!super::box_is_only(&screen.replace("it names.", "it names. and my own words"), line), "a person's words beside it: {screen}");
+        }
     }
 }

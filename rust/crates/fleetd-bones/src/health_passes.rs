@@ -176,7 +176,6 @@ pub mod andon {
             };
             Self { cfg, state_dir: dir, doc, seen_at: None, error }
         }
-        pub fn pulled(&self) -> bool { self.doc.pulled }
         fn threshold(&self) -> usize { self.cfg.readings.max(1) }
         fn rooms(&self) -> Vec<String> {
             self.cfg.rooms.iter().map(|r| r.trim_start_matches('#').to_string()).filter(|r| !r.is_empty()).collect()
@@ -499,13 +498,11 @@ mod security_tests {
         // Absent record: not pulled, no error.
         let fresh = Andon::open(AndonConfig::default(), &dir);
         assert!(fresh.error.is_none(), "an absent andon.json is not an error: {:?}", fresh.error);
-        assert!(!fresh.pulled());
 
         // Positive control: a well-formed pulled record still loads.
         std::fs::write(&state, br#"{"pulled":true,"over":3,"under":0,"owed":[]}"#).unwrap();
         let good = Andon::open(AndonConfig::default(), &dir);
         assert!(good.error.is_none(), "a readable andon.json is not an error: {:?}", good.error);
-        assert!(good.pulled());
 
         // Present but corrupt: the error is recorded on Andon and shown by lines() (the health line).
         std::fs::write(&state, b"{corrupt").unwrap();
@@ -525,7 +522,6 @@ mod security_tests {
         std::os::unix::fs::symlink(&decoy, &state).unwrap();
         let linked = Andon::open(AndonConfig::default(), &dir);
         assert!(linked.error.is_some(), "a symlinked andon.json must set Andon.error");
-        assert!(!linked.pulled(), "a refused record must not load as pulled");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

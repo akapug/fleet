@@ -18,7 +18,7 @@ fn is_source(s: &str) -> bool {
     s.strip_prefix("task/").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) || hex(s.strip_prefix("job_").unwrap_or(s))
 }
 
-fn is_date(s: &str) -> bool {
+pub(super) fn is_date(s: &str) -> bool {
     s.len() == 10 && UtcTimestamp::parse_rfc3339(&format!("{s}T00:00:00Z")).is_some()
 }
 

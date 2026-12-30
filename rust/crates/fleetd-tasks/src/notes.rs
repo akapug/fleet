@@ -5,6 +5,7 @@ use crate::owner::truthy;
 use crate::settings::Settings;
 use crate::verbs::said;
 use fleetd_infra::fs::{replace_atomic, LockGuard, ReplaceOptions};
+use fleetd_infra::shell::is_py_space;
 use fleetd_infra::time::strict_ts_epoch;
 use serde_json::{json, Map, Value};
 use std::io::Write;
@@ -681,7 +682,7 @@ fn clean_goto(raw: &str) -> Result<String, String> {
         )
     };
     let value = py_strip(raw);
-    if value.is_empty() || value.chars().any(|c| py_space(c) || refused(c)) {
+    if value.is_empty() || value.chars().any(|c| is_py_space(c) || refused(c)) {
         return Err(refuse());
     }
     if GOTO_TABS.contains(&value) {
@@ -731,14 +732,9 @@ pub(crate) fn refused(c: char) -> bool {
     c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') || fleetd_infra::text::is_format(c)
 }
 
-/// Python's str.isspace.
-fn py_space(c: char) -> bool {
-    c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c)
-}
-
 /// Python's str.strip().
 fn py_strip(s: &str) -> &str {
-    s.trim_matches(py_space)
+    s.trim_matches(is_py_space)
 }
 
 /// Python's `%-Ns`: left-justified to N characters.

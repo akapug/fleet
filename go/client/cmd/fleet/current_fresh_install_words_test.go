@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/akapug/fleet/client/internal/fabsettings"
+	"github.com/akapug/fleet/client/internal/fabd"
 )
 
 func TestFreshInstallClientErrorsNameRealCommands(t *testing.T) {
@@ -69,18 +69,41 @@ func TestFreshInstallClientErrorsNameRealCommands(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(tree, "fleetd", "fab-defaults.json"), []byte(defs), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	s := &routeState{
-		tree:     tree,
-		fabHome:  fab,
-		registry: filepath.Join(dir, "registry.json"),
-		settings: fabsettings.New(tree, fab),
+	s := &fabd.RouteState{
+		Tree:     tree,
+		FabHome:  fab,
+		Registry: filepath.Join(dir, "registry.json"),
 	}
-	_, _, refused, err := s.resolve("proj-a", false)
+	_, _, refused, err := s.Resolve("proj-a", false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	check("routeState.resolve", refused)
+	check("RouteState.Resolve", refused)
 	if !strings.Contains(refused, "fabd client-init") {
-		t.Errorf("routeState.resolve must name fabd client-init: %s", refused)
+		t.Errorf("RouteState.Resolve must name fabd client-init: %s", refused)
+	}
+
+	book := s.ResolveBind([]string{"book", "list"}, func(string) string { return "" })
+	check("ResolveBind book", book.Refusal)
+	if book.ExitCode != 2 {
+		t.Errorf("ResolveBind book exit = %d, want 2", book.ExitCode)
+	}
+	if !strings.Contains(book.Refusal, "fabd client-init") || !strings.Contains(book.Refusal, "fabd admin") {
+		t.Errorf("ResolveBind book must name fabd client-init and fabd admin: %s", book.Refusal)
+	}
+
+	// 5. computeBoxBook (cmd/fleet/computeroute.go) prints the same refusal: the child exits 2 with it on stderr.
+	//    The release is the catalog tree above; the homes are empty, so the box root holds no fabd-client.json.
+	childEnv := []string{
+		"FAB_HOME=" + fab, "FLEET_HOME=" + dir, "HOME=" + dir,
+		"FABD_CLIENT_ROOT=", "FABD_SOCKET=", "FABD_TOKEN_FILE=", "FABD_PROJECT=", "FABD_REPO=",
+	}
+	out, code := serveChild(t, tree, childEnv, "book", "list")
+	check("computeBoxBook book", out)
+	if code != 2 {
+		t.Errorf("computeBoxBook book exit = %d, want 2: %s", code, out)
+	}
+	if !strings.Contains(out, "fabd client-init") || !strings.Contains(out, "fabd admin") {
+		t.Errorf("computeBoxBook book must name fabd client-init and fabd admin: %s", out)
 	}
 }

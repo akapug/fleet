@@ -19,17 +19,17 @@ struct Leg {
 
 const DRAIN: Leg = Leg {
     label: "a drain before the power-down",
-    bar: "a whole-hub fleet drain receipt (done, not dry, unscoped, nothing held, every seat rested and exited, no wake before the power-down) written on the boot before this one",
+    bar: "before the last power-off, every agent was put to rest and its program ended, and none woke again",
     sweep: "found: rust/crates/fleetd-seats/src/fleetdrain.rs read_latest",
 };
 const BOOT: Leg = Leg {
     label: "hands-free hub boot",
-    bar: "current-boot hands-free boot-ready receipt (crypttab_absent && linger_enabled, ok=true)",
+    bar: "this computer last started and fleet came up with nobody typing anything",
     sweep: "found: rust/crates/fleetd-front/src/phase.rs",
 };
 const VM: Leg = Leg {
     label: "the release boots in a virtual machine",
-    bar: "scripts/release-vm-boot: on a machine with nothing but this release and made-up seats, the server and every seat are back by themselves after a reboot and after a power cut, and a broken unit planted last turns it red; the newest finished run counts, of the live release or of one it descends from and then at most goal.bar.vm_boot_max_age_h old",
+    bar: "on an empty test computer with made-up agents, everything came back by itself after a restart and after a power cut",
     sweep: "found: scripts/release-vm-boot",
 };
 /// Its bar is made at run time from the badge names.
@@ -81,10 +81,6 @@ fn current_boot(proc_root: &Path) -> Result<(String, u64), String> {
         Some(btime) if !id.is_empty() => Ok((id, btime)),
         _ => Err(format!("current boot id or btime missing under {}", proc_root.display())),
     }
-}
-
-fn clip_str(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
 }
 
 // ------------------------------------------------------------------ the drain
@@ -209,7 +205,7 @@ fn worker_receipts(global: &Path) -> String {
     if errors > 0 {
         out.push_str(&format!("; {errors} worker custody error(s)"));
     }
-    clip_str(&out, 600)
+    crate::render::clip(&out, 600)
 }
 
 pub(crate) fn drain_reading(global: &Path, proc_root: &Path) -> Value {
@@ -244,7 +240,7 @@ pub(crate) fn drain_reading(global: &Path, proc_root: &Path) -> Value {
                 );
                 DRAIN.say(json!(value), json!(true), &basis, None)
             } else {
-                let why = clip_str(&fails.join("; "), 900);
+                let why = crate::render::clip(&fails.join("; "), 900);
                 failed(format!("fleet drain epoch {} FAILS: {why}", m.epoch), why)
             })
         }),
@@ -281,7 +277,7 @@ pub(crate) fn boot_reading(global: &Path, proc_root: &Path) -> Value {
             return Err(format!("boot-ready receipt schema_version {}, want 1", r.schema_version));
         }
         let (cur, btime) = current_boot(proc_root)?;
-        let (boot, uptime) = (clip_str(&r.boot_id, 8), r.uptime_s);
+        let (boot, uptime) = (crate::render::clip(&r.boot_id, 8), r.uptime_s);
         let (crypt, linger) = (r.crypttab_absent, r.linger_enabled);
         let fail = |value: String, why: String| BOOT.say(json!(value), json!(false), &basis, Some(why));
         if r.boot_id != cur || r.btime != btime {
@@ -309,10 +305,7 @@ fn clean_word(s: &str) -> String {
 }
 
 pub(crate) fn culture_reading(seats_page: Option<&PageData>) -> Value {
-    let bar = format!(
-        "no red seat-card badge on a live seat; a yellow one is said and fails nothing (console /seats: {}; waiter has no badge of its own, the assistant tool counts under mcps)",
-        crate::seat_card::TRAITS.join(", ")
-    );
+    let bar = "no running agent shows a red mark; a yellow one is said and fails nothing";
     let basis = "in-process console seat cards (BackingStore::read_seats_stated; badges from fleetd-console seat_card::TRAITS)";
     let say = |value: Value, ok: Value, why: Option<String>| {
         let mut r = CULTURE.say(value, ok, basis, why);
@@ -356,7 +349,7 @@ pub(crate) fn culture_reading(seats_page: Option<&PageData>) -> Value {
         let mut yellow = Vec::new();
         for key in keys {
             if let Some(v) = traits.get(key).and_then(Value::as_object) {
-                let said = || format!("{key} ({})", clip_str(v.get("detail").and_then(Value::as_str).unwrap_or(""), 80));
+                let said = || format!("{key} ({})", crate::render::clip(v.get("detail").and_then(Value::as_str).unwrap_or(""), 80));
                 match v.get("color").and_then(Value::as_str) {
                     Some("red") => bad.push(said()),
                     Some("yellow") => yellow.push(said()),
@@ -373,7 +366,7 @@ pub(crate) fn culture_reading(seats_page: Option<&PageData>) -> Value {
     }
 
     let (ok, why) = if !red_lines.is_empty() {
-        (json!(false), Some(format!("RED: {}", clip_str(&red_lines.join(" | "), 900))))
+        (json!(false), Some(format!("RED: {}", crate::render::clip(&red_lines.join(" | "), 900))))
     } else if !bare.is_empty() {
         (Value::Null, Some(format!("no badges for {}", bare.join(", "))))
     } else if live_n == 0 {
@@ -390,10 +383,20 @@ pub(crate) fn culture_reading(seats_page: Option<&PageData>) -> Value {
     // Yellow is said and never fails the leg: a name its owner keeps is yellow for good.
     for (word, lines) in [("RED", &red_lines), ("YELLOW", &yellow_lines)] {
         if !lines.is_empty() {
-            summary.push_str(&format!(". {word}: {}", clip_str(&clean_word(&lines.join(" | ")), 900)));
+            summary.push_str(&format!(". {word}: {}", crate::render::clip(&clean_word(&lines.join(" | ")), 900)));
         }
     }
-    say(json!(clean_word(&summary)), ok, why.map(|w| clean_word(&w)))
+    // The page names the agents; each mark's own name and detail stay in ?format=json ("value").
+    let mut plain = format!("{live_n} agent{} running: {} marked red, {} marked yellow", if live_n == 1 { "" } else { "s" }, red_lines.len(), yellow_lines.len());
+    for (word, lines) in [("Red", &red_lines), ("Yellow", &yellow_lines)] {
+        let names: Vec<&str> = lines.iter().filter_map(|l| l.split_once(' ').map(|(seat, _)| seat)).collect();
+        if !names.is_empty() { plain.push_str(&format!(". {word}: {}", names.join(", "))); }
+    }
+    if !bare.is_empty() { plain.push_str(&format!(". No marks read for {}", bare.join(", "))); }
+    if !red_lines.is_empty() || !yellow_lines.is_empty() { plain.push_str(". An agent's page under Agents says which mark and why."); }
+    let mut r = say(json!(clean_word(&summary)), ok, why.map(|w| clean_word(&w)));
+    r["plain"] = json!(clean_word(&plain));
+    r
 }
 
 // ------------------------------------------------------------------ the boot in a virtual machine
@@ -413,7 +416,9 @@ pub(crate) fn read_vm_boot(global: &Path, live: Option<&str>, max_age_h: f64, no
     let keyed = |r: Value| crate::ops_readings::keyed(r, VM_BOOT_MAX_AGE_KEY, json!(max_age_h));
     let path = said["path"].as_str().unwrap_or("");
     if said["ok"].is_null() {
-        return keyed(VM.unknown(path, said["why"].as_str().unwrap_or("no_sensor: unread").to_owned()));
+        let mut r = keyed(VM.unknown(path, said["why"].as_str().unwrap_or("no_sensor: unread").to_owned()));
+        if let Some(plain) = said.get("plain") { r["plain"] = plain.clone(); }
+        return r;
     }
     let words = |key: &str| said[key].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join("; ");
     let (release, live) = (said["release"].as_str().unwrap_or("?"), said["live"].as_str().unwrap_or("?"));
@@ -478,18 +483,22 @@ fn newest_vm_boot(global: &Path, live: Option<&str>, max_age_h: f64, now: f64, u
             too_old = Some(said);
         }
     }
-    too_old.unwrap_or_else(|| unread(&dir, format!(
-        "no_sensor: neither release {live:.12} nor one it descends from has a boot in a virtual machine on file yet, {elsewhere} of other releases left out (journalctl --user -u fleet-release-vm-boot)")))
+    too_old.unwrap_or_else(|| {
+        let mut said = unread(&dir, format!(
+            "no_sensor: neither release {live:.12} nor one it descends from has a boot in a virtual machine on file yet, {elsewhere} of other releases left out (journalctl --user -u fleet-release-vm-boot)"));
+        said["plain"] = json!("not read: neither this version nor an earlier one has been started on an empty computer yet");
+        said
+    })
 }
 
 /// One receipt's own verdict. One whose planted broken unit did not turn it red is no proof.
 fn judge_vm_boot(doc: &Value) -> Value {
     let starts = doc["starts"].as_array().map(Vec::as_slice).unwrap_or_default();
     let back = |name: &str| starts.iter().any(|s| s["start"] == json!(name) && s["back"] == json!(true));
-    let mut issues: Vec<String> = doc["error"].as_str().map(|e| format!("it stopped: {}", clip_str(e, 300))).into_iter().collect();
+    let mut issues: Vec<String> = doc["error"].as_str().map(|e| format!("it stopped: {}", crate::render::clip(e, 300))).into_iter().collect();
     for start in starts.iter().filter(|s| s["back"] != json!(true)) {
         let errors: Vec<&str> = start["errors"].as_array().into_iter().flatten().filter_map(Value::as_str).take(3).collect();
-        issues.push(format!("after {} it did not come back: {}", start["start"].as_str().unwrap_or("a start"), clip_str(&errors.join("; "), 300)));
+        issues.push(format!("after {} it did not come back: {}", start["start"].as_str().unwrap_or("a start"), crate::render::clip(&errors.join("; "), 300)));
     }
     issues.extend(["reboot", "power"].iter().filter(|n| !starts.iter().any(|s| s["start"] == json!(n))).map(|n| format!("no {n} start on file")));
     if doc["planted"]["red"] != json!(true) {

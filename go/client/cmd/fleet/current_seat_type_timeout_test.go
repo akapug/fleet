@@ -13,7 +13,7 @@ func TestSeatTypeKeepsRoutedTimeoutAndIsWrite(t *testing.T) {
 	}
 
 	dir := t.TempDir()
-	// Mirror the shipped go/kept-client/routes-client.json entries for fleet seat type.
+	// Mirror the shipped go/kept-client/routes.json entries for fleet seat type.
 	routesClient := `{"domains":{"seats":{"prefix":"fleet seat","reads":["fleet seat list"],"subcommands":true,"writer":"new","written_by":["fleet seat succeed","fleet seat agent-mint","fleet seat type"]}},"routes":{"fleet seat":"new","fleet seat list":"new","fleet seat type":"new"},"services":{"fleetd":{"product":"fleet","socket":"fleetd-front/run/fleetd.sock","timeout_ms":2000,"verb_timeout_ms":{"fleet seat type":120000}}}}`
 	if err := os.WriteFile(filepath.Join(dir, routesProjection), []byte(routesClient), 0o600); err != nil {
 		t.Fatal(err)

@@ -12,6 +12,7 @@ import (
 	"syscall"
 
 	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/jobroot"
 )
 
 const (
@@ -80,11 +81,6 @@ func jobIndexAt(fabHome string) string {
 	return filepath.Join(fabHome, "_global", ".state", "job-roots.json")
 }
 
-type orderedIndexEntry struct {
-	key   string
-	value json.RawMessage
-}
-
 // RecordJobRoot atomically persists jobID -> (root, project, repo) in the shared job-roots index
 // under an exclusive flock, so subsequent `fab job get` / `tail` / `wait` / `log` calls resolve
 // any root directly in O(1) without polling a bounded subset of enrolled roots.
@@ -132,12 +128,12 @@ func recordJobRootAt(idxPath, jobID, root, project, repo string) error {
 	defer func() { _ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN) }()
 
 	entries := readOrderedJobIndex(idxPath)
-	kept := make([]orderedIndexEntry, 0, len(entries)+1)
+	kept := make([]jobroot.Entry, 0, len(entries)+1)
 	existingIdx := -1
 	var existingRec JobRootRecord
 	for i, e := range entries {
-		if e.key == jobID {
-			if dec, ok := decodeJobRecord(e.value); ok {
+		if e.Key == jobID {
+			if dec, ok := decodeJobRecord(e.Value); ok {
 				existingIdx = i
 				existingRec = dec
 			}
@@ -165,55 +161,11 @@ func recordJobRootAt(idxPath, jobID, root, project, repo string) error {
 	if err != nil {
 		return err
 	}
-	kept = append(kept, orderedIndexEntry{key: jobID, value: val})
+	kept = append(kept, jobroot.Entry{Key: jobID, Value: val})
 	if len(kept) > jobIndexMax {
 		kept = kept[len(kept)-jobIndexMax:]
 	}
-
-	var buf bytes.Buffer
-	buf.WriteByte('{')
-	for i, e := range kept {
-		if i > 0 {
-			buf.WriteString(", ")
-		}
-		k, err := json.Marshal(e.key)
-		if err != nil {
-			return err
-		}
-		buf.Write(k)
-		buf.WriteString(": ")
-		buf.Write(e.value)
-	}
-	buf.WriteByte('}')
-
-	tmp, err := os.CreateTemp(dir, ".job-roots-")
-	if err != nil {
-		return err
-	}
-	tmpName, ok := tmp.Name(), false
-	defer func() {
-		if !ok {
-			_ = tmp.Close()
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		return err
-	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, idxPath); err != nil {
-		return err
-	}
-	ok = true
-	return nil
+	return jobroot.Replace(idxPath, kept)
 }
 
 func decodeJobRecord(raw json.RawMessage) (JobRootRecord, bool) {
@@ -245,10 +197,10 @@ func lookupJobRootFreshAt(idxPath, jobID string) (JobRootRecord, bool, bool) {
 	}
 	entries := readOrderedJobIndex(idxPath)
 	for i, e := range slices.Backward(entries) {
-		if e.key != jobID {
+		if e.Key != jobID {
 			continue
 		}
-		rec, ok := decodeJobRecord(e.value)
+		rec, ok := decodeJobRecord(e.Value)
 		if !ok {
 			return JobRootRecord{}, false, false
 		}
@@ -344,7 +296,7 @@ func BindForJob(clientRoot, project, jobID string) (*Binding, error) {
 	return bindWithProject("", project)
 }
 
-func readOrderedJobIndex(path string) []orderedIndexEntry {
+func readOrderedJobIndex(path string) []jobroot.Entry {
 	data, err := readRegularBounded(path, jobIndexMaxBytes)
 	if err != nil {
 		return nil
@@ -353,7 +305,7 @@ func readOrderedJobIndex(path string) []orderedIndexEntry {
 	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
 		return nil
 	}
-	var entries []orderedIndexEntry
+	var entries []jobroot.Entry
 	for dec.More() {
 		kTok, err := dec.Token()
 		key, ok := kTok.(string)
@@ -365,7 +317,7 @@ func readOrderedJobIndex(path string) []orderedIndexEntry {
 			return nil
 		}
 		if _, ok := decodeJobRecord(val); ok {
-			entries = append(entries, orderedIndexEntry{key: key, value: val})
+			entries = append(entries, jobroot.Entry{Key: key, Value: val})
 		}
 	}
 	if endTok, err := dec.Token(); err != nil || endTok != json.Delim('}') {

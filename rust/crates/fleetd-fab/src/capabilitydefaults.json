@@ -4,6 +4,10 @@
       "programs": [
         "own-kernel"
       ],
+      "versions": [
+        "own-kernel@2.0.0-3",
+        "own-kernel@2.0.0-4"
+      ],
       "rw": [
         "/dev/kvm"
       ]

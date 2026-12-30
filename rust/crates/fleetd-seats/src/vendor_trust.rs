@@ -152,49 +152,13 @@ fn save_trust(
 
 pub fn launch_target(start: &recipe::Start) -> Result<PathBuf, Error> {
     let cwd = start.cwd.as_str();
+    let line = (1..start.argv.len().saturating_sub(1)).find_map(|i| {
+        (start.argv[i] == "-c"
+            && matches!(Path::new(&start.argv[i - 1]).file_name().and_then(|n| n.to_str()), Some("sh" | "bash" | "dash")))
+            .then_some(start.argv[i + 1].as_str())
+    });
     let mut folder: Option<PathBuf> = None;
-    if start.argv.len() >= 11
-        && start.argv[1] == "-n"
-        && start.argv[2] == "-u"
-        && start.argv[4] == "--"
-        && start.argv[6] == "seat-exec"
-    {
-        let bad = "the launch line's cd is not one clean absolute folder; its launch folder is unknown";
-        let mut pos = 7;
-        while pos < start.argv.len() {
-            match start.argv[pos].as_str() {
-                "--" => break,
-                "--chdir" => {
-                    let Some(dir) = start.argv.get(pos + 1) else { return Err(Error::refused(bad)); };
-                    if !Path::new(dir).is_absolute() || dir.contains('\0') {
-                        return Err(Error::refused(bad));
-                    }
-                    folder = Some(real_or(Path::new(dir)));
-                    pos += 2;
-                }
-                "--uid" | "--env" => pos += 2,
-                _ => break,
-            }
-        }
-    }
-    for i in 1..start.argv.len().saturating_sub(1) {
-        if start.argv[i] != "-c"
-            || !matches!(Path::new(&start.argv[i - 1]).file_name().and_then(|n| n.to_str()), Some("sh" | "bash" | "dash"))
-        {
-            continue;
-        }
-        let line = start.argv[i + 1].as_str();
-        if line == recipe::ISOLATED_CHDIR_SH {
-            let bad = "the launch line's cd is not one clean absolute folder; its launch folder is unknown";
-            let Some(dir) = start.argv.get(i + 3).filter(|_| start.argv.get(i + 2).map(String::as_str) == Some("sh")) else {
-                return Err(Error::refused(bad));
-            };
-            if !Path::new(dir).is_absolute() || dir.contains('\0') {
-                return Err(Error::refused(bad));
-            }
-            folder = Some(real_or(Path::new(dir)));
-            continue;
-        }
+    if let Some(line) = line {
         let words = recipe::split_words(line)
             .map_err(|e| Error::refused(format!("the launch line does not parse ({e}); its launch folder is unknown")))?;
         if words.first().map(String::as_str) == Some("cd") {
@@ -204,7 +168,6 @@ pub fn launch_target(start: &recipe::Start) -> Result<PathBuf, Error> {
             }
             folder = realpath(Path::new(&words[1]));
         }
-        break;
     }
     if !Path::new(cwd).is_absolute() {
         return folder.ok_or_else(|| Error::refused("the start names no absolute launch folder"));
@@ -423,6 +386,21 @@ pub fn opencode_config_dir(
     Ok(target)
 }
 
+/// True when an OpenCode seat's model comes from a server of its person's own: its login check does not ask OpenCode's own list of models, and the model is none of the hosted `-free` ones.
+pub(crate) fn own_model_server(record: &serde_json::Map<String, serde_json::Value>, settings: &dyn Settings, model: &str) -> Result<bool, Error> {
+    if vendor_cli(record).as_deref() != Some("opencode") || model.ends_with("-free") { return Ok(false); }
+    let check = match rstr(record, "require_cmd") {
+        Some(own) => Some(own.to_owned()),
+        None => recipe::keyed(settings, "seats.vendor_cli_login_check", "opencode")?,
+    };
+    // `grep -qxF -- opencode/MODEL`: the provider and the model as OpenCode lists them; a path to its program starts with `/`.
+    let asks_opencode = |c: &str| c.split([' ', '\'', '"', '=']).any(|w| w.starts_with("opencode") && w.contains('/'));
+    Ok(check.is_some_and(|c| !asks_opencode(&c)))
+}
+
+/// OpenCode's own switch that leaves its hosted free models out of the choice.
+pub(crate) const NO_HOSTED_MODELS: &str = "OPENCODE_DISABLE_FREE_MODELS";
+
 // writes: fleet's own
 pub fn ensure_opencode_config(
     record: &serde_json::Map<String, serde_json::Value>,
@@ -444,7 +422,11 @@ pub fn ensure_opencode_config(
         }
     }
     let path = opencode_config_dir(record, seats_root)?.join("opencode.json");
-    let mut config = serde_json::json!({"model": format!("opencode/{chosen}"), "autoupdate": false});
+    let mut config = if own_model_server(record, settings, &chosen)? {
+        serde_json::json!({"disabled_providers": ["opencode"], "autoupdate": false})
+    } else {
+        serde_json::json!({"model": format!("opencode/{chosen}"), "autoupdate": false})
+    };
     if let Some(guide) = guide { config["instructions"] = serde_json::json!([guide]); }
     let body = format!(
         "{}\n",

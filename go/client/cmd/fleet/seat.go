@@ -14,7 +14,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -26,6 +25,7 @@ import (
 	"github.com/akapug/fleet/client/internal/proto"
 	"github.com/akapug/fleet/client/internal/seatkey"
 	"github.com/akapug/fleet/client/internal/sock"
+	"github.com/akapug/fleet/client/internal/terminal"
 )
 
 // cliCallTimeout is one call's bound: a list over every seat asks the pane host once.
@@ -213,6 +213,9 @@ func cliCallKeyTo(socket string, words []string, readsStdin bool, text *string, 
 }
 
 func readsStdin(words []string) bool {
+	if asksProjectKey(words) != "" {
+		return true
+	}
 	if len(words) > 1 && words[0] == "configs" && words[1] == "edit" {
 		info, err := os.Stdin.Stat()
 		return err == nil && info.Mode()&os.ModeCharDevice == 0
@@ -281,64 +284,6 @@ func cliFinishEnd(answer cliAnswer, end string) int {
 	return answer.RC
 }
 
-const isolatedChdirSh = `cd "$1" && shift && exec "$@"`
-
-// hasIsolatedInnerChdir reports whether argv is a fleetd isolated OS-user launcher wrapper
-// (`<launcher> -n -u <user> -- <fleetd> seat-exec ... --chdir <dir> ... -- <cmd...>` or the legacy
-// `env -i K=V... /bin/sh -c 'cd "$1" && shift && exec "$@"' sh <dir> <cmd...>`)
-// that changes directory inside the target principal after switching UID.
-func hasIsolatedInnerChdir(argv []string) bool {
-	if len(argv) < 11 || argv[1] != "-n" || argv[2] != "-u" || argv[4] != "--" {
-		return false
-	}
-	if argv[6] == "seat-exec" {
-		hasChdir := false
-		for pos := 7; pos < len(argv); {
-			switch argv[pos] {
-			case "--":
-				return hasChdir && pos+1 < len(argv)
-			case "--chdir":
-				if pos+1 >= len(argv) || argv[pos+1] == "" {
-					return false
-				}
-				hasChdir = true
-				pos += 2
-			case "--uid", "--env":
-				if pos+1 >= len(argv) {
-					return false
-				}
-				pos += 2
-			default:
-				return false
-			}
-		}
-		return false
-	}
-	if len(argv) < 13 || argv[5] != "env" || argv[6] != "-i" {
-		return false
-	}
-	pos := 7
-	for pos < len(argv) && strings.Contains(argv[pos], "=") && !strings.HasPrefix(argv[pos], "/") {
-		pos++
-	}
-	return pos+5 < len(argv) &&
-		argv[pos] == "/bin/sh" &&
-		argv[pos+1] == "-c" &&
-		argv[pos+2] == isolatedChdirSh &&
-		argv[pos+3] == "sh" &&
-		argv[pos+4] != ""
-}
-
-// execOuterCwd returns the directory cliExec should enter before exec'ing argv.
-// For an isolated OS-user start whose inner wrapper already cd's after switching UID,
-// use neutral "/" so the caller never needs permission to traverse a 0700 principal home.
-func execOuterCwd(argv []string, cwd string) string {
-	if cwd != "" && filepath.IsAbs(cwd) && hasIsolatedInnerChdir(argv) {
-		return "/"
-	}
-	return cwd
-}
-
 // cliExec becomes the program fleetd named, in this pane, and returns only on failure.
 func cliExec(answer cliAnswer) {
 	spec := answer.Exec
@@ -351,8 +296,8 @@ func cliExec(answer cliAnswer) {
 		fmt.Fprintln(os.Stderr, "fleet:", err)
 		os.Exit(127)
 	}
-	if cwd := execOuterCwd(spec.Argv, spec.Cwd); cwd != "" {
-		if err := os.Chdir(cwd); err != nil {
+	if spec.Cwd != "" {
+		if err := os.Chdir(spec.Cwd); err != nil {
 			fmt.Fprintln(os.Stderr, "fleet:", err)
 			os.Exit(1)
 		}
@@ -428,6 +373,23 @@ func serveCLIText(text *string, verb ...string) func(args []string, call routeCa
 		var pageOut io.Writer = os.Stdout
 		if restoring && !asksHelp(forwarded) {
 			pageOut = nil // restore-launch --nul uses NUL-delimited lines, never newline-joined pages
+		}
+		text := text
+		if strayProjectKey(all) {
+			fmt.Fprintln(os.Stderr, strayProjectKeyNote)
+			return routeOutcome{served: true, exit: 2}
+		}
+		if strayRoomKey(all) {
+			fmt.Fprintln(os.Stderr, strayRoomKeyNote)
+			return routeOutcome{served: true, exit: 2}
+		}
+		if ask := asksProjectKey(all); text == nil && ask != "" && terminal.Person() {
+			key, err := askHidden(ask)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "fleet %s: %v\n", strings.Join(all[:2], " "), err)
+				return routeOutcome{served: true, exit: 2}
+			}
+			text = &key
 		}
 		answer, err := cliCallKeyTo(call.socket, all, readsStdin(all), text, keyPath, timeout, pageOut)
 		if errors.Is(err, errStdinSpent) || errors.Is(err, errStdinNotSent) || errors.Is(err, errStdinTimeout) {

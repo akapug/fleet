@@ -20,7 +20,6 @@ use fleetd_infra::regex::Regex;
 
 use super::git::{self, Repo, GIT_TIMEOUT};
 
-pub const SKIP_ENV: &str = "FAB_NEVER_TRACK_SKIP";
 pub const BULK_ATTR: &str = "fleet-bulk";
 const CORRECTED: &str = "corrected: ";
 const PATHSPEC_MAGIC: &str = ":(top,literal)";
@@ -862,7 +861,7 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
             parents.len(), parents.iter().map(|p| &p[..p.len().min(12)]).collect::<Vec<_>>().join(", "), &parents[0][..parents[0].len().min(12)]));
     }
     let bulk_base: Vec<String> = parents.iter().take(1).cloned().collect();
-    let credit = git::trunk_credit(repo, &parents);
+    let (credit, uncredited) = git::trunk_credit(repo, &parents);
     let pre = pre_existing(parents.len());
     // The QUIETING, and only the note it quiets: a needle already standing in many files of HEAD of a private
     // repository speaks once for the commit, at most once a day for the repository. Every refusal below is untouched.
@@ -1027,6 +1026,9 @@ pub fn scan(repo: &Repo) -> Result<Scan, String> {
         notes.push(format!("note: no private needles configured ({shown}) — the content scan is a NO-OP on this estate, not a pass"));
     } else {
         notes.push(needle_census(&needles));
+    }
+    if !violations.is_empty() {
+        notes.extend(uncredited);
     }
     Ok(Scan { violations, notes, paths, rewrites })
 }

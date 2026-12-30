@@ -23,7 +23,7 @@ use crate::CommandOutput;
 pub const SCHEMA: i64 = 1;
 pub const PRODUCER: &str = "fleet";
 pub const ON_KEY: &str = "vitals.collect";
-pub const PATH_KEY: &str = "vitals.path";
+pub const DEFAULT_PATH: &str = "~/.cache/fleet/vitals.json";
 pub const DEVICES_KEY: &str = "vitals.devices";
 /// Timeout in seconds for one remote box vitals probe.
 pub const PROBE_TIMEOUT_S: i64 = 30;
@@ -74,7 +74,7 @@ impl VitalsSettings {
     pub fn from_settings(s: &Settings) -> Self {
         Self {
             collect: s.bool(ON_KEY),
-            path: s.text(PATH_KEY),
+            path: DEFAULT_PATH.to_owned(),
             stale_after_s: fleetd_infra::VITALS_STALE_AFTER_S as i64,
             devices: s.text(DEVICES_KEY),
             claim_file: VITALS_CLAIM_FILE.to_owned(),
@@ -264,13 +264,21 @@ pub fn parse_fab_queue(text: &str) -> Map<String, Value> {
     }
 }
 
+/// An older fabd only sent whole MiB. A present but unknown byte reading must stay unknown.
+pub fn capacity_available_bytes(probe: &Map<String, Value>) -> Option<u64> {
+    match probe.get("memory_available_bytes") {
+        Some(bytes) => bytes.as_u64().filter(|n| *n > 0),
+        None => probe.get("mem_mb")?.as_u64().filter(|n| *n > 0)?.checked_mul(1 << 20),
+    }
+}
+
 fn payload_from_capacity(cap: &Map<String, Value>) -> Map<String, Value> {
     let Some(probe) = cap.get("probe").and_then(Value::as_object) else { return Map::new(); };
     let mut specs = Map::new();
     if let Some(cpus) = probe.get("online_cpus").or_else(|| cap.get("online_cpus")).and_then(Value::as_i64) { specs.insert("threads".into(), json!(cpus)); }
-    if let Some(mem_mb) = probe.get("mem_mb").and_then(Value::as_f64) {
-        specs.insert("ram_gb".into(), json!((mem_mb / 1024.0).round() as i64));
-        specs.insert("ram_free".into(), json!(human_bytes(mem_mb * 1_048_576.0)));
+    if let Some(bytes) = capacity_available_bytes(probe) {
+        specs.insert("ram_gb".into(), json!((bytes as f64 / 1_073_741_824.0).round() as i64));
+        specs.insert("ram_free".into(), json!(human_bytes(bytes as f64)));
     }
     if let Some(load) = probe.get("load").and_then(Value::as_f64) { specs.insert("load".into(), json!(format!("{load:.2}"))); }
     if let Some(disk_mb) = probe.get("disk_mb").and_then(Value::as_f64) { specs.insert("disk_free".into(), json!(human_bytes(disk_mb * 1_048_576.0))); }

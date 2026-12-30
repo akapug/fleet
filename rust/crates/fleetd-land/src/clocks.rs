@@ -66,6 +66,15 @@ pub struct Clock {
     shaky: Option<u64>,
     /// Times the same commit answered both red and green.
     pub unsteady: u32,
+    /// Heads on which the test skipped by itself: a skip on a newer head than the first red ends the red only
+    /// where the newest answer before that red was a skip too (a test that passed, went red and is skipped now
+    /// stays red: a change must not hide its red by skipping the test).
+    #[serde(default)]
+    skip_heads: BTreeSet<u64>,
+    /// The newest head that answered pass or fail before the open red: skips and other no-answers are none.
+    /// Invariant while `reds` is not empty: it is a head before the first red's.
+    #[serde(default)]
+    word_head: Option<u64>,
     /// Boxed, as `prev_green`: most of the tens of thousands of clocks have none, and paid its room in the map.
     pub last_red: Option<Box<LastRed>>,
     /// Since the last pass: each commit on which the test was still red for its old words alone, before it said something else.
@@ -106,6 +115,21 @@ impl Clock {
     pub fn red_fails(&self) -> u32 {
         let heads = u32::try_from(self.reds.len()).unwrap_or(u32::MAX);
         self.last_red.as_ref().filter(|r| self.reds.contains_key(&r.head)).map_or(0, |r| r.times.max(heads))
+    }
+
+    /// A pass or a fail is an answer with words; a skip and every other no-answer are none.
+    fn note_word(&mut self, head: u64) {
+        if self.word_head.is_none_or(|w| head > w) {
+            self.word_head = Some(head);
+        }
+    }
+
+    /// A skip on a head newer than the first red ends the red, but only where the newest answer before
+    /// that red was a skip too.
+    fn skip_ends_red(&self, head: u64) -> bool {
+        let Some(first) = self.reds.first_key_value().map(|(h, _)| *h) else { return false };
+        head > first
+            && self.skip_heads.range(..first).next_back().is_some_and(|s| self.word_head.is_none_or(|w| w < first && *s > w))
     }
 }
 
@@ -222,7 +246,7 @@ impl Clocks {
                     self.on_listed(place.commit.clone(), reads, guards, gone);
                 }
                 Event::Answered(p) => {
-                    if !matches!(p.check, Check::Test(_)) || matches!(p.answer, Answer::NotAnswered(_)) {
+                    if !matches!(p.check, Check::Test(_)) || matches!(p.answer, Answer::NotAnswered(_)) && !p.answer.cannot_tell() {
                         continue;
                     }
                     if let Some(&head) = self.heads.get(&p.place.commit) {
@@ -288,8 +312,12 @@ impl Clocks {
             }
         }
 
+        // A later listing brings the test back, not the late answers from before it disappeared.
+        // Only a correction on the very same head can cancel that boundary.
         for (test, _) in reads {
-            self.gone.remove(test);
+            if self.gone.get(test).is_some_and(|&at| Some(at) == head_opt) {
+                self.gone.remove(test);
+            }
         }
         self.reads.extend(reads.iter().cloned());
         for (test, on) in guards {
@@ -302,11 +330,13 @@ impl Clocks {
         for test in gone {
             self.reads.remove(test);
             self.guards.remove(test);
-            self.tests.remove(test);
-            self.red_tests.remove(test);
             if let Some(head) = head_opt {
+                // The red pass below handles both explicit removals and tests never previously listed.
+                if self.red_tests.contains(test) { continue; }
                 self.gone.insert(test.clone(), head);
             }
+            self.tests.remove(test);
+            self.red_tests.remove(test);
         }
 
         let Some(head) = head_opt else {
@@ -318,17 +348,20 @@ impl Clocks {
             }
             return;
         };
-        // A test that nobody lists any more is not red.
-        if !self.reads.is_empty() {
-            let (listed, tests) = (&self.reads, &mut self.tests);
-            self.red_tests.retain(|t| {
-                let stays = listed.contains_key(t) || tests.get(t).and_then(|c| c.first_red()).is_none_or(|r| r.head > head);
-                if !stays {
-                    tests.remove(t);
+        // A slow listing can finish between two failures of a test removed here and brought back later.
+        // Retire only through this head: the next round may skip a confirmed failure on unchanged inputs.
+        self.red_tests.retain(|t| {
+            if self.reads.contains_key(t) { return true; }
+            let through = *self.gone.entry(t.clone()).and_modify(|at| *at = (*at).max(head)).or_insert(head);
+            if let Some(clock) = self.tests.get_mut(t) {
+                while clock.first_red().is_some_and(|r| r.head <= through) {
+                    clock.reds.pop_first();
                 }
-                stays
-            });
-        }
+                if !clock.reds.is_empty() { return true; }
+            }
+            self.tests.remove(t);
+            false
+        });
 
         if out_of_order {
             // Rare fallback: a listing for an older head than already seen.
@@ -388,6 +421,7 @@ impl Clocks {
         }
         let mark = Mark { head, commit: commit.clone(), at_ms: ended_ms };
         let clock = self.tests.entry(test.clone()).or_default();
+        clock.note_word(head);
         clock.green(mark, inputs.clone());
         let current = self.reads.get(test).and_then(Option::as_ref);
         if clock.reds.is_empty() {
@@ -404,7 +438,10 @@ impl Clocks {
 
     fn apply_answer(&mut self, p: &Proof, head: u64, seq: u64) {
         let Check::Test(test) = &p.check else { return };
-        if self.gone.get(test).is_some_and(|&at| head < at) {
+        // A test that main no longer holds is not red. An answer of the head its listing left it out on, or of an older one,
+        // is that of a job that ran before it went, and must not put it back among the reds (`Clocks::red_tests`, which
+        // `Reds::open` reads). A pass counts still, and so does an answer of a newer head: it came back with that landing.
+        if self.gone.get(test).is_some_and(|&at| head < at || (head == at && matches!(p.answer, Answer::Failed))) {
             return;
         }
         if self.standing_dirty {
@@ -413,8 +450,15 @@ impl Clocks {
         let mark = Mark { head, commit: p.place.commit.clone(), at_ms: p.ended_ms };
         let clock = self.tests.entry(test.clone()).or_default();
         match p.answer {
-            Answer::Passed => clock.green(mark, p.inputs.clone()),
+            Answer::Passed => {
+                clock.note_word(head);
+                clock.green(mark, p.inputs.clone());
+            }
             Answer::Failed => {
+                // Only a fail before the first red is an answer for the red to come; the red's own heads are none.
+                if clock.reds.first_key_value().is_some_and(|(f, _)| head < *f) {
+                    clock.note_word(head);
+                }
                 match clock.last_red.as_mut().filter(|r| r.head >= head) {
                     None => clock.last_red = Some(Box::new(LastRed { head, place: p.place.clone(), times: 1, runners: [p.runner.clone()].into(), seq })),
                     Some(r) if r.head == head => {
@@ -426,7 +470,16 @@ impl Clocks {
                 }
                 clock.red(mark, p.inputs.clone());
             }
-            Answer::NotAnswered(_) => return,
+            Answer::NotAnswered(_) => {
+                if !p.answer.cannot_tell() {
+                    return;
+                }
+                clock.skip_heads.insert(head);
+                if !clock.skip_ends_red(head) {
+                    return;
+                }
+                clock.green(mark, p.inputs.clone());
+            }
         }
         let current = self.reads.get(test).and_then(Option::as_ref);
         if clock.reds.is_empty() {

@@ -56,7 +56,22 @@ fab_refusal_counted() {
   fab_rc=$?
   if [ -n "$fab_err" ]; then
     exec 2>&3
-    cat "$fab_err" >&2
+    # The whole showing: a pipe whose reader is slow, and non-blocking as git's ssh leaves it, takes only
+    # its buffer from cat, so the words end in the middle and nothing says the rest stands. When the whole cannot go,
+    # show the lines that decide the refusal, each tried again until the reader takes it, and say where the rest is.
+    # The door's own exit code is $fab_rc whatever happens here.
+    if ! cat "$fab_err" >&2; then
+      sleep 1
+      grep -E 'REFUSED|_NAMES:|_NEEDLE:|failed checks:' "$fab_err" | head -40 | while read -r fab_line; do
+        fab_try=0
+        while [ "$fab_try" -lt 5 ]; do
+          printf '%s\n' "$fab_line" | cat >&2 && break
+          fab_try=$((fab_try + 1))
+          sleep 1
+        done
+      done
+      printf '%s\n' 'the rest was not taken by the terminal' | cat >&2 || :
+    fi
   fi
   if [ "$fab_rc" != "0" ] && [ -n "$fab_rung" ] && [ -x "$native_fleet" ]; then
     if [ -n "$fab_err" ]; then
@@ -168,6 +183,42 @@ fn change_rung(refusal: &str) -> String {
     CHANGE_RUNG.replace("@CHANGE_REFUSAL@", refusal)
 }
 
+const GOFMT: &str = r#"if command -v gofmt >/dev/null 2>&1; then
+  fab_idx=$(git rev-parse --git-path index 2>/dev/null)
+  case "$(basename "$fab_idx")" in
+    index|index.lock) ;;
+    *) fab_idx= ;;
+  esac
+  if [ -n "$fab_idx" ]; then
+    fab_go=$(git -c core.quotepath=off diff --cached --name-only --diff-filter=ACMR -- '*.go' 2>/dev/null)
+    if [ -n "$fab_go" ]; then
+      set --
+      fab_left=
+      while IFS= read -r fab_file; do
+        [ -n "$fab_file" ] && [ -f "$fab_file" ] || continue
+        git diff --quiet -- "$fab_file" || { fab_left="$fab_left $fab_file"; continue; }
+        set -- "$@" "$fab_file"
+      done <<FAB_GO_FILES
+$fab_go
+FAB_GO_FILES
+      fab_did=
+      fab_bad=
+      for fab_file in "$@"; do
+        # One file at a time: gofmt ends by another code when one file does not parse, after it has written the others.
+        if gofmt -w -- "$fab_file" 2>/dev/null && git add -- "$fab_file" 2>/dev/null; then
+          fab_did="$fab_did $fab_file"
+        else
+          fab_bad="$fab_bad $fab_file"
+        fi
+      done
+      [ -n "$fab_did" ] && printf '[fab gofmt] formatted and staged:%s\n' "${fab_did# }" >&2
+      [ -n "$fab_bad" ] && printf '[fab gofmt] left, gofmt could not format it or it could not be staged again:%s\n' "${fab_bad# }" >&2
+      [ -n "$fab_left" ] && printf '[fab gofmt] left, staged and working copies differ:%s\n' "$fab_left" >&2
+    fi
+  fi
+fi
+"#;
+
 const PRE_COMMIT_HEAD: &str = r#"[ "$FAB_CONFLICT_MARKER_SKIP" = "1" ] && fab_skip_leased FAB_CONFLICT_MARKER_SKIP conflict-marker
 if [ "$FAB_CONFLICT_MARKER_SKIP" != "1" ]; then
   fab_rung=conflict-marker
@@ -187,7 +238,7 @@ fi
 # those the cost of a commit grew with the branch until the hub stopped it. A merge stages every file its other parents bring; its own
 # are those that differ from every parent, and from the published trunk as last fetched: a file staged as main holds it passed there.
 # The land preflight runs checks/run over the whole tree.
-# A checker past its timeout, one that
+# A checker past its timeout (checks answers TERM itself, so one that no longer gets to run is killed 5 s later), one that
 # cannot run, or a repository without the checks settings is NOT JUDGED: said aloud, never a pass and never a wait, and the
 # land door judges the commit.
 if [ "$FAB_EDIT_CHECKS_SKIP" = "1" ] && fab_skip_leased FAB_EDIT_CHECKS_SKIP edit-checks; then
@@ -215,7 +266,7 @@ FAB_EDIT_FILES
     if [ "$#" -gt 0 ]; then
       fab_rung=edit-checks
       if [ -x "$fab_checks" ]; then
-        fab_edit_out=$(timeout @EDIT_TIMEOUT@ "$fab_checks" --root "$fab_top" --files "$@" 2>&1)
+        fab_edit_out=$(timeout -k 5 @EDIT_TIMEOUT@ "$fab_checks" --root "$fab_top" --files "$@" 2>&1)
         fab_edit_rc=$?
       else
         fab_edit_out="$fab_checks is not an executable file"
@@ -242,7 +293,10 @@ FAB_EDIT_FILES
           fi;;
         *)
           fab_rung=
-          [ "$fab_edit_rc" != 124 ] || fab_edit_out="timed out after @EDIT_TIMEOUT@s${fab_edit_out:+: $fab_edit_out}"
+          case "$fab_edit_rc" in
+            124) fab_edit_out="timed out after @EDIT_TIMEOUT@s${fab_edit_out:+: $fab_edit_out}";;
+            137) fab_edit_out="killed: it did not end at @EDIT_TIMEOUT@s, or this host had no memory left for it${fab_edit_out:+: $fab_edit_out}";;
+          esac
           [ -n "$fab_edit_out" ] || fab_edit_out="no output"
           echo "[fab edit-checks] NOT JUDGED: UNKNOWN (exit $fab_edit_rc): $fab_edit_out; not a pass; the land door judges it" >&2;;
       esac
@@ -259,7 +313,7 @@ exit 0
 
 const MERGE_REFUSED: &str = r#"fab_merge_refused() {
   echo "[fab merge] the merge is NOT committed and HEAD did not move; git leaves it in progress, and \`git merge --abort\` backs it out." >&2
-  echo "[fab merge] a blob over the size line is judged against HEAD at BOTH doors: \`git commit\` refuses it too unless the published trunk (origin/HEAD, else origin/main) already holds that same blob, and a legitimate one is declared fleet-bulk=ok in .gitattributes." >&2
+  echo "[fab merge] a blob over the size line is judged against HEAD at BOTH doors: \`git commit\` refuses it too unless the published trunk (the remote fab.trunkRemote names, else origin) already holds that same blob, and a legitimate one is declared fleet-bulk=ok in .gitattributes." >&2
   echo "[fab merge] needles, conflict markers and e-mail addresses are judged HERE against HEAD alone, but \`git merge --no-commit\` then \`git commit\` (or \`git commit\` on this merge) credits every parent: content a merged parent already carries is admitted there, content no parent carries is refused there too." >&2
   exit "$1"
 }
@@ -343,7 +397,7 @@ $fab_out"
   [ -z "$fab_out" ] || printf '[fab push-checks] %s\n' "$fab_out" >&2
   [ "$fab_out_rc" != 0 ] || return 0
   if [ -n "$fab_unread" ]; then
-    echo "[fab push-checks] REFUSED (exit 1): only the read of the remote failed: run the same \`git push\` again and rewrite nothing (if it stays so, \`gh auth status\`)" >&2
+    echo "[fab push-checks] REFUSED (exit 1): @BLIND@ only the read of the remote failed: run the same \`git push\` again and rewrite nothing (if it stays so, \`gh auth status\`)" >&2
   elif [ "$fab_out_rc" = 1 ]; then
     echo "[fab push-checks] REFUSED (exit 1): an outgoing commit adds what is named above, so rewrite that commit (a later removal still sends it). A leased FAB_EDIT_CHECKS_SKIP=1 passes this rung" >&2
     # The first of them once more, last: whoever reads only the end sees what is refused, and where.
@@ -463,14 +517,21 @@ if [ -x "$user_hook" ]; then
 fi
 fab_push_probe=$(mktemp 2>/dev/null) || fab_push_probe=
 fab_rung=shared-history
-printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "--write-push-probe=$fab_push_probe" "$@" || exit $?
+fab_held=0
+# A refusal ends the hook here. Only one for want of who can see the remote stands until the hook's end: the rest still looks, so that
+# what no reading cures is said in the same push.
+fab_history_refused() {
+  fab_held=$1
+  [ "$fab_held" = @NOT_READ@ ] || exit "$fab_held"
+}
+printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "--write-push-probe=$fab_push_probe" "$@" || fab_history_refused $?
 fab_rung=
 @PUSH_CHECKS@if [ "$FAB_HOSTPATH_SKIP" = "1" ] && fab_skip_leased FAB_HOSTPATH_SKIP hostpath; then
-  exit 0
+  exit "$fab_held"
 fi
 fab_rung=hostpath
 printf '%s' "$fab_push_stdin" | "$native_fleetd" commit-guard hostpath --pre-push "$@" "--push-probe=$fab_push_probe" || exit $?
-exit 0
+exit "$fab_held"
 "#;
 
 /// The change rung's bound in each rendered door (`timeout`, seconds): rail_private_name::CHANGE_TIMEOUT_S, measured,
@@ -492,14 +553,14 @@ fn with_edit_timeout(text: &str, subs: &Subs) -> String {
 /// both profiles answer a push to it the same one line, before any scan runs.
 fn with_push_checks(text: &str, subs: &Subs) -> String {
     with_edit_timeout(
-        &text.replace("@PUSH_CHECKS@", &PUSH_CHECKS.replace("@LAND_MAINS@", &q(&subs.land_mains)).replace("@ONLY_ASKS@", fleetd_land::enter_merge::ONLY_ASKS)),
+        &text.replace("@PUSH_CHECKS@", &PUSH_CHECKS.replace("@LAND_MAINS@", &q(&subs.land_mains)).replace("@ONLY_ASKS@", fleetd_land::enter_merge::ONLY_ASKS).replace("@BLIND@", fleetd_land::enter_merge::BLIND)).replace("@NOT_READ@", &super::history::NOT_READ.to_string()),
         subs,
     )
 }
 
-/// The leak profile's pre-commit rungs: conflict-marker, the private-name change rung, secret, edit-checks, never-track.
+/// The leak profile's pre-commit rungs: gofmt, conflict-marker, the private-name change rung, secret, edit-checks, never-track.
 fn pre_commit_rungs() -> String {
-    format!("{PRE_COMMIT_HEAD}{}{PRE_COMMIT_TAIL}", change_rung("1) exit 1"))
+    format!("{GOFMT}{PRE_COMMIT_HEAD}{}{PRE_COMMIT_TAIL}", change_rung("1) exit 1"))
 }
 
 pub fn pre_commit(subs: &Subs) -> String {
@@ -688,21 +749,31 @@ if [ -x "$user_hook" ]; then
 fi
 fab_push_probe=$(mktemp 2>/dev/null) || fab_push_probe=
 fab_rung=shared-history
-fab_push_refs | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "--write-push-probe=$fab_push_probe" "$@" || exit $?
+fab_held=0
+# A refusal ends the hook here. Only one for want of who can see the remote stands until the hook's end: the rest still looks, so that
+# what no reading cures is said in the same push.
+fab_history_refused() {
+  fab_held=$1
+  [ "$fab_held" = @NOT_READ@ ] || exit "$fab_held"
+}
+fab_push_refs | "$native_fleetd" commit-guard shared-history "--catch-up-timeout=$catch_up" "--write-push-probe=$fab_push_probe" "$@" || fab_history_refused $?
 fab_rung=
 @PUSH_CHECKS@fab_rung=push-land
 fab_push_refs | "$native_fleetd" commit-guard push-land "$@" || exit $?
 fab_rung=lease-fence
 fab_push_refs | "$native_fleetd" commit-guard lease-fence "$1" || exit $?
 fab_rung=push-tests
-fab_push_refs | "$native_fleetd" commit-guard push-tests "$@" || exit $?
+# Tests cost jobs, and one that waits is asked about again every two minutes: they run for a push that can go.
+if [ "$fab_held" = 0 ]; then
+  fab_push_refs | "$native_fleetd" commit-guard push-tests "$@" || exit $?
+fi
 fab_rung=
 if [ "$FAB_HOSTPATH_SKIP" = "1" ] && fab_skip_leased FAB_HOSTPATH_SKIP hostpath; then
-  exit 0
+  exit "$fab_held"
 fi
 fab_rung=hostpath
 fab_push_refs | "$native_fleetd" commit-guard hostpath --pre-push "$@" "--push-probe=$fab_push_probe" || exit $?
-exit 0
+exit "$fab_held"
 "#;
 
 pub fn rail_pre_push(r: &RailSubs) -> String {

@@ -237,6 +237,8 @@ pub struct PageCache {
     kept_prefixes: Vec<String>,
     state: Mutex<CacheState>,
     fill_done: Condvar,
+    /// The Guards page's census of refusals, read beside its draws (estate_readers::read_guards).
+    pub(crate) census: Kept<crate::estate_readers::Census>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -318,6 +320,7 @@ impl PageCache {
                 json: VecDeque::new(), json_bytes: 0,
             }),
             fill_done: Condvar::new(),
+            census: Kept::default(),
         }
     }
 
@@ -877,6 +880,9 @@ impl PageCache {
             "/api/owner/capacity/set" | "/api/owner/accounts" | "/api/owner/homes" | "/api/owner/burn/declare" | "/api/owner/codex-reset" =>
                 &["capacity", "quota", "home"],
             "/api/owner/projects/state" | "/api/owner/projects/team" => &["projects", "team", "home"],
+            "/api/owner/projects/add" => &["projects", "team", "home", "work"],
+            "/api/owner/projects/lead" | "/api/owner/agents" => &["projects", "team", "home", "work", "seats", "roster", "capacity"],
+            "/api/owner/projects/account" => &["projects", "seats"],
             "/api/owner/ship/mode" => &["projects", "home"],
             "/api/owner/prune" => &["sessions"],
             "/api/owner/task/comment" | "/api/owner/force-move" => &["work", "home"],
@@ -908,11 +914,26 @@ impl PageCache {
     }
 }
 
-pub struct PostWriteInvalidator { cache: Arc<PageCache>, route: String }
+pub struct PostWriteInvalidator { cache: Arc<PageCache>, route: String, walks_root: Option<std::path::PathBuf> }
 impl PostWriteInvalidator {
-    pub fn new(cache: Arc<PageCache>, route: impl Into<String>) -> Self { Self { cache, route: route.into() } }
+    pub fn new(cache: Arc<PageCache>, route: impl Into<String>) -> Self {
+        Self { cache, route: route.into(), walks_root: None }
+    }
+    pub(crate) fn with_walks_root(mut self, root: std::path::PathBuf) -> Self {
+        self.walks_root = Some(root);
+        self
+    }
 }
-impl Drop for PostWriteInvalidator { fn drop(&mut self) { self.cache.invalidate_for_route(&self.route); } }
+impl Drop for PostWriteInvalidator {
+    fn drop(&mut self) {
+        if let Some(root) = &self.walks_root {
+            if self.route.starts_with("/api/owner/seat") || self.route == "/api/owner/agents" {
+                crate::seat_walk::forget_walks(root);
+            }
+        }
+        self.cache.invalidate_for_route(&self.route);
+    }
+}
 
 struct FillQueue { jobs: VecDeque<Box<dyn FnOnce() + Send>>, closed: bool, started: bool, handles: Vec<JoinHandle<()>> }
 
@@ -1037,7 +1058,7 @@ pub struct PageTiming {
 pub struct PageReads {
     /// Summed rchar of the builds that could be measured.
     pub bytes: u64,
-    /// Builds (page draws and stale-fill refreshes) that produced a reading.
+    /// Builds that produced a reading: a read a draw ran itself or a fill ran. A draw from the held page is none.
     pub measured: u64,
     /// Builds whose thread could not read its io counters (non-Linux, a hardened /proc).
     pub unmeasured: u64,
@@ -1112,6 +1133,15 @@ impl PageMetrics {
     }
 
     pub fn note_page_read(&self, key: &str, read: Option<u64>) {
+        self.note_read(key, read, true);
+    }
+
+    /// A draw answered from the held page is no build: its bytes are the page's and its thread's, and the count of builds stays.
+    pub(crate) fn note_held_read(&self, key: &str, read: Option<u64>) {
+        self.note_read(key, read, false);
+    }
+
+    fn note_read(&self, key: &str, read: Option<u64>, build: bool) {
         // The label's procfs read stays out of the metrics lock, and an unmeasured build never pays for it.
         let actor = read.and_then(|_| fleetd_infra::proc::thread_label());
         let mut st = lock(&self.state);
@@ -1119,13 +1149,13 @@ impl PageMetrics {
         match read {
             Some(bytes) => {
                 row.bytes = row.bytes.saturating_add(bytes);
-                row.measured += 1;
+                row.measured += u64::from(build);
                 if let Some(actor) = actor {
                     let slot = row.threads.entry(actor).or_insert(0);
                     *slot = slot.saturating_add(bytes);
                 }
             }
-            None => row.unmeasured += 1,
+            None => row.unmeasured += u64::from(build),
         }
     }
 
@@ -1311,6 +1341,9 @@ pub fn over_budget(
 }
 
 fn shell_asset(value: &str) -> bool {
+    if let Some(rest) = value.strip_prefix(crate::http::ASSETS_AT.as_str()) {
+        return crate::http::served_asset(rest).is_some();
+    }
     matches!(
         value,
         "/console_push.js" | "/sw.js" | "/manifest.webmanifest" | "/icon-192.png" | "/icon-512.png"

@@ -6,6 +6,9 @@ license.workspace = true
 autotests = false
 description = "Fab build/test/execution daemon, durable store, wire protocol, and RPC service."
 
+[lints]
+workspace = true
+
 [[bin]]
 name = "fabd"
 path = "src/bin/fabd.rs"
@@ -16,17 +19,15 @@ path = "tests/suite.rs"
 
 [dependencies]
 fleetd-infra = { path = "../fleetd-infra" }
-# The land RPCs' coordinator. Never fleetd-gates: that link made every change to the gates retest fab.
-fleetd-judge = { path = "../fleetd-judge" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.154"
+serde.workspace = true
+serde_json.workspace = true
 # The workspace's unified rusqlite feature set (backup + limits + hooks): fleetd-gates
-# brought it before fleetd-judge replaced that link, and without it `-p fleetd-fab` splits the --workspace warm slot
-# (fleetd-infra tests/feature_unification.rs).
-rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+# brought it, and without it `-p fleetd-fab` splits the --workspace warm slot
+# (fleetd-source-checks tests/feature_unification.rs).
+rusqlite.workspace = true
 # Transitive feature unification (rusqlite -> hashlink -> hashbrown -> ahash -> once_cell), as the workspace pins it.
-once_cell = { version = "=1.21.4", default-features = false, features = ["std"] }
-toml = "=0.8.23"
+once_cell.workspace = true
+toml.workspace = true
 
 [features]
 test-support = []

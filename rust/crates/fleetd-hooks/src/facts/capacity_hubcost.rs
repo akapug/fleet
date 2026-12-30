@@ -967,7 +967,7 @@ const CAP_TTL_S: f64 = 60.0;
 const CAP_SNAPSHOT_VERSION: i64 = 1;
 const CAP_SNAPSHOT_SETTINGS_KEYS: &[&str] = &[
     "capacity.one_ceiling", "capacity.provider_families", "clock.zone", "seats.native_family",
-    "subagent_cap.by_family", "subagent_cap.ceiling", "subagent_cap.default",
+    "subagent_cap.by_family", "subagent_cap.ceiling", "subagent_cap.declared_uncapped_width", "subagent_cap.default",
     "subagent_cap.family_lanes",
 ];
 

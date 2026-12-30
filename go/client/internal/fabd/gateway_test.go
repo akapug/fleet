@@ -2,6 +2,7 @@ package fabd
 
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -458,7 +459,7 @@ func TestFollowRidesOutAFullFabd(t *testing.T) {
 
 	// A submit asks a full fabd again too, client.submit_full_attempts times (submitfull_test.go), then the refusal stands.
 	savedSleep := fullSleep
-	fullSleep = func(time.Duration) {}
+	fullSleep = func(context.Context, time.Duration) error { return nil }
 	t.Cleanup(func() { fullSleep = savedSleep })
 	busy := fabdtest.New(t, func(op string, fields map[string]any) map[string]any { return okReply(nil) })
 	busy.RefuseHello(func() map[string]any { return full })

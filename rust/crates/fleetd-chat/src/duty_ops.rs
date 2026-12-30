@@ -32,6 +32,13 @@ pub(crate) fn tell_not_delivered(store: &crate::store::ChatStore, wake: &crate::
     }
 }
 
+/// The command a `chat.wait` request is, as its client words it: what a newer run of the same words takes over.
+fn wait_command(seat: &str, request: &Map<String, Value>) -> wait::WaitCommand {
+    let text = |key: &str| request.get(key).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
+    let on = |key: &str| crate::render::truthy(request.get(key));
+    (seat.to_lowercase(), text("session"), on("follow"), text("room"), on("ambient"))
+}
+
 fn opt_str_vec(map: &Map<String, Value>, key: &str) -> Result<Vec<String>, Refusal> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(Vec::new()),
@@ -102,6 +109,8 @@ impl ChatDuty {
             .with_seats(self.census.as_ref().map(|c| &**c.seats()))
             .with_pane(self.census.as_ref().zip(self.pane.as_deref()))
             .with_rows(self.rows.as_deref())
+            .with_shared(self.shared.as_deref())
+            .with_questions(self.questions.get())
             .with_read_any_lane(caller_has_capability(call, "chat.read_any_lane")))
     }
 
@@ -317,9 +326,7 @@ impl ChatDuty {
         if !outbound { lines.reverse(); }
         let (mut lines, omitted) = crate::readop::fit(
             lines,
-            self.settings
-                .usize("fleetd.max_response_bytes")
-                .saturating_sub(4096),
+            (16usize << 20).saturating_sub(4096),
         );
         if !outbound { lines.reverse(); }
         let mut out = crate::readop::answer(lines, Vec::new(), 0);
@@ -396,6 +403,13 @@ impl ChatDuty {
             Some(r) => {
                 if slug(r) != r {
                     return err_reply(format!("fleet chat: invalid room name '{r}'"));
+                }
+                match crate::shared_rooms::room_status(&self.settings, r) {
+                    crate::shared_rooms::RoomStatus::Bad(why) => return err_reply(why),
+                    crate::shared_rooms::RoomStatus::Shared(_) => {
+                        return err_reply(format!("fleet chat: #{r} is a shared room; reactions are not allowed in shared rooms."));
+                    }
+                    crate::shared_rooms::RoomStatus::Ordinary => {}
                 }
                 let dm = r.starts_with(DM_PREFIX);
                 let live = crate::readop::rooms(&self.store, dm).unwrap_or_default();
@@ -573,6 +587,7 @@ impl ChatDuty {
         let seat = resolve_seat(call)?;
         let bad = || Refusal::with("invalid_request", "chat.wait: session, token and room are strings, hold_ms a count and follow a boolean");
         let session = opt_str(call.request, "session").map_err(|_| bad())?.map(str::to_owned);
+        let command = wait_command(&seat, call.request);
         let token = opt_str(call.request, "token").map_err(|_| bad())?.map(str::to_owned);
         let room = opt_str(call.request, "room").map_err(|_| bad())?.filter(|r| !r.is_empty()).map(str::to_owned);
         let ambient = crate::render::truthy(call.request.get("ambient"));
@@ -640,12 +655,23 @@ impl ChatDuty {
         if let Some(why) = req.follow.then(|| self.follow_refusal(&req.seat)).flatten() {
             return Err(Refusal::with("follow_not_this_seats_beacon", why));
         }
+        if let (Some(pid), Some(start)) = (req.pid, req.start) {
+            // Asked before the duplicate check: an older wait is over, not a second arm to refuse.
+            if self.wake.outrun(&command, pid, start, proc_root) {
+                crate::beacons::end_wait(&self.store.global_dir, &req.seat, pid, "superseded", crate::readop::now_epoch_f64()).map_err(map_err)?;
+                return serde_json::to_value(self.wake.superseded_answer()).map_err(|e| Refusal::with("internal_error", e.to_string()));
+            }
+        }
         if req.pid.is_some() {
             self.reap_former_waits(&req.seat, req.session.as_deref(), proc_root);
         }
-        self.wake.check_arm(&req, replace, proc_root, &crate::beacons::Readings::default(), &|| self.own_arm(&req.seat).call)
+        let readings = crate::beacons::Readings { prove: Some(crate::beaconcensus::arm_proof), ..Default::default() };
+        self.wake.check_arm(&req, replace, proc_root, &readings, &|| self.own_arm(&req.seat).call)
             .map_err(|(code, msg)| Refusal::with(code, msg))?;
         let armed = self.register_wait(&req)?;
+        if let (Some(pid), Some(start)) = (req.pid, req.start) {
+            self.wake.note_arm(command, pid, start);
+        }
         let mut outcome = self.wake.wait_with_fence(&self.store, &req, call.deadline, Some(self.room_watch()), fence.as_ref(), bundle)?;
         self.end_wait(&req, armed, &outcome)?;
         if let Some(note) = home_note {
@@ -654,13 +680,29 @@ impl ChatDuty {
         serde_json::to_value(&outcome).map_err(|e| Refusal::with("internal_error", e.to_string()))
     }
 
+    /// The wait places this `chat.wait` needs the front to hold: enough for the agents heard from, and no bound at all for
+    /// a wait that a newer one took over, which is answered at once and so must not be refused a place to hear it in.
+    pub(crate) fn wait_places(&self, call: &Call<'_>) -> usize {
+        let led = crate::roomname::led(&self.settings, call.op, call.request);
+        let call = &Call { request: led.as_ref().unwrap_or(call.request), ..*call };
+        let Ok(seat) = resolve_seat(call) else { return 0 };
+        let proc_root = self.census.as_ref().map_or(std::path::Path::new("/proc"), |c| c.proc_root.as_path());
+        let number = |key: &str| opt_u64(call.request, key).ok().flatten();
+        if let (Some(pid), Some(start)) = (number("pid"), number("start")) {
+            if self.wake.outrun(&wait_command(&seat, call.request), pid, start, proc_root) {
+                return usize::MAX;
+            }
+        }
+        self.wake.places(&seat, crate::readop::now_epoch_f64())
+    }
+
     /// The seat's own beacon arm (`beaconcensus::own_arm` over its census record), the arm every refusal this door says names.
     fn own_arm(&self, seat: &str) -> fleetd_seats::wake::waiters::Arm {
         let record = self.census.as_ref().map(|c| c.seats().record(seat)).unwrap_or_default();
         crate::beaconcensus::own_arm(&self.settings, &record, seat)
     }
 
-    /// A `--follow` wait for a seat whose own beacon (`beaconcensus::seat_arm`: `beacons.arm_recipes` by its family, then its harness) is a one-shot: the refusal, naming the seat's recipe; None when the seat's recipe follows (the Claude Code harnesses', or `seats_advice.beacon_mode` burst for that class), or no census is bound, or its record names no family or harness.
+    /// A `--follow` wait for a seat whose own beacon (`beaconcensus::seat_arm`: `beacons.arm_recipes` by its family, then its harness) is a one-shot: the refusal, naming the seat's recipe; None when the seat's recipe follows (the Claude Code harnesses'), or no census is bound, or its record names no family or harness.
     pub fn follow_refusal(&self, seat: &str) -> Option<String> {
         let record = self.census.as_ref()?.seats().record(seat);
         let arm = crate::beaconcensus::seat_arm(&self.settings, &record, seat)?;
@@ -746,7 +788,8 @@ impl ChatDuty {
             Some(Value::String(s)) if !s.trim().is_empty() => s.trim(),
             Some(_) => return Err(Refusal::with("invalid_request", "chat.wait_down: seat names a seat")),
         };
-        if !target.eq_ignore_ascii_case(&own) && !caller_has_capability(call, "seats.manage") {
+        let mine = crate::duty::names_me(&self.store, &own, target);
+        if !mine && !caller_has_capability(call, "seats.manage") {
             return Err(Refusal::with("capability_not_held", format!("chat.wait_down for {target} requires seats.manage")));
         }
         let waiter = match call.request.get("waiter") {
@@ -760,14 +803,16 @@ impl ChatDuty {
             }
             Some(_) => return Err(Refusal::with("invalid_request", "waiter must be {\"pid\": PID, \"start\": START}")),
         };
-        let retired = self.wake.wait_down(target, waiter);
+        // The caller's own wait may be parked under a name it had when it armed it.
+        let names = if mine { std::iter::once(own.clone()).chain(crate::roster::former_names_here(&self.store, &own)).collect() } else { vec![target.to_owned()] };
+        let retired: usize = names.iter().map(|name| self.wake.wait_down(name, waiter)).sum();
         let said = match waiter {
             Some((pid, start)) if retired > 0 => format!("retired waiter {pid} (its start time {start})"),
             Some((pid, start)) => format!("nothing attributable to stop: no wait of pid {pid} with the start time {start} is parked here, so another incarnation wears that pid or another waiter holds the seat; the seat-wide stop was not taken"),
             None if retired > 0 => "retired the wait this fleetd held".into(),
             None => "nothing attributable to stop".into(),
         };
-        let asked = if target.eq_ignore_ascii_case(&own) { String::new() } else { format!(" (asked by {own})") };
+        let asked = if mine { String::new() } else { format!(" (asked by {own})") };
         let line = format!("[fleet chat] beacon {target} down{asked}: {said}; a waiter of the old release runs to its own bound");
         Ok(json!({ "lines": [line], "notes": [], "rc": 0, "seat": target, "retired": retired }))
     }

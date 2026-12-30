@@ -6,8 +6,12 @@
 use super::*;
 use std::sync::Arc;
 
-const DOWN_USAGE: &str = "usage: fleet seat down <seat> [--reason R] [--print]";
-const UP_USAGE: &str = "usage: fleet seat up <seat> [--print]";
+const DOWN_USAGE: &str = "usage: fleet seat down <seat> [--reason R] [--print]\n\
+Marks the agent as kept down: no start is taken until fleet seat up. Its own proxy is stopped too; --print only shows the plan.\n\
+example: fleet seat down my-agent --reason 'moving its folder'";
+const UP_USAGE: &str = "usage: fleet seat up <seat> [--print]\n\
+Takes the mark away and starts the agent's proxy again; it does not start the agent (fleet seat start does).\n\
+example: fleet seat up my-agent";
 
 fn said_noop(subject: &str, state: &str) -> String {
     format!("{subject}: already {state}: nothing was written and nobody was told")
@@ -244,5 +248,23 @@ impl SeatsDuty {
             rows.push(row);
         }
         Ok(rows)
+    }
+}
+
+#[cfg(test)]
+mod help_words {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_down_and_up_says_what_they_do() {
+        for (page, first, example) in [
+            (DOWN_USAGE, "usage: fleet seat down <seat> [--reason R] [--print]", "example: fleet seat down "),
+            (UP_USAGE, "usage: fleet seat up <seat> [--print]", "example: fleet seat up "),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

@@ -221,8 +221,12 @@ fn revoke_inner<D: Driver>(
         }
         require_effect_scope(tx, &project, &principal, repo.as_deref())?;
         tx.execute(
-            "UPDATE identity_keys SET revoked=1 WHERE public_key_hex=? AND revoked=0",
-            &[Sql::Text(public)],
+            "UPDATE identity_keys SET revoked=1 WHERE project_id=? AND principal_id=? AND repo_id IS ? AND revoked=0",
+            &[
+                Sql::Text(project.clone()),
+                Sql::Text(principal.clone()),
+                repo_bind(repo.as_deref()),
+            ],
         )?;
         for (table, column) in [
             ("sessions", "state='REVOKED'"),

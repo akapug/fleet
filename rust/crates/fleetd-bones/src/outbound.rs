@@ -42,12 +42,22 @@ fn values(root: &Path) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+/// Optional timing overrides for tests (`due_min` defaults to 60 min, `min_window_min` to 15 min).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TimingOverrides {
+    pub due_min: Option<f64>,
+    pub min_window_min: Option<f64>,
+}
+
+const OUTBOUND_DUE_MIN: f64 = 60.0;
+const OUTBOUND_MIN_WINDOW_MIN: f64 = 15.0;
+
 struct Knobs {
     config: OutboundConfig,
     poll_s: f64,
 }
 
-fn knobs(root: &Path) -> Knobs {
+fn knobs(root: &Path, timing: TimingOverrides) -> Knobs {
     let v = values(root);
     let num = |k: &str| {
         v.get(k)
@@ -62,8 +72,8 @@ fn knobs(root: &Path) -> Knobs {
     Knobs {
         config: OutboundConfig {
             enabled: flag("bones.outbound.enabled"),
-            due_min: num("bones.outbound.due_min"),
-            min_window_min: num("bones.outbound.min_window_min"),
+            due_min: timing.due_min.unwrap_or(OUTBOUND_DUE_MIN),
+            min_window_min: timing.min_window_min.unwrap_or(OUTBOUND_MIN_WINDOW_MIN),
             reminders: num("bones.outbound.reminders").max(0.0) as u32,
             horizon_hours: {
                 const OUTBOUND_HORIZON_HOURS: f64 = 24.0;
@@ -346,11 +356,12 @@ struct Fold {
     shared: Arc<Shared>,
     record: Arc<Mutex<Record>>,
     root: PathBuf,
+    timing: TimingOverrides,
 }
 
 impl Body for Fold {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
-        let k = knobs(&self.root);
+        let k = knobs(&self.root, self.timing);
         ctx.wake_in(crate::clock::safe_duration_secs(k.poll_s));
         let mut rec = hold(&self.record);
         let cursor = rec.seq;
@@ -376,7 +387,7 @@ impl Body for Fold {
 
     fn query(&self, args: &[String]) -> Option<Vec<String>> {
         let rec = hold(&self.record);
-        let k = knobs(&self.root);
+        let k = knobs(&self.root, self.timing);
         Some(query(&rec.state, args, secs(now_system_time()), &k))
     }
 }
@@ -389,6 +400,7 @@ struct Watch {
     owed: Option<Owed>,
     pending_inputs: Vec<Input>,
     root: PathBuf,
+    timing: TimingOverrides,
 }
 
 impl Watch {
@@ -409,7 +421,7 @@ impl Watch {
 impl Body for Watch {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
-        let k = knobs(&self.root);
+        let k = knobs(&self.root, self.timing);
         let (rows, wake) = {
             let mut rec = hold(&self.record);
             let first = *rec.first.get_or_insert(now);
@@ -520,7 +532,7 @@ fn dm(
     );
     let n = a["n"].as_u64().unwrap_or(0) as u32;
     let now = secs(now_system_time());
-    let refused_min = knobs(root).config.refused_min;
+    let refused_min = knobs(root, TimingOverrides::default()).config.refused_min;
     let (text, word) = {
         let p = hold(record);
         let Some(rec) = p.state.asks.get(&ask) else {
@@ -565,7 +577,7 @@ impl Outbound {
     pub fn send_reader(&self) -> SendReader {
         let (record, root) = (Arc::clone(&self.record), self.root.clone());
         Arc::new(move |seat: &str| {
-            let k = knobs(&root);
+            let k = knobs(&root, TimingOverrides::default());
             let p = hold(&record);
             let (flag, words) =
                 outbound_send_state(&p.state, seat, secs(now_system_time()), k.config.refused_min);
@@ -580,6 +592,18 @@ pub fn mount(
     tell: Tell,
     last_rows: Option<LastRows>,
     pending_inputs: Vec<Input>,
+) -> Result<Outbound, String> {
+    mount_with_timing(bones, owed, tell, last_rows, pending_inputs, TimingOverrides::default())
+}
+
+/// Mount the outbound trio with explicit timing overrides (used by tests for short due windows).
+pub fn mount_with_timing(
+    bones: &Bones,
+    owed: Option<Owed>,
+    tell: Tell,
+    last_rows: Option<LastRows>,
+    pending_inputs: Vec<Input>,
+    timing: TimingOverrides,
 ) -> Result<Outbound, String> {
     let record = Arc::new(Mutex::new(Record::default()));
     let root = bones.state_root().to_path_buf();
@@ -617,6 +641,7 @@ pub fn mount(
                 shared: Arc::clone(&bones.shared),
                 record: Arc::clone(&record),
                 root: root.clone(),
+                timing,
             }),
         },
     )?;
@@ -635,6 +660,7 @@ pub fn mount(
                 owed,
                 pending_inputs,
                 root: root.clone(),
+                timing,
             }),
         },
     )?;
@@ -696,6 +722,7 @@ mod hardening_tests {
             shared,
             record: Arc::new(Mutex::new(Record::default())),
             root: dir,
+            timing: TimingOverrides::default(),
         };
         let mut ctx = Ctx::for_test(std::time::UNIX_EPOCH);
         assert!(matches!(fold.run(&mut ctx), Outcome::Unchanged));

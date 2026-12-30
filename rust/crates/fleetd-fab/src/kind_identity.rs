@@ -1,5 +1,5 @@
 
-pub(crate) use fleetd_infra::attribution::py_space;
+pub(crate) use fleetd_infra::shell::is_py_space as py_space;
 use fleetd_infra::attribution::py_splitlines;
 use fleetd_infra::crypto::sha256_hex;
 use fleetd_infra::pyjson::{self, PyJson};

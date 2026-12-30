@@ -31,22 +31,18 @@ const TIMELINE: &str = "## 3. Timeline";
 /// What follows the timeline in a pack (facts, reads, notes): left in the pack.
 const AFTER_TIMELINE: &str = "## 4. Facts";
 
-/// One fold keep flag and the setting it overrides for this fold alone. The setting's own catalog bounds (`min`, `max`)
-/// hold the flag's value to the same rule the setting itself is held to ([`crate::duty::settings::shipped_bounds`]),
-/// never a second hand-kept floor: a value outside them is refused, named by the setting it would have set.
 pub(crate) struct KeepFlag {
     /// The flag's word, and the name the verb's own usage prints (the same word, so the two cannot drift).
     pub(crate) flag: &'static str,
-    /// Its value's setting: the one it overrides for this fold alone, and the one its bounds are read from.
-    pub(crate) setting: &'static str,
+    pub(crate) min: i64,
+    pub(crate) max: i64,
 }
 
-/// The fold's keep flags: the caller's own choice of what a fold keeps whole, beside the settings that otherwise read it
-/// (`compaction.fold_keep_recent_s` and friends). A value a flag carries wins over the setting for this fold alone.
+/// The fold's keep flags: the caller's own choice of what a fold keeps whole for this fold alone.
 pub(crate) const KEEP_FLAGS: [KeepFlag; 3] = [
-    KeepFlag { flag: "--keep-recent-s", setting: crate::fold::KEEP_RECENT_SETTING },
-    KeepFlag { flag: "--keep-recent-tokens", setting: crate::fold::KEEP_RECENT_TOKENS_SETTING },
-    KeepFlag { flag: "--collapse-after-s", setting: crate::fold::COLLAPSE_AFTER_SETTING },
+    KeepFlag { flag: "--keep-recent-s", min: 0, max: 86_400 },
+    KeepFlag { flag: "--keep-recent-tokens", min: 0, max: 400_000 },
+    KeepFlag { flag: "--collapse-after-s", min: 0, max: 604_800 },
 ];
 
 /// The three flags' words as one list, the shape a usage line prints them in.
@@ -54,41 +50,21 @@ pub fn keep_flag_words() -> Vec<&'static str> {
     KEEP_FLAGS.iter().map(|f| f.flag).collect()
 }
 
-/// The bounds a keep flag's value is held to: the setting it overrides' own `min`/`max` as whole numbers, falling back
-/// to 0 and no ceiling when the catalog carries no row for it or names no bound (a floor below 0 is the caller's own).
-pub(crate) fn keep_bounds(setting: &str) -> (i64, Option<i64>) {
-    let (lo, hi) = crate::duty::settings::shipped_bounds(setting);
-    let whole = |v: f64| -> Option<i64> {
-        if v.is_finite() && v.fract() == 0.0 && (i64::MIN as f64..=i64::MAX as f64).contains(&v) { Some(v as i64) } else { None }
-    };
-    (lo.and_then(whole).unwrap_or(0), hi.and_then(whole))
-}
-
-/// What each keep flag's bounds are, as a line the verb can print beside the flag: the setting's own `min` and `max`,
-/// read from the shipped catalog under the name of the setting the flag would have set. A flag whose setting the catalog
-/// carries no bounds for is left out, so nothing names bounds the setting itself does not hold to.
+/// What each keep flag's bounds are, as a line the verb can print beside the flag.
 pub fn keep_bounds_lines() -> Vec<String> {
-    KEEP_FLAGS.iter().filter_map(|f| {
-        let (lo, hi) = keep_bounds(f.setting);
-        let hi = hi?;
-        Some(format!("{} takes {} to {} ({}'s bounds)", f.flag, lo, hi, f.setting))
-    }).collect()
+    KEEP_FLAGS.iter().map(|f| format!("{} takes {} to {}", f.flag, f.min, f.max)).collect()
 }
 
 /// One keep flag's name and its whole-number value, as [`take_keep_flags`] reads it.
 type KeepFlagValue = (String, i64);
 
-/// A whole number a keep flag carries, read under the bounds of the setting it overrides. `Err` names the flag, the
-/// setting, the bounds and the value; a negative reads as below its own floor and an unreadable one as not a whole
-/// number, so the two never share the same words and neither is taken.
+/// A whole number a keep flag carries, read under the flag's bounds. `Err` names the flag, bounds and value; a
+/// negative reads as below its own floor and an unreadable one as not a whole number, so the two never share the same
+/// words and neither is taken.
 fn keep_value(flag: &KeepFlag, raw: &str) -> Result<i64, String> {
-    let (lo, hi) = keep_bounds(flag.setting);
     let n = raw.parse::<i64>().map_err(|_| format!("{} is not a whole number: {raw}", flag.flag))?;
-    let hi = hi.unwrap_or(i64::MAX);
-    if n < lo || n > hi {
-        return Err(format!(
-            "{} is outside the bounds of {} it covers ({lo} to {hi}): {raw}", flag.flag, flag.setting
-        ));
+    if n < flag.min || n > flag.max {
+        return Err(format!("{} is outside the bounds ({} to {}): {raw}", flag.flag, flag.min, flag.max));
     }
     Ok(n)
 }

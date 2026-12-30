@@ -52,6 +52,10 @@ pub fn shown(state: &str) -> &str {
     }
 }
 
+pub fn shown_with_reason<'a>(state: &'a str, reason: &str) -> &'a str {
+    shown(if state == NOT_LISTENING && reason == TYPED_TO { LISTENING } else { state })
+}
+
 pub const RUNNING: &str = "running";
 pub const NOT_RUNNING: &str = "gone";
 pub const TURN_MID: &str = "mid";
@@ -502,7 +506,7 @@ impl Facts {
         }
         if is_word(&self.turn, TURN_ERRORED) {
             if let Some(detail) = det.get("turn") {
-                if is_provider_failure(detail) || is_repeating_api_error(detail) {
+                if is_provider_failure(detail) || is_repeating_api_error(detail) || crate::health::is_folder_gone_reading(detail) {
                     return at!(NOT_LISTENING, detail.clone());
                 }
             }
@@ -610,4 +614,16 @@ pub fn interrupted_detail(harness: &str, turn: &Fact, turn_why: &str, tail: Opti
     let pattern = patterns.iter().filter_map(|w| w.split_once('=')).filter(|(h, p)| h.trim() == harness && !p.trim().is_empty()).map(|(_, p)| p.trim()).next_back()?;
     let banner = interrupted_screen(tail?, pattern, within)?;
     Some(format!("{INTERRUPTED}: '{banner}' is the newest line over its composer and its hooks recorded no turn end (turn: {turn_why}), so a row queues behind it and nothing wakes it until a line is typed"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{shown_with_reason, CRASHED, NOT_LISTENING, TYPED_TO};
+
+    #[test]
+    fn a_typed_to_seat_reads_idle_and_every_other_reason_reads_deaf() {
+        assert_eq!(shown_with_reason(NOT_LISTENING, TYPED_TO), "Idle");
+        assert_eq!(shown_with_reason(NOT_LISTENING, CRASHED), "Deaf");
+        assert_eq!(shown_with_reason(NOT_LISTENING, ""), "Deaf");
+    }
 }

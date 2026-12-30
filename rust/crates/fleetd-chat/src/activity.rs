@@ -252,7 +252,9 @@ fn roster_seats(chat_dir: &Path) -> (BTreeSet<String>, Option<String>) {
     }
     // fail-open-allow: a roster that will not open is availability unknown, said as a warning, never a clean empty set;
     // symlinks/non-regular files are refused via `read_regular`, and errors are never negative-cached.
+    // An absent roster is not damage: a chat home with no agent yet says nothing, never cached.
     let held = match read_regular(&roster) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (BTreeSet::new(), None),
         Err(_) => RosterSeats { names: BTreeSet::new(), why: Some("roster unread".to_owned()) },
         Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
             Ok(Value::Object(map)) => RosterSeats {
@@ -287,6 +289,13 @@ const CENSUS_MAX_AGE_S: f64 = 15.0 * 60.0;
 /// `fleet seat list --json`; this reader reads the census alone and reports the warning when it is stale or absent,
 /// so a page knows the liveness is not fresh.
 fn live_seats(chat_dir: &Path) -> (BTreeSet<String>, Option<String>) {
+    // A chat home with no roster has no agent yet: no names, no why. Only NotFound means that;
+    // every other error falls through and warns as today.
+    if let Err(e) = std::fs::symlink_metadata(&chat_dir.join(".roster.json")) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            return (BTreeSet::new(), None);
+        }
+    }
     let now = UtcTimestamp::now().map(|t| t.as_unix_f64()).unwrap_or_else(|| 0.0);
     let census = chat_dir.join(".roster.json.census.json");
     // fail-open-allow: a census that will not open is liveness unknown, said as a warning, never a clean empty set
@@ -918,6 +927,14 @@ mod tests {
             "4th extra_host must still score hub: {sc:?}");
         let line = br#"{"from": "seat-a", "id": "x2", "text": "quoted \"ts\": \"2020-01-01T00:00:00Z\"", "ts": "2026-12-20T20:00:00Z"}"#;
         assert_eq!(ts_field(line).as_deref(), Some("2026-12-20T20:00:00Z"));
+    }
+
+    #[test]
+    fn draft_a_fleet_with_no_agent_yet_warns_of_no_unread_roster() {
+        let chat_dir = std::env::temp_dir().join(format!("fleet-activity-new-{}", std::process::id()));
+        std::fs::create_dir_all(&chat_dir).unwrap();
+        assert_eq!((roster_seats(&chat_dir).1, live_seats(&chat_dir).1), (None, None));
+        let _ = std::fs::remove_dir_all(&chat_dir);
     }
 
     #[test]

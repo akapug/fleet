@@ -8,7 +8,6 @@ package envhome
 // CPython, not assumed.
 
 import (
-	"errors"
 	"os"
 	"os/user"
 	"strings"
@@ -151,107 +150,4 @@ func normpath(path string) string {
 		return "."
 	}
 	return joined
-}
-
-func realpath(path string) (string, error) {
-	if !strings.HasPrefix(path, "/") {
-		cwd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		path = join(cwd, path)
-	}
-	// rest is CPython's filename.split(sep)[::-1]: a stack popped from the
-	// end. rpMark stands in for the None marker — NUL cannot appear in a
-	// path component, so it can never collide with real input.
-	const rpMark = "\x00"
-	rest := strings.Split(path, "/")
-	for i, j := 0, len(rest)-1; i < j; i, j = i+1, j-1 {
-		rest[i], rest[j] = rest[j], rest[i]
-	}
-	partCount := len(rest)
-	rp := "/"                              // the resolved path; always absolute here
-	resolved := make(map[string]string, 8) // link path -> resolved target
-	open := make(map[string]bool, 8)       // link paths mid-resolution
-	for partCount > 0 {
-		name := rest[len(rest)-1]
-		rest = rest[:len(rest)-1]
-		if name == rpMark {
-			// Resolved symlink target: record it for the link path that
-			// sits beneath the marker (CPython's `seen[rest.pop()] = path`).
-			linkpath := rest[len(rest)-1]
-			rest = rest[:len(rest)-1]
-			resolved[linkpath] = rp
-			delete(open, linkpath)
-			continue
-		}
-		partCount--
-		if name == "" || name == "." {
-			continue
-		}
-		if name == ".." {
-			// path[:path.rindex(sep)] or sep — pop the last resolved
-			// component; ".." at the root stays at the root.
-			if i := strings.LastIndex(rp, "/"); i > 0 {
-				rp = rp[:i]
-			} else {
-				rp = "/"
-			}
-			continue
-		}
-		var newpath string
-		if rp == "/" {
-			newpath = rp + name
-		} else {
-			newpath = rp + "/" + name
-		}
-		st, err := os.Lstat(newpath)
-		if err != nil || st.Mode()&os.ModeSymlink == 0 {
-			// Not a link (or lstat failed — non-strict ignores it):
-			// the component is literal, missing tail included.
-			rp = newpath
-			continue
-		}
-		if tgt, ok := resolved[newpath]; ok {
-			rp = tgt
-			continue
-		}
-		if open[newpath] {
-			rp = newpath
-			continue
-		}
-		target, err := os.Readlink(newpath)
-		if err != nil {
-			rp = newpath // ignored_error arm
-			continue
-		}
-		// Resolve the symbolic link: an absolute target re-roots rp at
-		// "/"; either way the target's own parts go back on the stack
-		// UNDER the (link path, marker) pair, so they resolve first and
-		// the marker records the answer for next time.
-		if strings.HasPrefix(target, "/") {
-			rp = "/"
-		}
-		open[newpath] = true
-		rest = append(rest, newpath, rpMark)
-		parts := strings.Split(target, "/")
-		for i, j := 0, len(parts)-1; i < j; i, j = i+1, j-1 {
-			parts[i], parts[j] = parts[j], parts[i]
-		}
-		rest = append(rest, parts...)
-		partCount += len(parts)
-	}
-	return rp, nil
-}
-
-func defaultSurface(path string, readonly bool) (string, error) {
-	if strings.HasPrefix(path, "/dev/shm") {
-		if st, err := os.Stat("/dev/shm"); err != nil || !st.IsDir() {
-			if readonly {
-				return "", errors.New("default RAM surface requires establishment; read-only resolution unavailable")
-			}
-			return "", errors.New("default RAM surface requires establishment; the client never establishes (home.py ram_root is category C)")
-		}
-	}
-	return path, nil
 }

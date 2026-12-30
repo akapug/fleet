@@ -2,13 +2,14 @@
 use super::tests::test_conf;
 use super::*;
 use crate::log::{PassedBatch, PassedTest, Rows};
-use crate::seams::Listed;
+use crate::seams::{Cure, Listed};
 
 /// Main is c0 to c3. c1 broke the test, c2 stands on c1, and the proof is made on c3. While it is made, c4 lands.
 struct Main {
     log: Rows,
-    /// Whether c4 can touch the test at all.
-    reached: Option<bool>,
+    /// c4 lands in the file that c1 broke the test in, so it may be the cure by name. Else all that is known of it is that it
+    /// can reach the test.
+    named: bool,
     /// What the test says on c4.
     on_c4: Answer,
     /// The round behind main has that answer in the log before the proof is whole.
@@ -16,7 +17,7 @@ struct Main {
     jobs: AtomicU64,
     asked_c4: AtomicU64,
     out: Mutex<Vec<String>>,
-    /// The head that each push is held against.
+    /// The head that each push that went is held against.
     against: Mutex<BTreeSet<Oid>>,
 }
 
@@ -40,8 +41,8 @@ fn proof(check: Check, at: &Place, answer: Answer, runner: &str, job: String, st
 }
 
 impl Main {
-    fn new(reached: Option<bool>, on_c4: Answer, told: bool) -> Self {
-        let main = Self { log: Rows::default(), reached, on_c4, told, jobs: AtomicU64::new(0), asked_c4: AtomicU64::new(0), out: Mutex::default(), against: Mutex::default() };
+    fn new(named: bool, on_c4: Answer, told: bool) -> Self {
+        let main = Self { log: Rows::default(), named, on_c4, told, jobs: AtomicU64::new(0), asked_c4: AtomicU64::new(0), out: Mutex::default(), against: Mutex::default() };
         for (n, path) in ["base", "a", "a", "b"].into_iter().enumerate() {
             main.log.append(n as u64, Event::Landed(land(n, path, None))).unwrap();
         }
@@ -56,7 +57,7 @@ impl Main {
         if self.log.after(0, usize::MAX).unwrap().iter().any(|e| matches!(&e.event, Event::Landed(l) if l.change.0 == "c4")) {
             return;
         }
-        self.log.append(NOW, Event::Landed(land(4, "cure", None))).unwrap();
+        self.log.append(NOW, Event::Landed(land(4, if self.named { "a" } else { "cure" }, None))).unwrap();
         if self.told {
             let tests = vec![PassedTest { test: test_id(), inputs: None, core_ms: None }];
             self.log.append(NOW, Event::PassedBatch(PassedBatch { place: place(4), runner: "b3".into(), job: "round".into(), started_ms: NOW, ended_ms: NOW, core_ms: 1, tests })).unwrap();
@@ -135,8 +136,8 @@ impl Trees for Main {
     }
 }
 impl Reach for Main {
-    fn reaches(&self, _: &TestId, touched: &crate::kinds::Touched) -> Option<bool> {
-        if touched.paths.contains("cure") { self.reached } else { None }
+    fn reaches(&self, _: &TestId, _: &crate::kinds::Touched) -> Option<bool> {
+        None
     }
 }
 impl Enter for Main {
@@ -144,6 +145,10 @@ impl Enter for Main {
         Err(Fault("not asked".into()))
     }
     fn undo_unless(&self, change: &ChangeId, _: &Oid, because: &Because, _: bool, cure: &Cure) -> Result<Option<Entered>, Fault> {
+        let since = super::looked::since(&self.log, cure.red_on);
+        if since.last().is_some_and(|head| (cure.stops)(&head.commit, &since)) {
+            return Ok(None);
+        }
         held(&self.against).insert(cure.red_on.clone());
         self.undo(change, because).map(Some)
     }
@@ -161,13 +166,13 @@ impl Enter for Main {
 /// danger: revert: the log has the cure of a red already, and the change that was named for it and all that stand on it go out of main
 #[test]
 fn a_pass_on_a_newer_main_in_the_log_keeps_every_change_in() {
-    let main = Main::new(Some(false), Answer::Passed, true);
+    let main = Main::new(false, Answer::Passed, true);
     let (rests, last) = main.goes();
     assert_eq!(main.went(), Vec::<String>::new(), "{last:?}");
     let (end, why) = last.unwrap();
     assert!(rests == Ok(0) && end == Ending::Cured && why.contains(oid(4).as_str()), "{rests:?} {end:?} {why}");
-    // No answer there, and what landed since can not touch the test: the guilty one goes, and nothing more is asked for it.
-    let main = Main::new(Some(false), Answer::Passed, false);
+    // No answer there, and what landed since is not the cure by name: the guilty one goes, and nothing more is asked for it.
+    let main = Main::new(false, Answer::Failed, false);
     let (_, last) = main.goes();
     assert_eq!((main.went(), last.map(|l| l.0)), (vec!["c2".to_owned(), "c1".into()], Some(Ending::TookOut)));
     assert_eq!(main.asked_c4.load(Ordering::SeqCst), 0);
@@ -175,14 +180,14 @@ fn a_pass_on_a_newer_main_in_the_log_keeps_every_change_in() {
 
 /// danger: revert: the cure landed while the take-out was proven, nobody has asked main since, and good work goes out of main
 #[test]
-fn what_landed_since_the_proof_is_asked_before_a_group_goes() {
-    let main = Main::new(None, Answer::Passed, false);
+fn what_may_be_the_cure_is_asked_before_a_group_goes() {
+    let main = Main::new(true, Answer::Passed, false);
     let (rests, last) = main.goes();
     assert_eq!(main.went(), Vec::<String>::new(), "{last:?}");
     let (end, why) = last.unwrap();
     assert!(rests == Ok(0) && end == Ending::Cured && why.contains(oid(4).as_str()), "{rests:?} {end:?} {why}");
     // Test gone on c4 (deleted, renamed, or skipped): ends Cured with the engine.rs:392 words and closes the red in Clocks.
-    let main = Main::new(None, Answer::NotAnswered(crate::project::NO_SUCH_TEST.into()), false);
+    let main = Main::new(true, Answer::NotAnswered(crate::project::NO_SUCH_TEST.into()), false);
     let (rests, last) = main.goes();
     assert_eq!(main.went(), Vec::<String>::new(), "{last:?}");
     let (end, why) = last.unwrap();
@@ -192,12 +197,12 @@ fn what_landed_since_the_proof_is_asked_before_a_group_goes() {
     assert!(clocks.red_tests().is_empty(), "gone test must close the open red in Clocks: {:?}", clocks.red_tests());
     // Unanswered (cut, lost, or did not build): nothing goes on that, and the change stays named and is asked for again.
     for why in ["the box was lost", "job job_1 did not answer it"] {
-        let main = Main::new(None, Answer::NotAnswered(why.into()), false);
+        let main = Main::new(true, Answer::NotAnswered(why.into()), false);
         let (rests, last) = main.goes();
         assert!(main.went().is_empty() && rests.as_ref().is_ok_and(|ms| *ms > 0) && last.is_none(), "{why}: {:?} {rests:?} {last:?}", main.went());
     }
     // Red there too: it goes, after that one question.
-    let main = Main::new(None, Answer::Failed, false);
+    let main = Main::new(true, Answer::Failed, false);
     let (_, last) = main.goes();
     assert_eq!((main.went(), last.map(|l| l.0)), (vec!["c2".to_owned(), "c1".into()], Some(Ending::TookOut)));
     assert_eq!(main.asked_c4.load(Ordering::SeqCst), 1);

@@ -1,6 +1,7 @@
 
 use super::{booking_notice, JobEngine, SubmitRequest, LOCAL_MAX_CORES};
 use crate::grant_release::GrantReleasePolicy;
+use crate::probe::SensorPaths;
 use crate::requirements::{self, Evidence};
 use crate::store::{JobRecord, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
 use serde_json::{json, Value};
@@ -305,18 +306,44 @@ impl JobEngine {
             && requires.iter().all(|r| requirements::evidence(n, r) != Evidence::Unsupported)
     }
 
-    /// Only a choice of hosts can age a share alarm. Use preview's static ceilings and wiring,
-    /// not free cores, live bookings or holds. The caller already rules out binding pins.
-    pub(crate) fn has_share_options(&self, snap: &StoreSnapshot, job: &JobRecord) -> bool {
+    /// Share alarm candidates: preview's static ceilings and wiring, not free cores, live bookings or holds.
+    fn share_options<'a>(&'a self, snap: &'a StoreSnapshot, job: &'a JobRecord) -> impl Iterator<Item = &'a NodeRecord> {
         let exec = job.extra.get("executor").and_then(Value::as_str);
         let requires = requirements::recorded(&job.extra);
         let memory = Self::memory_need_of(job);
         let below_floor = self.floor_kept_off(snap, job);
-        snap.nodes.values().filter(|n| {
+        snap.nodes.values().filter(move |n| {
             !below_floor.contains(&n.host) && self.node_static_fits(
                 n, job.pin_host.as_deref(), &job.exclude_hosts, job.min_cores, memory, job.scratch_bytes, &requires, false, exec, true,
             )
-        }).nth(1).is_some()
+        })
+    }
+
+    /// Only a choice of hosts can age a share alarm. The caller already rules out binding pins.
+    pub(crate) fn has_share_options(&self, snap: &StoreSnapshot, job: &JobRecord) -> bool {
+        self.share_options(snap, job).nth(1).is_some()
+    }
+
+    /// For both drain and wait attribution, a light host that never takes the job is not an alternative.
+    pub(super) fn exclusion_options<'a>(&'a self, snap: &'a StoreSnapshot, job: &'a JobRecord) -> impl Iterator<Item = &'a NodeRecord> {
+        let needs = std::cell::LazyCell::new(|| super::PlacementNeeds {
+            kind: self.kind_needs(snap, job), job_kind: job.extra.get("kind").and_then(Value::as_str),
+            ..super::PlacementNeeds::from_scratch(0, false)
+        });
+        self.share_options(snap, job).filter(move |n| crate::light_node::profile(n).is_none()
+            || !Self::light_never(n, &needs, job.max_cores, Self::effective_land_priority(job), &job.priority))
+    }
+
+    /// The one host a waiting job is bound to, by a hard pin or by exclusions that leave no other: the one a drain holds.
+    pub(super) fn drain_host<'a>(&'a self, snap: &'a StoreSnapshot, job: &'a JobRecord) -> Option<&'a str> {
+        if let Some(pin) = job.pin_host.as_deref().filter(|_| self.pin_hard(job.strict, &job.extra)) {
+            return Some(pin);
+        }
+        // Placement stops at pinned_host_excluded even for a wish. It cannot use another box.
+        if job.exclude_hosts.is_empty() || job.pin_host.as_ref().is_some_and(|h| job.exclude_hosts.contains(h)) { return None; }
+        let mut choices = self.exclusion_options(snap, job);
+        let only = choices.next()?;
+        choices.next().is_none().then_some(only.host.as_str())
     }
 
     /// Shared `any_possible` predicate: true when at least one configured (or synthetic local) node
@@ -419,6 +446,18 @@ impl JobEngine {
                 "no_eligible_nodes: no configured node can take this job{excluded}; drop an --exclude-host or adjust executor"
             );
             return Some((words, json!({ "reason": "no_eligible_nodes", "exclude_hosts": req.exclude_hosts })));
+        }
+        // This computer's own record states no memory, so a wall around it (a container) is read here, as it stands now.
+        // Only what was asked for: a job that names no memory carries a guess (its kind's memory_gb), and runs.
+        let asked = Self::extract_u64_extra(&req.extra, "memory_bytes", "memory_bytes").unwrap_or(0);
+        if asked > 0 {
+            let here = |n: &NodeRecord| n.host == "local" || n.executor.as_deref() == Some("local");
+            if let Some(left) = super::box_memory::wall(&SensorPaths::default()).map(|w| w.left).filter(|&left| asked > left) {
+                if eligible.iter().all(|n| here(n) || (n.memory_total_bytes > 0 && asked > n.memory_total_bytes)) {
+                    let words = super::box_memory::too_big(asked, left, &req.project);
+                    return Some((words, json!({ "reason": "memory_bytes", "memory_need_bytes": asked, "max_node_memory_bytes": left })));
+                }
+            }
         }
         if eligible.iter().any(|n| self.node_static_fits(n, req.pin_host.as_deref(), &req.exclude_hosts, min_cores, mem_need, scratch_ask, requires, hard, req_exec, false)) {
             return None;

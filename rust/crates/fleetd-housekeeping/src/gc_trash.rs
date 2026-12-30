@@ -632,7 +632,7 @@ pub struct Subset { pub path: PathBuf, pub sha256: String, pub entries: usize, p
 /// its header or its totals: `only` names the units, one path a line, as the pass's rows do. Each row is the pass's own,
 /// word for word; the header names the pass and its sha256, and an apply checks every row against it again (`load_manifest`).
 // writes: ~/.trash, and by the disk step's plan (disk.auto_apply) the folders its classes name; named trash.reap_apply
-pub fn write_subset(settings: &Settings, global_dir: &Path, now: f64, source: &Path, sha256: &str, only: &str) -> Result<Subset, Refusal> {
+pub fn write_subset(_settings: &Settings, global_dir: &Path, now: f64, source: &Path, sha256: &str, only: &str) -> Result<Subset, Refusal> {
     let refuse = |said: String| Refusal { code: "subset_refused", said };
     let source = abspath(&expand_user(&source.to_string_lossy()));
     let (bytes, _) = fleetd_infra::fs::read_no_follow(&source, MANIFEST_MAX_BYTES, false)
@@ -653,7 +653,7 @@ pub fn write_subset(settings: &Settings, global_dir: &Path, now: f64, source: &P
         picked.push(line);
     }
     let write = || -> std::io::Result<Subset> {
-        let path = manifest_path(settings, global_dir, now)?;
+        let path = manifest_path(global_dir, now)?;
         header["pass_name"] = json!(path.file_name().map(|n| n.to_string_lossy().into_owned()));
         header["subset_of"] = json!(source.to_string_lossy());
         header["source_sha256"] = json!(pass.sha256);
@@ -805,16 +805,15 @@ pub fn human(size: u64) -> String {
 
 fn rand_hex4() -> String { fleetd_infra::crypto::random_bytes::<4>().map(|b| fleetd_infra::crypto::hex_encode(&b)).unwrap_or_else(|_| "00000000".into()) }
 
-/// The trash reap's own record dir: `trash.manifest_dir`, default <fleet global>/.state/trash-reap/. Its pass manifests
+/// The trash reap's own record dir: `<fleet global>/.state/trash-reap/`. Its pass manifests
 /// and its fill history (`crate::disk_fill::STATE_NAME`) live there.
-pub fn manifest_dir(settings: &Settings, global_dir: &Path) -> PathBuf {
-    let raw = settings.text("trash.manifest_dir").trim().to_string();
-    if raw.is_empty() { global_dir.join(".state").join("trash-reap") } else { expand_user(&raw) }
+pub fn manifest_dir(global_dir: &Path) -> PathBuf {
+    global_dir.join(".state").join("trash-reap")
 }
 
-/// One file per pass under `trash.manifest_dir` (default <fleet global>/.state/trash-reap/).
-pub fn manifest_path(settings: &Settings, global_dir: &Path, now: f64) -> std::io::Result<PathBuf> {
-    pass_file(&manifest_dir(settings, global_dir), now)
+/// One file per pass under `<fleet global>/.state/trash-reap/`.
+pub fn manifest_path(global_dir: &Path, now: f64) -> std::io::Result<PathBuf> {
+    pass_file(&manifest_dir(global_dir), now)
 }
 
 /// A fresh pass record's name in `base` (made 0700): the pass's UTC stamp, then random digits.
@@ -884,8 +883,8 @@ pub const ROTATION_NAME: &str = "root-rotation";
 /// not. The record is read without following a link (an unreadable one starts at 0) and replaced atomically, 0600, by a
 /// rename that never writes through a link at its name.
 // writes: ~/.trash, and by the disk step's plan (disk.auto_apply) the folders its classes name; named trash.reap_apply
-fn next_start(settings: &Settings, global_dir: &Path, n: usize) -> (usize, Option<String>) {
-    let dir = manifest_dir(settings, global_dir);
+fn next_start(_settings: &Settings, global_dir: &Path, n: usize) -> (usize, Option<String>) {
+    let dir = manifest_dir(global_dir);
     let path = dir.join(ROTATION_NAME);
     let at = fleetd_infra::fs::read_no_follow(&path, 64, false).ok()
         .and_then(|(raw, _)| String::from_utf8(raw).ok()).and_then(|s| s.trim().parse::<u64>().ok()).unwrap_or(0);
@@ -979,7 +978,7 @@ pub struct Opts {
     pub audit: bool,
     /// The thread CPU time (s) past which an apply deletes no further entry: it stops before the next one, says so in its
     /// manifest (`stopped`), and the rest wait for the next pass. None stops only at the per-pass cap. The gc loop's armed
-    /// pass sets it from `gcloop.step_cpu_budget_s`.
+    /// pass sets it from `gc_loop::STEP_CPU_BUDGET_S`.
     pub cpu_until: Option<f64>,
     /// An unattended pass (`trash.reap_apply`): only entries `released` names are listed or deleted; every other entry past
     /// the bound is kept with its reason, before it can take a slot of the per-pass cap, and waits for a reviewed apply.
@@ -1408,7 +1407,7 @@ fn run_root(settings: &Settings, apply: bool, now: f64, configured: &Path, root:
         }
     }
     let mut manifest = None;
-    let opened = manifest_path(settings, global_dir, now).and_then(|path| {
+    let opened = manifest_path(global_dir, now).and_then(|path| {
         let mut m = Manifest::open(&path)?;
         let mut header = json!({"kind": "header", "at": now, "pass_name": path.file_name().map(|n| n.to_string_lossy().into_owned()),
                      "dry": !apply, "mode": mode, "root": root, "configured": configured.to_string_lossy(), "free_pct": free_pct,
@@ -1633,10 +1632,9 @@ mod tests {
         }
     }
 
-    fn test_settings(trash: &Path, manifests: &Path) -> Settings {
+    fn test_settings(trash: &Path, _manifests: &Path) -> Settings {
         let mut doc = Map::new();
         doc.insert("trash.root".into(), json!(trash.to_string_lossy()));
-        doc.insert("trash.manifest_dir".into(), json!(manifests.to_string_lossy()));
         doc.insert("trash.retention_days".into(), json!(7.0));
         doc.insert("trash.alarm_free_pct".into(), json!(0.0));
         Settings::with(doc)

@@ -1,26 +1,15 @@
 
 use crate::backing::PageData;
 use crate::look::{self, Ink, Layer, Track};
+use crate::look_seats::Hand;
 use crate::look_supply::share;
 use crate::pages_b1::{code, code_path};
-use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qopt, row_window, same_cli, sopt, sv_any, unknown_panel, uopt, val_str};
+use crate::pages_b2::{arr_field, bopt, fopt, now_epoch, qenc, qopt, row_window, same_cli, sopt, sv_any, uopt, val_str};
 use crate::render::{ago_words, esc, utc_ymdhm};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 const LIGHTS: &[&str] = &["red", "orange", "yellow", "green"];
-
-pub(crate) fn draw(key: &str, data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
-    let title = match key { "projects" => "Projects", _ => key };
-    if data.state == "unknown" {
-        return unknown_panel(key, title, data);
-    }
-    let body = match key {
-        "projects" => draw_projects(data, door, query),
-        _ => String::new(),
-    };
-    format!(r#"<section class="panel" data-view="{}">{body}</section>"#, esc(key))
-}
 
 /// The project the address names, when the list read and holds none of that name: no form is drawn for it.
 pub(crate) fn no_project<'a>(data: &PageData, query: &'a Map<String, Value>) -> Option<&'a str> {
@@ -31,7 +20,20 @@ pub(crate) fn no_project<'a>(data: &PageData, query: &'a Map<String, Value>) -> 
     (!raw.is_empty() && !raw.iter().any(|r| proj_name(r) == asked)).then_some(asked)
 }
 
-fn draw_projects(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
+/// Where the form that adds a project goes, open on a fleet with none and folded on one with some; crate::http puts it
+/// there for the signed-in owner only.
+pub(crate) const ADD_FIRST: &str = "<!--add-project:first-->";
+pub(crate) const ADD_MORE: &str = "<!--add-project:more-->";
+
+pub(crate) fn add_form(open: bool) -> String {
+    let typed = r#"autocapitalize="off" autocorrect="off" spellcheck="false""#;
+    format!(
+        r#"<details{}><summary>Add a project</summary><div class="presses">{}<label>Folder<input name="folder" required placeholder="/home/op/app" {typed}></label><label>Name<input name="name" placeholder="The folder's last part" {typed}></label><button>Add it</button>{}</div></details>"#,
+        if open { " open" } else { "" }, crate::press::form("/api/owner/projects/add", "project-add", &serde_json::json!({})), crate::press::END,
+    )
+}
+
+pub(crate) fn draw_projects(data: &PageData, query: &Map<String, Value>) -> String {
     let doc = data.facts.get("document").unwrap_or(&Value::Null);
     if let Some(name) = no_project(data, query) {
         return format!(r#"<h1>Projects</h1><p class="notice">There is no project named {}.</p><p><a href="/projects">Every project</a></p>"#, esc(name));
@@ -54,14 +56,17 @@ fn draw_projects(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     let form = format!(r#"<form class="find"><input type="hidden" name="light" value="{}"><input name="q" value="{}" placeholder="Find a project" aria-label="Find a project"></form>"#, esc(lf), esc(qf));
     let which = if !lf.is_empty() {
         format!(r#"showing marked {} only, <a href="/projects">every project</a>"#, esc(lf))
-    } else { format!("left out: {retired} retired projects and {shelf} repositories nobody works on") };
+    } else if retired + shelf > 0 {
+        format!("left out: {retired} retired projects and {shelf} repositories nobody works on")
+    } else { String::new() };
+    let sep = if which.is_empty() { "" } else { "; " };
     let ws = doc.get("work_state");
     let listed: Vec<&Value> = raw.iter().filter(|r| {
         let (nm, col) = (proj_name(r), proj_light(r).0);
         (lf.is_empty() || col == lf) && (needle.is_empty() || nm.to_ascii_lowercase().contains(&needle)) && (!needle.is_empty() || (!bopt(r, "retired") && !bopt(r, "shelf")))
     }).collect();
     let (page, nav) = row_window(&listed, query, "page", "/projects", 8);
-    let cards: String = page.iter().map(|r| project_card(r, door, ws, crate::signed::withheld(data))).collect();
+    let cards: String = page.iter().map(|r| project_card(r, ws, crate::signed::withheld(data))).collect();
     let mut note = String::new();
     let failed = bopt(doc, "lands_failed");
     if failed { note.push_str(r#"<p class="notice warn">Landed changes could not be read.</p>"#); }
@@ -84,14 +89,13 @@ fn draw_projects(data: &PageData, door: Option<&str>, query: &Map<String, Value>
     }
     let fab_now = doc.get("fab_now").filter(|f| f.is_object()).map_or_else(String::new, fab_now_html);
     let ship_card = doc.get("ship").filter(|s| s.is_object()).map_or_else(String::new, |s| ship_card_html(s, crate::signed::withheld(data)));
-    // With no door nothing here writes; that is a state, not an excuse, so it alone keeps a notice.
-    let dnote = if door.is_none() { format!(r#"<p class="notice warn">{}</p>"#, esc(data.facts.get("no_door").and_then(Value::as_str).unwrap_or("Your door is not serving, so nothing here writes."))) } else { String::new() };
     let s = if total == 1 { "" } else { "s" };
     let cards = if !cards.is_empty() { cards } else if !needle.is_empty() || !lf.is_empty() { r#"<p class="sub">No project matches.</p>"#.to_owned() } else {
         let none = match retired + shelf { 0 => "No projects yet.".to_owned(), 1 => "1 is retired or not worked on.".to_owned(), n => format!("{n} are retired or not worked on.") };
-        format!(r#"<p class="sub">{none}</p><p class="sub">Add your project, from its folder: <code>fleet projects add "$PWD" --name app</code></p>"#)
+        format!(r#"<p class="sub">{none}</p>"#)
     };
-    format!(r#"<h1>Projects <small>{total} project{s} the registry knows, not retired or shelved, {age}; {which}</small></h1>{fab_now}<div class="tiles">{tiles}</div>{note}{form}<div class="nodes">{}</div>{nav}{ship_card}{dnote}{}"#, cards, same_cli(&["fleet projects list", "fleet team KEY", "fleet ship mode --project P --json", "fab task list --all-projects --json"]))
+    let add = if total + retired + shelf == 0 { ADD_FIRST } else { ADD_MORE };
+    format!(r#"<h1>Projects <small>{total} project{s} the registry knows, not retired or shelved, {age}{sep}{which}</small></h1>{fab_now}<div class="tiles">{tiles}</div>{note}{form}<div class="nodes">{}</div>{nav}{add}{ship_card}{}"#, cards, same_cli(&["fleet projects list", "fleet team KEY", "fleet ship mode --project P --json", "fab task list --all-projects --json"]))
 }
 
 fn project_counts(doc: &Value, rows: &[Value]) -> (u64, u64, u64, BTreeMap<String, u64>) {
@@ -126,24 +130,114 @@ pub(crate) fn lanes_words(held: Option<u64>, total: Option<u64>) -> String {
     if total == Some(1) { format!("{held} of 1 branch has an agent") } else { format!("{held} of {of} branches have an agent") }
 }
 
-fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: bool) -> String {
-    let (name, home) = (proj_name(r), sopt(r, "home").unwrap_or_else(|| proj_name(r)));
-    let (col, authored, by, reason) = proj_light(r);
-    let pill = if col.is_empty() { String::new() } else { format!(r#"<span class="pill {}">{}{}</span>"#, match col { "red" => "bad", "orange" => "warn", "green" => "ok", _ => "" }, esc(col), if authored { " SET" } else { "" }) };
-    let said = match (authored, reason) {
-        (false, _) => String::new(),
-        (true, "") => format!("set by {by}; {}", if withheld { crate::signed::SIGN_IN_WHY } else { "no reason was given" }),
-        (true, why) => format!("set by {by}: {why}"),
-    };
-    // Who else is on it stands on the Team page alone (crate::pages_people_trace team).
+/// Its light as a pill.
+fn light_pill(r: &Value, more: &str) -> String {
+    let col = proj_light(r).0;
+    if col.is_empty() { return String::new(); }
+    format!(r#"<span class="pill {}">{}{more}</span>"#, match col { "red" => "bad", "orange" => "warn", "green" => "ok", _ => "" }, esc(col))
+}
+
+/// Who set its light, and why; empty where nobody did.
+fn light_said(r: &Value, withheld: bool) -> String {
+    match proj_light(r) {
+        (_, false, ..) => String::new(),
+        (_, _, by, "") => format!("set by {by}; {}", if withheld { crate::signed::SIGN_IN_WHY } else { "no reason was given" }),
+        (_, _, by, why) => format!("set by {by}: {why}"),
+    }
+}
+
+/// The agents that lead it, or why its team does not read.
+fn leads(r: &Value) -> Result<Vec<&str>, &str> {
     let team = r.get("team").unwrap_or(&Value::Null);
-    let lead = match sopt(team, "problem").filter(|p| *p != "authored team absent") {
-        Some(p) => format!("team: {p}"),
-        None => match arr_field(team, "members").iter().filter(|m| m["role"] == "lead").filter_map(|m| m["seat"].as_str()).collect::<Vec<_>>()[..] {
-            [] => "no lead".to_owned(),
-            [one] => one.to_owned(),
-            ref several => format!("{} leads: {}", several.len(), several.join(", ")),
-        },
+    match sopt(team, "problem").filter(|p| *p != "authored team absent") {
+        Some(why) => Err(why),
+        None => Ok(arr_field(team, "members").iter().filter(|m| m["role"] == "lead").filter_map(|m| m["seat"].as_str()).collect()),
+    }
+}
+
+/// HTML.
+fn ship_words(r: &Value) -> String {
+    r.get("ship").filter(|v| v.is_object()).map_or_else(|| esc(sopt(r, "ship_mode").or_else(|| sopt(r, "mode")).unwrap_or("gated, the default")), |s| ship_mode_line(Some(s)))
+}
+
+/// Opens the fold of what is set once on a project's page; its forms (crate::owner_forms) go in behind it (http.rs).
+pub(crate) const SET_ONCE: &str = "<details><summary>Settings of this project</summary>";
+
+/// The row of the project the address names, on a list that read.
+pub(crate) fn named<'a>(data: &'a PageData, query: &Map<String, Value>) -> Option<&'a Value> {
+    let asked = qopt(query, "project").map(str::trim).filter(|p| !p.is_empty())?;
+    let doc = data.facts.get("document").filter(|doc| data.state != "unknown" && sopt(doc, "state").is_none_or(|s| s == "ok"))?;
+    doc_array(doc, &["rows", "projects"]).iter().find(|r| proj_name(r) == asked)
+}
+
+/// What a project's page says where its lead is a name that reads no message.
+fn unread_lead(lead: &str, project: &str) -> String {
+    format!(r#"<p>{} leads it, and no agent of that name reads messages here. <a href="/seats?tab=team&amp;project={}">Choose its lead</a></p>"#, esc(lead), qenc(project))
+}
+
+/// One project's own page, for the one whose project it is: how it stands, what landed last (`land`: when, and its title),
+/// what is under way, and the box to its lead. What is set once stands folded at the end (crate::navplan). `reads` says whether a message to an agent
+/// of that name is read (chat's own rule): a project added from a shell is led by `admin`, who is none.
+pub(crate) fn draw_project(data: &PageData, r: &Value, land: Option<(i64, String)>, reads: impl Fn(&str) -> bool, hand: Hand<'_>) -> String {
+    let (name, withheld, now) = (proj_name(r), crate::signed::withheld(data), now_epoch());
+    let doc = data.facts.get("document").unwrap_or(&Value::Null);
+    let (own_q, home_q) = (qenc(name), qenc(sopt(r, "home").unwrap_or(name)));
+    let ago = |at: f64| format!("{} ago", ago_words((now - at).max(0.0) as i64));
+    let seat = |s: &str| format!(r#"<a href="/seats?seat={}">{}</a>"#, qenc(s), esc(s));
+    let leads = leads(r);
+    let lead = leads.as_ref().ok().and_then(|all| all.first().copied());
+    let word = r.get("said").unwrap_or(&Value::Null);
+    let word = match (sopt(word, "text").filter(|t| !t.trim().is_empty()), fopt(word, "ts")) {
+        (Some(text), Some(ts)) => format!(r#"<p class="say">{}</p><p class="sub">{}{}, {}</p>"#, esc(text), if bopt(word, "stuck") { r#"<span class="pill warn">something is in the way</span> "# } else { "" }, seat(sopt(word, "by").or(lead).unwrap_or("its lead")), ago(ts)),
+        _ if lead.is_none() => String::new(),
+        _ if withheld => format!(r#"<p class="sub">What its lead says of it: {}.</p>"#, crate::signed::SIGN_IN),
+        _ => r#"<p class="sub">Its lead has not said yet how it stands.</p>"#.to_owned(),
+    };
+    let landed = match &land {
+        Some((at, title)) => (format!(" <small>{}</small>", ago(*at as f64)), format!(r#"<a href="/landed?project={home_q}">{}</a>"#, esc(if title.is_empty() { "a change" } else { title }))),
+        None if r.get("land").is_some_and(Value::is_object) || bopt(doc, "lands_failed") || r.get("land_problem").is_some_and(Value::is_object) => (String::new(), "Its landed changes could not be read just now.".to_owned()),
+        None if doc.get("lands_read") == Some(&Value::Bool(false)) => (String::new(), "Still being read.".to_owned()),
+        None => (String::new(), "Nothing has landed yet.".to_owned()),
+    };
+    let count = |key: &str| r.get("work").and_then(|w| uopt(w, key)).unwrap_or(0);
+    let (building, review, todo) = (count("building"), count("review"), count("todo"));
+    let work = doc.get("work_state").and_then(|w| sopt(w, "state"));
+    let under = if work != Some("ok") && !r.get("work").is_some_and(Value::is_object) {
+        format!("<h2>Under way</h2><p>{}</p>", if work == Some("reading") { "Still being read." } else { "Its open work was not read." })
+    } else {
+        let titles: Vec<String> = arr_field(r, "doing").iter().map(|t| format!("<li>{}</li>", esc(fleetd_infra::intent::bare(sopt(t, "title").unwrap_or("a task"))))).collect();
+        let more = (building + review).saturating_sub(titles.len() as u64);
+        let more = if more > 0 && !titles.is_empty() { format!("{more} more under way, ") } else { String::new() };
+        let head = if building + review == 0 { "nothing now".to_owned() } else { [(building, "being built"), (review, "in review")].iter().filter(|(n, _)| *n > 0).map(|(n, what)| format!("{n} {what}")).collect::<Vec<_>>().join(", ") };
+        format!(r#"<h2>Under way <small>{head}</small></h2>{}<p class="sub"><a href="/work?project={own_q}">{more}{todo} to do</a></p>"#, if titles.is_empty() { String::new() } else { format!("<ul>{}</ul>", titles.concat()) })
+    };
+    let team = format!("/seats?tab=team&amp;project={own_q}");
+    let tell = match (&leads, lead) {
+        (Err(why), _) => format!(r#"<p>Its team did not read ({}), so there is nobody to write to. <a href="{team}">Its team</a></p>"#, esc(why)),
+        (_, None) => format!(r#"<p>Nobody leads it yet, so nobody would read what you want. <a href="{team}">Choose its lead</a></p>"#),
+        (_, Some(lead)) if !reads(lead) => unread_lead(lead, name),
+        (_, Some(lead)) if hand.signed_in && hand.can_dm => format!(r#"{}<p class="sub"><a href="/on-you?tab=asked">What you asked</a> shows what became of it.</p>"#, crate::look_seats::write_box(lead, hand)),
+        (_, Some(lead)) => format!(r#"<p>{} leads it. {}</p>"#, seat(lead), if hand.signed_in { "This page cannot write to it." } else { "Sign in to write to it." }),
+    };
+    let light = light_said(r, withheld);
+    let no_press = data.facts.get("no_door").and_then(Value::as_str).filter(|_| !hand.press).map_or_else(String::new, |why| format!(r#"<p class="notice warn">{}</p>"#, esc(why)));
+    format!(
+        r#"<section class="panel proj" data-view="projects"><h1>{} {}{}</h1>{word}<h2>Last landed{}</h2><p>{}</p>{under}<!--project-lead--><h2>Tell the lead what you want</h2>{tell}<!--stop-press-->{SET_ONCE}{no_press}<dl><dt>Light</dt><dd>{}</dd><dt>Ships</dt><dd>{}</dd><dt>Team</dt><dd><a href="{team}">Change the team</a></dd>{}</dl></details><p class="sub"><a href="/projects">Every project</a></p></section>"#,
+        esc(name), light_pill(r, ""), if bopt(r, "retired") { r#" <span class="pill">retired</span>"# } else { "" }, landed.0, landed.1,
+        if light.is_empty() { "nobody has set one".to_owned() } else { esc(&light) }, ship_words(r),
+        sopt(r, "path").map_or_else(String::new, |p| format!("<dt>Folder</dt><dd>{}</dd>", code_path(p))),
+    )
+}
+
+fn project_card(r: &Value, ws: Option<&Value>, withheld: bool) -> String {
+    let (name, home) = (proj_name(r), sopt(r, "home").unwrap_or_else(|| proj_name(r)));
+    let (pill, said) = (light_pill(r, if proj_light(r).1 { " SET" } else { "" }), light_said(r, withheld));
+    // Who else is on it stands on the Team page alone (crate::pages_people_trace team).
+    let lead = match leads(r).as_deref() {
+        Err(p) => format!("team: {p}"),
+        Ok([]) => "no lead".to_owned(),
+        Ok([one]) => (*one).to_owned(),
+        Ok(several) => format!("{} leads: {}", several.len(), several.join(", ")),
     };
     let work_line = if let Some(w) = ws.filter(|w| sopt(w, "state") != Some("ok")) {
         let st = sopt(w, "state").unwrap_or("unknown");
@@ -153,14 +247,11 @@ fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: boo
         let counts = |key: &str| uopt(w, key).map_or_else(|| "not read".to_owned(), |n| n.to_string());
         format!("{} to do, {} being built, {} in review{}{}{}", counts("todo"), counts("building"), counts("review"), more("held", "on hold"), more("abandoned", "abandoned"), more("unread", "with no state read"))
     } else { "no open task read".into() };
-    let lane_line = r.get("lanes").filter(|v| v.is_object()).map_or_else(|| "not read on Branches".into(), |l| lanes_words(uopt(l, "held"), uopt(l, "total")));
+    let lane_line = r.get("lanes").filter(|v| v.is_object()).map_or_else(|| "not read".into(), |l| lanes_words(uopt(l, "held"), uopt(l, "total")));
     let land_line = if let Some(p) = r.get("land_problem").filter(|v| v.is_object()) { format!("{}: {}", sopt(p, "state").unwrap_or("unknown"), sopt(p, "why").unwrap_or("")) }
         else if let Some(l) = r.get("land").filter(|v| v.is_object()) { format!("landed {} ago", ago_words(iopt(l, "age_s").unwrap_or(0))) } else { "no land on file".into() };
-    let ship_line = r.get("ship").filter(|v| v.is_object()).map_or_else(|| esc(sopt(r, "ship_mode").or_else(|| sopt(r, "mode")).unwrap_or("gated, the default")), |s| ship_mode_line(Some(s)));
+    let ship_line = ship_words(r);
     let (own_q, home_q) = (qenc(name), qenc(home));
-    let change = door.filter(|_| !name.is_empty()).map_or_else(String::new, |_| {
-        format!(r#"<p><a class="pill" href="{}">Set light or ship mode</a> <a class="pill" href="/seats?tab=team&amp;project={}">Change the team</a></p>"#, esc(&crate::owner_forms::href("project", name)), qenc(name))
-    });
     let also = if home != name && !home.is_empty() { format!(r#" <small>filed under <a href="/projects?q={}">{}</a></small>"#, esc(&home_q), esc(home)) } else { String::new() };
     let ret = if bopt(r, "retired") { r#" <span class="pill">retired</span>"# } else { "" };
     // A folder path is a path: it must break after each slash only, never inside a
@@ -181,7 +272,7 @@ fn project_card(r: &Value, door: Option<&str>, ws: Option<&Value>, withheld: boo
         }
     }
     let burn_pair = if burn.is_empty() { String::new() } else { format!(r#"<dt>Burn-down</dt><dd>{}</dd>"#, esc(&burn)) };
-    format!(r#"<div class="node"><h3>{pill} {}{ret}{also}</h3><p class="sub">{}</p><dl><dt>Lead</dt><dd>{}</dd><dt>Work</dt><dd>{}</dd>{burn_pair}<dt>Branches</dt><dd>{}</dd><dt>Last land</dt><dd>{}</dd><dt>Ship</dt><dd>{}</dd></dl><p class="sub">{}</p>{change}</div>"#, esc(name), esc(&said), lnk(format!("/seats?tab=team&project={own_q}"), &lead), lnk(format!("/work?project={own_q}"), &work_line), lnk(format!("/lanes?project={home_q}"), &lane_line), lnk(format!("/landed?project={home_q}"), &land_line), ship_line, foot_html)
+    format!(r#"<div class="node"><h3>{pill} <a href="/projects?project={own_q}">{}</a>{ret}{also}</h3><p class="sub">{}</p><dl><dt>Lead</dt><dd>{}</dd><dt>Work</dt><dd>{}</dd>{burn_pair}<dt>Branches</dt><dd>{}</dd><dt>Last land</dt><dd>{}</dd><dt>Ship</dt><dd>{}</dd></dl><p class="sub">{}</p></div>"#, esc(name), esc(&said), lnk(format!("/seats?tab=team&project={own_q}"), &lead), lnk(format!("/work?project={own_q}"), &work_line), lnk(format!("/lanes?project={home_q}"), &lane_line), lnk(format!("/landed?project={home_q}"), &land_line), ship_line, foot_html)
 }
 
 fn fab_now_html(card: &Value) -> String {
@@ -264,7 +355,7 @@ fn old_tasks_clause_where(v: Option<&Value>, scope: &str) -> Option<String> {
 fn burndown_scope(burn: &Value) -> String {
     let ns: Vec<&str> = burn.get("projects").and_then(Value::as_object).map(|m| m.keys().map(String::as_str).collect()).unwrap_or_default();
     let when = fopt(burn, "at").map_or_else(|| "at an unknown time".into(), |at| format!("{} ago", ago_words((now_epoch() - at).max(0.0) as i64)));
-    format!("problems in the burn-down ledger of {}, day {}, counted {when}", if ns.is_empty() { "no project".into() } else { ns.join(", ") }, sopt(burn, "day").unwrap_or("?"))
+    format!("{} only, counted {when}", if ns.is_empty() { "no project".into() } else { ns.join(" and ") })
 }
 
 pub(crate) fn break_identities(s: &str) -> String {
@@ -304,7 +395,8 @@ pub(crate) fn accounts_tab(doc: &Value, door: Option<&str>, query: &Map<String, 
         by_fam.iter().map(|(f, rs)| flat_family_card(f, rs)).collect()
     } else { String::new() };
     let pools = if cards.is_empty() && more.is_empty() { r#"<p class="sub">No quota accounts recorded.</p>"#.into() } else { cards };
-    format!("{pools}{more}")
+    let gave = doc.get("plan_value").map_or_else(String::new, crate::plan_value::draw);
+    format!("{gave}{pools}{more}")
 }
 
 /// Whether the planner's word for a pool is to use it up before it refills.

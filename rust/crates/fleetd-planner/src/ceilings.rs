@@ -23,7 +23,7 @@ pub struct Seat<'a> {
     /// A standing `subagent_cap.by_family` word of its own (`cap` is that word): what it runs is counted whole, for the door
     /// admits it whatever its share is, and the split without any word is printed beside it (`Ceiling::would`).
     pub word: bool,
-    /// The share one `capacity.lane_step_max` cut is measured from: what the board last gave it, held for one dwell.
+    /// The share one `LANE_STEP_MAX` cut is measured from: what the board last gave it, held for one dwell.
     pub step_from: Option<i64>,
 }
 
@@ -91,12 +91,14 @@ impl Ceiling {
 
 pub use fleetd_infra::helperplaces::{alive_limit, free_of, taken_of};
 
-/// How many times its width a seat's working and parked helpers may reach together (`subagent_cap.waiting_ceiling_x`); 1 where a
-/// parked one holds a lane (`subagent_cap.waiting_holds_lane`). Accepts the shipped keyed words list
-/// (`["*=2", "qwen4=1", "fleet-demoqc-qwen-2=1"]`: `@seat` > `seat` > `family` > `*` > bare number > shipped default 2) or a legacy scalar.
-pub fn parked_x(s: &crate::settings::Settings, seat: Option<&str>, family: Option<&str>) -> f64 {
-    let raw = s.get("subagent_cap.waiting_ceiling_x");
-    fleetd_infra::helperplaces::parked_x(s.flag("subagent_cap.waiting_holds_lane"), &raw, seat, family, |f| family_word(f, s))
+/// How many times its width a seat's working and parked helpers may reach together (2.0x default); 1 where a
+/// parked one holds a lane (`subagent_cap.waiting_holds_lane`).
+pub fn parked_x(s: &crate::settings::Settings, _seat: Option<&str>, _family: Option<&str>) -> f64 {
+    if s.flag("subagent_cap.waiting_holds_lane") {
+        1.0
+    } else {
+        fleetd_infra::scoped_words::DEFAULT_WAITING_CEILING_X
+    }
 }
 
 /// Whether a published ceiling's source (`mode <family> <MODE>: <n> lanes ...`, written below) is a SIP mode's: the pace
@@ -171,7 +173,6 @@ fn seat_caps_with_floor(seats: &[Seat<'_>], pools: Result<(), &str>, modes: &BTr
         let key = Group::Window(fam, row.pool.clone());
         groups.entry(key).or_insert_with(|| (Vec::new(), Share::Window { lanes, admits, row: Box::new(row) })).0.push(seat);
     }
-    let number = |key: &str| s.number(key).or_else(|| Settings::empty().number(key));
     let floor: i64 = 1;
     for (key, (rows, share)) in groups {
         let (budget, evidence) = match (&key, share) {
@@ -224,7 +225,7 @@ at planpace.headroom_cut_share {fill}", axes["minutes"], rows.len(), if rows.len
                 // word lends only at need 0.
                 // The split follows the work; a seat whose need is unread keeps the even share. A wall or an empty window
                 // takes every share at once, so no step bounds it.
-                let step = number("capacity.lane_step_max").filter(|n| *n >= 1.0).map(|n| n as i64);
+                let step = Some(modes::LANE_STEP_MAX);
                 let split = |words_stand: bool| {
                     let owned_unworded: Vec<Seat<'_>> = live
                         .iter()
@@ -712,24 +713,14 @@ mod tests {
     }
 
     #[test]
-    fn parked_x_resolves_seat_over_family_over_star_and_honors_waiting_holds_lane() {
-        let mut doc = serde_json::Map::new();
-        doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "qwen4=1", "claude=1.5", "fleet-demopc-qwen-3=1.25", "@qwen4=3"]));
-        let s = Settings::from_doc(doc);
-        assert_eq!(parked_x(&s, Some("fleet-demoqc-qwen-2"), Some("qwen4")), 1.0);
-        assert_eq!(parked_x(&s, Some("fleet-demopc-qwen-3"), Some("qwen4")), 1.25);
-        assert_eq!(parked_x(&s, Some("qwen4"), Some("qwen4")), 3.0);
-        // Memo provider word `anthropic` canonicalizes to `claude` via capacity.provider_families.
-        assert_eq!(parked_x(&s, Some("fleet-demotb-claude"), Some("anthropic")), 1.5);
-        assert_eq!(parked_x(&s, Some("fleet-demozb-devin"), Some("devin")), 2.0);
-        // Legacy scalar and waiting_holds_lane rollback switch.
-        let legacy = Settings::from_doc(serde_json::Map::from_iter([("subagent_cap.waiting_ceiling_x".into(), json!(3.0))]));
-        assert_eq!(parked_x(&legacy, Some("fleet-demoqc-qwen-2"), Some("qwen4")), 3.0);
+    fn parked_x_honors_waiting_holds_lane() {
+        let s = Settings::empty();
+        assert_eq!(parked_x(&s, Some("fleet-demotc-qwen-2"), Some("qwen4")), 2.0);
+        assert_eq!(parked_x(&s, Some("fleet-democc-devin"), Some("devin")), 2.0);
         let holds = Settings::from_doc(serde_json::Map::from_iter([
             ("subagent_cap.waiting_holds_lane".into(), json!(true)),
-            ("subagent_cap.waiting_ceiling_x".into(), json!(["*=2", "fleet-demoqc-qwen-2=4"])),
         ]));
-        assert_eq!(parked_x(&holds, Some("fleet-demoqc-qwen-2"), Some("qwen4")), 1.0);
+        assert_eq!(parked_x(&holds, Some("fleet-demotc-qwen-2"), Some("qwen4")), 1.0);
     }
 
 }

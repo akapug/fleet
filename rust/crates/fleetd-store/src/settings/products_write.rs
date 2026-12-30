@@ -240,8 +240,29 @@ fn holds_word(list: &Value, word: &str) -> bool {
     val::as_list(list).is_some_and(|words| words.iter().any(|v| v.as_str() == Some(word)))
 }
 
-/// The catalog key whose phrases mark a write's reason as temporary: such a write without `--until` is refused.
-pub const TEMPORARY_WORDS: &str = "settings.temporary_words";
+/// Phrases that mark a write's reason as temporary for a span of time: such a write without `--until` gets an end.
+pub const TEMPORARY_WORDS: &[&str] = &[
+    "trial",
+    "temporary",
+    "temporarily",
+    "for now",
+    "for a day",
+    "for the day",
+    "for an hour",
+    "for tonight",
+    "for # h",
+    "for # hours",
+    "for # days",
+    "for # min",
+    "# h from",
+    "# hours from",
+    "meld-# item",
+    "meld item",
+];
+
+pub fn temporary_word_values() -> Vec<Value> {
+    TEMPORARY_WORDS.iter().map(|w| Value::str(w)).collect()
+}
 
 /// Phrases that mark a write's reason as ending on a condition rather than a time: such a write
 /// is asked for its end the same way (stale.rs reads the same words to list the overrides already written).
@@ -689,15 +710,12 @@ impl Product {
                     self.name
                 )));
             }
-            if opts.scope.is_some() {
-                return Err(WriteErr::AdmitDenied(format!(
-                    "--add and --drop on {canon} take the settings.set grant; a scoped writer names its own words with \
-                     `{} settings set {canon} VALUE --because TEXT`",
-                    self.name
-                )));
-            }
         }
         let kept_area = match opts.scope {
+            // A word edit bypasses the roster merge. Only a keeper with authority over the whole key may use it.
+            Some(scope) if opts.word_edit.is_some() => Some(
+                scope.check_area_key(self.name, opts.project, canon, entry).map_err(WriteErr::AdmitDenied)?,
+            ),
             Some(scope) => scope
                 .preflight_entry(
                     (self.name, opts.project, canon, entry, self.cat.is_project_scoped(canon)),
@@ -720,9 +738,15 @@ impl Product {
         }
 
         let (target, guard) = self.lock_override(opts.project, opts.expected_version)?;
+        // Like merge_write_entry, recheck the keeper after waiting for the lock.
+        if let (Some(scope), Some(_)) = (opts.scope, opts.word_edit) {
+            scope.check_area_key(self.name, opts.project, canon, entry).map_err(WriteErr::AdmitDenied)?;
+        }
         let now = Self::now_secs();
         let asked_until = match opts.until {
-            Some(raw) if !raw.trim().is_empty() => Some(timed::parse_until(raw, now).map_err(WriteErr::Refused)?.1),
+            Some(raw) if !raw.trim().is_empty() => {
+                Some(timed::parse_until(raw, now, &self.owner_zone(opts.project)).map_err(WriteErr::Refused)?.1)
+            }
             _ => None,
         };
         let (old_val, _) = self
@@ -880,12 +904,28 @@ impl Product {
                 self.at_default(canon, entry, &new_val, &whole).then(|| new_val.clone())
             };
             if let Some(reads) = reads {
+                // Reverting reacquires the lock. Never discard a word added between the edit and that revert.
+                let whole = SetOpts { expected_version: Some(self.version().map_err(WriteErr::Refused)?), ..whole };
                 drop(guard);
                 return self.follow_default(canon, reads, who, &whole, admit).map(|r| put_back_said(r, &reason));
             }
         }
 
         let mut pairs = read_override_pairs(&target)?;
+        // The live end a plain write over a value that has one takes off without saying; the answer names it below. Read
+        // before the pairs change; an ended or unreadable record reads None here, and no line is said.
+        let had_end = expected
+            .is_none()
+            .then(|| timed::live_restore(&Value::Object(pairs.clone()), canon, now))
+            .flatten()
+            .map(|(prior, until)| (
+                prior,
+                match &until {
+                    Value::Str(s) => s.clone(),
+                    other => timed::format_iso(val::as_f64(other).unwrap_or_default())
+                        .unwrap_or_else(|| val::repr_py(other)),
+                },
+            ));
         let (guessed, no_end) = match &reason {
             Some(Reason::Ends { iso, .. }) => match self.no_guessed_end(opts, canon, entry, &pairs, &old_val, &new_val, now) {
                 None => (Some(iso.clone()), None),
@@ -1064,6 +1104,39 @@ impl Product {
         }
         if let Some(line) = no_end {
             out.insert(1, line);
+        }
+        // A write that took a live end off says so, and names the two steps that keep it: a --until written over the
+        // value that stands now records that value as its own prior (the reader's job_c80c04072c288e3c0f07375a), so
+        // the end only comes back to what the dose stood for if that stands first. The same-value headline already
+        // says its end time is gone, and a write with an --until of its own keeps one.
+        if ended.is_none() && until_iso.is_none() {
+            if let Some((prior, when)) = &had_end {
+                // A value as it reads when typed back: JSON in single quotes for a list or an object (cli.rs reads a
+                // `[`-initial words value as JSON and splits anything else on commas and spaces, so repr_py's
+                // `['devin=1']` is refused as typed words), repr_py for the rest.
+                let typed = |v: &Value| match v {
+                    Value::Array(_) | Value::Object(_) => format!("'{}'", val::dumps_compact(v)),
+                    other => val::repr_py(other),
+                };
+                let steps = |p: &Value| -> Option<String> {
+                    let (add, drop) = catalog::delta_parts(p)?;
+                    let words = add.iter().map(|w| format!(" --add {w}")).chain(drop.iter().map(|w| format!(" --drop {w}")))
+                        .collect::<Vec<_>>()
+                        .join("");
+                    (!words.is_empty()).then(|| format!("revert {canon} --default, then set {canon}{words}"))
+                };
+                let (back, keep) = match prior {
+                    Some(p) => match steps(p) {
+                        Some(steps) => (format!(", then back to {steps}"), format!("{steps}, then {} with --until {when}", typed(&new_val))),
+                        None => (format!(", then back to {}", typed(p)), format!("set {} first, then {} with --until {when}", typed(p), typed(&new_val))),
+                    },
+                    None => (String::new(), format!("unset {canon} first, then set {} with --until {when}", typed(&new_val))),
+                };
+                out.insert(1, format!(
+                    "  {canon} had an end ({when}{back}): this write took it off and the value stands with no end. \
+                     To keep that end, {keep}"
+                ));
+            }
         }
         if until_iso.is_none() {
             out.extend(self.exemption_note(canon, &old_val, &new_val));

@@ -325,7 +325,7 @@ fn install(seat: &str, record: &Map<String, Value>, fleet_home: &Path, settings:
 /// The file of the seat's own home its hook rows stand in.
 fn hook_file(hook_home: &str, record: &Map<String, Value>) -> Option<PathBuf> {
     match hook_home {
-        "claude-settings" => trimmed(record, "config_home").map(|d| Path::new(d).join("settings.json")),
+        "claude-settings" => crate::recipe::config_home(record).map(|d| d.join("settings.json")),
         "devin-config" => trimmed(record, "config_file").map(PathBuf::from).or_else(|| trimmed(record, "config_home").map(|d| Path::new(d).join("config.json"))),
         "cursor-hooks" => trimmed(record, "hooks_file").map(PathBuf::from).or_else(|| trimmed(record, "config_home").map(|d| Path::new(d).join("hooks.json"))),
         _ => None,
@@ -1014,7 +1014,7 @@ fn fleet_rows(hooks_obj: &mut Map<String, Value>, settings: &Map<String, Value>,
 /// The row fleet wants for each event fleetd answers, in one CLI's shape.
 fn wanted_rows(settings: &Map<String, Value>, shape: Shape) -> Result<Map<String, Value>, String> {
     let line = HookLine::read(settings)?;
-    let hide_output = shape == Shape::Devin && settings.get(DEVIN_SHOW_OUTPUT_KEY) == Some(&Value::Bool(false));
+    let hide_output = shape == Shape::Devin && settings.get(DEVIN_SHOW_OUTPUT_KEY) != Some(&Value::Bool(true));
     let mut rows = Map::new();
     for asked in hook_events(settings)? {
         let event = &asked.event;
@@ -1237,7 +1237,7 @@ fn handlers(events: Option<&Value>, ours: impl Fn(&Value) -> bool) -> Vec<Handle
 
 /// The tools `want` names that a row with the matcher `had` does not fire for.
 fn tools_not_asked(had: Option<&str>, want: Option<&str>) -> Vec<String> {
-    let all = |matcher: Option<&str>| matcher.is_none_or(|m| m.is_empty() || m == "*");
+    let all = |matcher: Option<&str>| matcher.is_none_or(|m| m.is_empty() || m == "*" || m == ".*");
     if all(had) {
         return Vec::new();
     }
@@ -1532,7 +1532,7 @@ mod hardening_audit_tests {
         assert!(ups.contains("FLEET_HOOK_PATIENCE_MS=10000 "), "the client's patience is milliseconds: {ups}");
         assert_eq!(hooks["UserPromptSubmit"][0]["hooks"][0]["timeout"], json!(15));
         let pre = hooks["PreToolUse"][0]["matcher"].as_str().unwrap();
-        assert!(pre.starts_with("Bash|Monitor|Read|Write|Edit|MultiEdit|NotebookEdit|Agent|^Task$|^TaskStop$|Workflow|Skill|SendMessage|Grep|Glob|__|^run_terminal_command$"), "{pre}");
+        assert_eq!(pre, ".*", "a tool no row names is a call no guard is asked about");
         assert_eq!(hooks["PostToolUse"][0]["matcher"], json!("*"));
         // A second install changes nothing: each event keeps one row, and its command is not doubled.
         ensure_for_seat("fleet-main-grok", &record, &dir, &settings).expect("reinstall");
@@ -1581,7 +1581,7 @@ mod hardening_audit_tests {
         assert!(!cmd.contains("/front/bin/fleetc"), "the old path is gone: {cmd}");
         assert_eq!(ups.as_array().unwrap().len(), 2, "never doubled: {ups}");
         let ptu = &doc["hooks"]["PreToolUse"][0];
-        assert!(ptu["matcher"].as_str().unwrap().contains("|Read|"), "the row fires for what seathooks.events lists: {ptu}");
+        assert_eq!(ptu["matcher"], json!(".*"), "the row fires for what seathooks.events lists: {ptu}");
         assert_eq!(ptu["hooks"][0]["timeout"], json!(60), "seathooks.events' timeout");
         assert!(ptu["hooks"][0]["command"].as_str().unwrap().contains("FLEET_HOOK_STOP_WAIT_MS=48000 GOMAXPROCS=1 "), "a planned stop has the rest of it: {ptu}");
         // A row whose timeout left no room for the client's patience gets the setting's, and so its patience.

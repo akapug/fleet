@@ -3,7 +3,7 @@
 //!    the accept gate (`FLEETD_ACCEPT_GATE`, listen.rs `Gate`) beside the socket.
 //! 2. It builds everything while this front serves, says `armed <pid> store` on the gate and waits there. This front lets
 //!    the identity store go and says `store`; the next one opens it, answers a verb and a hook of its own and says
-//!    `serves`. A store that is held or busy keeps this front serving; past fleetd.handover_arm_s it takes the store back.
+//!    `serves`. A store that is held or busy keeps this front serving; past the 120 s handover arm timeout it takes the store back.
 //! 3. Under a manager this front names it the unit's main process (`MAINPID=`) and reads that back (`systemctl show`):
 //!    an old main process that exits first reads as the service ending, and the manager would stop the unit, the next
 //!    front with it. A name the manager never reads is named back and the next front stopped; this front serves on.
@@ -273,7 +273,7 @@ fn armed(gate: &UnixListener, child: &mut Child, deadline: Instant, poll: Durati
         alive(child)?;
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("the next front did not arm at its gate within fleetd.handover_arm_s".to_owned());
+            return Err("the next front did not arm at its gate within the handover arm timeout".to_owned());
         }
         let conn = match gate.accept() {
             Ok((conn, _)) => conn,
@@ -315,7 +315,7 @@ fn serves_with_the_store(front: &Front, conn: &mut UnixStream, child: &mut Child
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("the next front did not serve with the identity store within fleetd.handover_arm_s".to_owned());
+            return Err("the next front did not serve with the identity store within the handover arm timeout".to_owned());
         }
         conn.set_read_timeout(Some(poll.min(left).max(Duration::from_millis(1)))).map_err(|e| format!("the gate: {e}"))?;
         let mut byte = [0u8; 1];

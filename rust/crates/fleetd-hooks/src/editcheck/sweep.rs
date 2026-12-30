@@ -275,6 +275,7 @@ pub fn observe_with(
     overrides: EditCheckOverrides,
 ) {
     let Some(knobs) = knobs(settings, overrides) else { return };
+    ask_owed(global_dir, front_root, settings, environ, payload, &knobs);
     let tool = payload.get("tool_name").and_then(Value::as_str).unwrap_or("");
     if tool == "Bash" || tool == "Monitor" {
         // A provably read-only shell call changed no file: skip the off-clock git sweep and keep the turn clean.
@@ -827,6 +828,7 @@ pub fn sweep_with(
     overrides: EditCheckOverrides,
 ) {
     let Some(knobs) = knobs(settings, overrides) else { return };
+    ask_owed(global_dir, front_root, settings, environ, payload, &knobs);
     if knobs.sweep_max == 0 {
         return;
     }

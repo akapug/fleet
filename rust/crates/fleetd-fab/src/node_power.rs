@@ -7,12 +7,11 @@ use crate::node_lifecycle::{
 };
 use crate::node_runner::{NodeRunner, SshCallOpts};
 use crate::requirements::{self, Evidence};
-use crate::engine::job_draws_booking;
 use crate::store::{BookingState, FabStore, JobRecord, JobState, NodeBooking, NodeHold, NodeRecord, NodeStatus, StoreSnapshot};
 use crate::{now_ms, FabConfig, FabError};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 use std::time::Duration;
@@ -74,23 +73,28 @@ fn jobs_there<'a>(snap: &'a StoreSnapshot, host: &'a str) -> impl Iterator<Item 
 }
 
 /// The queued jobs that draw on `b`: the booking lets them start on its node.
-fn jobs_next<'a>(snap: &'a StoreSnapshot, b: &'a NodeBooking) -> impl Iterator<Item = &'a JobRecord> {
-    snap.jobs.values().filter(move |j| j.state == JobState::Accepted && j.assigned_host.is_none() && job_draws_booking(b, j))
+fn jobs_next<'a>(global: Option<&'a Path>, snap: &'a StoreSnapshot, b: &'a NodeBooking) -> impl Iterator<Item = &'a JobRecord> + 'a {
+    snap.jobs.values().filter(move |j| j.state == JobState::Accepted && j.assigned_host.is_none() && crate::engine::job_draws_booking_in(global, b, j))
 }
 
 /// The `node-power:` transition hold on the engine store's `node_holds`.
-pub struct StoreHolds { store: Store, asker: Option<Asker> }
+pub struct StoreHolds { store: Store, asker: Option<Asker>, fleet_global: Option<PathBuf> }
 
 /// Who asks a manual transition, as the client says it: the booking it names (`id`) and its seat and session (`from`).
 struct Asker { actor: String, id: Option<String>, from: Value }
 
 impl StoreHolds {
     /// For a transition nobody asked (the round): every booking keeps its node on.
-    pub fn new(store: Store) -> Self { Self { store, asker: None } }
+    pub fn new(store: Store) -> Self { Self { store, asker: None, fleet_global: None } }
 
-    fn asked_by(store: Store, actor: &str, params: &Value) -> Self {
+    fn with_global(mut self, fleet_global: Option<PathBuf>) -> Self {
+        self.fleet_global = fleet_global;
+        self
+    }
+
+    fn asked_by(store: Store, fleet_global: Option<PathBuf>, actor: &str, params: &Value) -> Self {
         let id = params.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()).map(str::to_owned);
-        Self { store, asker: Some(Asker { actor: actor.to_owned(), id, from: params["from"].clone() }) }
+        Self { store, asker: Some(Asker { actor: actor.to_owned(), id, from: params["from"].clone() }), fleet_global }
     }
 
     /// The one booking of the node, if the asker may sleep the node inside it: whole, active, standing to its end whether
@@ -100,9 +104,10 @@ impl StoreHolds {
         let asker = self.asker.as_ref()?;
         let mut live = snap.bookings.live_on(node, now);
         let (b, None) = (live.next()?, live.next()) else { return None };
+        let g = self.fleet_global.as_deref();
         let own = match asker.id.as_deref() {
-            Some(id) => b.key() == id && b.is_own_of(&asker.actor, &asker.from),
-            None => b.owner == asker.actor || b.made_from(&asker.from),
+            Some(id) => b.key() == id && b.is_own_of_in(g, &asker.actor, &asker.from),
+            None => b.held_by_in(g, &asker.actor) || b.made_from_in(g, &asker.from),
         };
         (own && b.state == BookingState::Active && b.is_whole() && b.asked_whole() && !b.is_yielded()).then_some(b)
     }
@@ -136,14 +141,15 @@ impl StoreHolds {
                 else if b.holds_cards_only() { "booked for its cards".to_owned() }
                 else { format!("booked in part ({})", [(b.booked_cores(), "cores"), (b.booked_mem_gb(), "GB of memory")].iter().filter_map(|(n, unit)| Some(format!("{} {unit}", (*n)?))).collect::<Vec<_>>().join(", ")) };
             // The asker made it, for a name it did not say it is: its id tells its own from another seat's.
-            let yours = self.asker.as_ref().filter(|a| a.id.is_none() && live.len() == 1 && b.is_whole() && !b.is_yielded() && b.made_by(&a.actor) && b.owner != a.actor && !b.made_from(&a.from))
+            let g = self.fleet_global.as_deref();
+            let yours = self.asker.as_ref().filter(|a| a.id.is_none() && live.len() == 1 && b.is_whole() && !b.is_yielded() && b.made_by(&a.actor) && !b.held_by_in(g, &a.actor) && !b.made_from_in(g, &a.from))
                 .map_or_else(String::new, |_| format!("; if it is yours, fab sleep {node} --id {} sleeps it and keeps the booking", b.key()));
-            format!("{what} by {} until {} (fab book {node} end --id {} ends it{yours})", b.owner, clock(b.expires_ms), b.key())
+            format!("{what} by {} until {} (fab book {node} end --id {} ends it{yours})", crate::seat_lineage::current_name(g, &b.owner), clock(b.expires_ms), b.key())
         }));
         let running = jobs_there(snap, node).count();
         if running > 0 { said.push(format!("{running} job{} still run{} there", if running == 1 { "" } else { "s" }, if running == 1 { "s" } else { "" })); }
         // A queued job that draws on the booking is held off by nothing but the sleep itself.
-        let next = live.iter().flat_map(|b| jobs_next(snap, b)).count();
+        let next = live.iter().flat_map(|b| jobs_next(self.fleet_global.as_deref(), snap, b)).count();
         if next > 0 { said.push(format!("{next} queued job{} of its booking would start there (fab cancel JOB ends one)", if next == 1 { "" } else { "s" })); }
         said.join("; ")
     }
@@ -169,7 +175,7 @@ impl PowerHolds for StoreHolds {
             // Its caller's own whole booking stands as it is: it still fences the node once this transition's hold ends.
             let own = self.own_whole(snap, node_id, now).filter(|_| is_sleep(token)).ok_or_else(held)?;
             if crate::node_drain::holds_on(snap, node_id, now).next().is_some() || jobs_there(snap, node_id).next().is_some()
-                || jobs_next(snap, own).next().is_some() {
+                || jobs_next(self.fleet_global.as_deref(), snap, own).next().is_some() {
                 return Err(held());
             }
             inside_booking(token, &own.key())
@@ -346,6 +352,7 @@ pub enum PowerVerb {
 /// The node power owner: one per daemon, over every executor whose fabd.json entry carries a `power` table.
 pub struct NodePower {
     policy: NodeLifecyclePolicy, bindings: Vec<(String, PowerBinding)>, demand_dir: PathBuf,
+    fleet_global: Option<PathBuf>,
     store: Store, holds: StoreHolds, engine: Weak<JobEngine>,
     transport: Arc<dyn PowerTransport + Send + Sync>,
     awake: Mutex<BTreeMap<String, NodeAwakeState>>, ledger: Mutex<WakeLedger>,
@@ -370,9 +377,10 @@ impl NodePower {
                 }
             })
             .collect();
+        let fleet_global = config.fleet_global_dir().map(Path::to_path_buf);
         (!bindings.is_empty()).then(|| Self {
             policy: config.node_lifecycle.clone(), bindings, demand_dir: config.data_dir.join("demand"),
-            holds: StoreHolds::new(Arc::clone(&store)), store, engine: Arc::downgrade(engine), transport,
+            holds: StoreHolds::new(Arc::clone(&store)).with_global(fleet_global.clone()), fleet_global, store, engine: Arc::downgrade(engine), transport,
             awake: Mutex::new(BTreeMap::new()), ledger: Mutex::new(WakeLedger::default()),
             waking: Mutex::new(BTreeSet::new()), stopped: AtomicBool::new(false),
             wake: Arc::new((Mutex::new(false), Condvar::new())),
@@ -550,7 +558,7 @@ impl NodePower {
     pub fn operate(&self, caller: &str, executor: Option<&str>, node: &str, verb: PowerVerb, params: &Value) -> Result<Value, FabError> {
         let (executor, binding) = self.binding_for(executor, node).ok_or_else(|| power_unsafe("executor has no node power owner"))?;
         let host = PowerHost { owner: self, executor, binding, caller: Some(caller) };
-        let holds = StoreHolds::asked_by(Arc::clone(&self.store), caller, params);
+        let holds = StoreHolds::asked_by(Arc::clone(&self.store), self.fleet_global.clone(), caller, params);
         let ctrl = self.controller(executor, &holds);
         let epoch = now_epoch_s();
         let done = match verb {

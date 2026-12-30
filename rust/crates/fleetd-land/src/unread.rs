@@ -367,13 +367,13 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     // for it, and a read naming the asked tip is of that commit. Each ask joins the next landing of its
     // change, so a tip of an earlier landing never counts for a later one.
     let mut open: HashMap<&ChangeId, &Oid> = HashMap::new();
-    let mut asked_tip: HashMap<&Oid, Vec<(u64, usize)>> = HashMap::new();
+    let mut asked_tip: HashMap<&Oid, Vec<(u64, usize, &ChangeId)>> = HashMap::new();
     for e in log {
         match &e.event {
             Event::Asked(c) if c.through.is_none() => drop(open.insert(&c.id, &c.tip)),
             Event::Landed(l) => {
                 if let (Some(tip), Some(&i)) = (open.remove(&l.change), at.get(&l.place.commit)) {
-                    asked_tip.entry(tip).or_default().push((e.seq, i));
+                    asked_tip.entry(tip).or_default().push((e.seq, i, &l.change));
                 }
             }
             _ => {}
@@ -385,14 +385,19 @@ pub fn count(rows: &[Row], log: &[Entry], s: &Settings, now_ms: u64) -> Count {
     let groups_of = |tip: &Oid, seq: u64| {
         let mut gs: Vec<usize> = Vec::new();
         let direct = at.get(tip).copied();
-        let named = asked_tip.get(tip).into_iter().flatten()
-            .filter(|(landed, _)| direct.is_none() || *landed < seq)
-            .map(|&(_, i)| i)
-            .filter(|&i| Some(i) != direct)
-            .chain(direct);
+        let before: Vec<&(u64, usize, &ChangeId)> = asked_tip.get(tip).into_iter().flatten().filter(|&&(landed, _, _)| direct.is_none() || landed < seq).collect();
+        // Two landings of one tip hold the same lane commits; the read names the first landing, and
+        // the later one stands alone on the unread list.
+        let named: Vec<usize> = match before.first() {
+            Some(t) => vec![t.1],
+            None => vec![],
+        };
+        let named = named.into_iter().filter(|&i| Some(i) != direct).chain(direct).collect::<Vec<_>>();
         for i in named {
             if let Some(g) = group[i] {
-                gs.push(g);
+                if !gs.contains(&g) {
+                    gs.push(g);
+                }
             }
             if let Some(p2) = commits[i].parents.get(1).and_then(|p| at.get(p)).and_then(|pi| group[*pi]) {
                 if !gs.contains(&p2) {

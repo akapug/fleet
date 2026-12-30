@@ -86,7 +86,7 @@ func seatPlace(cgroup string) string {
 // bindPlace records this process's place for the seat it names, once: only when it names both its name and that seat's own key
 // file. A key named anywhere else (a test's home, another estate) records nothing.
 func bindPlace(cgroup, global string, getenv func(string) string) {
-	name, key := getenv("FLEET_CHAT_NAME"), getenv("FLEETD_KEY_FILE")
+	name, key := ownkey.CurrentSeat(global, getenv), getenv("FLEETD_KEY_FILE")
 	own := ownkey.Of(global, name)
 	if own == "" || key == "" || !ownkey.Same(key, own) {
 		return
@@ -133,14 +133,14 @@ func placeKey(cgroup, global string, getenv func(string) string) (key, name, why
 	// A systemd unit proves as its own enrolled identity (unitkey.go), set before this runs, or as no one. It never
 	// takes a seat's key because its environment names that seat.
 	if unit := ownkey.UnitOf(cgroup); unit != "" {
-		if declared := getenv("FLEET_CHAT_NAME"); declared != "" {
+		if declared := ownkey.CurrentSeat(global, getenv); declared != "" {
 			return "", "", fmt.Sprintf("%s declares FLEET_CHAT_NAME=%s, but a unit never proves with a seat's key: it proves as "+
 				"its own identity (fleet unit enrol %s --name %s --apply) or as no one", unit, declared, unit, unit)
 		}
 		return "", "", ""
 	}
 	place := seatPlace(cgroup)
-	if declared := getenv("FLEET_CHAT_NAME"); declared != "" {
+	if declared := ownkey.CurrentSeat(global, getenv); declared != "" {
 		// In a moved scope a name is proof only where that seat's own key recorded the place.
 		if moved := ownkey.MovedScopeOf(cgroup); moved != "" && (place == "" || !slices.Contains(placeSeats(global, place), declared)) {
 			return "", "", fmt.Sprintf("%s holds a process fleet moved out of the unit or scope it started in, so its "+

@@ -7,6 +7,7 @@
 use crate::engine::JobEngine;
 use crate::store::JobRecord;
 use crate::{FabConfig, FabError};
+use fleetd_infra::joblog;
 use serde_json::{json, Value};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ const CLOSING: Duration = Duration::from_secs(3);
 pub(crate) fn source(cfg: &FabConfig, job: &JobRecord) -> (Option<String>, Option<PathBuf>) {
     let own = job.current_attempt_id.as_ref()
         .map(|att| (Some(att.clone()), Some(cfg.data_dir.join("results").join(&job.job_id).join(format!("{att}.log")))))
-        .filter(|(_, p)| job.state.is_live() || p.as_ref().is_some_and(|p| p.exists()));
+        .filter(|(_, p)| job.state.is_live() || p.as_ref().is_some_and(|p| joblog::exists(p)));
     own.unwrap_or_else(|| {
         let path = job.log_path.as_deref().filter(|p| !p.is_empty()).map(PathBuf::from);
         (path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().into_owned()), path)
@@ -34,7 +35,7 @@ pub(crate) fn source(cfg: &FabConfig, job: &JobRecord) -> (Option<String>, Optio
 /// as the job's result is. Another name is refused with the attempts that have a log here.
 pub(crate) fn of_attempt(cfg: &FabConfig, job: &JobRecord, asked: &str) -> Result<PathBuf, FabError> {
     let path = crate::path_segment(asked).ok().map(|a| cfg.data_dir.join("results").join(&job.job_id).join(format!("{a}.log")));
-    path.filter(|p| p.is_file()).ok_or_else(|| {
+    path.filter(|p| joblog::exists(p)).ok_or_else(|| {
         let mut have = earlier(cfg, job, None);
         have.extend(source(cfg, job).0.filter(|a| !have.contains(a)));
         FabError::not_found(format!("no log of attempt {asked:?} of job {} is kept here; it has one of: {}", job.job_id, if have.is_empty() { "none".to_owned() } else { have.join(", ") }))
@@ -47,19 +48,19 @@ pub(crate) fn earlier(cfg: &FabConfig, job: &JobRecord, shown: Option<&str>) -> 
     job.extra.get(crate::engine::ATTEMPT_HISTORY_KEY).and_then(Value::as_array).into_iter().flatten()
         .filter_map(|row| row.get("attempt").and_then(Value::as_str))
         .take_while(|a| Some(*a) != shown)
-        .filter(|a| dir.join(format!("{a}.log")).is_file())
+        .filter(|a| joblog::exists(&dir.join(format!("{a}.log"))))
         .map(str::to_owned).collect()
 }
 
 /// The bytes of the log at `path` from `from` on, at most `most`, and its size; None where there is no file.
 fn page(path: &Path, from: u64, most: usize) -> std::io::Result<Option<(Vec<u8>, u64)>> {
-    let Some((mut file, meta)) = fleetd_infra::fs::open_regular(path)? else { return Ok(None) };
+    let Some(mut file) = joblog::open(path)? else { return Ok(None) };
     let mut bytes = Vec::new();
-    if meta.len() > from {
+    if file.len() > from {
         file.seek(SeekFrom::Start(from))?;
-        file.take(most as u64).read_to_end(&mut bytes)?;
+        (&mut file).take(most as u64).read_to_end(&mut bytes)?;
     }
-    let size = meta.len().max(from.min(meta.len()) + bytes.len() as u64);
+    let size = file.len().max(from.min(file.len()) + bytes.len() as u64);
     Ok(Some((bytes, size)))
 }
 

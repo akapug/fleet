@@ -179,7 +179,7 @@ impl Settled {
             let tip = tip.trim().to_ascii_lowercase();
             if tip.is_empty() {
                 s.whole.insert(lane.to_string());
-            } else if is_hex_prefix(&tip) {
+            } else if fleetd_infra::crypto::is_lower_hex_range(&tip, 7, 40) {
                 s.tips.entry(lane.to_string()).or_default().push(tip);
             }
         }
@@ -189,10 +189,6 @@ impl Settled {
     fn holds(&self, lane: &str, tip: &str) -> bool {
         self.whole.contains(lane) || self.tips.get(lane).is_some_and(|t| t.iter().any(|t| tip.starts_with(t.as_str())))
     }
-}
-
-fn is_hex_prefix(s: &str) -> bool {
-    (7..=40).contains(&s.len()) && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn strings(args: &Map<String, Value>, key: &str) -> Vec<String> {
@@ -235,7 +231,7 @@ fn summary(ctx: &LiveFactContext, h: &Held, args: &Map<String, Value>, seat: Opt
     };
     let continued = strings(args, "words").iter().find_map(|w| {
         let lw = w.to_ascii_lowercase();
-        h.lanes.iter().find(|l| field(l, "lane") == w || (is_hex_prefix(&lw) && field(l, "tip").starts_with(&lw)))
+        h.lanes.iter().find(|l| field(l, "lane") == w || (fleetd_infra::crypto::is_lower_hex_range(&lw, 7, 40) && field(l, "tip").starts_with(&lw)))
     });
     let first = |lanes: &[&Value], n: f64| lanes.iter().take(n as usize).map(|l| (*l).clone()).collect::<Vec<_>>();
     let mut out = Map::new();
@@ -275,7 +271,7 @@ fn answer(
 /// One `for-each-ref` of `refs` not merged into `base`, kept under `key`.
 fn read_and_keep(key: String, at: &str, base: &str, refs: &str, seconds: f64) -> Result<Held, String> {
     let no_merged = format!("--no-merged={base}");
-    let format = "--format=%(refname:lstrip=3)%00%(objectname)%00%(committerdate:unix)%00%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)";
+    let format = "--format=%(refname:lstrip=2)%00%(objectname)%00%(committerdate:unix)%00%(trailers:key=Fleet-Seat,valueonly,separator=%x2C)";
     let read_epoch = now_epoch();
     let out = git_out(at, &["for-each-ref", no_merged.as_str(), format, refs], seconds, None)?;
     let h = Held { read_epoch, partial: out.len() >= NEAR_CAP, lanes: Arc::new(parse_rows(&out)) };
@@ -312,7 +308,17 @@ impl Drop for Taken {
 }
 
 /// Args `{at, base, refs, seconds, cache_s}` and [`summary`]'s: `at` an absolute checkout, `base` the ref a landed lane is
-/// merged into, `refs` the ref prefix whose names (past three path parts: `refs/remotes/origin/`) are the lanes.
+/// merged into, `refs` the ref prefix whose names (past two path parts: `refs/heads/`) are the lanes.
+fn test_git_seconds(global: &std::path::Path, default: f64) -> f64 {
+    let mut scoped = std::collections::BTreeMap::new();
+    fleetd_infra::scoped_env::apply(global, &mut scoped);
+    scoped
+        .get("FLEETD_TEST_SPAWN_WIP_GIT_S")
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .unwrap_or(default)
+}
+
 /// `cache_s` 0 reads fresh every call; above 0 no call waits for git.
 fn read_lanes_unlanded(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     const FACT: &str = "lanes.unlanded";
@@ -322,7 +328,7 @@ fn read_lanes_unlanded(ctx: &LiveFactContext, args: &Value) -> Result<Value, Str
         return Ok(json!({ "unread": why }));
     }
     let seat = ctx.bound.as_ref().map(|b| b.seat.as_str()).filter(|s| !s.is_empty());
-    let seconds = obj.get("seconds").and_then(Value::as_f64).unwrap_or(3.0);
+    let seconds = test_git_seconds(&ctx.global_dir, obj.get("seconds").and_then(Value::as_f64).unwrap_or(3.0));
     let cache_s = obj.get("cache_s").and_then(Value::as_f64).unwrap_or(300.0).max(0.0);
     let key = format!("{at}\0{base}\0{refs}");
     let now = now_epoch();
@@ -374,11 +380,11 @@ fn parse_merges(out: &str) -> Vec<(bool, String)> {
 /// checked, base, why}`: `checked` every tip judged, `why` what cut the judging short. With `behind` (advise) no git runs
 /// in the call: the answer is the latest judgments kept, at whatever base, and the judging runs behind it. Without
 /// (refuse) the call judges, and `checked` is at this base commit only.
-fn read_lanes_content_landed(_ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+fn read_lanes_content_landed(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     const FACT: &str = "lanes.content_landed";
     let obj = args.as_object().ok_or_else(|| format!("{FACT} wants {{at, base, tips, seconds}}"))?;
     let (at, base) = (text_arg(FACT, obj, "at")?, text_arg(FACT, obj, "base")?);
-    let seconds = obj.get("seconds").and_then(Value::as_f64).unwrap_or(3.0);
+    let seconds = test_git_seconds(&ctx.global_dir, obj.get("seconds").and_then(Value::as_f64).unwrap_or(3.0));
     let mut tips: Vec<String> = Vec::new();
     for t in obj.get("tips").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default().iter().filter_map(Value::as_str) {
         // Two lanes may share a tip: each tip is judged once.

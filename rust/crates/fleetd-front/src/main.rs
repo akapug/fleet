@@ -34,13 +34,12 @@ fn main() {
         Invocation::Verb("notary") => fleetd_front::notary::cold_main(&args[1..]),
         Invocation::Verb("box-weight") => fleetd_release::boxweight::cli(&args[1..]),
         Invocation::Verb("release-manifest") => fleetd_release::release_follower::manifest_cli(&args[1..]),
-        Invocation::Verb("brief-budget") => fleetd_front::brief::cli(&args[1..]),
         Invocation::Verb("wallfront") => fleetd_seats::wallfront::cli::run(&args[1..], Some(std::sync::Arc::new(fleetd_seats::wallfront::CallbackPager(|s: &fleetd_seats::wallfront::FrontSpec, to: &str, txt: &str, k: &str| fleetd_front::wallfront_deliver(&s.chat_dir, &s.state_root, to, txt, k))))),
         Invocation::Verb("fold-child") => fleetd_seats::foldprocess::child_main(&args[1..]),
         Invocation::Verb("fab-eval") => fleetd_front::fab_eval::cli(&args[1..]),
         Invocation::Verb("fab-alarm") => fleetd_front::fab_alarm::cli(&args[1..]),
         Invocation::Verb("fab-share-check") => fleetd_front::fab_share::cli(&args[1..]),
-        Invocation::Verb("twice") => fleetd_infra::twice::cli(&args[1..]),
+        Invocation::Verb("twice") => fleetd_hooks::twice::cli(&args[1..]),
         Invocation::Verb("project-setup") => fleetd_front::project_setup::cli(&args[1..]),
         Invocation::Verb("guest") => fleetd_seats::guest::cli(&args[1..]),
         Invocation::Verb("watch") => fleetd_seats::duty::watch::cli(&args[1..]),
@@ -59,11 +58,28 @@ fn main() {
                 }
             }
         }
+        Invocation::Verb(verb @ ("moved-in" | "blanked-book")) => {
+            let done = match (verb, &args[1..]) {
+                ("moved-in", []) => fleetd_front::listen::global_dir_from_env().and_then(|global| fleetd_front::listen::state_root_from_env().map(|front| (global, front)))
+                    .and_then(|(global, front)| fleetd_tasks::movein::move_in(&global, &front)),
+                ("moved-in", _) => Err("it takes no words".to_owned()),
+                (_, [proved, copy]) => fleetd_tasks::movein::blanked_book(proved.as_ref(), copy.as_ref()),
+                _ => Err("it takes two folders: the copied books, and the same with their secret values blanked".to_owned()),
+            };
+            match done {
+                Ok(said) => {
+                    println!("fleetd {verb}: {said}");
+                    0
+                }
+                Err(why) => {
+                    eprintln!("fleetd {verb}: {why}");
+                    1
+                }
+            }
+        }
         Invocation::Verb("export") => {
             fleetd_release::export::approve::cli(&args[1..], fleetd_front::tick::global_dir(&[]).as_deref())
         }
-        Invocation::Verb("seat-exec") => fleetd_seats::isolated_exec::cli_exec(&args[1..]),
-        Invocation::Verb("seat-prepare-home") => fleetd_seats::isolated_exec::cli_prepare_home(&args[1..]),
         Invocation::Verb(other) => {
             eprintln!("fleetd: the verb {other:?} is in the table but has no arm");
             2

@@ -469,7 +469,7 @@ impl ProductionRuleHost {
     /// The hook fact reads the disk census. The reservation adds this seat's outstanding takes under lock;
     /// the planner's separate free-slots memo uses `Knobs::reserving` to include them itself. What the reservation
     /// judges on is [`door_taken`], the places this seat's helpers take of `cap`: the census's `parts.waiting` names
-    /// the ones that only wait, and they fill no lane up to `subagent_cap.waiting_ceiling_x`.
+    /// the ones that only wait, and they fill no lane up to the 2x waiting ceiling.
     pub(super) fn census_live(&self, call: &Call, cap: i64, seat: Option<&str>) -> Option<i64> {
         let got = self.fact_host(call).read("subagents.live", &json!({"enough": cap})).ok()?;
         let live = got.get("live").and_then(Value::as_i64).filter(|n| *n >= 0)?;
@@ -573,12 +573,13 @@ impl ProductionRuleHost {
 }
 
 /// The last look before a start: the places this seat's helpers take of `cap`, as the board and the hand judge them, never every subagent alive.
-pub fn door_taken(cap: i64, live: i64, waiting: Option<i64>, seat: Option<&str>, settings: &BTreeMap<String, Value>) -> i64 {
-    let said = |key: &str| settings.get(key).or_else(|| crate::facts::catalog_default(key)).cloned().unwrap_or(Value::Null);
-    let holds = said("subagent_cap.waiting_holds_lane").as_bool().unwrap_or(false);
-    // `settings` is what the store resolved (ChainConfig::for_global): merged by word already, so a dropped word stays out.
-    let ceiling = said("subagent_cap.waiting_ceiling_x");
-    let parked_x = fleetd_infra::helperplaces::parked_x(holds, &ceiling, seat, None, str::to_owned);
+pub fn door_taken(cap: i64, live: i64, waiting: Option<i64>, _seat: Option<&str>, settings: &BTreeMap<String, Value>) -> i64 {
+    let holds = settings
+        .get("subagent_cap.waiting_holds_lane")
+        .or_else(|| crate::facts::catalog_default("subagent_cap.waiting_holds_lane"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let parked_x = if holds { 1.0 } else { fleetd_infra::scoped_words::DEFAULT_WAITING_CEILING_X };
     fleetd_infra::helperplaces::taken_of(cap, live, waiting, parked_x)
 }
 

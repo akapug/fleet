@@ -66,7 +66,7 @@ form.post textarea{flex:1;min-width:0;min-height:2.6rem;max-height:40dvh;field-s
 @media (max-width:1100px){.long:not(.open) .txt{max-height:10.5em}}
 @media (max-width:760px){
  main[data-page=chat]{padding:0}#rows{padding:8px}#rows article{padding:7px 10px}main[data-page=chat]>:is(.me,.sub){margin:8px 16px}.chat{display:flex;border:0;border-radius:0}.list,.room{flex:1}
- .raildrag,.list.has-room,.room.empty{display:none}.back{display:inline}
+ .raildrag,.list.has-room,.room.empty:not(:has(.notice)){display:none}.back{display:inline}
  /* Below 16 px a phone zooms the page when the box is tapped. */
  form.post textarea{font-size:16px}.ac div{padding:10px}form.post textarea{min-height:44px}
 }

@@ -417,10 +417,11 @@ pub fn expand(path: &str) -> PathBuf {
 }
 
 /// One reader's bounds: (max age of a fresh reading, seconds; probe period, seconds or None).
-fn bounds(_s: &Settings, reader: &str) -> (f64, Option<f64>) {
+fn bounds(s: &Settings, reader: &str) -> (f64, Option<f64>) {
+    let number = |key: &str, fallback: f64| s.number(key).unwrap_or(fallback);
     match reader {
         "money" => {
-            let period = fleetd_infra::MONEYREAD_INTERVAL_S;
+            let period = number("moneyread.interval_s", 1800.0);
             (2.0 * period, Some(period))
         }
         "vendor" => (
@@ -699,7 +700,8 @@ pub fn read(root: &Path, s: &Settings, now: f64, held: &Held) -> Result<Vec<Valu
         Ok(r) => (r, None),
         Err(why) => (None, Some(why)),
     };
-    let keyspend_sample_s = s.number("bones.key429.sample_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("bones.key429.sample_s"));
+    const KEY429_SAMPLE_S: f64 = 60.0;
+    let keyspend_sample_s = KEY429_SAMPLE_S;
     let money = load_record(
         &s.path(root, "planner.money_record"),
         "the money readers' snapshot",
@@ -833,7 +835,8 @@ pub fn keyspend_notes(root: &Path, s: &Settings, now: f64) -> Vec<String> {
         Ok(rec) => rec,
         Err(why) => return vec![format!("UNKNOWN: the key spend meter did not read ({why})")],
     };
-    let sample_s = s.number("bones.key429.sample_s").unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_f64("bones.key429.sample_s"));
+    const KEY429_SAMPLE_S: f64 = 60.0;
+    let sample_s = KEY429_SAMPLE_S;
     let (got, why) = keyspend_readings(&rows, record.as_ref(), now, sample_s);
     if got.is_empty() {
         let why = why.unwrap_or_else(|| "no key spend reading".into());
@@ -854,7 +857,8 @@ pub(crate) fn keyspend_allowance_rooms(root: &Path, s: &Settings, now: f64) -> V
     let Ok(cat) = catalog_text(root, s).and_then(|t| MeterCatalog::from_json(&t)) else { return Vec::new() };
     crate::keyspend::refresh_if_sources(root, s, &cat, now);
     let record = load_keyspend(root, &s.text("planner.keyspend_record")).ok().flatten();
-    let max_age_s = 3.0 * s.number("bones.key429.sample_s").unwrap_or(60.0);
+    const KEY429_SAMPLE_S: f64 = 60.0;
+    let max_age_s = 3.0 * KEY429_SAMPLE_S;
     crate::keyspend::allowance_rooms(&cat, record.as_ref(), now, max_age_s)
 }
 

@@ -22,7 +22,7 @@
 //! `seat.stale_binary` event; the record `<fleet global>/.state/seat-harness.json` keeps the asks across restarts and
 //! the readings `fleet seat status` prints as `[behind: runs X, installed Y]`.
 
-use crate::bodies::{num, on, read_record, text, words, write_record, Emitted, Pass, Seams, Worker};
+use crate::bodies::{on, read_record, text, words, write_record, Emitted, Pass, Seams, Worker};
 use crate::relaunchwatch::LivePass;
 use crate::{relaunchqueue, SeatsDuty};
 use fleetd_bones::clock::Mount;
@@ -62,7 +62,7 @@ const LOOK_S: f64 = 900.0;
 const RETRY_S: f64 = 3600.0;
 /// How many asks one seat gets to move off one running release onto one installed release before the bound stops
 /// asking and pages once instead.
-pub const MAX_ASKS_KEY: &str = "bones.seat_harness.max_asks";
+pub(crate) const MAX_ASKS: u64 = 2;
 /// A reading's field: the relaunch that waits in the queue for this process, since when and for what.
 pub const QUEUED: &str = "queued";
 /// Which behind seats are asked: `behind` (every seat the judgement reads behind) or `deleted`.
@@ -559,7 +559,7 @@ impl<R: Readers> Watch<R> {
             } else if now - at < st.retry_s {
                 return with_why(format!("{}; relaunch asked {}s ago for this process", reading.why, (now - at) as i64));
             } else if asks >= st.max_asks {
-                Some(format!("{asks} relaunch ask(s) over {}s did not move it ({MAX_ASKS_KEY} {})", (now - at) as i64, st.max_asks))
+                Some(format!("{asks} relaunch ask(s) over {}s did not move it (max {})", (now - at) as i64, st.max_asks))
             } else {
                 None
             };
@@ -644,7 +644,7 @@ impl<R: Readers> Pass for Watch<R> {
         self.why = None;
         let initial_asked = asked.clone();
         let initial_readings = readings.clone();
-        let mut st = PassState { asks_on: on(&s, ENABLED_KEY), asked, readings, retry_s: RETRY_S, max_asks: num(&s, MAX_ASKS_KEY, 2.0).max(1.0) as u64 };
+        let mut st = PassState { asks_on: on(&s, ENABLED_KEY), asked, readings, retry_s: RETRY_S, max_asks: MAX_ASKS };
         let Some(scan) = crate::relaunchwatch::scan_seats(
             &self.duty,
             &mut self.why,

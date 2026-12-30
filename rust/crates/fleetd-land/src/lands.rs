@@ -447,6 +447,40 @@ impl SharedEvery {
             None => Ok(f(every, generation)),
         })
     }
+
+    /// Count standing (not taken out) landings in `project`'s landing log strictly after `since_ms`.
+    /// Touches only `<folder>/<project>.jsonl` incrementally from the shared tailer cursor (1 stat and
+    /// 0 bytes read when unchanged or absent; never scans other logs or writes the folder snapshot).
+    pub fn landed_since(&self, folder: &Path, project: &str, since_ms: u64) -> usize {
+        if project.is_empty() || project.contains(['/', '\\', '\0', '.']) {
+            return 0;
+        }
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.folder.as_deref() != Some(folder) {
+            st.every = Every::load(&snapshot_path(folder)).unwrap_or_default();
+            st.folder = Some(folder.to_path_buf());
+            st.generation = st.generation.wrapping_add(1);
+            st.saved = None;
+        }
+        let path = folder.join(format!("{project}.jsonl"));
+        if let Some(lands) = st.every.0.get_mut(project) {
+            if let Ok(true) = lands.read(&path) {
+                st.generation = st.generation.wrapping_add(1);
+            }
+        } else if path.is_file() {
+            let mut lands = Lands::default();
+            if lands.read(&path).is_ok() {
+                st.generation = st.generation.wrapping_add(1);
+                st.every.0.insert(project.to_owned(), lands);
+            }
+        } else {
+            return 0;
+        }
+        st.every
+            .0
+            .get(project)
+            .map_or(0, |lands| lands.landed.iter().filter(|l| l.out.is_none() && l.at_ms > since_ms).count())
+    }
 }
 
 /// The settings file of the landing that pushes to `url`, among those that lie beside the logs of a folder. None: nothing
@@ -463,8 +497,7 @@ pub fn log_of(folder: &Path, url: &str) -> Option<PathBuf> {
 fn kept_of(folder: &Path, url: &str) -> Option<(PathBuf, Kept)> {
     // The owner and the name, whatever way the address is written.
     let name = |url: &str| -> Vec<String> {
-        let url = url.trim().trim_end_matches('/').to_lowercase();
-        url.strip_suffix(".git").unwrap_or(&url).rsplit(['/', ':']).take(2).map(str::to_owned).collect()
+        fleetd_infra::routeread::normalize_remote(url).rsplit(['/', ':']).take(2).map(str::to_owned).collect()
     };
     let want = name(url);
     let of = std::fs::read_dir(folder).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")); // fail-open-allow: no folder is no landing

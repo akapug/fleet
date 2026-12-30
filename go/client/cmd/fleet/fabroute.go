@@ -106,18 +106,21 @@ func enrolledRoot(verb string, args []string) (string, error) {
 	}
 	// The same order as fabd.MatchProject: origin, else the other remotes.
 	var remotes []fabd.Remote
-	if top := repoOf(args); top != "" {
+	if top := fabd.RepoOf(args); top != "" {
 		remotes = fabd.Remotes(fabd.CommonGitDir(top))
 	}
+	// A project keeps the row of its first address.
+	same := fabd.SameAddresses()
+	repository := func(url string) string { return same.First(strings.ToLower(repositoryOf(url))) }
 	var names []string
 	var remote string
 	for i, at := range remotes {
 		if i == 1 && remotes[0].Name == "origin" && len(names) > 0 {
 			break
 		}
-		own := repositoryOf(at.URL)
+		own := repository(at.URL)
 		for name, row := range doc.Projects {
-			if own != "" && repositoryOf(row.Remote) == own && slices.Contains(row.Verbs, verb) {
+			if own != "" && repository(row.Remote) == own && slices.Contains(row.Verbs, verb) {
 				names, remote = append(names, name), own
 			}
 		}

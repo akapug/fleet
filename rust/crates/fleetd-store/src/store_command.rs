@@ -14,7 +14,7 @@ use crate::store_cmd_read::{
 use crate::store_cmd_write::{
     cmd_add, cmd_doctor, cmd_gates_write, cmd_gloss_write, cmd_lifecycle, cmd_lint,
 };
-use crate::store_resolve::{rank_multi, Census, ScopeCounts};
+use crate::store_resolve::{Census, ScopeCounts, RANK_MULTI};
 use crate::store_scope;
 use crate::{store_act, store_jit, store_retag};
 use fleetd_infra::argv::{
@@ -861,15 +861,10 @@ impl ResolveDuty {
                 "gloss" => cmd_gloss_read(&self.state_root, &ns, project, now),
                 "noise" => {
                     let (out, rc) =
-                        store_noise::cmd_noise(&self.state_root, &self.settings, &ns, project, now);
+                        store_noise::cmd_noise(&self.state_root, &ns, project, now);
                     (out, String::new(), rc)
                 }
-                "whispers" => store_whispers::cmd_whispers(
-                    &self.state_root,
-                    &self.settings,
-                    &ns,
-                    now,
-                ),
+                "whispers" => store_whispers::cmd_whispers(&self.state_root, &ns),
                 "share" => crate::store_share::cmd_share(&self.state_root, &ns, actor, now),
                 "coverage" => store_coverage::cmd_coverage(
                     &self.state_root,
@@ -973,7 +968,7 @@ impl ResolveDuty {
             };
         }
         let census = Census::load(&self.state_root);
-        let multi = rank_multi(&self.state_root);
+        let multi = RANK_MULTI;
         let hits = lane.resolve(text, &census, multi, RESOLVE_CAP);
         let mut stdout = String::new();
         for (entry, _) in &hits {

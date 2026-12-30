@@ -203,7 +203,7 @@ func TestGitTopLevelMatchesGit(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	// Unset git override env vars so git and the fast path both run cleanly.
-	for _, name := range gitOverrideEnv {
+	for _, name := range fabd.GitOverrideEnv {
 		if orig, had := os.LookupEnv(name); had {
 			if err := os.Unsetenv(name); err != nil {
 				t.Fatal(err)
@@ -255,9 +255,9 @@ func TestGitTopLevelMatchesGit(t *testing.T) {
 
 	// Fast-path hits (ok == true) must match real git output exactly.
 	for _, dir := range []string{repo, sub, wt, wtSub, symRepo, symSub} {
-		got, ok := gitTopLevel(dir)
+		got, ok := fabd.GitTopLevel(dir)
 		if !ok {
-			t.Fatalf("gitTopLevel(%q) fell back unexpectedly", dir)
+			t.Fatalf("fabd.GitTopLevel(%q) fell back unexpectedly", dir)
 		}
 		out, gerr := exec.Command(gitBin, "-C", dir, "rev-parse", "--show-toplevel").Output()
 		want := ""
@@ -265,30 +265,30 @@ func TestGitTopLevelMatchesGit(t *testing.T) {
 			want = strings.TrimSpace(string(out))
 		}
 		if got != want {
-			t.Errorf("gitTopLevel(%q) = %q, want %q", dir, got, want)
+			t.Errorf("fabd.GitTopLevel(%q) = %q, want %q", dir, got, want)
 		}
 	}
 	// Outside any repo: fast path (or mount-crossing fallback) and repoOf must return empty.
-	if got, ok := gitTopLevel(outside); ok && got != "" {
-		t.Errorf("gitTopLevel(%q) = %q, want empty", outside, got)
+	if got, ok := fabd.GitTopLevel(outside); ok && got != "" {
+		t.Errorf("fabd.GitTopLevel(%q) = %q, want empty", outside, got)
 	}
-	if got := repoOf([]string{"--repo", outside}); got != "" {
-		t.Errorf("repoOf(%q) = %q, want empty", outside, got)
+	if got := fabd.RepoOf([]string{"--repo", outside}); got != "" {
+		t.Errorf("fabd.RepoOf(%q) = %q, want empty", outside, got)
 	}
 
 	// Special cases must fall back (ok == false) and repoOf still matches git.
 	for _, dir := range []string{filepath.Join(repo, ".git"), nestedBare} {
-		if _, ok := gitTopLevel(dir); ok {
-			t.Errorf("gitTopLevel(%q) returned ok=true, want fallback", dir)
+		if _, ok := fabd.GitTopLevel(dir); ok {
+			t.Errorf("fabd.GitTopLevel(%q) returned ok=true, want fallback", dir)
 		}
-		if got := repoOf([]string{"--repo", dir}); got != "" {
-			t.Errorf("repoOf(%q) = %q, want empty", dir, got)
+		if got := fabd.RepoOf([]string{"--repo", dir}); got != "" {
+			t.Errorf("fabd.RepoOf(%q) = %q, want empty", dir, got)
 		}
 	}
 
 	// GIT_DIR override forces fallback.
 	t.Setenv("GIT_DIR", filepath.Join(repo, ".git"))
-	if _, ok := gitTopLevel(repo); ok {
+	if _, ok := fabd.GitTopLevel(repo); ok {
 		t.Error("gitTopLevel with GIT_DIR set returned ok=true, want fallback")
 	}
 }
@@ -355,15 +355,15 @@ func TestProjectOfAndReadRootLazy(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := &routeState{tree: tree, fabHome: home, registry: regPath, settings: fabsettings.New(tree, home)}
-	if got, err := s.projectOf(mainRepo); err != nil || got != "main-proj" {
-		t.Fatalf("projectOf(mainRepo) = %q, %v; want main-proj", got, err)
+	s := &fabd.RouteState{Tree: tree, FabHome: home, Registry: regPath}
+	if got, err := s.ProjectOf(mainRepo); err != nil || got != "main-proj" {
+		t.Fatalf("ProjectOf(mainRepo) = %q, %v; want main-proj", got, err)
 	}
-	if got, err := s.projectOf(wt); err != nil || got != "main-proj" {
-		t.Fatalf("projectOf(wt) = %q, %v; want main-proj", got, err)
+	if got, err := s.ProjectOf(wt); err != nil || got != "main-proj" {
+		t.Fatalf("ProjectOf(wt) = %q, %v; want main-proj", got, err)
 	}
 
-	// readRoot prefers own > box > enrolledRoots.
+	// ReadRoot prefers own > box > EnrolledRoots.
 	enrolled := filepath.Join(home, "other", "fabd-client")
 	box := filepath.Join(home, "_global", "fabd-client")
 	own := filepath.Join(home, "main-proj", "fabd-client")
@@ -371,20 +371,20 @@ func TestProjectOfAndReadRootLazy(t *testing.T) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(filepath.Join(dir, routeClientFile), []byte(`{"socket":"/s"}`), 0o644); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, "fabd-client.json"), []byte(`{"socket":"/s"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	plant(enrolled)
-	if got, err := s.readRoot("main-proj"); err != nil || got != enrolled {
-		t.Fatalf("readRoot fallback = %q, %v; want %q", got, err, enrolled)
+	if got, err := s.ReadRoot("main-proj"); err != nil || got != enrolled {
+		t.Fatalf("ReadRoot fallback = %q, %v; want %q", got, err, enrolled)
 	}
 	plant(box)
-	if got, err := s.readRoot("main-proj"); err != nil || got != box {
-		t.Fatalf("readRoot box = %q, %v; want %q", got, err, box)
+	if got, err := s.ReadRoot("main-proj"); err != nil || got != box {
+		t.Fatalf("ReadRoot box = %q, %v; want %q", got, err, box)
 	}
 	plant(own)
-	if got, err := s.readRoot("main-proj"); err != nil || got != own {
-		t.Fatalf("readRoot own = %q, %v; want %q", got, err, own)
+	if got, err := s.ReadRoot("main-proj"); err != nil || got != own {
+		t.Fatalf("ReadRoot own = %q, %v; want %q", got, err, own)
 	}
 }

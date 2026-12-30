@@ -110,3 +110,26 @@ func TestAWaitDoesNotCarryOnFleetdsWordAlone(t *testing.T) {
 		t.Errorf("a pin outside the estate: got %q, %q", binary, why)
 	}
 }
+
+// danger: release: a renamed wait carrying old FLEET_CHAT_NAME would miss its front-seats/<new> pin during release carry
+func TestCarryBinaryResolvesRenamedSeatPin(t *testing.T) {
+	root := carryEstate(t, "")
+	if err := os.Symlink(filepath.Join("..", "releases", "bbb"), filepath.Join(root, "front-seats", "new-seat")); err != nil {
+		t.Fatal(err)
+	}
+	home := t.TempDir()
+	state := filepath.Join(home, "_global", ".state")
+	if err := os.MkdirAll(state, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(state, "actors.json"),
+		[]byte(`{"by_name":{"old-seat":"a1"},"actors":{"a1":{"canonical_name":"new-seat"}}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FLEET_HOME", home)
+	binary, why := carryBinary(filepath.Join(root, "releases", "aaa"), []string{"old-seat"}, "bbb")
+	want := filepath.Join(root, "releases", "bbb", "bin", "fleetc")
+	if why != "" || binary != want {
+		t.Fatalf("renamed wait missed front-seats/new-seat pin: got %q, %q; want %q", binary, why, want)
+	}
+}

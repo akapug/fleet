@@ -111,9 +111,7 @@ struct DeltaScan {
     observed_len: u64,
 }
 
-/// Whether `doc` is a mid-turn `queued_command` attachment for this `UserPromptSubmit` (`session_id`, exact
-/// `prompt_text`, and either an id match against `prompt_id` or an enqueue timestamp within `QUEUED_CLOCK_SLOP_S`
-/// of `hook_at`). Strict provenance (`Ledgers::backfill_row`) still decides whether the owner typed it.
+/// Whether `doc` is a mid-turn `queued_command` attachment for this `UserPromptSubmit` (`session_id`, exact `prompt_text`, and either an id match against `prompt_id` or an enqueue timestamp within `QUEUED_CLOCK_SLOP_S` of `hook_at`).
 fn matches_queued_command(
     doc: &Map<String, Value>,
     session_id: &str,
@@ -121,22 +119,12 @@ fn matches_queued_command(
     prompt_text: &str,
     hook_at: f64,
 ) -> bool {
-    if doc.get("type").and_then(Value::as_str) != Some("attachment")
-        || doc.get("sessionId").and_then(Value::as_str) != Some(session_id)
-        || doc.get("isSidechain") != Some(&Value::Bool(false))
-    {
-        return false;
-    }
-    let Some(att) = doc.get("attachment").and_then(Value::as_object) else {
+    let Some(att) = super::owner_provenance::queued_command_prompt(doc)
+        .filter(|_| doc.get("sessionId").and_then(Value::as_str) == Some(session_id))
+        .map(|(att, _)| att)
+    else {
         return false;
     };
-    if att.get("type").and_then(Value::as_str) != Some("queued_command")
-        || att.get("commandMode").and_then(Value::as_str) != Some("prompt")
-        || att.get("humanTurn") != Some(&Value::Bool(true))
-        || att.get("origin").and_then(Value::as_object).and_then(|o| o.get("kind")).and_then(Value::as_str) != Some("human")
-    {
-        return false;
-    }
     if super::owner_provenance::prompt_words(att.get("prompt")).as_deref() != Some(prompt_text) {
         return false;
     }
@@ -395,7 +383,29 @@ fn write_if_owner(
         reader.record_skip(reason);
         return;
     }
-    let Ok(Some(mut row)) = reader.backfill_row_at(&Value::Object(record), Some(tp)) else {
+    let Ok(maybe_row) = reader.backfill_row_at(&Value::Object(record.clone()), Some(tp)) else {
+        return;
+    };
+    let Some(mut row) = maybe_row else {
+        if let Some((via, to)) = reader.last_blind_send() {
+            let path = fleetd_infra::ownerwords::record_path(
+                env.global_dir,
+                env.settings.get(fleetd_infra::ownerwords::RECORD_KEY).and_then(Value::as_str),
+                env.home,
+            );
+            let real_tp = fs::canonicalize(transcript_path)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| transcript_path.to_owned());
+            if let Some(unknown_row) = unknown_row_for_record(
+                &Value::Object(record),
+                Path::new(&real_tp),
+                offset,
+                via.as_deref(),
+                to.as_deref(),
+            ) {
+                append_unknown_row(&path, unknown_row);
+            }
+        }
         return;
     };
     if row.get("text").and_then(Value::as_str) != Some(prompt_text) {
@@ -437,6 +447,89 @@ fn write_if_owner(
     }
     drop(guard);
     tell_lead(env.global_dir, &row);
+}
+
+pub(crate) fn unknown_path(record: &Path) -> PathBuf {
+    let s = record.to_string_lossy();
+    PathBuf::from(format!("{}.unknown.jsonl", s.strip_suffix(".jsonl").unwrap_or(&s)))
+}
+
+/// Extract metadata-only identity `(id, at, session, record_uuid)` from a Claude transcript prompt or
+/// mid-turn `queued_command` attachment (zero prompt text).
+pub(crate) fn candidate_identity(record: &Value) -> Option<(String, String, String, String)> {
+    let d = record.as_object()?;
+    let str_field = |obj: &Map<String, Value>, k: &str| {
+        obj.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned)
+    };
+    let uuid = str_field(d, "uuid").unwrap_or_default();
+    let session = str_field(d, "sessionId").unwrap_or_default();
+    if d.get("type").and_then(Value::as_str) == Some("attachment") {
+        let att = d.get("attachment").and_then(Value::as_object)?;
+        let id = str_field(att, "delivery_id").or_else(|| (!uuid.is_empty()).then(|| uuid.clone()))?;
+        let at = str_field(att, "timestamp").or_else(|| str_field(d, "timestamp")).unwrap_or_default();
+        return Some((id, at, session, uuid));
+    }
+    let id = (!uuid.is_empty()).then(|| uuid.clone()).or_else(|| str_field(d, "promptId"))?;
+    let at = str_field(d, "timestamp").unwrap_or_default();
+    Some((id, at, session, uuid))
+}
+
+/// Twin key `(at, words)` for deduplicating replayed blind-shadowed candidates without storing or printing text.
+pub(crate) fn candidate_twin_key(record: &Value) -> Option<String> {
+    let d = record.as_object()?;
+    let (_, at, _, _) = candidate_identity(record)?;
+    let words = if d.get("type").and_then(Value::as_str) == Some("attachment") {
+        let att = d.get("attachment").and_then(Value::as_object)?;
+        super::owner_provenance::prompt_words(att.get("prompt"))?
+    } else {
+        let content = d.get("message").and_then(Value::as_object).and_then(|m| m.get("content"));
+        super::owner_provenance::prompt_words(content)?
+    };
+    fleetd_infra::ownerwords::twin_key(&at, &words)
+}
+
+/// Build one metadata-only row for `owner-words.unknown.jsonl` (zero prompt text).
+pub(crate) fn unknown_row_for_record(
+    record: &Value,
+    plain_file: &Path,
+    offset: u64,
+    via: Option<&str>,
+    to: Option<&str>,
+) -> Option<Value> {
+    let (id, at, session, record_uuid) = candidate_identity(record)?;
+    Some(json!({
+        "at": at,
+        "id": id,
+        "place": {"file": plain_file.to_string_lossy(), "offset": offset, "record": record_uuid},
+        "reason": "blind_send",
+        "session": session,
+        "to": to,
+        "via": via,
+    }))
+}
+
+/// Deduplicated append of one metadata-only unknown-provenance row beside `record`.
+pub(crate) fn append_unknown_row(record: &Path, row: Value) {
+    let Some(id) = row.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let path = unknown_path(record);
+    let mut seen = std::collections::BTreeSet::new();
+    if let Ok(bytes) = fleetd_infra::fs::read_regular(&path) {
+        for line in bytes.split(|b| *b == b'\n') {
+            if let Ok(Value::Object(obj)) = serde_json::from_slice::<Value>(line) {
+                if let Some(existing) = obj.get("id").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                    seen.insert(existing.to_owned());
+                }
+            }
+        }
+    }
+    if seen.contains(id) {
+        return;
+    }
+    if let Err(e) = fleetd_infra::ownerwords::append_rows(&path, &[row]) {
+        eprintln!("owner words: an unknown-provenance prompt was not recorded: {e}");
+    }
 }
 
 /// A row this pass or the prompt-time writer put into the record: its project's lead hears that he wrote (fleetd-chat
@@ -698,6 +791,32 @@ mod hardening_w4_tests {
     use super::*;
 
     #[test]
+    fn a_mid_turn_delivery_the_record_gate_refuses_is_not_this_prompts_queued_command() {
+        let stamp = "2026-12-23T03:45:28.000Z";
+        let doc = |extra_att: Value, extra_doc: Value| {
+            let att = json!({"type": "queued_command", "commandMode": "prompt", "humanTurn": true,
+                "origin": {"kind": "human"}, "delivery_id": "did-1", "prompt": "answer the beacons", "timestamp": stamp});
+            let mut doc = json!({"type": "attachment", "isSidechain": false, "sessionId": "sess-q", "uuid": "att-1",
+                "timestamp": stamp, "attachment": att});
+            for (k, v) in extra_att.as_object().into_iter().flatten() {
+                doc["attachment"].as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            for (k, v) in extra_doc.as_object().into_iter().flatten() {
+                doc.as_object_mut().unwrap().insert(k.clone(), v.clone());
+            }
+            doc
+        };
+        let epoch = fleetd_infra::time::UtcTimestamp::parse_iso_utc(stamp).unwrap().as_unix_f64();
+        let base = doc(json!({}), json!({}));
+        let matches = |d: &Value| matches_queued_command(d.as_object().unwrap(), "sess-q", Some("did-1"), "answer the beacons", epoch);
+        assert!(matches(&base), "a delivery the record's gate takes is this prompt's: {base}");
+        let machine = doc(json!({"isMeta": true}), json!({}));
+        let agent = doc(json!({}), json!({"agentId": "seat-x"}));
+        assert!(!matches(&machine), "a delivery stamped as a machine's rode in as the owner's queued prompt: {machine}");
+        assert!(!matches(&agent), "an agent's delivery rode in as the owner's queued prompt: {agent}");
+    }
+
+    #[test]
     fn tail_limit_is_capped_and_find_prompt_rejects_non_regular_device() {
         let capped = tail_limit(&BTreeMap::new());
         assert_eq!(capped, DEFAULT_TAIL_BYTES);
@@ -807,6 +926,7 @@ mod hardening_w4_tests {
     fn g2_recorded_caches_at_rest_and_reads_append_delta() {
         use crate::facts::ownerwords::recorded;
         use std::io::Write as _;
+        crate::facts::ownerwords::own_index_for_this_test();
         let none = BTreeMap::new();
         let root = std::env::temp_dir().join(format!("g5-g2-ow-ids-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);

@@ -28,13 +28,12 @@ export const descriptor: RungDescriptor = {
     "owedasks.due",
     "owedasks.reviews",
     "owedasks.invites",
-    "setting:owed_asks.unknown_per_session",
     "state.session",
   ],
   effects: ["set_state", "owed_told", "owed_refresh"],
 };
 
-const UNKNOWN_PER_SESSION = "owed_asks.unknown_per_session";
+const UNKNOWN_PER_SESSION_LIMIT = 1;
 const UNKNOWN_HEAD = "[fleet] UNKNOWN owed ";
 const CHAT_UNKNOWN_HEAD = "[fleet chat] UNKNOWN owed ";
 const ABSTAIN: Verdict = { kind: "abstain" };
@@ -349,17 +348,12 @@ export function judge(_facts: Facts, host: Host): Verdict {
   if (isObject(chat) && chat.stale === true) after.push({ op: "owed_refresh", args: { seat } });
 
   // `_rationed` + `_render`: each source's UNKNOWN line is kept for the session's first
-  // `owed_asks.unknown_per_session` tellings; a limit that can't be read rations nothing — the old every-call line.
-  let limit: number | null = null;
-  try {
-    limit = pyIntSetting(host.fact("setting", UNKNOWN_PER_SESSION));
-  } catch {
-    limit = null;
-  }
+  // `UNKNOWN_PER_SESSION_LIMIT` (1) telling.
+  const limit = UNKNOWN_PER_SESSION_LIMIT;
   let kept: OwedDebt[] = due.debts;
   let effect: Effect | null = null;
   // Only an UNKNOWN line is rationed: with none, the per-session state is neither read nor written.
-  if (limit !== null && due.debts.some(isUnknown)) {
+  if (due.debts.some(isUnknown)) {
     const snap = host.fact("state.session", "owed-asks") as SessionState;
     if (!isObject(snap as unknown as Json) || typeof snap.version !== "number" || typeof snap.now !== "number") {
       throw new TypeError("state.session is not a SessionState");

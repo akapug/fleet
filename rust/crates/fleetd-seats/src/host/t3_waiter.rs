@@ -34,7 +34,7 @@ pub struct T3WaiterConfig {
 pub const T3_SEND_TIMEOUT_S: f64 = 300.0;
 
 impl T3WaiterConfig {
-    /// Build a waiter config from settings (`seats.t3_exe`, `seats.t3_base_dir`, `seats.t3_fleet_exe`).
+    /// Build a waiter config from settings (`seats.t3_exe`, `seats.t3_fleet_exe`).
     pub fn from_settings(
         settings: &dyn Settings,
         seat: &str,
@@ -49,8 +49,7 @@ impl T3WaiterConfig {
             return Err(HostError::refused("t3 waiter: empty thread id"));
         }
         let t3_exe = text_or(settings, "seats.t3_exe", "t3", false)?;
-        let base_raw = text_or(settings, "seats.t3_base_dir", "", true)?;
-        let base_dir = (!base_raw.trim().is_empty()).then_some(base_raw);
+        let base_dir = None;
         let fleet_exe = text_or(settings, "seats.t3_fleet_exe", "fleet", false)?;
         let send_timeout_s = T3_SEND_TIMEOUT_S;
         Ok(Self {

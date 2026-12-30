@@ -136,12 +136,20 @@ impl Branch {
     }
 }
 
+/// Lookup a `flip_row` task's owner seat from duty 8 so an overdue switch reaches its task owner first.
+pub(super) type TaskOwner = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
+/// Normalize a candidate seat name to its live roster name, or `None` when gone/not on the roster.
+pub(super) type SeatOnRoster = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
+
 pub(super) struct Meter {
     global: PathBuf,
     repo: PathBuf,
     release: Option<String>,
     settings: Setting,
     planner: Sample,
+    task_owner: Option<TaskOwner>,
+    seat_on_roster: Option<SeatOnRoster>,
     cache: Mutex<(String, usize, Landed)>,
 }
 
@@ -166,8 +174,58 @@ impl Meter {
             release,
             settings,
             planner,
+            task_owner: None,
+            seat_on_roster: None,
             cache: Mutex::default(),
         }
+    }
+
+    pub(super) fn with_task_owner(mut self, task_owner: TaskOwner) -> Self {
+        self.task_owner = Some(task_owner);
+        self
+    }
+
+    pub(super) fn with_seat_on_roster(mut self, seat_on_roster: SeatOnRoster) -> Self {
+        self.seat_on_roster = Some(seat_on_roster);
+        self
+    }
+
+    fn resolve_overdue_owner(&self, product: &str, key: &str, flip_row: &str, dates: Option<&Landed>) -> Option<String> {
+        if !flip_row.is_empty() {
+            if let Some(owner) = self
+                .task_owner
+                .as_ref()
+                .and_then(|f| f(flip_row))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+            {
+                return Some(owner);
+            }
+        }
+        if let Some(seat) = dates
+            .and_then(|d| d.get(&(product.to_owned(), key.to_owned())))
+            .and_then(Option::as_ref)
+            .and_then(|o| o.seat.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            match &self.seat_on_roster {
+                Some(check) => {
+                    if let Some(live) = check(seat) {
+                        return Some(live);
+                    }
+                }
+                None => return Some(seat.to_owned()),
+            }
+        }
+        ["stack.lead_seat", "seats.integrator_seat"]
+            .into_iter()
+            .find_map(|k| {
+                self.settings
+                    .text(k)
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            })
     }
 
     // The release and both catalogs are immutable for this process. Do not
@@ -176,10 +234,8 @@ impl Meter {
     fn origins(&self, census: &CensusReading, needs_branch: bool) -> Result<Landed, String> {
         let release = self.release.as_deref().ok_or("not an installed release")?;
         let trunk = "refs/remotes/origin/main".to_owned();
-        let timeout = self
-            .settings
-            .num("keeper_lag.git_timeout_s")
-            .ok_or("git bound unread")?;
+        const KEEPER_LAG_GIT_TIMEOUT_S: f64 = 60.0;
+        let timeout = KEEPER_LAG_GIT_TIMEOUT_S;
         // A wider window can resolve a cached unknown. Batch size only changes I/O.
         let limits = catalog_limits(&self.settings)?;
         let store = self.global.join(".state").join("switch-dates.json");
@@ -199,6 +255,21 @@ impl Meter {
         let mut missing = Vec::new();
         for row in &census.readiness {
             if matches!(row.since, ReadySince::Unknown(_)) {
+                continue;
+            }
+            let key = (row.product.clone(), row.key.clone());
+            if !dates.contains_key(&key) {
+                missing.push(key);
+            }
+        }
+        for row in &census.overdue {
+            let has_task_owner = !row.flip_row.is_empty()
+                && self
+                    .task_owner
+                    .as_ref()
+                    .and_then(|f| f(&row.flip_row))
+                    .is_some_and(|s| !s.trim().is_empty());
+            if has_task_owner {
                 continue;
             }
             let key = (row.product.clone(), row.key.clone());
@@ -239,11 +310,8 @@ impl Meter {
     }
 
     pub(super) fn read(&self, census: &CensusReading, now: f64) -> Reading {
-        let max_age = self
-            .settings
-            .num("bones.lanecap.sample_s")
-            .unwrap_or_default()
-            * 4.0;
+        const LANECAP_SAMPLE_S: f64 = 60.0;
+        let max_age = LANECAP_SAMPLE_S * 4.0;
         let sample = hold(&self.planner.0).clone();
         let window = sample
             .as_ref()
@@ -269,11 +337,30 @@ impl Meter {
                 .as_ref()
                 .is_some_and(|s| s.families.iter().any(Branch::owes_event)),
         ) {
-            Ok(dates) => dates,
+            Ok(dates) => Ok(dates),
             Err(why) => {
                 r.unknown.push(why);
-                return r;
+                Err(())
             }
+        };
+        for row in &census.overdue {
+            let owner = self.resolve_overdue_owner(&row.product, &row.key, &row.flip_row, dates.as_ref().ok());
+            let subj = format!("overdue: {} {}", row.product, row.key);
+            let body = format!(
+                "{} {} is overdue ({}) and still off. Turn it on, delete it, or set a new until with a reason.",
+                row.product, row.key, row.why
+            );
+            r.observe_overdue(
+                Page {
+                    subject: subj,
+                    author: owner,
+                    body,
+                },
+                &row.due,
+            );
+        }
+        let Ok(dates) = dates else {
+            return r;
         };
         let landing_bar = Some(7200.0);
         if let Some(sample) = sample {
@@ -778,6 +865,82 @@ mod tests {
         // Corrupting the receipt fails closed (never serves stale cached PASS).
         std::fs::write(&receipt, "{").unwrap();
         assert!(met("receipt:{global}/scoreboard.json", &root, &root, limits).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overdue_switch_emits_owner_breach_and_non_overdue_does_not() {
+        use fleetd_store::settings::off_census::CensusRow;
+        let root = std::env::temp_dir().join(format!(
+            "readiness-overdue-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("settings.json"),
+            r#"{"seats.integrator_seat":"fallback-lead"}"#,
+        )
+        .unwrap();
+        let setting = Setting::from_duty(Arc::new(fleetd_store::SettingsDuty::new(&root)));
+        let meter = Meter::new(&root, &root, None, setting, Sample::default()).with_task_owner(
+            Arc::new(|row| (row == "task/999").then(|| "task-owner-seat".to_owned())),
+        );
+        let census = CensusReading {
+            switches: 3,
+            off: 2,
+            judged: fleetd_store::settings::off_census::Judged::BuildsFleet,
+            readiness: vec![],
+            live: vec![("fleet".into(), "demo.live".into(), None)],
+            overdue: vec![
+                CensusRow {
+                    product: "fleet".into(),
+                    key: "demo.expired".into(),
+                    why: "site since 2026-12-19 (task/999)".into(),
+                    flip_row: "task/999".into(),
+                    due: "2026-12-19".into(),
+                },
+                CensusRow {
+                    product: "fleet".into(),
+                    key: "demo.fallback".into(),
+                    why: "deliberate since 2026-12-20 (task/888)".into(),
+                    flip_row: "task/888".into(),
+                    due: "2026-12-20".into(),
+                },
+            ],
+            engine: vec![],
+            source: "test".into(),
+            tree: "test".into(),
+        };
+        let r1 = meter.read(&census, 1_798_588_800.0);
+        let r2 = meter.read(&census, 1_798_589_400.0);
+        assert_eq!(r1.breaches.len(), 2, "expected 2 overdue breaches: {:?}", r1.breaches);
+        assert_eq!(
+            r1.breaches.keys().collect::<Vec<_>>(),
+            r2.breaches.keys().collect::<Vec<_>>(),
+            "same overdue due date must reuse identical obligation id (no spam)"
+        );
+        let expired = r1.breaches.iter().find(|(_, p)| p.subject == "overdue: fleet demo.expired").unwrap();
+        assert!(expired.0.starts_with("default-off-overdue/"));
+        assert_eq!(expired.1.author.as_deref(), Some("task-owner-seat"));
+        assert!(expired.1.body.contains("fleet demo.expired"));
+        let fallback = r1.breaches.iter().find(|(_, p)| p.subject == "overdue: fleet demo.fallback").unwrap();
+        assert_eq!(fallback.1.author.as_deref(), Some("fallback-lead"));
+        assert!(!r1.breaches.values().any(|p| p.body.contains("demo.live")));
+
+        // Extending `until` to a later date that later expires produces a distinct episode id.
+        let mut extended = census.clone();
+        extended.overdue[0].due = "2027-01-05".into();
+        let r3 = meter.read(&extended, 1_799_200_000.0);
+        let expired_new = r3.breaches.iter().find(|(_, p)| p.subject == "overdue: fleet demo.expired").unwrap();
+        assert_ne!(expired.0, expired_new.0, "new due date must open a fresh episode");
+
+        // Clearing overdue leaves zero overdue breaches.
+        let mut clear = census;
+        clear.overdue.clear();
+        let r4 = meter.read(&clear, 1_798_590_000.0);
+        assert!(r4.breaches.is_empty(), "non-overdue switches must emit no breach: {:?}", r4.breaches);
 
         let _ = std::fs::remove_dir_all(&root);
     }

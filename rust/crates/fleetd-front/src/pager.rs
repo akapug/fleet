@@ -140,7 +140,7 @@ impl Pager {
             return Err(Refusal::with(
                 "response_too_large",
                 format!(
-                    "the answer is {} bytes, past fleetd.page_held_bytes ({}), the text the front may hold for its pages; ask for less (a narrower selector)",
+                    "the answer is {} bytes, past the held-page limit ({}), the text the front may hold for its pages; ask for less (a narrower selector)",
                     text.len(),
                     self.held_bytes
                 ),

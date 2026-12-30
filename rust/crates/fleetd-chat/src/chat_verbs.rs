@@ -1,6 +1,7 @@
 //! Folded chat verbs (`fleet chat standup`, `fleet chat council*`, `fleet chat reveal`,
 //! `fleet chat verdict`) and the `fleet chat retire-rooms` seam on Duty 9 (`fleetd-chat`).
 
+use fleetd_infra::crypto::{ed25519_public_key, hex_encode};
 use fleetd_infra::duty::CliAnswer;
 use serde_json::{Map, Value};
 use std::sync::Arc;
@@ -58,6 +59,25 @@ pub fn serve_retire_rooms(seam: Option<&RetireRoomsFn>, args: &[String]) -> CliA
     if asks_help(args) { help_answer(vec![RETIRE_USAGE.to_string()]) } else { CliAnswer::refuse(1, RETIRE_NOT_MOUNTED.to_string()) }
 }
 
+const MACHINE_KEY_USAGE: &str = "usage: fleet chat machine-key    (prints this machine's public key)";
+
+const MACHINE_KEY_HINT: &str = "This is the public key of this machine. Give it to the owner of the other Fleet yourself, \
+    not through the room. They add the word LINE/FLEET=KEY NAME to the setting chat.room_machines.";
+
+/// `fleet chat machine-key`: the resident's own PUBLIC key, 64 hex letters, so a person can hand it to a friend by hand.
+pub fn serve_machine_key(store: &crate::store::ChatStore, args: &[String]) -> CliAnswer {
+    if asks_help(args) {
+        return help_answer(vec![MACHINE_KEY_USAGE.to_string()]);
+    }
+    if let Some(word) = args.iter().find(|a| !a.is_empty()) {
+        return CliAnswer::refuse(2, format!("fleet chat machine-key takes no argument: {word}"));
+    }
+    match crate::machinekey::ensure(store.global_dir.as_path()) {
+        Ok(seed) => CliAnswer::out(0, vec![hex_encode(&ed25519_public_key(&seed)), MACHINE_KEY_HINT.to_string()]),
+        Err(e) => CliAnswer::refuse(1, format!("fleet chat machine-key: the machine key does not read: {e}")),
+    }
+}
+
 /// Write classifier for Duty 9 `cli.run` words: - `beacons`: writes iff `--post` (and not help).
 pub fn chat_words_writes(request: &Map<String, Value>) -> bool {
     let Some(words) = fleetd_infra::duty::words(request).filter(|w| !w.is_empty() && !asks_help(w)) else {
@@ -67,8 +87,11 @@ pub fn chat_words_writes(request: &Map<String, Value>) -> bool {
     match refs.as_slice() {
         ["beacons", rest @ ..] => rest.contains(&"--post"),
         ["chat", "retire-rooms", rest @ ..] => !rest.contains(&"--dry-run") && rest.contains(&"--apply"),
+        ["room", "join" | "leave" | "knows", ..] => true,
+        ["room", ..] => crate::fleets::writes(&refs),
         ["chat", "log-flush", ..] => false,
         ["chat", "restore-journal", ..] => false,
+        ["chat", "machine-key", rest @ ..] => rest.iter().all(|word| word.is_empty()),
         _ => false,
     }
 }
@@ -109,6 +132,10 @@ mod tests {
     #[test]
     fn chat_words_write_classification() {
         let req = |w: Value| json!({ "words": w }).as_object().cloned().unwrap();
+        assert!(chat_words_writes(&req(json!(["chat", "machine-key"]))));
+        assert!(chat_words_writes(&req(json!(["chat", "machine-key", ""]))));
+        assert!(!chat_words_writes(&req(json!(["chat", "machine-key", "--help"]))));
+        assert!(!chat_words_writes(&req(json!(["chat", "machine-key", "--rotate"]))));
         assert!(!chat_words_writes(&req(json!(["beacons", "--json"]))));
         assert!(chat_words_writes(&req(json!(["beacons", "--post"]))));
         assert!(!chat_words_writes(&req(json!(["beacons", "--post", "--help"]))));

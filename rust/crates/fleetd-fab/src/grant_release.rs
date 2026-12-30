@@ -825,27 +825,17 @@ pub fn grant_move(state: &RunningJobGrantState, samples: &[CpuSample], moment_s:
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PassOverCause {
-    MaxInflight { limit: usize }, MaxInflightPerProject { limit: usize },
-    MaxInflightPerCaller { seat: String, limit: usize }, LaunchWorkersBusy { launch_workers: usize },
-}
+pub enum PassOverCause { LaunchWorkersBusy { launch_workers: usize } }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DispatchCaps { pub max_inflight: usize, pub max_inflight_per_project: usize, pub max_inflight_per_caller: usize, pub launch_workers: usize }
+pub struct DispatchCaps { pub launch_workers: usize }
 
-pub fn classify_pass_over(total_inflight: usize, project_inflight: usize, caller_capped: bool, seat: &str, launching_count: usize, caps: DispatchCaps) -> Option<PassOverCause> {
-    if total_inflight >= caps.max_inflight { Some(PassOverCause::MaxInflight { limit: caps.max_inflight }) }
-    else if project_inflight >= caps.max_inflight_per_project { Some(PassOverCause::MaxInflightPerProject { limit: caps.max_inflight_per_project }) }
-    else if caller_capped { Some(PassOverCause::MaxInflightPerCaller { seat: seat.to_string(), limit: caps.max_inflight_per_caller }) }
-    else if launching_count >= caps.launch_workers.saturating_mul(2) { Some(PassOverCause::LaunchWorkersBusy { launch_workers: caps.launch_workers }) }
-    else { None }
+pub fn classify_pass_over(launching_count: usize, caps: DispatchCaps) -> Option<PassOverCause> {
+    (launching_count >= caps.launch_workers.saturating_mul(2)).then_some(PassOverCause::LaunchWorkersBusy { launch_workers: caps.launch_workers })
 }
 
 pub fn pass_over_reason(cause: &PassOverCause) -> String {
     match cause {
-        PassOverCause::MaxInflight { limit } => format!("{PASSED_OVER}the pool is at dispatch.max_inflight {limit}"),
-        PassOverCause::MaxInflightPerProject { limit } => format!("{PASSED_OVER}its project is at dispatch.max_inflight_per_project {limit}"),
-        PassOverCause::MaxInflightPerCaller { seat, limit } => format!("{PASSED_OVER}its seat {seat} is at dispatch.max_inflight_per_caller {limit}"),
         PassOverCause::LaunchWorkersBusy { launch_workers } => format!("{PASSED_OVER}not tried: the launch workers were all still placing rows ahead of it (dispatch.launch_workers {launch_workers})"),
     }
 }

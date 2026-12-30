@@ -233,3 +233,37 @@ func TestAReadingWordNamesNoForeignRead(t *testing.T) {
 		}
 	}
 }
+
+func TestAWordServedUnderAnotherNameNamesItsCall(t *testing.T) {
+	client := buildClient(t)
+	table := movedTable()
+	for _, verb := range []string{"fleet chat search", "fleet chat pending", "fleet store search", "fleet seat mood", "fleet seat list", "fleet beacons", "fleet team"} {
+		table["routes"].(map[string]string)[verb] = "new"
+	}
+	_, entry := plantPair(t, client, table)
+	for typed, want := range map[string]string{
+		"chat grep landed now":        "fleet chat search landed now",
+		"chat find landed":            "fleet chat search landed",
+		"chat withdraw 1a2b3c4d":      "fleet chat pending --withdraw 1a2b3c4d",
+		"chat thread 1a2b3c4d":        "fleet chat read --id 1a2b3c4d --full",
+		"chat inbox":                  "fleet chat read --dm",
+		"chat inbox --last 5":         "fleet chat read --dm --last 5",
+		"chat log --room ops":         "fleet chat read --room ops",
+		"store find an-id":            "fleet store search an-id",
+		"mood show":                   "fleet seat mood",
+		"agents --help":               "fleet seat list",
+		"beacon status":               "fleet beacons",
+		"rights":                      "fleet team PROJECT",
+		"lead":                        "fleet team PROJECT",
+		"chat ops hello":              "fleet chat post --room ops hello",
+		"chat grepper-room good news": "fleet chat post --room grepper-room good news",
+	} {
+		_, stderr, code := runEntry(t, t.TempDir(), entry, nil, strings.Fields(typed)...)
+		if code != 3 || !strings.Contains(stderr, "`"+want+"`") || !strings.Contains(stderr, "Nothing changed") {
+			t.Errorf("fleet %s: want `%s`, got code %d %s", typed, want, code, stderr)
+		}
+		if strings.Count(stderr, "Did you mean") > 1 || (!strings.HasPrefix(want, "fleet chat post") && strings.Contains(stderr, "chat post")) {
+			t.Errorf("fleet %s: one answer, and never a post for a word that reads: %s", typed, stderr)
+		}
+	}
+}

@@ -5,11 +5,12 @@
 //!
 //! What is told is what the closest session found, in its own last words. Its address alone was opened by 2 of 26.
 use fleetd_infra::cv::{cv_here, CvOff};
+use fleetd_infra::filecache::StatCache;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{BufRead, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -329,18 +330,27 @@ fn queries(ask: &Ask, own: &Weights) -> (Vec<String>, Vec<String>) {
     (out, top.iter().map(|(_, w)| w.clone()).collect())
 }
 
-fn cv(program: &str, query: &str) -> Result<Vec<Value>, String> {
+/// Every question in one `cv` over one pinned index, one answer a line.
+fn cv(program: &str, questions: &[String]) -> Result<Vec<Result<Vec<Value>, String>>, String> {
     let mut cmd = Command::new(program);
-    cmd.args(["--frozen", "search", "--json", "--limit", HITS, query]);
-    let got = fleetd_infra::child::capped(&mut cmd, None, CV_TIMEOUT, CV_MAX_BYTES).map_err(|e| format!("cv did not start: {e}"))?;
+    cmd.args(["--frozen", "search", "--batch", "--limit", HITS]);
+    let asked: String = questions.iter().map(|q| format!("{}\n", serde_json::json!(q))).collect();
+    let got = fleetd_infra::child::capped(&mut cmd, Some(asked.as_bytes()), CV_TIMEOUT, CV_MAX_BYTES).map_err(|e| format!("cv did not start: {e}"))?;
     if !got.ok() {
         return Err(format!("cv search exited {:?}: {}", got.code(), got.err_text().chars().take(160).collect::<String>()));
     }
-    let mut doc: Value = serde_json::from_slice(&got.out).map_err(|e| format!("cv search answered no JSON: {e}"))?;
-    match doc["hits"].take() {
-        Value::Array(hits) => Ok(hits),
-        _ => Err("cv search answered no hits list".into()),
-    }
+    let mut answers: Vec<Result<Vec<Value>, String>> = got.out_text().lines().map(|line| {
+        let mut doc: Value = serde_json::from_str(line).map_err(|e| format!("cv search answered no JSON: {e}"))?;
+        if let Some(why) = doc["error"].as_str() {
+            return Err(format!("cv search: {}", why.chars().take(160).collect::<String>()));
+        }
+        match doc["answer"]["hits"].take() {
+            Value::Array(hits) => Ok(hits),
+            _ => Err("cv search answered no hits list".into()),
+        }
+    }).collect();
+    answers.resize_with(questions.len(), || Err("cv search gave no answer to a question".into()));
+    Ok(answers)
 }
 
 pub(super) fn run(place: &Place, who: &str, ask: &Ask) -> Got {
@@ -367,10 +377,7 @@ pub(super) fn run(place: &Place, who: &str, ask: &Ask) -> Got {
         return got;
     }
     let mut hits: BTreeMap<String, (f64, Value)> = BTreeMap::new();
-    let answers: Vec<_> = std::thread::scope(|s| {
-        let asked: Vec<_> = questions.iter().map(|q| s.spawn(move || fleetd_infra::dutyio::fold("history-search", move || cv(program, q)))).collect();
-        asked.into_iter().map(|t| t.join().unwrap_or_else(|_| Err("the search thread ended early".into()))).collect()
-    });
+    let answers = fleetd_infra::dutyio::fold("history-search", || cv(program, &questions)).unwrap_or_else(|why| vec![Err(why)]);
     for answer in answers {
         match answer {
             Ok(found) => for (at, hit) in found.into_iter().enumerate() {
@@ -512,62 +519,22 @@ struct CachedEnds {
     ended: Option<String>,
 }
 
-struct EndsEntry {
-    stamp: fleetd_infra::filecache::FileStamp,
-    value: CachedEnds,
-    bytes: usize,
-    tick: u64,
+/// Heap bytes the cache charges one entry: its two strings plus the record's own frame.
+fn ends_cost(value: &CachedEnds) -> usize {
+    value.brief.as_ref().map_or(0, String::len) + value.ended.as_ref().map_or(0, String::len) + 128
 }
 
-#[derive(Default)]
-struct EndsCache {
-    tick: u64,
-    total_bytes: usize,
-    entries: HashMap<PathBuf, EndsEntry>,
-}
-
-impl EndsCache {
-    fn get(&mut self, path: &Path, stamp: fleetd_infra::filecache::FileStamp) -> Option<CachedEnds> {
-        let tick = self.tick.wrapping_add(1);
-        let entry = self.entries.get_mut(path)?;
-        if entry.stamp != stamp {
-            return None;
-        }
-        self.tick = tick;
-        entry.tick = tick;
-        Some(entry.value.clone())
-    }
-
-    fn put(&mut self, path: PathBuf, stamp: fleetd_infra::filecache::FileStamp, value: CachedEnds) {
-        let bytes = path.as_os_str().len()
-            + value.brief.as_ref().map_or(0, String::len)
-            + value.ended.as_ref().map_or(0, String::len)
-            + 128;
-        if bytes > ENDS_CACHE_MAX_BYTES {
-            return;
-        }
-        if let Some(old) = self.entries.remove(&path) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.bytes);
-        }
-        self.tick = self.tick.wrapping_add(1);
-        let tick = self.tick;
-        self.total_bytes = self.total_bytes.saturating_add(bytes);
-        self.entries.insert(path, EndsEntry { stamp, value, bytes, tick });
-        while self.entries.len() > ENDS_CACHE_MAX || self.total_bytes > ENDS_CACHE_MAX_BYTES {
-            let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                break;
-            };
-            if let Some(dropped) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(dropped.bytes);
-            }
-        }
-    }
-}
-
-fn ends_cache() -> &'static Mutex<EndsCache> {
-    static CACHE: OnceLock<Mutex<EndsCache>> = OnceLock::new();
+/// The brief and last answer of a settled transcript, on the shared stat-and-stamp keeper: an entry over the
+/// byte budget is not held (the answer is still given, as before), and one nobody asks for in
+/// [`fleetd_infra::filecache::DEFAULT_IDLE_TTL`] goes by StatCache's own clock.
+fn ends_cache() -> &'static Mutex<StatCache<PathBuf, Arc<CachedEnds>>> {
+    static CACHE: OnceLock<Mutex<StatCache<PathBuf, Arc<CachedEnds>>>> = OnceLock::new();
     CACHE.get_or_init(|| {
-        Mutex::new(EndsCache::default())
+        Mutex::new(
+            StatCache::new(ENDS_CACHE_MAX)
+                .with_max_bytes(ENDS_CACHE_MAX_BYTES)
+                .with_max_item_bytes(ENDS_CACHE_MAX_BYTES),
+        )
     })
 }
 
@@ -625,18 +592,16 @@ fn tail_uncached(path: &Path) -> Option<String> {
 fn brief(path: &Path) -> Option<String> {
     let stamp = fleetd_infra::filecache::FileStamp::of_file(path);
     if let Some(st) = stamp {
-        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, st) {
-            return hit.brief;
+        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &st) {
+            return hit.brief.clone();
         }
     }
     let got = brief_uncached(path);
     if let Some(st) = stamp {
         if st.settled() && fleetd_infra::filecache::FileStamp::of_file(path) == Some(st) {
-            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
-                path.to_path_buf(),
-                st,
-                CachedEnds { brief: got.clone(), ended: None },
-            );
+            let value = Arc::new(CachedEnds { brief: got.clone(), ended: None });
+            let cost = path.as_os_str().len() + ends_cost(&value);
+            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), st, value, cost);
         }
     }
     got
@@ -646,11 +611,11 @@ fn tail_answer(path: &Path) -> Option<String> {
     let stamp = fleetd_infra::filecache::FileStamp::of_file(path);
     let mut prior_brief = None;
     if let Some(st) = stamp {
-        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, st) {
-            if let Some(ended) = hit.ended {
+        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &st) {
+            if let Some(ended) = hit.ended.clone() {
                 return Some(ended);
             }
-            prior_brief = hit.brief;
+            prior_brief = hit.brief.clone();
         }
     }
     let ended = tail_uncached(path)?;
@@ -659,11 +624,9 @@ fn tail_answer(path: &Path) -> Option<String> {
             if prior_brief.is_none() {
                 prior_brief = brief_uncached(path);
             }
-            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(
-                path.to_path_buf(),
-                st,
-                CachedEnds { brief: prior_brief, ended: Some(ended.clone()) },
-            );
+            let value = Arc::new(CachedEnds { brief: prior_brief, ended: Some(ended.clone()) });
+            let cost = path.as_os_str().len() + ends_cost(&value);
+            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), st, value, cost);
         }
     }
     Some(ended)
@@ -694,8 +657,8 @@ fn ends_uncached(path: &Path) -> Option<(String, String)> {
 pub(super) fn ends(path: &Path) -> Option<(String, String)> {
     let stamp = fleetd_infra::filecache::FileStamp::of_file(path);
     if let Some(st) = stamp {
-        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get(path, st) {
-            return match (hit.brief, hit.ended) {
+        if let Some(hit) = ends_cache().lock().unwrap_or_else(|e| e.into_inner()).get_matching(path, &st) {
+            return match (hit.brief.clone(), hit.ended.clone()) {
                 (Some(b), Some(e)) => Some((b, e)),
                 (None, _) => None,
                 (Some(b), None) => tail_answer(path).map(|e| (b, e)),
@@ -709,7 +672,9 @@ pub(super) fn ends(path: &Path) -> Option<(String, String)> {
                 Some((b, e)) => CachedEnds { brief: Some(b.clone()), ended: Some(e.clone()) },
                 None => CachedEnds { brief: None, ended: None },
             };
-            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), st, cached);
+            let value = Arc::new(cached);
+            let cost = path.as_os_str().len() + ends_cost(&value);
+            ends_cache().lock().unwrap_or_else(|e| e.into_inner()).put(path.to_path_buf(), st, value, cost);
         }
     }
     value

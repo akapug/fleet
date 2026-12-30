@@ -464,10 +464,6 @@ pub fn subdir_for_type(entry_type: &str) -> &'static str {
     }
 }
 
-pub fn valid_type(entry_type: &str) -> bool {
-    TYPE_ORDER.contains(&entry_type)
-}
-
 fn report_slug(raw: &str, extend: bool) -> String {
     let mut out = String::new();
     for c in raw.chars() {
@@ -1502,6 +1498,19 @@ pub(crate) fn normalize_seen_on(raw: &str) -> Result<String, String> {
         .join(", "))
 }
 
+/// `held` with the versions of `new` (both normalized): a program named again takes its new version, every other one keeps
+/// its own, since a re-check on one program says nothing about the rest.
+pub(crate) fn merge_seen_on(held: &str, new: &str) -> Result<String, String> {
+    let mut pairs = if held.is_empty() { Vec::new() } else { parse_seen_on(held)? };
+    for (program, version) in parse_seen_on(new)? {
+        match pairs.iter_mut().find(|(p, _)| *p == program) {
+            Some(pair) => pair.1 = version,
+            None => pairs.push((program, version)),
+        }
+    }
+    Ok(pairs.into_iter().map(|(p, v)| format!("{p}@{v}")).collect::<Vec<_>>().join(", "))
+}
+
 fn push_yaml(out: &mut String, key: &str, val: &str) {
     if !val.is_empty() {
         let _ = writeln!(out, "  {key}: {}", yaml_escape(val));
@@ -1816,7 +1825,7 @@ pub fn load_all_rows_shared(
 ) -> Vec<Arc<StoreEntry>> {
     let roots = scoped_roots(state_root, &BTreeMap::new(), project);
     let files = scoped_files(&roots);
-    let racy = crate::store_jit::racy_s(state_root);
+    let racy = crate::store_jit::RACY_S;
     rows_of_read_shared(state_root, &roots, &files, racy, now).rows
 }
 

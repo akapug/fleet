@@ -60,14 +60,14 @@ and `owner.run` (`fab dispatch list`: its `lines` stream).
 
 - The request carries `"pages": true`: this client follows pages. Any route takes the member, as it takes `auth`; only a
   paged route's answer is cut. Without it a route answers whole, refused `response_too_large` past the frame, as before.
-- An answer that fits one page (setting `fleetd.page_bytes`, 1 MiB unless you change it) goes out as it is.
+- An answer that fits one page (1 MiB) goes out as it is.
 - A bigger one goes out as `{"page": TEXT, "next_cursor": C}`. The client writes TEXT out at once and asks
   `{"op": "page.next", "cursor": C}` on a new connection with the same key. The last page has `"next_cursor": null` and
   `"rest"`: the answer with its streamed member emptied (`stdout: ""`, `lines: []`), read as a whole answer is read.
   The pages joined are the streamed text byte for byte (`lines` as `line\n` each), so a `json.load` consumer reads
   what it read before.
-- The answer is computed once, by the route, and fleetd holds its text for the cursor (`fleetd.page_hold_s`, all held
-  text bounded by `fleetd.page_held_bytes`). A cursor is single-use and answers only the principal it was given to, while
+- The answer is computed once, by the route, and fleetd holds its text for the cursor (30 s TTL, all held
+  text bounded by 512 MiB). A cursor is single-use and answers only the principal it was given to, while
   its authority holds; anything else is `page_expired`. A client that printed pages and then lost the next one says the
   output is incomplete (`page_unread`) and never re-runs the verb elsewhere.
 
@@ -142,14 +142,15 @@ in the exact project/repository scope.
 Two fleet settings govern the interim seat capability policy:
 
 - `seats.default_grants` names the persisted capabilities recorded when a fresh
-  seat's `identity.add` omits its capability list. Its shipped default grants
-  every ordinary persisted seat capability until the fuller node-signing permission
-  model exists. `tool_secrets.use` and `tool_secrets.put` remain explicit opt-ins;
-  no default adds them. An explicit capability list stays exactly as requested:
-  defaults never broaden it, and delegation still requires the caller to hold
-  every capability it delegates. The setting requires a nonempty list of unique,
-  known persisted capability names. Writing either policy setting requires the
-  ordinary `settings.set` operation plus `identity.add` in that same scope.
+  seat's `identity.add` omits its capability list. Its shipped default is the five
+  participation capabilities (`events.append`, `meld.block`, `session.open`,
+  `identity.bind`, `identity.rename`), not every ordinary persisted seat capability.
+  `tool_secrets.use` and `tool_secrets.put` remain explicit opt-ins; no default adds
+  them. An explicit capability list stays exactly as requested: defaults never
+  broaden it, and delegation still requires the caller to hold every capability it
+  delegates. The setting requires a nonempty list of unique, known persisted
+  capability names. Writing either policy setting requires the ordinary
+  `settings.set` operation plus `identity.add` in that same scope.
 - `seats.denied_capabilities` (default `[]`) removes named capabilities from an
   already-enrolled identity's effective view. Denial applies at the direct store
   write, classified settings write and other-seat `cli.run` boundaries, including
@@ -449,8 +450,9 @@ Consequences, stated so neither side guesses:
   loudly. Until a gate policy registers, fleetd has no answer for any
   event and every well-formed `hook` request is `ok:false
   hook_unavailable`. The real policy
-  answers the events `seathooks.events` lists, each a function
-  call in fleetd, and adds two reasons with the same meaning: `hook_failed` (the
+  answers the events registered for it, each a function call in fleetd
+  (`seathooks.events` only selects which hook commands are written into an
+  agent's settings, within their budgets), and adds two reasons with the same meaning: `hook_failed` (the
   body crashed) and `hook_deadline` (past `fleetd.hook_policy_seconds`). A caller
   it cannot stand in for (another fleet home) is `hook_unavailable`, and so is a
   call that reached code that has not moved (`detail` `not_moved:<name>`, counted
@@ -507,8 +509,8 @@ an agent's settings names its own `--timeout`: the event's seconds in
 `fleetd.hook_policy_seconds`, held under the event's timeout in
 `seathooks.events` by the time the connect and the hello may take. The same
 number stands in the client's environment as `FLEET_HOOK_PATIENCE_MS`; the
-policy, which reads the caller's environment through /proc, ends the body one
-second before it, so the client is still there when the answer comes. The
+policy, which reads the caller's environment through /proc, keeps one
+second of it for the reply. The client may have less time left than that. The
 shipped seconds: Stop 20, PreToolUse 8, UserPromptSubmit 10.
 
 #### Caller identity (hook.policy)
@@ -547,18 +549,8 @@ appends ONE JSON line to `<state_root>/hooks-unanswered.jsonl`:
   state root, unwritable file, held lock — is silent and NEVER changes the
   hook verb's exit code, stdout or stderr. A missing state root is not
   created for telemetry.
-- The bound and rotation are SETTINGS, read on the miss path only (never
-  on the hot `ok:true` path), from two files in precedence order:
-  1. `<state_root>/settings-overrides.json` — fleetd's own overrides
-     envelope `{"version":N,"values":{key:value}}`, `values[key]`;
-  2. `<state_root>/settings.json` — fleet's flat `{key:value}` override;
-  3. the built-in 1 MiB file cap (1048576 bytes) and named default
-     `hooks.unanswered.generations` = 2 (rotated backups; live + `.1` +
-     `.2`).
-  Any read/parse/type failure at a layer falls through to the next; total
-  failure answers the defaults. `generations` is clamped at 16. This is
-  telemetry tuning, not a settings engine — the client reads two JSON
-  files and nothing else.
+- The bound and rotation use built-in constants: a 1 MiB file cap
+  (1048576 bytes) and 2 rotated backups (live + `.1` + `.2`).
 - `fleet hooks unanswered [--json] [--hours H]` is the reader: rows per
   UTC hour plus a total over the live file and its `.1`..`.16` backups.
 
@@ -824,7 +816,7 @@ A read is two calls because only the client knows what reached its reader. The
 read itself moves nothing except the record of which `[n]` named which row. Each
 receipt is `{room, receipt:{rows:[{i,id}],had,fits,never}, whole_ids?}`. Once it
 has printed the rows the client sends each one back as `chat.delivered`, which
-discharges the delivery cursor: one bounded window (`chat.scan_cap_bytes`) past the
+discharges the delivery cursor: one bounded window (512 KiB) past the
 cursor, up to the first owed row not shown, up to 64 passes,
 and a rename commit of the wake cursor then the delivery cursor. A client whose
 stdout is a FIFO another process in its session holds sends `cut`, which records
@@ -875,7 +867,7 @@ judges it and runs no git. `chat.meld` also takes `stale` on an `invite --tip` o
 work on the tip's lane or task, and whether its trunk already holds the tip (cmd/fleet/chatstale.go), which fleetd prints as
 a STALE TIP or LANDED TIP warning, never a refusal. None of them authorizes anything. `chat.post_prepare` answers
 `notes`, printed before signing, with the padded-sha warnings. `--to-integrator` and a retired room's target are the server's. After a write,
-the server cuts a room past `chat.room_size_cap_bytes` under the shared locks, and `notes` carries the rested and
+the server cuts a room past its 2 MiB size cap under the shared locks, and `notes` carries the rested and
 no-beacon lines for each addressee.
 
 `chat.ack` takes `args`, `note` and `session` and answers lines. One record per room goes to `state/ack/<room>.jsonl`, never a row in the room.
@@ -922,8 +914,8 @@ prove, prints the refusal and joins nothing.
   the same ring. The client prints the line, then sends `chat.rung`, retrying across a restart. That moves exactly the offer's rows from new to
   announced, once. A repeat finds no offer and moves nothing, and a row that arrived after the offer stays new.
 - **A wake is an announcement, never a delivery.** A row a ring counted stays owed to the reader until a read delivers it or an ack clears it.
-- **A later one-shot never ends an earlier one.** A second wait of the same seat, session and command stands behind the first, unanswered, and
-  takes its place when that one ends. A wait that is taken down (`chat.wait_down`), or that belongs to a former session of the seat, answers
+- **A later one-shot never ends an earlier one.** A second wait of the same seat, session and command may be refused. One that is let in stands behind the first,
+  unanswered, and takes its place when that one ends, or runs out of its own time before that. A wait that is taken down (`chat.wait_down`), or that belongs to a former session of the seat, answers
   `superseded` and exits. A follower (`follow`, sent by `--follow`) does not stand in that line.
 - **`chat.wait_down` retires a seat's wait and arms nothing.** The parked one answers `superseded`. Its `seat` names whose: the caller's own
   when absent, another seat's only for a key holding `seats.manage` (`capability_not_held` else). `fleetc chat wait --follow` loops one-shot
@@ -1228,8 +1220,10 @@ age, changed reasons, the next-attempt bound and unknown placement ETA; no
 extra process or timer runs at rest.
 `job.log` pages `offset`/`limit` bytes of the job's log (`offset` default 0,
 `limit` default and cap `read.page_bytes`), or answers its last `lines` lines. With
-`node: true` a job whose log is not stored here yet is read from the file on its
-node. The answer holds `log` (the text), `text` (the same bytes in base64),
+`node: true` a log that is not stored here yet is looked for on the job's node, by
+`offset` and `limit` alone and under the limit of a raw stream too; only a stored
+log has `lines`. The answer holds `log` (the text, with bytes that are no whole
+UTF-8 replaced), `text` (the bytes themselves in base64),
 `offset`, `next`, `total` and `eof` (`next` reached `total`). A window past the end
 answers no bytes. The caller needs `job.read`, as
 for every `job.log`. `attempt` names the attempt whose log is read (without

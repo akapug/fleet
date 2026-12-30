@@ -1,8 +1,9 @@
 
-use crate::decisions::{fold_any, free_text, owner_when, stamp_epoch};
+use crate::decisions::{fold_any, free_text, owner_when, stamp_epoch, task_title};
+use fleetd_chat::store::ChatStore;
 use fleetd_infra::time::{now_epoch, Zone};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 /// The file, under the fleet global folder.
@@ -49,7 +50,10 @@ pub(crate) fn rows(
 ) -> Vec<Value> {
     let open: HashMap<&str, &Value> = tasks.iter().filter_map(|t| Some((t.get("id")?.as_str()?, t))).collect();
     let now = now_epoch() as i64;
-    latest.values().filter(|row| !withdrawn_row(row, &is_withdrawn) && !token_gist(row.get("gist").and_then(Value::as_str).unwrap_or("")))
+    // A row a task names stands whatever its gist says: the task is the ask's own, and its words stand where an id
+    // stood. One the file holds with no task and an id for a gist is no ask to show.
+    let keeps = |row: &Value| !token_gist(row.get("gist").and_then(Value::as_str).unwrap_or("")) || open.contains_key(row.get("task").and_then(Value::as_str).unwrap_or(""));
+    latest.values().filter(|row| !withdrawn_row(row, &is_withdrawn) && keeps(row))
         .map(|row| {
         let text = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
         let state = match open.get(text("task")) {
@@ -61,8 +65,67 @@ pub(crate) fn rows(
         let old = !open.contains_key(text("task")) && stamp_epoch(&looked).is_some_and(|ts| ts < (now - LOOKED_S) as f64);
         let state = if state == "waits" && old { "stale" } else { state };
         let card = text("card");
-        json!({"id": text("id"), "at": text("at"), "gist": text("gist"), "state": state, "task": text("task"), "note": text("missing"), "card": card, "looked": looked})
+        let gist = text("gist");
+        let gist = if token_gist(gist) { open.get(text("task")).map(|task| task_title(task)).unwrap_or(gist) } else { gist };
+        json!({"id": text("id"), "at": text("at"), "gist": gist, "state": state, "task": text("task"), "note": text("missing"), "card": card, "looked": looked})
     }).collect()
+}
+
+/// How long what he wrote to a lead stands on the page.
+const WISH_S: i64 = 7 * 86_400;
+
+/// What he wrote to the leads of his projects from any page, for a fleet where nobody files his asks in [`FILE`]; where
+/// somebody does, that file is the whole list. A lead answers in their lane or, far more often, in its own window: `answered`
+/// is its first row there after his, or words it ended a turn with once his had reached it. `ended` gives each lead's last
+/// such words (crate::sensors::statuses). Where those read and hold none, it is `no answer yet`; where that cannot be known,
+/// `sent`. Thanks and a short yes ask nothing, by the voice's own reader. These rows are for this page and Home's count
+/// alone: no agent owes or is woken for more than its [ACT] rows (fleetd_tasks::books), which these never are.
+pub(crate) fn wishes(chat: &ChatStore, names: &[String], is_withdrawn: impl Fn(&str) -> bool, ended: impl Fn(&[&str]) -> Vec<Value>) -> Vec<Value> {
+    let since = now_epoch() as i64 - WISH_S;
+    let mut out = Vec::new();
+    let leads: BTreeSet<String> = crate::said::population(chat).into_iter().filter(|p| !p.retired).filter_map(|p| p.lead.ok()?).collect();
+    for lead in &leads {
+        let mut answer = Value::Null;
+        for row in crate::voice_lookups::recent_rows(chat, &fleetd_chat::store::dm_room(lead), usize::MAX) {
+            let word = |key: &str| row.get(key).and_then(Value::as_str).unwrap_or("");
+            let Some(at) = stamp_epoch(word("ts")) else { continue };
+            if (at as i64) < since { break; }
+            if word("from") == lead {
+                if !row.contains_key("helper") && !crate::chat::automatic(&row) { answer = json!({"at": at, "text": crate::chat::opening(word("text"))}); }
+                continue;
+            }
+            let (said, id) = (word("text").trim(), fleetd_chat::ownerproof::record_id(word("id")));
+            if !fleetd_chat::needs_act::owner_message_with_names(&row, names) || crate::chat::console_note(word("from"), said, names).is_some()
+                || crate::voice_stream::is_pure_small_talk(said) || is_withdrawn(&id) { continue; }
+            // Shown to it by the record of that; one from before that record begins was shown before it does.
+            let reached = if answer.is_null() { let (shown, begins) = crate::chat::shown_at(chat, lead, word("id")); shown.or(begins.filter(|b| *b > at)) } else { None };
+            out.push(json!({"id": id, "at": word("ts"), "gist": crate::look_home::clipped(said, 200), "state": if answer.is_null() { "sent" } else { "answered" }, "seat": lead, "said": answer, "reached": reached}));
+        }
+    }
+    let open: BTreeSet<&str> = out.iter().filter(|w| w["reached"].is_f64()).filter_map(|w| w["seat"].as_str()).collect();
+    let open: Vec<&str> = open.into_iter().collect();
+    let told: HashMap<String, Value> = if open.is_empty() { HashMap::new() } else { open.iter().map(|s| (*s).to_owned()).zip(ended(&open)).collect() };
+    for wish in &mut out {
+        let (Some(reached), Some(told)) = (wish["reached"].as_f64(), wish["seat"].as_str().and_then(|s| told.get(s))) else { continue };
+        // Newest first: the last of those after his is the nearest to it.
+        let words = told["answers"].as_array().into_iter().flatten().rfind(|s| s["at"].as_f64().is_some_and(|at| at > reached));
+        if let Some(words) = words {
+            wish["said"] = json!({"at": words["at"], "text": crate::chat::opening(words["text"].as_str().unwrap_or(""))});
+            wish["state"] = json!("answered");
+        } else if told["why"].is_null() { wish["state"] = json!("no answer yet"); }
+    }
+    out
+}
+
+/// How many of these stand without an answer.
+pub(crate) fn unanswered(wishes: &[Value]) -> usize { wishes.iter().filter(|w| state(w) != "answered").count() }
+
+/// His [`wishes`] where no record of his asks is kept: the open ones, then the answered ones in their fold.
+pub(crate) fn draw_wishes(out: &mut String, wishes: &[Value], zone: &Zone, now: i64) {
+    let (mut over, mut open): (Vec<&Value>, Vec<&Value>) = wishes.iter().partition(|w| state(w) == "answered");
+    for part in [&mut open, &mut over] { part.sort_by_key(|w| std::cmp::Reverse(stamp_epoch(w["at"].as_str().unwrap_or("")).map_or(0, |at| at as i64))); }
+    table(out, &open, zone, now);
+    if !over.is_empty() { fold_any(out, "Answered in the conversation", over.len(), false, |o| table(o, &over, zone, now)); }
 }
 
 fn state(row: &Value) -> &str { row["state"].as_str().unwrap_or("") }
@@ -121,16 +184,23 @@ fn table(out: &mut String, rows: &[&Value], zone: &Zone, now: i64) {
     out.push_str("<div class=\"scroll\"><table class=\"cols\"><tr><th>What you asked</th><th class=\"nowrap\">State</th><th class=\"nowrap\">Since</th><th class=\"nowrap\">Task</th></tr>");
     for row in rows {
         let text = |key: &str| row[key].as_str().unwrap_or("");
-        let mut word = state_word(state(row)).to_owned();
+        // What [`wishes`] says of one of its own is the word itself.
+        let mut word = match state_word(state(row)) { "" => state(row), known => known }.to_owned();
         if state(row) == "stale" { let _ = write!(word, " since {}", owner_when(text("looked"), zone, now)); }
         let missing = match text("note") { "" => String::new(), m => format!("<p class=\"sub\">missing: {}</p>", free_text(m)) };
+        // What he wrote to a lead leads to their talk.
+        let to = match text("seat") { "" => String::new(), s => format!("<p class=\"sub\">to <a href=\"/chat/{}\">{}</a></p>", crate::pages_b2::qenc(&fleetd_chat::store::dm_room(s)), crate::render::esc(s)) };
+        let said = row["said"]["text"].as_str().map_or_else(String::new, |words| {
+            let at = row["said"]["at"].as_f64().map_or_else(String::new, |at| owner_when(&at.to_string(), zone, now));
+            format!("<p>{} <small>it said {at}</small></p>", free_text(words))
+        });
         // Only a task's own id becomes a link.
         let task = text("task");
         let link = match task.strip_prefix("task/").filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
-            Some(_) => format!("<a href=\"/work#{task}\">{task}</a>"),
+            Some(_) => format!("<a href=\"{}\">{task}</a>", crate::owner_forms::href("task", task)),
             None => "no task".to_owned(),
         };
-        let _ = write!(out, "<tr><td>{}{missing}</td><td class=\"nowrap\" data-l>{word}</td><td class=\"nowrap\" data-l>{}</td><td class=\"nowrap\" data-l>{link}</td></tr>",
+        let _ = write!(out, "<tr><td>{}{missing}{to}{said}</td><td class=\"nowrap\" data-l>{word}</td><td class=\"nowrap\" data-l>{}</td><td class=\"nowrap\" data-l>{link}</td></tr>",
             free_text(text("gist")), owner_when(text("at"), zone, now));
     }
     out.push_str("</table></div>");
@@ -237,5 +307,23 @@ mod tests {
         assert!(out.contains("mend the ledger status"), "{out}");
         let tile = tile(&kept);
         assert_eq!((tile["nobody"].as_u64(), tile["late"].as_u64()), (Some(1), Some(1)), "the tile counts the row the file holds, not the one it hides: {tile}");
+    }
+
+    #[test]
+    fn an_ask_in_work_whose_gist_is_only_an_id_stands_by_the_words_of_its_task() {
+        let now = now_epoch() as i64;
+        let tasks = [json!({"id": "task/7", "title": "mend the ledger status"})];
+        let worked: BTreeMap<String, Value> = [("aa0000000003".to_owned(), json!({"id": "aa0000000003", "at": (now - 7200).to_string(), "records": ["aa0000000003-record"], "gist": "799fefd4cb83", "state": "nobody", "task": "task/7", "card": ""}))].into();
+        let kept = rows(&worked, &tasks, |_| false, |_| false);
+        assert_eq!(kept.len(), 1, "an ask in work whose gist is only an id left the page: {kept:?}");
+        assert_eq!(state(&kept[0]), "work", "the open task gives the row its state: {kept:?}");
+        assert_eq!(kept[0]["gist"], json!("mend the ledger status"), "the task's words stand where the id stood: {kept:?}");
+        // The counts hear it, and the id is still not printed as the ask.
+        let mut out = String::new();
+        draw(&mut out, &kept, &Map::new(), None, &Zone::utc(), now);
+        assert!(out.contains("mend the ledger status") && out.contains(">in work</td>") && out.contains("task/7"), "{out}");
+        assert!(!out.contains("799fefd4cb83"), "a bare id must not be printed as the ask: {out}");
+        let tile = tile(&kept);
+        assert_eq!(tile["open"].as_u64(), Some(1), "the counts must hear the ask in work: {tile}");
     }
 }

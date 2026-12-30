@@ -16,7 +16,7 @@ const USAGE: &str = "\
 usage: fleet offpeak [--json] | --apply [--json] | --install-timer
   Each gated seat provider's OPEN or CLOSED state now, the next change in UTC, and whether its proxy config agrees.
   --apply writes or removes the marked `disabled:` line in each seat proxy's config.yaml (a close needs no clock
-  proof; an open does). The vendor windows live in offpeak.vendors and the gated block names in offpeak.providers.";
+  proof; an open does). The vendor windows live in offpeak.vendors for the gated deepseek-direct block.";
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 /// CPython `email._parseaddr._monthnames`: the abbreviations, then the full names.
 const MONTHS: [&str; 24] = [
@@ -113,7 +113,7 @@ fn serve(
     }
     let as_json = words.iter().any(|w| w == "--json");
     if words.iter().any(|w| w == "--install-timer") {
-        let _ = writeln!(out, "fleet offpeak --install-timer: the release door renders fleet-offpeak-gate.timer from routes.json's timers.offpeak row (offpeak.argv, offpeak.every); there is no timer to install here");
+        let _ = writeln!(out, "fleet offpeak --install-timer: the release door renders fleet-offpeak-gate.timer from routes.json's timers.offpeak row (every 1min); there is no timer to install here");
         return 0;
     }
     let settings = match crate::settings::Settings::load(root) {
@@ -438,11 +438,8 @@ fn object_setting(settings: &crate::settings::Settings, key: &str) -> Map<String
     }
 }
 
-fn providers(settings: &crate::settings::Settings) -> std::collections::BTreeMap<String, String> {
-    object_setting(settings, "offpeak.providers")
-        .into_iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
-        .collect()
+fn providers(_settings: &crate::settings::Settings) -> std::collections::BTreeMap<String, String> {
+    [("deepseek-direct".to_owned(), "deepseek".to_owned())].into_iter().collect()
 }
 
 fn catalog_object(key: &str) -> Map<String, Value> {
@@ -1171,7 +1168,7 @@ nonstream-keepalive-interval: 15
 ";
         std::fs::write(&config, before).unwrap();
         let vendors = serde_json::to_string(&json!({"deepseek": window()})).unwrap();
-        let doc = json!({"offpeak.vendors": vendors, "offpeak.providers": "{\"deepseek-direct\":\"deepseek\"}"});
+        let doc = json!({"offpeak.vendors": vendors});
         std::fs::write(
             global.join("settings.json"),
             serde_json::to_vec(&doc).unwrap(),
@@ -1252,7 +1249,7 @@ openai-compatibility:
         // Arm one: the read fails (a closed port). The block stays CLOSED, the clock_error says why, and the UNKNOWN
         // count emits rc 2.
         let dead = format!("http://127.0.0.1:{}/x", closed_port());
-        let doc = json!({"offpeak.vendors": vendors, "offpeak.providers": "{\"deepseek-direct\":\"deepseek\"}",
+        let doc = json!({"offpeak.vendors": vendors,
             "offpeak.clock_urls": json!({"deepseek": dead}).to_string()});
         std::fs::write(global.join("settings.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
         let settings = crate::settings::Settings::load(&global).unwrap();
@@ -1277,7 +1274,7 @@ openai-compatibility:
         // marked line is gone, and nothing reads UNKNOWN. This is the arm main fails: without the read it stays closed.
         let (port, handle) = stub_clock(Some("Wed, 11 Nov 2026 12:00:00 GMT"));
         let live = format!("http://127.0.0.1:{port}/x");
-        let doc = json!({"offpeak.vendors": vendors, "offpeak.providers": "{\"deepseek-direct\":\"deepseek\"}",
+        let doc = json!({"offpeak.vendors": vendors,
             "offpeak.clock_urls": json!({"deepseek": live}).to_string()});
         std::fs::write(global.join("settings.json"), serde_json::to_vec(&doc).unwrap()).unwrap();
         let settings = crate::settings::Settings::load(&global).unwrap();

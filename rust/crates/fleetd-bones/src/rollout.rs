@@ -25,7 +25,6 @@ use std::time::UNIX_EPOCH;
 pub const TICK: &str = "timer:kernel:tick:routes";
 /// The `fleet q rollout` projection.
 pub const PROJECTION: &str = "rollout";
-pub(crate) struct Alias;
 /// The kernel event the tick emits and the projection folds.
 pub const EVENT: &str = "routes.counted";
 

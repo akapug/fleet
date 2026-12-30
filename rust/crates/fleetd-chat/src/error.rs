@@ -26,6 +26,8 @@ pub enum ChatError {
     MeldProtocol(String),
     FlushFault(String),
     KeyReused(String),
+    /// A newer Fleet keeps these files: the message is the whole sentence.
+    NewerFiles(String),
 }
 
 impl ChatError {
@@ -42,6 +44,7 @@ impl fmt::Display for ChatError {
         let (label, msg) = match self {
             Self::Io(e) => return write!(f, "io error: {e}"),
             Self::Json(e) => return write!(f, "json error: {e}"),
+            Self::NewerFiles(m) => return f.write_str(m),
             Self::InvalidInput(m) => ("invalid input", m),
             Self::Unauthorized(m) => ("unauthorized", m),
             Self::NotFound(m) => ("not found", m),

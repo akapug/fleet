@@ -20,11 +20,12 @@
 //!
 //! A source that cannot be read is itself a thread, `unread:<source>`, closed by its next read. A NOTE NEVER CLOSES A
 //! THREAD: a thread closes only on a reading, recorded in `closed_by`. ONE ROW PER THREAD in one jsonl
-//! (`bones.threads.path`), rewritten whole each look, cursors beside it in `<path>.state.json`. ONE MENTION: an open owned
+//! (`{global}/.state/loose-threads.jsonl`), rewritten whole each look, cursors beside it in `<path>.state.json`. ONE MENTION: an open owned
 //! thread older than 2 h is delivered to its owner once (key `loose-thread:<key>`), at most
 //! `bones.threads.mentions_per_look` a look; UNOWNED threads are flagged in the listing, never paged.
 
 use fleetd_infra::json::truthy_opt;
+use fleetd_infra::taskid::lane_task_ids;
 use fleetd_infra::time::pk_span;
 use crate::clock::{Body, Ctx, Mount, Outcome};
 use crate::tails::py_str;
@@ -72,10 +73,11 @@ const THREADS_AGE_BAR_S: f64 = 7_200.0;
 const THREADS_UNFILED_GIT_MAX: usize = 5_000;
 /// Ref prefixes scanned by the unfiled-lanes source.
 const THREADS_LANE_REFS: &[&str] = &["refs/remotes/origin/lane/"];
+/// Loose-threads record path template.
+pub const THREADS_PATH: &str = "{global}/.state/loose-threads.jsonl";
 
 /// Shipped catalog defaults for the organ's remaining settings, read where flat settings name none.
-pub const DEFAULTS: [(&str, &str); 9] = [
-    ("bones.threads.path", "\"{global}/.state/loose-threads.jsonl\""),
+pub const DEFAULTS: [(&str, &str); 8] = [
     ("bones.threads.board", "true"),
     ("bones.threads.flakes", "true"),
     ("bones.threads.cures", "true"),
@@ -117,6 +119,21 @@ pub struct Place {
     pub repo: PathBuf,
     pub trunk_ref: String,
     pub flaked: Vec<Flaked>,
+    /// The other projects' checkouts: a flake of one of them is cured by a commit on its own main.
+    pub beside: Vec<PathBuf>,
+}
+
+/// The checkout that holds `sha`, with the tip of its main: the measured one, else the first other project's that does.
+/// None where no checkout holds it.
+fn holder<'a>(git: &GitFn, place: &'a Place, sha: &str, tip: &str) -> Option<(&'a PathBuf, String)> {
+    let commit = format!("{sha}^{{commit}}");
+    if place.beside.is_empty() || git(&place.repo, &["cat-file", "-e", &commit]).is_ok() {
+        return Some((&place.repo, tip.to_owned()));
+    }
+    let other = place.beside.iter().find(|repo| git(repo, &["cat-file", "-e", &commit]).is_ok())?;
+    let newest = git(other, &["for-each-ref", "--sort=-committerdate", "--count=1", "--format=%(objectname)",
+        "refs/heads/main", "refs/heads/master", "refs/remotes/*/main", "refs/remotes/*/master"]).ok()?;
+    Some((other, newest.lines().next()?.to_owned()))
 }
 
 /// One sighting of a thread this look.
@@ -423,7 +440,7 @@ fn lane_commits(log: &str) -> Vec<LaneCommit> {
         let parts: Vec<&str> = rec.trim_start_matches('\n').splitn(4, '\x1f').collect();
         let [sha, at, source, msg] = parts[..] else { continue };
         let Ok(at) = at.trim().parse::<f64>() else { continue };
-        if !is_hex40(sha) || source.is_empty() {
+        if !fleetd_infra::crypto::is_lower_hex(sha, 40) || source.is_empty() {
             continue;
         }
         out.push(LaneCommit { sha: sha.to_string(), at, source: source.to_string(), msg: msg.to_string() });
@@ -435,7 +452,8 @@ fn lane_commits(log: &str) -> Vec<LaneCommit> {
 /// (sightings `lane:<lane>`, {lane: named|bound|aged}). A commit's lane is the ref git reached it from
 /// ([`lane_of_source`]); a commit on several lane refs (a lane and its rescue copy) counts once, under its first ref in
 /// sorted order. A lane with a commit in the window is filed when any of them names a row ([`names_row`]), the checkout
-/// or a task row binds it ([`bound_lanes`]); a lane with none in the window is `aged`. Owner: the newest commit's `Fleet-Seat` trailer, else UNOWNED.
+/// or a task row binds it ([`bound_lanes`]), or the lane's own name cites a row ([`lane_task_ids`]); a lane with none
+/// in the window is `aged`. Owner: the newest commit's `Fleet-Seat` trailer, else UNOWNED.
 pub fn unfiled_readings(
     log: &str,
     prefixes: &[String],
@@ -470,6 +488,10 @@ pub fn unfiled_readings(
         }
         if bound.contains_key(&refname) {
             why.insert(lane, "bound".to_string());
+            continue;
+        }
+        if !lane_task_ids(&lane).is_empty() {
+            why.insert(lane, "named".to_string());
             continue;
         }
         let owner = fleet_seat(&newest.msg);
@@ -990,10 +1012,6 @@ pub fn expand(raw: &str, global: &Path, fab_home: Option<&Path>) -> PathBuf {
     PathBuf::from(text)
 }
 
-fn is_hex40(t: &str) -> bool {
-    t.len() == 40 && t.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 pub fn settings_from(values: Map<String, Value>) -> SettingFn {
     Arc::new(move |key: &str| values.get(key).cloned().or_else(|| default_of(key)))
 }
@@ -1120,6 +1138,8 @@ impl Looker {
         let mut seen_keys = BTreeSet::new();
         for (key, _) in open_of(rows, "flakes").filter(|(k, _)| k.starts_with("flake:")) {
             let Some((test, sha)) = flake_id(key) else { continue };
+            let Some((repo, tip)) = holder(git, &place, &sha, tip) else { continue };
+            let tip = tip.as_str();
             if sha == tip {
                 continue;
             }
@@ -1134,7 +1154,7 @@ impl Looker {
                 continue;
             }
             // A probe that cannot read leaves the row open (a git timeout is no reading), never a wrong close.
-            if let Ok(found) = stranded_commits(git, &place.repo, &since, tip, &test) {
+            if let Ok(found) = stranded_commits(git, repo, &since, tip, &test) {
                 if let Some((csha, _, _)) = found.into_iter().next() {
                     closes.insert(
                         key.clone(),
@@ -1155,7 +1175,7 @@ impl Looker {
         let real = std::fs::canonicalize(&link).or_else(|_| std::fs::read_link(&link).map(|t| link.join(t))).unwrap_or(link);
         let release = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let (Some(git), Some(place)) = (self.git.as_ref(), self.place.as_ref()) else { return false };
-        if !is_hex40(&release) || sha.is_empty() || sha.starts_with('-') {
+        if !fleetd_infra::crypto::is_lower_hex(&release, 40) || sha.is_empty() || sha.starts_with('-') {
             return false;
         }
         match place() {
@@ -1166,7 +1186,7 @@ impl Looker {
 
     /// One look at `now` -> the record as written.
     pub fn look(&self, now: f64) -> Result<Rows, String> {
-        let path = self.path("bones.threads.path")?;
+        let path = expand(THREADS_PATH, &self.global, None);
         let state_path = PathBuf::from(format!("{}.state.json", path.display()));
         let mut state = match read_json(&state_path) {
             Ok(Value::Object(m)) => m,
@@ -1522,11 +1542,8 @@ pub fn serve(rows: &Rows, state: &Map<String, Value>, args: &[String], now: f64,
 }
 
 /// The read: `fleet q threads [--json] [--owner SEAT] [--all]` over the record the look writes.
-pub fn read(setting: &dyn Fn(&str) -> Option<Value>, global: &Path, fab_home: Option<&Path>, args: &[String], now: f64) -> Vec<String> {
-    let path = match setting("bones.threads.path") {
-        Some(Value::String(raw)) => expand(&raw, global, fab_home),
-        _ => return vec!["loose threads: UNKNOWN: bones.threads.path does not read as a path".into()],
-    };
+pub fn read(_setting: &dyn Fn(&str) -> Option<Value>, global: &Path, fab_home: Option<&Path>, args: &[String], now: f64) -> Vec<String> {
+    let path = expand(THREADS_PATH, global, fab_home);
     if !path.exists() {
         return vec![format!(
             "loose threads: UNKNOWN: {} is not written yet (a look runs every {}s)",
@@ -1662,6 +1679,7 @@ mod hardening_tests {
                 repo: PathBuf::from("/fake/repo"),
                 trunk_ref: "origin/main".to_owned(),
                 flaked: Vec::new(),
+                beside: Vec::new(),
             })
         });
         let dir = std::env::temp_dir().join(format!("fleetd-bones-threads-opt-{}", std::process::id()));

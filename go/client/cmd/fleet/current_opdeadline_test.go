@@ -53,15 +53,15 @@ func TestOpTimeoutMsReadsTheSettingsFiles(t *testing.T) {
 	dir := t.TempDir()
 	sockPath := opDeadlineSock(t, dir)
 	if err := os.WriteFile(filepath.Join(dir, "settings.json"),
-		[]byte(`{"client.op_deadline_ms":{"chat.post":45000},"fleetd.handler_timeout_s":45}`), 0o600); err != nil {
+		[]byte(`{"fleetd.handler_deadlines_s":{"chat.post":45}}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// The override answers, and the write op's floor is the raised handler deadline (45 s).
+	// Per-op handler deadline floor raises chat.post; other writes keep the 30 s default.
 	if got := opTimeoutMs(sockPath, "chat.post", -1); got != 45000 {
 		t.Errorf("chat.post = %d, want 45000", got)
 	}
-	if got := opTimeoutMs(sockPath, "chat.pending", -1); got != 45000 {
-		t.Errorf("chat.pending = %d, want the handler floor 45000", got)
+	if got := opTimeoutMs(sockPath, "chat.pending", -1); got != 30000 {
+		t.Errorf("chat.pending = %d, want the default 30000", got)
 	}
 }
 

@@ -292,6 +292,20 @@ pub fn splice_lister(mut cmd: Vec<String>) -> Vec<String> {
     cmd
 }
 
+/// Whether a part's command reads `$FAB_INPUT_DIR/carried.tsv`: our own `scripts/land-tests` and `scripts/land-tests-cargo`, and
+/// a project's program whose words say `--carried`. Any other sees no carried file and no changed input path.
+pub fn reads_carried(part_cmd: &[String]) -> bool {
+    part_cmd.iter().any(|w| w == "--carried")
+        || part_cmd
+            .iter()
+            .flat_map(|w| w.split(|c: char| c.is_whitespace() || "\"';&|()".contains(c)))
+            .any(|w| {
+                ["scripts/land-tests", "scripts/land-tests-cargo"]
+                    .iter()
+                    .any(|s| w.strip_suffix(s).is_some_and(|before| before.is_empty() || before.ends_with('/')))
+            })
+}
+
 /// The tests a whole part listed, each with what it reads: every one of them stands before the count its command prints, or
 /// this is no list. `by` names the output.
 pub fn listed_rows(by: &str, printed: &str) -> Result<Vec<Row>, Fault> {
@@ -364,6 +378,18 @@ pub struct Kept {
 pub struct Numbers {
     #[serde(default)]
     pub out: OutNumbers,
+    #[serde(default)]
+    pub behind: BehindNumbers,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct BehindNumbers {
+    /// How long a job of a round of main may take: a whole part of the tests, or many tests of one. 0: not said.
+    #[serde(default)]
+    pub wall_ms: u64,
+    /// The pause between two whole rounds of main that its people asked for. 0: none.
+    #[serde(default)]
+    pub apart_ms: u64,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

@@ -1,6 +1,6 @@
 //! Used by the rail pre-push `push-land` rung (`commitguard/rail_push.rs`).
 
-use super::git::{self, short, Repo};
+use super::git::{self, short, Repo, Walk};
 use super::shared::{checkout_root, now, over, override_doc};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -42,21 +42,19 @@ impl PushLandSettings {
 pub fn push_land_verdict(fab_home: &Path, where_: &Path, head: &str, base: &str, remote: &str) -> (Option<String>, Vec<String>) {
     let s = PushLandSettings::read(fab_home);
     let repo = Repo::new(&checkout_root(where_).unwrap_or_else(|| where_.to_owned()));
-    let (held_refusal, notes) = held(fab_home, &s.held_refs, s.walk_max, s.clock_skew, &repo, head, base, remote);
+    let walk = repo.walk(s.walk_max, s.clock_skew);
+    let (held_refusal, notes) = held(fab_home, &s.held_refs, &walk, head, base, remote);
     if held_refusal.is_some() {
         return (held_refusal, notes);
     }
-    let detail = push_land_losses(&repo, where_, head, base, s.walk_max, s.range_merges_max, s.clock_skew, s.git_timeout).err();
+    let detail = push_land_losses(&walk, where_, head, base, s.range_merges_max, s.git_timeout).err();
     (detail, notes)
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn held(
+fn held(
     fab_home: &Path,
     held_refs: &[String],
-    walk_max: usize,
-    clock_skew: i64,
-    repo: &Repo,
+    walk: &Walk<'_>,
     tip: &str,
     trunk: &str,
     remote: &str,
@@ -71,7 +69,7 @@ pub(crate) fn held(
         let mut found = None;
         let mut said = String::new();
         for candidate in &candidates {
-            match repo.resolve_commit(candidate) {
+            match walk.repo.resolve_commit(candidate) {
                 Ok(Some(oid)) => {
                     found = Some(oid);
                     break;
@@ -87,7 +85,7 @@ pub(crate) fn held(
             ));
             continue;
         };
-        let base = match repo.merge_bases(tip, &held_oid, walk_max) {
+        let base = match walk.merge_bases(tip, &held_oid) {
             Ok(bases) => match bases.into_iter().next() {
                 Some(b) => b,
                 None => continue,
@@ -99,7 +97,7 @@ pub(crate) fn held(
                 continue;
             }
         };
-        match repo.is_ancestor(&base, trunk, walk_max, clock_skew) {
+        match walk.ancestor(&base, trunk) {
             Ok(true) => continue,
             Ok(false) => {}
             Err(e) => {
@@ -185,20 +183,19 @@ fn octopus(sha: &str, parents: &[&str]) -> String {
         short(sha), parents.len(), steps[..2].join(" && "), steps[2..].join(" && "))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn push_land_losses(
-    repo: &Repo, where_: &Path, head: &str, base: &str, walk_max: usize, range_merges_max: usize, clock_skew: i64, timeout: Duration,
+fn push_land_losses(
+    walk: &Walk<'_>, where_: &Path, head: &str, base: &str, range_merges_max: usize, timeout: Duration,
 ) -> Result<(), String> {
     if base.is_empty() || base.bytes().all(|b| b == b'0') { return Ok(()); }
     let tip = git::run(where_, &["rev-list", "--parents", "-n", "1", head], timeout, &[]);
     if !tip.ok() { return Err(format!("{}'s tree and parents cannot be read: {}\n{UNREAD_OUT}", short(head), tip.said(300))); }
     let tip_parents: Vec<&str> = tip.out.split_whitespace().skip(1).collect();
     if tip_parents.len() > 2 { return Err(octopus(head, &tip_parents)); }
-    let builds = repo.is_ancestor(base, head, walk_max, clock_skew).map_err(|e| format!(
+    let builds = walk.ancestor(base, head).map_err(|e| format!(
         "whether the pushed tip {} builds on the trunk {} cannot be read ({e}), so which sides this push replaces is UNMEASURED\n{UNREAD_OUT}", short(head), short(base)
     ))?;
     if !builds {
-        let mbs = repo.merge_bases(base, head, walk_max).map_err(|e| format!(
+        let mbs = walk.merge_bases(base, head).map_err(|e| format!(
             "the merge-base of the trunk side {} and the lane {} cannot be read, so which trunk work this land never saw is UNMEASURED: {e}\n{UNREAD_OUT}", short(base), short(head)))?;
         let Some(fork) = mbs.first().map(String::as_str) else {
             return Err(format!("the merge-base of the trunk side {} and the lane {} cannot be read, so which trunk work this land never saw is UNMEASURED: git answered nothing\n{UNREAD_OUT}", short(base), short(head)));
@@ -234,12 +231,12 @@ pub(crate) fn push_land_losses(
         let cols: Vec<&str> = line.split_whitespace().collect();
         if cols.len() < 3 { continue; }
         let (m, p1, p2) = (cols[0], cols[1], cols[2]);
-        let on_trunk = |c: &str| repo.is_ancestor(c, base, walk_max, clock_skew).map_err(|e| format!("whether {} is on trunk {} did not read: {e}\n{UNREAD_OUT}", short(c), short(base)));
+        let on_trunk = |c: &str| walk.ancestor(c, base).map_err(|e| format!("whether {} is on trunk {} did not read: {e}\n{UNREAD_OUT}", short(c), short(base)));
         if cols.len() > 3 {
             let whole = at == 0 && tip_parents.len() < 2;
             let mut holds = false;
             for p in &cols[1..] {
-                holds = holds || repo.is_ancestor(base, p, walk_max, clock_skew).map_err(|e| format!(
+                holds = holds || walk.ancestor(base, p).map_err(|e| format!(
                     "whether {}'s parents hold the trunk {} cannot be read, so whether this octopus was built on the trunk is UNMEASURED: {e}\n{UNREAD_OUT}", short(m), short(base)))?;
             }
             if whole || holds {
@@ -252,7 +249,7 @@ pub(crate) fn push_land_losses(
         let (on1, on2) = (on_trunk(p1)?, on_trunk(p2)?);
         let sides: &[(&str, &str)] = match (on1, on2) { (true, false) => &[(p1, p2)], (false, true) => &[(p2, p1)], _ => &[(p1, p2), (p2, p1)] };
         let two_lanes = !on1 && !on2;
-        let bases = |a: &str, b: &str| repo.merge_bases(a, b, walk_max).map_err(|e| format!("merge {} bases did not read: {e}\n{UNREAD_OUT}", short(m)));
+        let bases = |a: &str, b: &str| walk.merge_bases(a, b).map_err(|e| format!("merge {} bases did not read: {e}\n{UNREAD_OUT}", short(m)));
         let mbs = bases(p1, p2)?;
         let Some(mb) = mbs.first() else { return Err(format!("merge {} joins histories with no merge base, so what it dropped cannot be read\n{UNREAD_OUT}", short(m))) };
         for (side, other) in sides {
@@ -290,7 +287,7 @@ pub(crate) fn push_land_losses(
         let fork = parents.out.split_whitespace().nth(1).unwrap_or(EMPTY_TREE);
         if fork != base {
             let trunk_c = diff_name_only(where_, fork, base, timeout).map_err(|e| format!("trunk diff since fork unreadable: {e}\n{UNREAD_OUT}"))?;
-            let blob = |c: &str, p: &str| repo.info(&format!("{c}:{p}")).ok().flatten().map(|(o, _)| o);
+            let blob = |c: &str, p: &str| walk.repo.info(&format!("{c}:{p}")).ok().flatten().map(|(o, _)| o);
             let mut stale: Vec<String> = trunk_c.into_iter().filter(|p| { let fb = blob(fork, p); blob(head, p) == fb && blob(base, p) != fb }).collect();
             stale.sort();
             if !stale.is_empty() {

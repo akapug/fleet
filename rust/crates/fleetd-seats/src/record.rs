@@ -16,7 +16,6 @@ use crate::{Error, SeatRecord};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 
 pub use fleetd_infra::seat_name::{valid_name, SEAT_NAME_MAX};
@@ -265,7 +264,7 @@ pub fn chats_to_training_why(record: &serde_json::Value) -> Option<String> {
 
 /// True iff `s` is a canonical 40-character lowercase hex git commit SHA.
 pub fn is_release_commit(s: &str) -> bool {
-    s.len() == 40 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    fleetd_infra::crypto::is_lower_hex(s, 40)
 }
 
 /// Extract a validated `release_commit` SHA from a raw seat record map (or a [`SeatRecord`]'s `rest` map),
@@ -960,7 +959,7 @@ impl Register {
 
     /// The census walk's bindings for this register (mirror of `Duty::walk_options`): the registered vendor comms, the
     /// state root (`records`' parent) and the fleet global. A caller holding a register passes this to
-    /// [`crate::census::seat_waiter_with_options`] so a vendor-cli seat's live waiter reads armed, not DEAF.
+    /// [`crate::census::seat_waiter_with_lazy_options`] so a vendor-cli seat's live waiter reads armed, not DEAF.
     pub fn walk_options(&self) -> crate::census::WalkOptions {
         crate::census::WalkOptions {
             vendored: self.vendor_comms(),
@@ -1334,6 +1333,21 @@ fn map_from_record(record: &SeatRecord) -> Result<Map, Error> {
         Ok(_) => Err(Error::unreadable("record is not an object")),
         Err(err) => Err(Error::unreadable(err.to_string())),
     }
+}
+
+/// Write what `now` changes in `was`, the record its caller read, onto the record as it stands under the custody hold: what
+/// another writer (a start, a look at the live set) put there since the read stays.
+pub(crate) fn put_changed(register: &Register, seat: &str, was: &Map, now: &Map) -> Result<(), Error> {
+    let written = register.update_map(seat, |current| {
+        for key in was.keys().chain(now.keys()).filter(|key| was.get(*key) != now.get(*key)) {
+            match now.get(key) {
+                Some(value) => current.insert(key.clone(), value.clone()),
+                None => current.remove(key),
+            };
+        }
+        true
+    })?;
+    if written { Ok(()) } else { Err(Error::refused(format!("{seat} has no record any more"))) }
 }
 
 /// Public so `archive`, `lineage` and the tests share the one writer; it delegates to the same
@@ -1760,16 +1774,36 @@ fn slot(name: &str, base: &str, holders: usize) -> Option<usize> {
 
 pub type Canon = Result<(String, String), String>;
 
-/// names.py `assign`: canonical name per seat, with `new` judged as the last holder.
+/// Whether `seat` is a Claude agent's name, `<project>-<area>-claude`, for the pair `<project>-claude`: it says
+/// what the agent does. The bare pair and a number say nothing.
+pub fn area_named(seat: &str, pair: &str) -> bool {
+    pair.strip_suffix("claude")
+        .and_then(|project| seat.strip_prefix(project))
+        .and_then(|rest| rest.strip_suffix("-claude"))
+        .is_some_and(|area| area.chars().any(char::is_alphabetic))
+}
+
+/// names.py `assign`: canonical name per seat, with `new` judged as the last holder. A Claude agent's is its own name
+/// when that names an area ([`area_named`]), or is the pair `<project>-claude` while the project has no other Claude
+/// agent (`app-claude`); else the pattern itself: no number is ever proposed for one.
 pub fn assign_names(records: &[(String, NameFacts)], words: &BTreeMap<String, String>, new: Option<(&str, &NameFacts)>) -> BTreeMap<String, Canon> {
     let mut sorted: Vec<(&str, &NameFacts)> = records.iter().map(|(s, f)| (s.as_str(), f)).collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
     sorted.extend(new);
     let mut out = BTreeMap::new();
     let mut groups: Vec<(String, Vec<(&str, String)>)> = Vec::new();
+    let mut claudes: BTreeMap<String, usize> = BTreeMap::new();
+    for (base, _) in sorted.iter().filter_map(|(_, facts)| canon_pair(facts, words).ok()) {
+        if base.ends_with("-claude") { *claudes.entry(base).or_default() += 1; }
+    }
     for (seat, facts) in sorted {
         match canon_pair(facts, words) {
             Err(why) => { out.insert(seat.to_owned(), Err(why)); }
+            Ok((base, detail)) if base.ends_with("-claude") => {
+                let alone = seat == base && claudes.get(&base) == Some(&1);
+                let name = if alone || area_named(seat, &base) { seat.to_owned() } else { base.replace("-claude", "-<area>-claude") };
+                out.insert(seat.to_owned(), Ok((name, detail)));
+            }
             Ok((base, detail)) => match groups.iter_mut().find(|(b, _)| *b == base) {
                 Some((_, members)) => members.push((seat, detail)),
                 None => groups.push((base, vec![(seat, detail)])),
@@ -1864,10 +1898,15 @@ pub fn never_started(record: &Map) -> bool {
 pub fn name_refusal(words: &BTreeMap<String, String>, records: &[(String, NameFacts)], name: &str, facts: &NameFacts) -> Option<String> {
     let others: Vec<(String, NameFacts)> = records.iter().filter(|(s, _)| s != name).cloned().collect();
     let Ok((canonical, _)) = assign_names(&others, words, Some((name, facts))).remove(name)? else { return None };
-    (canonical != name).then(|| format!(
-        "{name} is off the seat naming canon <project>-<family>: its canonical name is {canonical} \
-         (an existing seat keeps the name it has: nothing renames it)"
-    ))
+    (canonical != name).then(|| if canonical.contains("<area>") {
+        let like = canonical.replace("<area>", "console");
+        format!("{name}: name a Claude agent after its area, like {like}; without an area it is a helper, not an agent")
+    } else {
+        format!(
+            "{name} is off the seat naming canon <project>-<family>: its canonical name is {canonical} \
+             (an existing seat keeps the name it has: nothing renames it)"
+        )
+    })
 }
 
 /// Admit a new seat record under the `<project>-<family>` canon (refuses off-canon without writing).
@@ -2126,7 +2165,8 @@ pub fn admit_new_seat_mode(global_dir: &Path, register: &Register, seat: &str, r
         }
     }
     let words = name_families_table(global_dir);
-    if let Some(off) = name_refusal(&words, &peers, seat, &NameFacts::of_map(record)) {
+    // A test seat takes any name (`fleet seat add --test`).
+    if let Some(off) = name_refusal(&words, &peers, seat, &NameFacts::of_map(record)).filter(|_| !is_test_seat(record)) {
         return Err(Error::refused(format!("fleet seat add: refused - {off}")));
     }
     if !dry_run { register.write_map(seat, record)?; }
@@ -2151,9 +2191,7 @@ pub fn project_key(label: &str, registry_names: &[&str], checkout_owners: &BTree
 // rename lineage and the RECORD HALF of the one rename transaction
 // -------------------------------------------------------------------------------------------------
 
-pub fn lineage_path(global_dir: &Path) -> PathBuf {
-    global_dir.join(".state").join("actors.json")
-}
+pub use fleetd_infra::seat_name::{current_names, current_names_of, lineage_path};
 
 /// Public for the composing verb ([`crate::rename`]), which makes the same pre-write lineage read the record
 /// half does: one reader, not a second copy of the actor-table shape.
@@ -2320,43 +2358,97 @@ pub fn kept_dir(global_dir: &Path, seats_root: &Path, seat: &str, kept: &str) ->
         .map(|name| seats_root.join(name)).find(|dir| dir.join(kept).exists()).unwrap_or(own)
 }
 
-/// Each name the rename lineage holds (casefolded) whose actor is now called something else, mapped to that current
-/// name. Read once per change of `<global>/.state/actors.json`: the answer is kept against the file's stat key, so
-/// every census a front builds shares one read. A file changed in the last two seconds is read again each time (a write
-/// inside one timestamp tick keeps its stat key). An absent or unreadable lineage is no evidence of a rename: empty.
-pub fn current_names(global_dir: &Path) -> std::sync::Arc<BTreeMap<String, String>> {
-    type Kept = BTreeMap<PathBuf, (fleetd_infra::tail::StatKey, std::sync::Arc<BTreeMap<String, String>>)>;
-    static KEPT: std::sync::OnceLock<std::sync::Mutex<Kept>> = std::sync::OnceLock::new();
-    const KEPT_MAX: usize = 32;
-    const SETTLE_NS: i128 = 2_000_000_000;
-    let Ok(path) = fleetd_infra::fs::shared_target(&lineage_path(global_dir)) else { return Default::default() };
-    let Ok(Some(key)) = fleetd_infra::tail::stat_key(&path) else { return Default::default() };
-    let kept = KEPT.get_or_init(Default::default);
-    if let Some((_, names)) = kept.lock().ok().as_ref().and_then(|k| k.get(&path)).filter(|(at, _)| *at == key) {
-        return names.clone();
+/// Whether task `row` belongs to `asker`: its live `owner` field names `asker` (or the same seat under `global_dir`'s rename lineage), never matching blank, `"unowned"`, or `"-"`.
+pub fn row_belongs_to(global_dir: &Path, row: &serde_json::Map<String, serde_json::Value>, asker: &str) -> bool {
+    let asker = asker.trim();
+    if asker.is_empty() || asker.eq_ignore_ascii_case("unowned") || asker == "-" {
+        return false;
     }
-    let names = std::sync::Arc::new(read_json_file(&path).ok().flatten().map(|doc| current_names_of(&doc)).unwrap_or_default());
-    let now_ns = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos() as i128);
-    if now_ns - key.mtime_ns.max(key.ctime_ns) >= SETTLE_NS {
-        if let Ok(mut kept) = kept.lock() {
-            if kept.len() >= KEPT_MAX && !kept.contains_key(&path) { kept.clear(); }
-            kept.insert(path, (key, names.clone()));
-        }
+    let owner = row
+        .get("owner")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|o| !o.is_empty() && !o.eq_ignore_ascii_case("unowned") && *o != "-");
+    let Some(owner) = owner else {
+        return false;
+    };
+    if owner.eq_ignore_ascii_case(asker) {
+        return true;
     }
-    names
+    let aliases = current_names(global_dir);
+    fleetd_bones::seat_passes::lifecycle::same_seat(owner, asker, &aliases)
 }
-
 /// A seat name written down before a rename (by a process at its start, or in a file), as the name its seat has now
 /// ([`current_names`]). A name stays its own while a seat record in the front's register (`<front_root>/seats`) holds it
 /// or that record will not read: the census's rule (`by_current_names`) and the session title's. The lineage costs one
 /// stat per call; the register is read only for a name the lineage renamed.
 pub fn current_name(global_dir: &Path, front_root: &Path, name: String) -> String {
-    let current = current_names(global_dir);
-    let Some(now) = current.get(&name.to_lowercase()).filter(|now| valid_name(now)) else { return name };
-    let register = Register::new(front_root.join("seats"), global_dir.join("seats")).with_global_dir(global_dir);
-    match register.peek_map(&name) {
-        Ok(None) => now.clone(),
-        Ok(Some(_)) | Err(_) => name,
+    fleetd_infra::seat_name::current_name_with(global_dir, name, |n| {
+        let register = Register::new(front_root.join("seats"), global_dir.join("seats")).with_global_dir(global_dir);
+        register.peek_map(n).map(|rec| rec.is_some()).map_err(|_| ())
+    })
+}
+
+/// Whether `a` and `b` name the same seat today after resolving both through [`current_name`].
+pub fn same_seat_name(global_dir: &Path, front_root: &Path, a: &str, b: &str) -> bool {
+    let a = a.trim().trim_start_matches('@');
+    let b = b.trim().trim_start_matches('@');
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let ca = current_name(global_dir, front_root, a.to_owned());
+    let cb = current_name(global_dir, front_root, b.to_owned());
+    ca.eq_ignore_ascii_case(&cb)
+}
+
+/// [`same_seat_name`] for one pass over many rows: each name is looked up on disk once.
+pub struct SameSeats<'a> {
+    global_dir: &'a Path,
+    front_root: &'a Path,
+    now: std::cell::RefCell<BTreeMap<String, String>>,
+}
+
+impl<'a> SameSeats<'a> {
+    pub fn new(global_dir: &'a Path, front_root: &'a Path) -> Self {
+        Self { global_dir, front_root, now: Default::default() }
+    }
+
+    pub fn same(&self, a: &str, b: &str) -> bool {
+        let (a, b) = (a.trim().trim_start_matches('@'), b.trim().trim_start_matches('@'));
+        if a.is_empty() || b.is_empty() { return false; }
+        if a.eq_ignore_ascii_case(b) { return true; }
+        let mut now = self.now.borrow_mut();
+        for name in [a, b] {
+            if !now.contains_key(name) {
+                now.insert(name.to_owned(), current_name(self.global_dir, self.front_root, name.to_owned()));
+            }
+        }
+        now[a].eq_ignore_ascii_case(&now[b])
+    }
+}
+
+#[cfg(test)]
+mod same_seats_tests {
+    #[test]
+    fn a_pass_over_many_rows_looks_each_name_up_once() {
+        let root = std::env::temp_dir().join(format!("g5-same-seats-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join(".state")).unwrap();
+        let lineage = root.join(".state/actors.json");
+        std::fs::write(&lineage, r#"{"by_name":{"old-seat":"a1"},"actors":{"a1":{"canonical_name":"new-seat"}}}"#).unwrap();
+        let front = root.join("fleetd-front");
+        let pass = super::SameSeats::new(&root, &front);
+        assert!(pass.same("old-seat", "@New-Seat"));
+        assert!(!pass.same("other", "new-seat"));
+        assert!(!pass.same("", "new-seat"));
+        std::fs::remove_file(&lineage).unwrap();
+        assert!(!super::same_seat_name(&root, &front, "old-seat", "new-seat"), "the lineage is gone from disk");
+        let again = pass.same("old-seat", "new-seat");
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(again, "the pass went to disk again for a name it had looked up");
     }
 }
 
@@ -2379,19 +2471,6 @@ pub fn by_current_name<V>(global_dir: &Path, entries: impl IntoIterator<Item = (
     }
     out.retain(|_, v| kept(v));
     out
-}
-
-/// [`current_names`] over one lineage document: `by_name` to its actor, and that actor's `canonical_name` when it is
-/// another name.
-fn current_names_of(doc: &Map) -> BTreeMap<String, String> {
-    let (Some(by_name), Some(actors)) = (doc.get("by_name").and_then(serde_json::Value::as_object), doc.get("actors").and_then(serde_json::Value::as_object)) else {
-        return BTreeMap::new();
-    };
-    by_name.iter().filter_map(|(name, aid)| {
-        let canon = actors.get(aid.as_str()?)?.get("canonical_name")?.as_str().filter(|c| !c.is_empty())?;
-        let name = name.to_lowercase();
-        (canon.to_lowercase() != name).then(|| (name, canon.to_owned()))
-    }).collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2784,6 +2863,15 @@ pub mod seams {
         fn relabel_authority(&self, _public_key_hex: &str) -> crate::rename::Held {
             crate::rename::Held::Unknown("this chat seam cannot ask the identity store before the apply".to_owned())
         }
+        /// The chat half of a key renewal (`fleet seat key-renew`): `seat`'s roster row is bound to `new` where it was to `old`.
+        /// Nothing else of the row moves, and a row that names `old` nowhere is left as it is.
+        fn renew_key(&self, _seat: &str, _old: &str, _new: &str) -> Result<(), Error> {
+            Err(Error::refused("this chat seam renews no key"))
+        }
+        /// `session.whoami` over this front's own socket, signed by the key file `key`: the whole reply, a refusal included.
+        fn whoami(&self, _socket: &std::path::Path, _key: &std::path::Path) -> Result<serde_json::Value, Error> {
+            Err(Error::refused("this chat seam makes no signed call"))
+        }
         /// Acquire an admitted identity-store lease held across `rename`'s multi-step apply
         /// (including rollback) so handover waits for any compensation write before retiring SQLite.
         /// Default returns `Ok(None)` when no store is bound.
@@ -2952,16 +3040,33 @@ pub fn seat_projects_at(state_root: &Path, global: &Path) -> Option<BTreeSet<Str
     seat_project_counts_at(state_root, global).map(|m| m.into_keys().collect())
 }
 
-/// Active non-retired seat counts per project name and registry key, over the register at `state_root`.
-pub fn seat_project_counts_at(state_root: &Path, global: &Path) -> Option<std::collections::BTreeMap<String, usize>> {
+/// The register at `state_root`; None when none stands there.
+fn register_of(state_root: &Path, global: &Path) -> Option<Register> {
     let front = state_root.join("fleetd-front");
     let dir = if holds_records(&front.join("seats")) { front } else { state_root.to_path_buf() };
     let records = dir.join("seats");
-    if !holds_records(&records) {
-        return None;
-    }
-    let register = Register::new(records, global.join("seats")).with_global_dir(global.to_path_buf());
-    seat_project_counts_by(&register, global)
+    holds_records(&records).then(|| Register::new(records, global.join("seats")).with_global_dir(global.to_path_buf()))
+}
+
+fn put_away(record: &Map) -> bool {
+    ["retired", "archived"].iter().any(|k| record.get(*k).and_then(serde_json::Value::as_bool) == Some(true))
+}
+
+/// Active non-retired seat counts per project name and registry key, over the register at `state_root`.
+pub fn seat_project_counts_at(state_root: &Path, global: &Path) -> Option<std::collections::BTreeMap<String, usize>> {
+    seat_project_counts_by(&register_of(state_root, global)?, global)
+}
+
+/// The standing seats of `project`, which is its name or its key: none put away, none that runs on another person's computer.
+/// None: the register does not read, which says nothing about anybody.
+pub fn standing_seats_of(state_root: &Path, global: &Path, project: &str) -> Option<BTreeSet<String>> {
+    let registry = crate::team::registered(global).ok()?;
+    let asked = crate::team::led_on(&registry, project);
+    let own = |r: &Map| r.get("project").and_then(serde_json::Value::as_str).is_some_and(|name| crate::team::led_on(&registry, name) == asked);
+    let members = register_of(state_root, global)?.members_map().ok()?;
+    // Who is archived stands in a book of its own, not in the seat's record.
+    let archived = archive_live_map(global).ok()??;
+    Some(members.into_iter().filter(|(seat, r)| own(r) && !put_away(r) && !archived.contains_key(seat) && !crate::guest::is_guest(global, seat)).map(|(seat, _)| seat).collect())
 }
 
 fn seat_projects_by(register: &Register, global: &Path) -> Option<BTreeSet<String>> {
@@ -2975,7 +3080,7 @@ fn seat_project_counts_by(register: &Register, global: &Path) -> Option<std::col
         .members_map()
         .ok()?
         .into_values()
-        .filter(|r| !["retired", "archived"].iter().any(|k| r.get(*k).and_then(serde_json::Value::as_bool) == Some(true)))
+        .filter(|r| !put_away(r))
     {
         let Some(name) = r.get("project").and_then(serde_json::Value::as_str) else { continue };
         *counts.entry(name.to_owned()).or_insert(0) += 1;
@@ -3092,6 +3197,24 @@ mod test_mark_tests {
         let v = test_mark_value(None, 1767225600.0);
         assert!(v.get("for").is_none(), "no for_what writes no for: {v}");
         assert_eq!(test_mark(serde_json::json!({"test": v}).as_object().unwrap()).map(|m| m.until), Some(1767225600.0));
+    }
+
+    /// A verb that read the record before a start wrote it takes none of the start's fields back.
+    // danger: lost-data: a face or a home written beside a start puts the old window and process back on the record
+    #[test]
+    fn a_change_of_a_record_read_before_a_start_keeps_what_the_start_wrote() {
+        let dir = std::env::temp_dir().join(format!("g5-record-put-changed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let reg = Register::new(dir.join("records"), dir.join("seats"));
+        put_map(&reg, "seat-a", serde_json::json!({"handle": "old", "session_pid": 1, "rehomed_from": "/h"}).as_object_mut().unwrap()).unwrap();
+        let was = reg.get_map("seat-a").unwrap().unwrap();
+        assert!(reg.update_map("seat-a", |now| { now.insert("handle".into(), "new".into()); now.insert("session_pid".into(), 2.into()); true }).unwrap());
+        let mut now = was.clone();
+        now.insert("face".into(), "x".into());
+        now.remove("rehomed_from");
+        put_changed(&reg, "seat-a", &was, &now).unwrap();
+        let kept = reg.get_map("seat-a").unwrap().unwrap();
+        assert_eq!((&kept["handle"], &kept["session_pid"], &kept["face"], kept.get("rehomed_from")), (&"new".into(), &2.into(), &"x".into(), None), "{kept:?}");
     }
 
     #[test]

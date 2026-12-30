@@ -213,7 +213,9 @@ fn serve(product: &Product, caps: Option<&BTreeSet<String>>, who: &str, name: Op
 /// The two settings words routed through cli.run (settings.* has its own protocol).
 pub(crate) struct Switches(pub std::sync::Arc<fleetd_store::SettingsDuty>);
 
-const TOGGLE_USAGE: &str = "usage: fleet toggle [FEATURE [on|off|status]] [--json]";
+const TOGGLE_USAGE: &str = "usage: fleet toggle [FEATURE [on|off|status]] [--json]\n\
+Reads a switch, or turns it on or off through the settings, with the change on record. fleet toggle alone lists every feature by name.\n\
+example: fleet toggle mood status";
 const INJECT_CUT: &str = "usage: fleet injectbudget is cut 11-07; the calibration pass's morning file (arc/plans/rule-calibration-*.md, setting calibrate.morning_file) prices each whisper rule";
 
 fn toggle_args(args: &[String]) -> impl Iterator<Item = &str> {
@@ -260,5 +262,22 @@ impl Duty for Switches {
             _ => return Err(Refusal::new("unsupported_operation")),
         };
         Ok(reply.to_value())
+    }
+}
+
+#[cfg(test)]
+mod help {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_toggle_says_what_a_feature_is() {
+        for (page, first, example) in [
+            (TOGGLE_USAGE, "usage: fleet toggle [FEATURE [on|off|status]] [--json]", "example: fleet toggle "),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

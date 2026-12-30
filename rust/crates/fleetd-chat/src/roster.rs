@@ -312,13 +312,16 @@ pub fn canonical_keys(seat: &str, rows: &Rows) -> Vec<String> {
     rows.keys().filter(|k| k.to_lowercase() == want).cloned().collect()
 }
 
-/// The one look a name gets before anything is sent to it: `None` when the roster itself cannot be read, else whether the roster holds that seat under any spelling.
+/// The one look a name gets before anything is sent to it: `None` when a list that would say cannot be read, else whether the roster holds that seat under any spelling or Fleet's seat list does.
 pub fn on_roster(store: &ChatStore, seat: &str) -> Option<bool> {
     let (rows, failed) = roster_checked_shared(store);
     if failed {
         return None;
     }
-    Some(!canonical_keys(seat, &rows).is_empty())
+    if !canonical_keys(seat, &rows).is_empty() {
+        return Some(true);
+    }
+    fleetd_seats::record::record_read(&store.global_dir, &seat.to_lowercase()).ok().map(|record| record.is_some())
 }
 
 /// roster.py seat_row: the one row this identity owns under any spelling, else None.
@@ -563,7 +566,9 @@ pub fn rename(store: &ChatStore, old_seat: &str, new_seat: &str) -> Result<SeatR
     rename_held(store, old_seat, new_seat, roster_write(store, old_seat.trim(), RosterAuthority::Local, None)?)
 }
 
-pub(crate) fn rename_key(store: &ChatStore, write: &RosterWrite, old: &str, new: &str) -> Result<String> {
+/// Refuse a taken target first. Carry the reader under the same roster fences before changing
+/// the enrolled label: a failed cursor read must not leave an identity marked already renamed.
+pub(crate) fn prepare_rename(store: &ChatStore, write: &RosterWrite, old: &str, new: &str) -> Result<String> {
     // Only the new name is asked for: one that should never have been given is what a rename takes away.
     let old = seat_token(old.trim())?;
     let new = seat_name(store, new.trim())?;
@@ -574,11 +579,16 @@ pub(crate) fn rename_key(store: &ChatStore, write: &RosterWrite, old: &str, new:
     if write.rows.keys().any(|k| *k != key && k.eq_ignore_ascii_case(new)) {
         return Err(ChatError::Conflict("seat name is taken (case-insensitive)".into()));
     }
+    crate::cursor::carry_reader(store, old, new)?;
     Ok(key)
 }
 
-pub(crate) fn rename_held(store: &ChatStore, old_seat: &str, new_seat: &str, mut write: RosterWrite) -> Result<SeatRenameRecord> {
-    let old_key = rename_key(store, &write, old_seat, new_seat)?;
+pub(crate) fn rename_held(store: &ChatStore, old_seat: &str, new_seat: &str, write: RosterWrite) -> Result<SeatRenameRecord> {
+    let old_key = prepare_rename(store, &write, old_seat, new_seat)?;
+    finish_rename(store, old_seat, new_seat, write, old_key)
+}
+
+pub(crate) fn finish_rename(store: &ChatStore, old_seat: &str, new_seat: &str, mut write: RosterWrite, old_key: String) -> Result<SeatRenameRecord> {
     let (old_seat, new_seat) = (old_seat.trim(), new_seat.trim());
     let old_dm = dm_room(old_seat);
     let new_dm = dm_room(new_seat);
@@ -686,12 +696,9 @@ pub fn publish(store: &ChatStore, rows: &serde_json::Map<String, serde_json::Val
     } else if let Ok(mut guard) = roster_cache().lock() {
         guard.entries.remove(&path);
     }
-    let durable = store.settings().text("chat.durable_dir");
-    if !durable.is_empty() {
-        let dir = store.global_dir.join(durable);
-        fs::create_dir_all(&dir)?;
-        atomic_write(&dir.join(".roster.json"), &body)?;
-    }
+    let dir = store.global_dir.join(crate::positionkeep::DURABLE_DIR);
+    fs::create_dir_all(&dir)?;
+    atomic_write(&dir.join(".roster.json"), &body)?;
     Ok(())
 }
 

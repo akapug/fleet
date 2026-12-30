@@ -61,9 +61,6 @@ pub(crate) fn card_model_family(model: &str, known: &[(String, Option<String>)])
     if model.is_empty() { "unknown".into() } else { model.to_owned() }
 }
 const MEMO_VERSION: i64 = 1;
-/// What the spawn line says in place of the pool paragraph.
-const SPAWN_POINTER: &str = "Pool readings are gauges with ages: `fleet capacity board`. What each family did in the last hour: \
-                             `fleet q context-cost --hours 1`.";
 
 /// One seat's free-slots memo as it read.
 #[derive(Clone, Debug)]
@@ -458,7 +455,7 @@ struct LaneCursor {
 /// Cold start reads at most `LANE_CAPACITY_TAIL_BYTES` (4 MiB) from the tail; warm calls hit a settled `FileStamp`
 /// with zero file reads and fold only appended bytes via an inode/offset/tail-mark cursor. Absent files return
 /// `Ok(empty)`; symlinks or I/O errors return `Err`.
-fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<(Arc<FamilyLaneSamples>, Arc<SeatHelperSamples>), String> {
+pub(crate) fn lane_capacity_samples(root: &Path, s: &Settings, now: f64) -> Result<(Arc<FamilyLaneSamples>, Arc<SeatHelperSamples>), String> {
     use std::io::{Read, Seek, SeekFrom};
     static CACHE: OnceLock<Mutex<Vec<LaneCursor>>> = OnceLock::new();
     let path = root.join(".state").join("lane-capacity.jsonl");
@@ -1567,7 +1564,7 @@ pub fn waste_lanes(points: f64, at: f64, now: f64, capacity_pct: Option<f64>, ra
 }
 
 /// The same line for the hosted fact, which carries the wall text instead of the underlying pools. `px` is the seat's
-/// `subagent_cap.waiting_ceiling_x` (ceilings::parked_x), the same factor rules/subagent_cap.ts `over` judges by; None
+/// waiting-ceiling factor (ceilings::parked_x), the same factor rules/subagent_cap.ts `over` judges by; None
 /// where the seat's family did not read, so no place count is said and the line stays as it was.
 pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>, px: Option<f64>) -> String {
     let r = &reading["running"];
@@ -1601,7 +1598,7 @@ pub(crate) fn line_with_wall(reading: &Value, wall: Option<&str>, px: Option<f64
     };
     let wall = wall.map_or_else(String::new, |w| format!("; {w}"));
     let mode = reading["mode"].as_str().map_or_else(String::new, |m| format!("; burn mode {m}"));
-    format!("{head}{wall}{mode}. {SPAWN_POINTER}")
+    format!("{head}{wall}{mode}.")
 }
 
 pub(crate) fn chat_dir(bound: Option<&Path>, state_root: &Path) -> PathBuf {
@@ -2128,7 +2125,7 @@ mod v1_tests {
             ("demo-gemini-unbound", json!({"seat": "demo-gemini-unbound", "family": "gemini-agy", "project": "proj-main"})),
             ("demo-codex", json!({"seat": "demo-codex", "family": "codex", "project": "proj-main"})),
             ("proj-a-claude", json!({"seat": "proj-a-claude", "family": "anthropic", "project": "proj-a"})),
-            ("fleet-demotb-claude", json!({"seat": "fleet-demotb-claude", "family": "anthropic", "project": "proj-main"})),
+            ("fleet-demowb-claude", json!({"seat": "fleet-demowb-claude", "family": "anthropic", "project": "proj-main"})),
         ] {
             std::fs::write(seats_dir.join(format!("{seat}.json")), rec.to_string()).unwrap();
         }
@@ -2174,7 +2171,7 @@ mod v1_tests {
         assert!(pa_wall.contains("team-a-claude spent"), "{pa_wall}");
 
         // 5. Non-homed Claude seat: gets claude max pool only, NOT team-a-claude!
-        let r_cl = read(&inputs, &room, &dir, "fleet-demotb-claude", &census, now);
+        let r_cl = read(&inputs, &room, &dir, "fleet-demowb-claude", &census, now);
         assert_eq!(wall(&r_cl), None, "non-homed claude seat must not be walled by foreign homed pool: {r_cl}");
         let cl_names: Vec<&str> = r_cl["own"]["rooms"].as_array().unwrap()
             .iter().filter_map(|r| r["name"].as_str()).collect();
@@ -2349,7 +2346,6 @@ mod v1_tests {
         };
         let make_inputs = |waiting_holds_lane: bool| {
             let mut doc = serde_json::Map::new();
-            doc.insert("subagent_cap.waiting_ceiling_x".into(), json!(2.0));
             doc.insert("subagent_cap.waiting_holds_lane".into(), json!(waiting_holds_lane));
             let s = Settings::from_doc(doc);
             let mut inputs = Inputs::load(Path::new("/nonexistent-fleet-test-root"), now);

@@ -2,6 +2,11 @@
 //! (dotted for a nested object) and one test, `in` a list of strings or `nonblank`. [`matches`] is the reference
 //! reading of that data, holds.go `holdMatches` in Rust.
 //!
+//! A PUSH WAITS TOO. A shell line that runs `git push` or `git subtree push` is held until the front answers: a push
+//! nobody judged could reach a public address. Its test, `runs`, is read by the client alone (holds_runs.go; [`matches`]
+//! does not read it) and is published under `more_holds`: under `holds` a test an older client does not know makes it
+//! block every subagent's call.
+//!
 //! A DEAD FRONT FAILS CLOSED. Depth and live children are harness records only the front reads, so the published hold is
 //! the payload half alone: every sidechain delegation call is refused while the front does not answer, whatever the
 //! budget, and the hold's stderr names both settings.
@@ -61,7 +66,7 @@ pub fn armed(settings: &BTreeMap<String, Value>) -> bool {
 
 /// Python's `str.strip` emptiness: Unicode White_Space plus the C0 information separators (holds.go `pythonSpace`).
 fn blank(text: &str) -> bool {
-    text.chars().all(|c| c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))
+    text.chars().all(fleetd_infra::shell::is_py_space)
 }
 
 /// The bounded-delegate contract every refusal ends with.
@@ -235,7 +240,21 @@ fn document_for(is_armed: bool, budget: Budget) -> Value {
                                rust/crates/fleetd-hooks/src/holds.rs)\n"),
         }));
     }
-    json!({"format": FORMAT, "holds": holds, "undecided": []})
+    // No tool is named: the field is a shell's in every harness, whatever it calls that tool. Grok's own key is camel-case.
+    let pushes: Vec<Value> = ["tool_input.command", "toolInput.command"]
+        .iter()
+        .map(|field| {
+            json!({
+                "name": "unjudged-push",
+                "event": "PreToolUse",
+                "when": [{"field": field, "runs": [["git", "push"], ["git", "subtree", "push"]]}],
+                "stderr": format!("{ARGV_GUARD_PREFIX}fleet could not judge this push: its front did not answer. The hold lifts by \
+                                   itself when the front answers, so run the same command again a moment later \
+                                   (rust/crates/fleetd-hooks/src/holds.rs)\n"),
+            })
+        })
+        .collect();
+    json!({"format": FORMAT, "holds": holds, "more_holds": pushes, "undecided": []})
 }
 
 /// Whether `hold` refuses this call: the reference reading of the data the client applies (holds.go `holdMatches`).

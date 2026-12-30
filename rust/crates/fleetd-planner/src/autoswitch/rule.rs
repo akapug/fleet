@@ -49,14 +49,14 @@ impl Rule {
     pub fn of(s: &Settings) -> Rule {
         let n = |k: &str| s.number(k).unwrap_or_default();
         Rule {
-            week_wall: n("switchrule.week_wall_pct"), session_wall: n("switchrule.session_wall_pct"),
+            week_wall: n("switchrule.week_wall_pct"), session_wall: 95.0,
             hard_wall: 100.0, week_room: n("switchrule.week_room_pct"),
             session_room: 70.0, stale_pct: n("switchrule.reading_stale_pct"),
             max_age_s: 86_400.0, reset_assumed: 0.0,
             notice_round_s: 3600.0,
             live_only: s.get("switchrule.require_live_reading").as_bool() != Some(false),
             blind: s.get("switchrule.blind_destination").as_bool() == Some(true),
-            pool_plan: s.text("switchrule.pool_plan").to_lowercase(),
+            pool_plan: "max".to_owned(),
             fallback: s.words("switchrule.fallback_order"), excluded: s.words("switchrule.excluded_homes"),
             last_resort: s.words("switchrule.last_resort_homes"),
             models: s.words("switchrule.proof_models").into_iter().map(|m| m.trim().to_owned()).filter(|m| !m.is_empty()).collect(),
@@ -79,7 +79,7 @@ impl Rule {
         r.session_percent.filter(|p| *p >= self.hard_wall).map(|p| format!("session {}%", g(p)))
     }
 
-    pub fn excluded(&self, email: &str) -> bool { self.excluded.iter().any(|e| e == email) }
+    pub fn excluded(&self, email: &str) -> bool { self.excluded.iter().any(|e| e.trim().eq_ignore_ascii_case(email)) }
 
     pub fn last_resort(&self, email: &str) -> bool { !email.is_empty() && self.last_resort.iter().any(|e| e.trim().eq_ignore_ascii_case(email)) }
 

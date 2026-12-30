@@ -1,0 +1,68 @@
+{
+  "doc": "What projects.same_address says of an address. Read by the tests of sameaddress.go and of rust/crates/fleetd-infra/src/same_address.rs, so the two cannot part.",
+  "cases": [
+    {
+      "words": [],
+      "first": {
+        "ssh://github.com/Example/Shop.git": "github.com/example/shop"
+      }
+    },
+    {
+      "words": [
+        "github.com/example/shop=github.com/example/Store"
+      ],
+      "first": {
+        "https://github.com/example/store.git": "github.com/example/shop",
+        "ssh://github.com/Example/Store": "github.com/example/shop",
+        "https://github.com/example/shop": "github.com/example/shop",
+        "https://github.com/example/store-2": "github.com/example/store-2",
+        "https://example.com/example/store": "example.com/example/store"
+      }
+    },
+    {
+      "words": [
+        "github.com/example/b=github.com/example/c",
+        "github.com/example/a=github.com/example/b"
+      ],
+      "first": {
+        "https://github.com/example/c": "github.com/example/a",
+        "https://github.com/example/b": "github.com/example/a"
+      }
+    },
+    {
+      "words": [
+        "github.com/example/a=github.com/example/b",
+        "github.com/example/b=github.com/example/a",
+        "github.com/example/z=github.com/example/b"
+      ],
+      "first": {
+        "https://github.com/example/a": "github.com/example/a",
+        "https://github.com/example/b": "github.com/example/a",
+        "https://github.com/example/z": "github.com/example/z"
+      }
+    },
+    {
+      "words": [
+        "/srv/fleet-same-address/old=/srv/fleet-same-address/new",
+        "shop=store"
+      ],
+      "first": {
+        "/srv/fleet-same-address/new.git": "/srv/fleet-same-address/old",
+        "store": "store"
+      }
+    }
+  ],
+  "refused": [
+    "",
+    "github.com/example/shop",
+    "example/shop=example/store",
+    "github.com/example/shop=github.com/example/shop",
+    "https://github.com/example/shop=https://github.com/example/store",
+    "github.com/example/shop=github.com/example/store.git",
+    "github.com/example/*=github.com/example/store",
+    "github.com/example/shop=github.com/example/store=github.com/example/kiosk",
+    "github.com/example/shop=me@host/example/store",
+    "github.com/example/shop= github.com/example/store",
+    "github.com/example/shop="
+  ]
+}

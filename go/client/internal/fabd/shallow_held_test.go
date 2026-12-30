@@ -182,6 +182,15 @@ func TestAShallowCheckoutsTipFabdHoldsShipsAsItself(t *testing.T) {
 	if !pinned[again] {
 		t.Fatalf("the retry shipped %q, which the box does not hold: a new commit was made for one key", again)
 	}
+	headSHA := gitT(t, shallow, "rev-parse", "HEAD")
+	pinned[headSHA] = true
+	realTip, _, err := SnapshotSafe(shallow, heldBox)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if realTip != headSHA {
+		t.Fatalf("when both snapshot %q and real tip %q are held, SnapshotSafe shipped %q, want real tip %q", once, headSHA, realTip, headSHA)
+	}
 
 	for _, ref := range strings.Fields(gitT(t, shallow, "for-each-ref", "--format=%(refname)", "refs/fabc/")) {
 		gitT(t, shallow, "update-ref", "-d", "--", ref)

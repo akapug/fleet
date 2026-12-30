@@ -86,24 +86,24 @@ pub struct Class {
     pub ram: bool,
     pub seat: bool,
     pub records: Option<&'static str>,
-    pub paths: &'static str,
+    pub paths: Option<&'static str>,
     pub idle: IdleDays,
     pub estate: bool,
 }
 
 pub const CLASSES: [Class; 6] = [
     Class { name: "tool_caches", unit: "child", act: "delete", ram: false, seat: false, records: None,
-            paths: "disk.class.tool_caches.paths", idle: IdleDays::Fixed(TOOL_CACHES_IDLE_DAYS), estate: false },
+            paths: Some("disk.class.tool_caches.paths"), idle: IdleDays::Fixed(TOOL_CACHES_IDLE_DAYS), estate: false },
     Class { name: "idle_unowned", unit: "match", act: "cold", ram: false, seat: false, records: None,
-            paths: "disk.class.idle_unowned.paths", idle: IdleDays::Fixed(IDLE_UNOWNED_IDLE_DAYS), estate: false },
+            paths: None, idle: IdleDays::Fixed(IDLE_UNOWNED_IDLE_DAYS), estate: false },
     Class { name: "ram_scratch", unit: "match", act: "archive", ram: true, seat: false, records: None,
-            paths: "disk.class.ram_scratch.paths", idle: IdleDays::Fixed(RAM_SCRATCH_IDLE_DAYS), estate: false },
+            paths: Some("disk.class.ram_scratch.paths"), idle: IdleDays::Fixed(RAM_SCRATCH_IDLE_DAYS), estate: false },
     Class { name: "seat_scratch", unit: "match", act: "archive", ram: false, seat: true, records: Some("disk.class.seat_scratch.records"),
-            paths: "disk.class.seat_scratch.paths", idle: IdleDays::Fixed(SEAT_SCRATCH_IDLE_DAYS), estate: false },
-    Class { name: "job_scratch", unit: "match", act: "archive", ram: false, seat: false, records: Some("disk.class.job_scratch.records"),
-            paths: "disk.class.job_scratch.paths", idle: IdleDays::Fixed(JOB_SCRATCH_IDLE_DAYS), estate: false },
+            paths: Some("disk.class.seat_scratch.paths"), idle: IdleDays::Fixed(SEAT_SCRATCH_IDLE_DAYS), estate: false },
+    Class { name: "job_scratch", unit: "match", act: "archive", ram: false, seat: false, records: None,
+            paths: None, idle: IdleDays::Fixed(JOB_SCRATCH_IDLE_DAYS), estate: false },
     Class { name: "fleet_estate", unit: "match", act: "trash", ram: false, seat: false, records: None,
-            paths: "disk.class.fleet_estate.paths", idle: IdleDays::Fixed(FLEET_ESTATE_IDLE_DAYS), estate: true },
+            paths: Some("disk.class.fleet_estate.paths"), idle: IdleDays::Fixed(FLEET_ESTATE_IDLE_DAYS), estate: true },
 ];
 
 #[derive(Default, Debug)]
@@ -324,8 +324,8 @@ fn seat_records(settings: &Settings) -> BTreeSet<String> {
     out
 }
 
-fn record_dirs(settings: &Settings) -> Vec<PathBuf> {
-    settings.words("disk.class.job_scratch.records").iter().flat_map(|raw| sorted_glob(raw)).collect()
+fn record_dirs(_settings: &Settings) -> Vec<PathBuf> {
+    Vec::new()
 }
 
 /// 'live' | 'terminal' | 'absent' for the job record keyed `name`; Err when a record dir will not list.
@@ -620,7 +620,7 @@ fn run_caches(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Repo
               mut fences: Vec<String>, hooks: &EstateHooks) {
     let class = &CLASSES[0];
     let name = class.name;
-    let entries = settings.words(class.paths);
+    let entries = class.paths.map(|k| settings.words(k)).unwrap_or_default();
     if entries.is_empty() {
         return;
     }
@@ -758,14 +758,9 @@ fn not_as_planned(row: &Row, act: Act, ident: Ident) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)] // the settings, the plan, the clock, the report, the three readings custody asks, the hooks
 pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut Report, proc: &Path, mounts: &str, global_dir: Option<&Path>, hooks: &EstateHooks) {
-    let mut fences = fences(settings);
+    let fences = fences(settings);
     let me = getuid();
     let moves_left = MAX_MOVES_PER_RUN;
-    let cold_path = settings.text("disk.cold_path");
-    if !cold_path.is_empty() {
-        const COLD_SUBDIR: &str = "fab-disk";
-        fences.push(real(&Path::new(&expand(&cold_path)).join(COLD_SUBDIR)));
-    }
     if plan.is_some() {
         return run_caches(settings, plan, now, rep, proc, global_dir, fences, hooks);
     }
@@ -807,7 +802,7 @@ pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut
             }
             records = Some(dirs);
         }
-        for entry in settings.words(class.paths) {
+        for entry in class.paths.map(|k| settings.words(k)).unwrap_or_default() {
             let (found, bad) = units(class, &entry);
             for why in bad {
                 rep.unknown(format!("class {name} root {why}"));
@@ -900,8 +895,8 @@ pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut
                         }
                     }
                 }
-                if class.act == "cold" && cold_path.is_empty() {
-                    rep.unknown(format!("{name}: class {name} has no cold tier declared (disk.cold_path)"));
+                if class.act == "cold" {
+                    rep.unknown(format!("{name}: class {name} has no cold tier declared"));
                     continue;
                 }
                 if moves_left <= 0 {
@@ -921,18 +916,14 @@ pub fn run_classes(settings: &Settings, plan: Option<&Plan>, now: f64, rep: &mut
 pub const ESTATE_SUBDIR: &str = fleetd_tasks::trash_release::SHELF;
 /// tool_caches' trash subdirectory, the same shape. The trash reap asks `cache_moved` about git metadata under it.
 pub const CACHE_SUBDIR: &str = "fleet-cache";
-/// The moves ledger's file name under `<fleet global>/.state` when `gc.moves_ledger` names none.
+/// The moves ledger's file name under `<fleet global>/.state`.
 pub const MOVES_LEDGER: &str = "gc-moves.jsonl";
 /// How old the process census fleet_estate judges a match by may be: it is read again when older, so the custody a rename
 /// acts on is never staler than this (a census per match would cost a /proc walk per rename).
 pub const ESTATE_CENSUS_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// The moves ledger's path: `gc.moves_ledger`, else `<fleet global>/.state/gc-moves.jsonl`; None when neither is known.
-pub fn moves_ledger(settings: &Settings, global_dir: Option<&Path>) -> Option<PathBuf> {
-    let raw = settings.text("gc.moves_ledger");
-    if !raw.trim().is_empty() {
-        return Some(PathBuf::from(expand(raw.trim())));
-    }
+/// The moves ledger's path: `<fleet global>/.state/gc-moves.jsonl`; None when the fleet global dir is unknown.
+pub fn moves_ledger(_settings: &Settings, global_dir: Option<&Path>) -> Option<PathBuf> {
     global_dir.map(|g| g.join(".state").join(MOVES_LEDGER))
 }
 
@@ -1367,7 +1358,7 @@ impl<'a> Mover<'a> {
     #[allow(clippy::too_many_arguments)]
     fn open(settings: &Settings, global_dir: Option<&Path>, class: &'a str, shelf: Option<PathBuf>, plan: &'a Plan, now: f64, hooks: &'a EstateHooks<'a>, rep: &mut Report) -> Option<Self> {
         let Some(ledger) = moves_ledger(settings, global_dir) else {
-            rep.unknown(format!("class {class}: no moves ledger is known (gc.moves_ledger, or the fleet global dir)"));
+            rep.unknown(format!("class {class}: no moves ledger is known (the fleet global dir is unset)"));
             return None;
         };
         if let Err(e) = ledger_open(&ledger) {
@@ -1688,6 +1679,10 @@ pub struct EstateHooks<'a> {
     pub claimed: Option<&'a dyn Fn(&Path)>,
     /// After the rename into the trash and before its done row (its trash path).
     pub moved: Option<&'a dyn Fn(&Path)>,
+    /// Override cgroup slice directory for fixtures; production always uses the user's `agents.slice` cgroup.
+    pub slice_dir: Option<&'a Path>,
+    /// Override slice stop command for fixtures; production always runs `systemctl --user stop`.
+    pub stop_cmd: Option<&'a [&'a str]>,
 }
 
 #[allow(clippy::too_many_arguments)] // the settings, the plan, the clock, the report, the three readings custody asks, the hooks
@@ -1695,7 +1690,7 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
                        claims: &Result<PathBuf, String>, hooks: &EstateHooks) {
     let class = &CLASSES[5];
     let name = class.name;
-    let entries = settings.words(class.paths);
+    let entries = class.paths.map(|k| settings.words(k)).unwrap_or_default();
     if entries.is_empty() {
         return;
     }
@@ -1716,7 +1711,7 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
         }
     };
     let Some(ledger) = moves_ledger(settings, global_dir) else {
-        rep.unknown(format!("class {name}: no moves ledger is known (gc.moves_ledger, or the fleet global dir)"));
+        rep.unknown(format!("class {name}: no moves ledger is known (the fleet global dir is unset)"));
         return;
     };
     let lanes = match open_lanes(claims, now) {
@@ -1841,11 +1836,16 @@ pub fn run_estate_with(settings: &Settings, plan: Option<&Plan>, now: f64, rep: 
                      bytes as f64 / (1u64 << 20) as f64, ledger.display()));
 }
 
-/// The empty `<prefix><pid>.slice` units under `disk.slices.root`, reaped through `disk.slices.stop_argv` in batches.
-pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, proc: &Path) {
+/// The empty `<prefix><pid>.slice` units under the user's `agents.slice` cgroup, reaped through `systemctl --user stop` in batches.
+pub fn run_slices(apply: bool, now: f64, rep: &mut Report, proc: &Path, hooks: &EstateHooks) {
+    const SLICES_ROOT: &str = "/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service/agents.slice";
+    const SLICES_STOP_ARGV: &[&str] = &["systemctl", "--user", "stop"];
     const SLICES_PREFIX: &str = "agents-pid";
     const SLICES_IDLE_S: f64 = 600.0;
-    let root = expand(&settings.text("disk.slices.root"));
+    let root = match hooks.slice_dir {
+        Some(dir) => dir.to_string_lossy().into_owned(),
+        None => expand(SLICES_ROOT),
+    };
     let prefix = SLICES_PREFIX;
     rep.note(format!("disk slices: empty {prefix}*.slice under {root}"));
     let names = match fs::read_dir(&root) {
@@ -1900,7 +1900,7 @@ pub fn run_slices(settings: &Settings, apply: bool, now: f64, rep: &mut Report, 
         return;
     }
     let size = SLICES_BATCH;
-    let argv = settings.words("disk.slices.stop_argv");
+    let argv: Vec<String> = hooks.stop_cmd.unwrap_or(SLICES_STOP_ARGV).iter().map(|s| (*s).to_owned()).collect();
     let mut reaped = 0;
     for batch in empty.chunks(size) {
         let (rc, err) = stop(&argv, batch);
@@ -1983,7 +1983,7 @@ pub fn run_with(settings: &Settings, live: impl Into<Live>, now: f64, global_dir
             }
         }
     }
-    run_slices(settings, live.slices, now, &mut rep, proc);
+    run_slices(live.slices, now, &mut rep, proc, hooks);
     rep
 }
 

@@ -1,5 +1,5 @@
 //! Under `capacity.local_min_lane_tps` the ceiling steps DOWN a lane per pass; at or over it, UP one lane per pass, never
-//! past the authorized cap (an uncapped seat: `fleetd_infra::DECLARED_UNCAPPED_WIDTH`). A missing, stale or unread file is
+//! past the authorized cap (an uncapped seat: `subagent_cap.declared_uncapped_width`). A missing, stale or unread file is
 //! UNKNOWN, never 0 and never unlimited.
 //!
 //! The previous ceiling lives between board passes in `<state root>/.state/local-meter-ceiling.json` (read by [`read_prev`],
@@ -52,17 +52,17 @@ pub fn meter_path(home: &Path, s: &Settings) -> PathBuf {
     }
 }
 
-/// The per-lane tok/s bar (`capacity.local_min_lane_tps`, shipped 20).
-fn min_lane_tps(s: &Settings) -> f64 {
-    s.number("capacity.local_min_lane_tps").unwrap_or(DEFAULT_MIN_LANE_TPS)
+/// The per-lane tok/s bar (shipped 20); formerly `capacity.local_min_lane_tps`.
+fn min_lane_tps(_s: &Settings) -> f64 {
+    DEFAULT_MIN_LANE_TPS
 }
 
 /// The authorized ceiling a measured one never passes: the seat's cap, or an uncapped seat's
-/// `fleetd_infra::DECLARED_UNCAPPED_WIDTH` (12), never unlimited.
-fn authorized_cap(seat: &Seat<'_>, _s: &Settings) -> Option<i64> {
+/// `subagent_cap.declared_uncapped_width` (shipped 12), never unlimited.
+fn authorized_cap(seat: &Seat<'_>, s: &Settings) -> Option<i64> {
     match seat.cap {
         Some(n) => Some(n),
-        None if seat.uncapped => Some(fleetd_infra::DECLARED_UNCAPPED_WIDTH),
+        None if seat.uncapped => s.number("subagent_cap.declared_uncapped_width").filter(|n| *n >= 1.0).map(|n| n as i64),
         None => None,
     }
 }
@@ -266,8 +266,7 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
     // With no meter file at all, the shares held say who is on a card.
     let on_card = |x: &&Seat<'_>| if rows.is_empty() { held(x.name).is_some() } else { rows.contains(&x.name) };
     let families: BTreeSet<&str> = seats.iter().filter(on_card).filter_map(|x| x.family).collect();
-    let step = s.number("capacity.lane_step_max").or_else(|| Settings::empty().number("capacity.lane_step_max"))
-        .filter(|n| *n >= 1.0).map(|n| n as i64);
+    let step = crate::modes::LANE_STEP_MAX;
     for family in families {
         let users: Vec<&Seat<'_>> = seats.iter().filter(|x| x.family == Some(family)).collect();
         let (sharers, others): (Vec<&Seat<'_>>, Vec<&Seat<'_>>) =
@@ -297,7 +296,7 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
                     _ => {
                         let all = Seat { running: Some(running), ..Seat::default() };
                         let got = next_ceiling(&all, prev.as_ref().map(|p| p.0), Ok(&row), s).cap.unwrap_or(1);
-                        prev.map_or(got, |(had, _)| got.min(had.max(running + step.unwrap_or(1))))
+                        prev.map_or(got, |(had, _)| got.min(had.max(running + step)))
                     }
                 };
                 next.insert(key, (lanes, stamp.clone()));
@@ -332,14 +331,14 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
                     // With no queue, leave one place. follow_work still charges any draining runners.
                     let ready = x.need.unwrap_or(0);
                     let demand = if ready > 0 { x.running.unwrap_or(0).saturating_add(ready) } else { 1 };
-                    let top = if same { from } else { step.map_or(demand, |k| from.saturating_add(k)) };
+                    let top = if same { from } else { from.saturating_add(step) };
                     // Even when not every seat fits a cushion, fill up to one for an idle seat, never beyond it.
                     Seat { need: Some(demand), cap: Some(top.min(demand)), step_from: Some(from), ..(*x).clone() }
                 }).collect();
                 // A spare lane per seat must not force a larger cut elsewhere. Keep the
                 // step alone if that fits; only a tighter budget forces a faster drop.
                 let minimum = |x: &Seat<'_>| {
-                    step.map_or(0, |k| (x.step_from.unwrap_or(0) - k).max(0)).min(x.cap.unwrap_or(0))
+                    (x.step_from.unwrap_or(0) - step).max(0).min(x.cap.unwrap_or(0))
                 };
                 let cushion = |x: &Seat<'_>| {
                     if x.cap == x.step_from { x.step_from.unwrap_or(0) } else { minimum(x).max(1) }
@@ -358,7 +357,7 @@ fn share_cards<'a>(ceilings: &mut BTreeMap<String, Ceiling>, next: &mut BTreeMap
                 };
                 // When even one each will not fit, a real row beats an idle seat's single place.
                 let active: BTreeSet<_> = sharers.iter().filter(|x| x.need > Some(0) || x.running > Some(0)).map(|x| x.name).collect();
-                let split = crate::ceilings::follow_work(&open.iter().collect::<Vec<_>>(), room, &BTreeMap::new(), start, step, &|name| active.contains(name));
+                let split = crate::ceilings::follow_work(&open.iter().collect::<Vec<_>>(), room, &BTreeMap::new(), start, Some(step), &|name| active.contains(name));
                 for x in &sharers {
                     let share = split[x.name];
                     next.insert(card_key(x.name), (share, stamp.clone()));

@@ -238,7 +238,7 @@ impl Poster<'_> {
             Some(t) => t.trim_start_matches('@').to_owned(),
             None => {
                 if chosen_room
-                    || crate::address::broadcast(text, true, false)
+                    || crate::address::broadcast(text, self.settings.flag("wake.broadcast_lead_only"), false)
                 {
                     return None;
                 }

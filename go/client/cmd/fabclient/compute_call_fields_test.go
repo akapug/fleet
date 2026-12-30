@@ -14,75 +14,7 @@ import (
 	"testing"
 
 	"github.com/akapug/fleet/client/internal/fabd"
-	"github.com/akapug/fleet/client/internal/proto"
 )
-
-func startFakeServerWithFeatures(
-	t *testing.T,
-	rootDir, project, repo string,
-	features []string,
-	handler func(conn net.Conn, req map[string]any) (map[string]any, bool),
-) *fakeServer {
-	t.Helper()
-	sockDir, err := os.MkdirTemp("/tmp", "fab-r1-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
-	sock := filepath.Join(sockDir, "fabd.sock")
-	ln, err := net.Listen("unix", sock)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-
-	if err := os.MkdirAll(rootDir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	tokPath := filepath.Join(rootDir, "token")
-	if err := os.WriteFile(tokPath, []byte("test-token\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	conf, _ := json.Marshal(map[string]any{
-		"socket":     sock,
-		"token_file": tokPath,
-		"project":    project,
-		"repo":       repo,
-	})
-	if err := os.WriteFile(filepath.Join(rootDir, "fabd-client.json"), conf, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	featCopy := append([]string{}, features...)
-	srv := &fakeServer{root: rootDir, sock: sock, ln: ln}
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				var hello map[string]any
-				if err := proto.ReadFrame(c, &hello); err != nil || hello["op"] != "hello" {
-					return
-				}
-				if err := proto.WriteFrame(c, map[string]any{"ok": true, "proto": 1, "features": featCopy}); err != nil {
-					return
-				}
-				var req map[string]any
-				if err := proto.ReadFrame(c, &req); err != nil {
-					return
-				}
-				srv.calls.Add(1)
-				reply, send := handler(c, req)
-				if send && reply != nil {
-					_ = proto.WriteFrame(c, reply)
-				}
-			}(conn)
-		}
-	}()
-	return srv
-}
 
 func TestRow1FabTestHubPortAndRequireParity(t *testing.T) {
 	hubPortEnv(t)
@@ -428,7 +360,7 @@ func TestRow1FabTestQuietNodeParity(t *testing.T) {
 	// 1. Server advertising placement-quiet/1 receives placement.quiet=true.
 	var withQuietSubmit map[string]any
 	rootWith := filepath.Join(t.TempDir(), "root-with-quiet")
-	startFakeServerWithFeatures(t, rootWith, "demo", "repo", []string{fabd.PlacementQuiet}, func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+	startFakeServerFeatures(t, rootWith, "demo", "repo", []string{fabd.PlacementQuiet}, func(_ net.Conn, req map[string]any) (map[string]any, bool) {
 		switch req["op"] {
 		case "source.check":
 			return map[string]any{"ok": true, "held": true, "tree": tree}, true
@@ -454,7 +386,7 @@ func TestRow1FabTestQuietNodeParity(t *testing.T) {
 	// 2. Older server without placement-quiet/1 still succeeds and fitted() strips placement.quiet.
 	var withoutQuietSubmit map[string]any
 	rootWithout := filepath.Join(t.TempDir(), "root-without-quiet")
-	startFakeServerWithFeatures(t, rootWithout, "demo", "repo", []string{}, func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+	startFakeServerFeatures(t, rootWithout, "demo", "repo", []string{}, func(_ net.Conn, req map[string]any) (map[string]any, bool) {
 		switch req["op"] {
 		case "source.check":
 			return map[string]any{"ok": true, "held": true, "tree": tree}, true
@@ -969,7 +901,7 @@ func TestWorkKindReachesOnlyAFabdWithTheTable(t *testing.T) {
 	}{{"with", []string{fabd.WorkKinds}, "browser"}, {"without", []string{}, nil}} {
 		var submit map[string]any
 		root := filepath.Join(t.TempDir(), "root-"+tc.name)
-		startFakeServerWithFeatures(t, root, "demo", "repo", tc.features, func(_ net.Conn, req map[string]any) (map[string]any, bool) {
+		startFakeServerFeatures(t, root, "demo", "repo", tc.features, func(_ net.Conn, req map[string]any) (map[string]any, bool) {
 			switch req["op"] {
 			case "source.check":
 				return map[string]any{"ok": true, "held": true, "tree": tree}, true

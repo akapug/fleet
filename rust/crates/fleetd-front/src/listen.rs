@@ -1,9 +1,9 @@
 
-pub use fleetd_infra::accept::{bind, bind_with_mode, identity, unlink_own, via_dir, SUN_PATH_BYTES};
+pub use fleetd_infra::accept::{bind, identity, unlink_own, via_dir, SUN_PATH_BYTES};
 
 use std::fs::{self, DirBuilder};
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Component, Path, PathBuf};
 
@@ -77,21 +77,11 @@ pub(crate) fn home_from_global(global: &Path) -> Option<&Path> {
 }
 
 pub fn check_private(dir: &Path) -> Result<(), String> {
-    check_private_for_isolation(dir, false)
-}
-
-pub fn check_private_for_isolation(dir: &Path, allow_group_traverse: bool) -> Result<(), String> {
     let meta = fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let uid = fleetd_infra::peer::effective_uid();
-    let forbidden = if allow_group_traverse { 0o067 } else { 0o077 };
-    if !meta.is_dir() || meta.uid() != uid || meta.mode() & forbidden != 0 {
-        let expected = if allow_group_traverse {
-            "mode 0700 or 0710"
-        } else {
-            "mode 0700"
-        };
+    if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
         return Err(format!(
-            "{} must be a directory owned by uid {uid} with {expected}",
+            "{} must be a directory owned by uid {uid} with mode 0700",
             dir.display()
         ));
     }
@@ -180,60 +170,14 @@ pub const ALIAS_LINKS: [&str; 2] = ["fleetd-seat.sock", "fleetd-seat-pilot.sock"
 /// The socket path beneath a checked state root, its `run/` made private if absent and the seat socket aliases laid
 /// (create-only, never retargeting one that is already there).
 pub fn prepare(state_root: &Path) -> Result<PathBuf, String> {
-    prepare_for_isolation(state_root, false)
-}
-
-fn tighten_leftover_isolation_mode(dir: &Path) {
-    let Ok(meta) = fs::symlink_metadata(dir) else { return; };
-    let uid = fleetd_infra::peer::effective_uid();
-    let mode = meta.mode();
-    if meta.is_dir()
-        && !meta.file_type().is_symlink()
-        && meta.uid() == uid
-        && (mode & 0o067 == 0)
-        && (mode & 0o010 != 0)
-        && fs::canonicalize(dir).ok().as_deref() == Some(dir)
-    {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode & !0o010));
+    check_private(state_root)?;
+    let run = state_root.join(SOCKET_REL[0]);
+    match DirBuilder::new().mode(0o700).create(&run) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(format!("{}: {e}", run.display())),
     }
-}
-
-pub fn prepare_for_isolation(state_root: &Path, allow_group_traverse: bool) -> Result<PathBuf, String> {
-    prepare_in(state_root, None, allow_group_traverse)
-}
-
-pub fn prepare_in(
-    state_root: &Path,
-    socket_dir: Option<&Path>,
-    allow_group_traverse: bool,
-) -> Result<PathBuf, String> {
-    let run = match socket_dir {
-        Some(dir) => {
-            check_private(state_root)?;
-            if !allow_group_traverse {
-                tighten_leftover_isolation_mode(dir);
-            }
-            check_private_for_isolation(dir, allow_group_traverse)?;
-            dir.to_path_buf()
-        }
-        None => {
-            if !allow_group_traverse {
-                tighten_leftover_isolation_mode(state_root);
-            }
-            check_private_for_isolation(state_root, allow_group_traverse)?;
-            let run = state_root.join(SOCKET_REL[0]);
-            match DirBuilder::new().mode(0o700).create(&run) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-                Err(e) => return Err(format!("{}: {e}", run.display())),
-            }
-            if !allow_group_traverse {
-                tighten_leftover_isolation_mode(&run);
-            }
-            check_private_for_isolation(&run, allow_group_traverse)?;
-            run
-        }
-    };
+    check_private(&run)?;
     for name in ALIAS_LINKS {
         let alias = run.join(name);
         if alias.symlink_metadata().is_err() {
@@ -241,15 +185,6 @@ pub fn prepare_in(
         }
     }
     Ok(run.join(SOCKET_REL[1]))
-}
-
-/// Resolve the front socket path honoring `front.socket_dir` in `<global>/settings.json`, else `<state_root>/run/fleetd.sock`.
-pub fn socket_path_for(global: &Path, state_root: &Path) -> PathBuf {
-    let settings = global.join(crate::settings::SETTINGS_FILE);
-    if let Ok(Some(dir)) = fleetd_infra::os_user::socket_dir_for_settings_file(&settings) {
-        return dir.join(SOCKET_REL[1]);
-    }
-    SOCKET_REL.iter().fold(state_root.to_path_buf(), |p, part| p.join(part))
 }
 
 /// A listener the service manager passed for exactly this path, or None when none was passed. The activation words are
@@ -380,6 +315,7 @@ fn adopt_listen_fd() -> UnixListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixStream;
 
     #[test]
@@ -491,41 +427,6 @@ mod tests {
         assert!(check_private(&dir).is_ok());
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(check_private(&dir).is_err());
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o710)).unwrap();
-        assert!(check_private(&dir).is_err());
-        assert!(check_private_for_isolation(&dir, true).is_ok());
-        for bad in [0o750, 0o730, 0o711] {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(bad)).unwrap();
-            assert!(check_private_for_isolation(&dir, true).is_err(), "mode {bad:04o} must be refused");
-        }
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o710)).unwrap();
-        let run = dir.join("run");
-        DirBuilder::new().mode(0o710).create(&run).unwrap();
-        assert!(prepare_for_isolation(&dir, false).is_ok(), "0710 must tighten back to 0700 on unenrol restart");
-        assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
-        assert_eq!(fs::symlink_metadata(&run).unwrap().mode() & 0o777, 0o700);
-
-        let sock_dir = private_dir("g5sockdir");
-        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o710)).unwrap();
-        let bound = prepare_in(&dir, Some(&sock_dir), true).expect("0710 socket_dir with 0700 state_root");
-        assert_eq!(bound, sock_dir.join(SOCKET_REL[1]));
-        assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700, "state_root stays 0700");
-        assert_eq!(fs::symlink_metadata(&sock_dir).unwrap().mode() & 0o777, 0o710, "socket_dir keeps 0710");
-        for alias in ALIAS_LINKS {
-            assert_eq!(fs::read_link(sock_dir.join(alias)).unwrap(), PathBuf::from(SOCKET_REL[1]));
-        }
-        // Widened state_root is still refused when front.socket_dir is set, and overly broad socket_dir is refused.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o710)).unwrap();
-        assert!(prepare_in(&dir, Some(&sock_dir), true).is_err(), "state_root must remain 0700 with front.socket_dir");
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o750)).unwrap();
-        assert!(prepare_in(&dir, Some(&sock_dir), true).is_err(), "0750 socket_dir must be refused");
-        let _ = fs::remove_dir_all(&sock_dir);
-        for bad in [0o750, 0o730, 0o711, 0o755] {
-            fs::set_permissions(&dir, fs::Permissions::from_mode(bad)).unwrap();
-            assert!(prepare_for_isolation(&dir, false).is_err(), "mode {bad:04o} must never be auto-repaired");
-            assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, bad);
-        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

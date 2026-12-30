@@ -63,6 +63,10 @@ impl Watch {
         }
         let home = &self.binds.fleet_home;
         tell(&home.join("_global/land.past.json"), all, &conf.main_watch_seat_paths, now_ms, &|project, text, key| {
+            // Where people keep main every commit comes by their hand, and that is no alarm.
+            if crate::land::kept_main::keeps(home, &self.binds.fab_home, project).unwrap_or(false) { // fail-open-allow: unread, the room is told as before
+                return Ok(());
+            }
             let door = self.room.as_ref().ok_or("this front has no way into a room")?;
             door.post(&crate::land::stand::room_of(home, &self.binds.fab_home, project)?, text, key)
         })

@@ -1,23 +1,27 @@
 (()=>{
 const D=document,$=(s,d=D)=>d.querySelector(s),all=(s,d=D)=>[...d.querySelectorAll(s)],el=(t,c,w="")=>Object.assign(D.createElement(t),{className:c,textContent:w});
-const on=D.addEventListener.bind(D),cap={capture:true,passive:true},ds=e=>e?.dataset,cl=(e,s)=>e?.closest?.(s),topOf=e=>e.getBoundingClientRect().top,R="#rows",A="article[data-id]",RA=R+" "+A;
-const pn=()=>$("[data-live]"),rm=()=>$(".room[data-room]"),tx=()=>$("form.post textarea"),ro=id=>$(R+' [data-id="'+CSS.escape(id)+'"]');
+const on=D.addEventListener.bind(D),cap={capture:true,passive:true},ds=e=>e?.dataset,cl=(e,s)=>e?.closest?.(s),topOf=e=>e.getBoundingClientRect().top,no=e=>e.preventDefault(),R="#rows",A="article[data-id]",RA=R+" "+A;
+const pn=d=>$("[data-live]",d),rm=()=>$(".room[data-room]"),tx=()=>$("form.post textarea"),ro=id=>$(R+' [data-id="'+CSS.escape(id)+'"]');
 const kp=(k,v)=>{try{return v===undefined?localStorage[k]:(localStorage[k]=v);}catch{}};
-const lp=location.pathname,dec=decodeURIComponent;
-if(pn())kp("fleet.chat.room",dec(lp.slice(6)));
+const L=location,lp=L.pathname;
+if(pn())kp("fleet.chat.room",decodeURIComponent(lp.slice(6)));
 else if($(".room>.notice.warn"))kp("fleet.chat.room","");
-else if(!pn()&&!location.search&&$(".raildrag")?.offsetWidth){
+else if(!L.search&&$(".raildrag")?.offsetWidth){
   // His last room may be on another tab, so it is opened by its name; a room that is gone is forgotten above.
   const n=kp("fleet.chat.room")||ds($(".items")).first;
-  if(n&&!$(".notice.warn"))location.replace("/chat/"+encodeURIComponent(n));
+  if(n&&!$(".notice.warn"))L.replace("/chat/"+encodeURIComponent(n));
 }
-if(location.hash=="#start")$("#start").open=true;
+if(L.hash=="#start")$("#start").open=true;
+const show=a=>{while(a=cl(a.parentNode,"details"))a.open=true};
+// The rows open at their newest; at a message that the address names only a shared room does (console_shared.js).
+const bottom=()=>{const r=$(R);if(!r)return;r.scrollTop=r.scrollHeight;if(getComputedStyle(r).overflowY=="visible")r.lastElementChild?.scrollIntoView()};
+bottom();
 $("#new:not(.room:has(.exchanges) *)")?.scrollIntoView();
 const low=r=>r.scrollHeight-r.scrollTop-r.clientHeight<40;
 let end,early,top=0;
 // While he answers a sentence of it, the rows stand still: his next tap finds the words where he sees them,
 // and Latest shows when there is more below.
-const free=()=>!ds($("form[data-seat]"))?.quote&&!/^> /m.test($("form.post textarea")?.value),follow=()=>end&&free();
+const free=()=>!ds($("form[data-seat]"))?.quote&&!/^> /m.test(tx()?.value),follow=()=>end&&free();
 const sized=new ResizeObserver(()=>{lt();if(follow())bottom();});
 const lt=()=>{const r=$(R),b=$(".jump");if(b){b.hidden=end=low(r)||follow()&&r.scrollTop>=top;if(end)b.textContent="Latest";}top=r?.scrollTop;};
 // Down because he asked: what grows before the browser says it scrolled does not leave him above the end.
@@ -27,20 +31,19 @@ on("click",async ev=>{
   const t=ev.target,row=cl(t,"article");
   if(t.matches(".jump"))down();
   // The older rows come above what he reads, which stays where it is (draw).
-  else if(t.matches("[data-earlier]")){ev.preventDefault();history.replaceState(null,"",t.href);t.textContent="Loading…";early=1;pull();}
+  else if(t.matches("[data-earlier]")){no(ev);history.replaceState(null,"",t.href);t.textContent="Loading…";early=t;pull();}
   else if(t.matches(".whole")){
-    ev.preventDefault();
-    if("cut" in ds(t)&&!await full([row]))return location.assign(t.href);
+    no(ev);
+    if("cut" in ds(t)&&!await full([row]))return L.assign(t.href);
     flip(row,!row.matches(".open"));
   }else if(cl(t,".quote,[data-to],.meta>button")){
     // A count of replies goes on to the next one with each press; the reply's quote leads back.
     const id=ds(cl(t,"[data-to]"))?.to||ds(row)?.reply,r=all(R+' [data-reply="'+ds(row)?.id+'"]'),to=t.type?r[((t.n=-~t.n)-1)%r.length]:id&&ro(id);
-    if(!row)ev.preventDefault();
-    if(to){show(to);to.scrollIntoView({block:"center"});const c=to.classList;c.add("flash");setTimeout(()=>c.remove("flash"),1500);}
+    if(!row)no(ev);
+    if(to){show(to);to.scrollIntoView({block:"center"});const c=to.classList;c.add("flash");setTimeout(()=>c.remove("flash"),1500)}
   }
 });
 const like=(o,a,...ks)=>ks.forEach(k=>{if(k in ds(a))ds(o)[k]=ds(a)[k];else delete ds(o)[k];});
-const show=a=>{while(a=cl(a.parentNode,"details"))a.open=true;};
 const flip=(a,o)=>{a.classList.toggle("open",o);a.classList.toggle("shut",!o);$(".whole",a).textContent=o?"Show less":"Show more";};
 // The whole text of messages the page carries only the start of; false when one could not be had.
 const full=async rows=>{
@@ -81,17 +84,19 @@ const newest=()=>idOf(all(".exchanges>[data-t^=said]").pop());
 let held;
 // Words he marked in the agent's own turns, or his finger on an agent's lane (console_box.js), which a draw makes anew: it
 // waits until he lets go. Marks in a row are kept (draw).
-const marks=()=>{const s=getSelection();return window.finger||!s.isCollapsed&&[s.anchorNode,s.focusNode].some(n=>cl(n?.nodeType===1?n:n?.parentNode,R+" .turn"));};
+const marks=()=>{const s=getSelection();return window.finger||!s.isCollapsed&&[s.anchorNode,s.focusNode].some(n=>cl(n?.nodeType==1?n:n?.parentNode,R+" .turn"));};
 on("selectionchange",()=>{if(held&&!marks()){held=0;pull();}});
 async function draw(){
-  const was=win,arr=[...fl].filter(a=>a.done),pg=await load(location.href),now=pn(),next=pg&&$("[data-live]",pg),r=$(R);
-  if(was!==win)return draw();
-  if(!now||off(pg)||!next)return;
+  const was=win,page=early,arr=[...fl].filter(a=>a.done),pg=await load(L.href),now=pn(),next=pg&&pn(pg),r=$(R);
+  if(was!=win)return draw();
+  // A press during load queued its own draw, even on a retry at the same URL.
+  if(page!=early)return;
+  if(!now||off(pg)||!next){if(early)early.textContent="Earlier messages";early=0;return;}
   if(marks()){held=1;return;}
-  if(!$("form.post",next)!==!tx()||!fl.size&&renew(pg))return location.reload();
+  if(!$("form.post",next)!==!tx()||!fl.size&&renew(pg))return L.reload();
   arr.forEach(a=>fl.delete(a));
   lt();
-  const stay=!early&&follow()&&!$(".reacts:hover"),edge=topOf(r),views=all(B,r).filter(a=>!cl(a,"details:not([open])")&&a.getBoundingClientRect().bottom>edge&&topOf(a)<edge+r.clientHeight),tops=new Map(views.map(a=>[idOf(a),topOf(a)]));
+  const stay=!early&&follow()&&!$(".reacts:hover"),edge=topOf(r),views=all(B,r).filter(a=>!cl(a,"details:not([open])")&&a.getBoundingClientRect().bottom>edge&&topOf(a)<edge+r.clientHeight),seen=new Map(views.map(a=>[idOf(a),[a,topOf(a)]]));
   const said=newest(),folds=new Map(all("details",r).map(d=>[fold(d),d.open])),long=new Set(all("[data-t].open",r).map(idOf));
   // Moving a row drops the words he has marked in it, and with them the Quote button.
   const m=getSelection(),sel=!m.isCollapsed&&[m.anchorNode,m.anchorOffset,m.focusNode,m.focusOffset];
@@ -109,23 +114,23 @@ async function draw(){
   $(".items").replaceChildren(...$(".items",pg).childNodes);
   const side=$(".side",pg);if(side){$(".side")?.remove();$(".chat").append(side);}
   like(now,next,"gen","unread","live");
-  D.title=pg.title;$("link[rel=icon]").href=$("link[rel=icon]",pg).href;
+  const i="link[rel=icon]";D.title=pg.title;$(i).href=$(i,pg).href;
   settle();
   if(sel&&sel[0].isConnected&&sel[2].isConnected)m.setBaseAndExtent(...sel);
-  const seen=new Map(views.map(a=>[idOf(a),a])),kept=stay?[]:all(B,r).filter(a=>seen.has(idOf(a))),same=kept[0];
+  const kept=stay?[]:all(B,r).filter(a=>seen.has(idOf(a))),same=kept[0];
   if(stay)bottom();
   else{
     end=false;
     // What he reads stays as he reads it, also once it is an earlier remark: open, and whole.
     for(const a of kept){
-      const o=seen.get(idOf(a)),words=$(".txt",o);
+      const [o]=seen.get(idOf(a)),words=$(".txt",o);
       show(a);
       if(!a.matches(".turn"))continue;
       const t=$(".txt",a);
       if(words?.textContent.startsWith(t.textContent))t.replaceWith(words);
       if(a.matches(".long")&&!o.matches(".long:not(.open)"))flip(a,true);
     }
-    if(same)r.scrollTop+=topOf(same)-tops.get(idOf(same));
+    if(same)r.scrollTop+=topOf(same)-seen.get(idOf(same))[1];
   }
   lt();wide();
   if(!end&&said&&newest()!=said)$(".jump").textContent="New answer";
@@ -149,7 +154,7 @@ const ls=()=>{
 };
 on("visibilitychange",ls);
 if(pn())refresh=pull;
-const voice=()=>{if(!voice.on&&$(".room[data-voice]")){voice.on=1;import("/console_voice.js").catch(()=>{voice.on=0})}};
+const voice=()=>$(".room[data-voice]")&&import("/console_voice.js");
 // Taps on an agent's words, and pictures: in the rows, or waiting in the box.
 const boxed=()=>{if($("form[data-seat],[data-pic]")||kp("fleet.pics."+lp)||/\[image /.test(tx()?.value))import("/console_box.js");};
 const rd=()=>{const r=$(R);lt();if(r)sized.observe(r);rl();of();ls();wr();voice();wide();boxed();};
@@ -188,9 +193,9 @@ const sr=row=>{
 // The one react bar: the room's reactions and Reply, moved to whichever message is pointed at or tapped.
 const bar=el("span","reacts"),rx=async(row,e)=>{const w=await send("react",{room:ds(rm()).room,id:ds(row).id,emoji:e});say(w);if(!w)pull();};
 const sb=row=>{
-  const r=rm();
+  const r=ds(rm());
   if(!row||!r||bar.parentNode==row.firstChild)return;
-  const xs=(ds(r).reacts+(ds(r).dm?"":" Reply")).trim().split(" ").filter(Boolean);
+  const xs=(r.reacts+(r.dm?"":" Reply")).trim().split(" ").filter(Boolean);
   if(!xs.length)return;
   bar.replaceChildren(...xs.map(e=>Object.assign(el("button","react",e),{title:e=="Reply"?e+" to this message":"React "+e})));
   row.firstChild.append(bar);
@@ -198,9 +203,9 @@ const sb=row=>{
 // Never by a finger: the bar would come under it, and the tap would press a reaction.
 on("pointerover",ev=>ev.pointerType=="mouse"&&sb(cl(ev.target,RA)));
 on("click",ev=>{
-  const p=cl(ev.target,".rx-pill");
+  const t=ev.target,p=cl(t,".rx-pill");
   if(p){const r=cl(p,A);if(r&&rm())rx(r,ds(p).emoji);return;}
-  if(!cl(ev.target,"button")&&cl(ev.target,".meta"))sb(cl(ev.target,RA));
+  if(!cl(t,"button")&&cl(t,".meta"))sb(cl(t,RA));
 });
 bar.onclick=ev=>{
   const e=cl(ev.target,"button")?.textContent,row=cl(bar,"article");
@@ -208,17 +213,17 @@ bar.onclick=ev=>{
   else if(e)rx(row,e);
 };
 const tok=t=>{
-  const m=/(^|\s)@([\w.-]*)$/.exec(t.value.slice(0,t.selectionStart));
-  return m&&{frag:m[2].toLowerCase(),start:t.selectionStart-m[2].length,end:t.selectionStart};
+  const s=t.selectionStart,m=/(^|\s)@([\w.-]*)$/.exec(t.value.slice(0,s));
+  return m&&{frag:m[2].toLowerCase(),start:s-m[2].length,end:s};
 };
 function drawAc(t){
   const k=t&&tok(t);
-  ac=k?pn().dataset.names.split(" ").filter(n=>n&&n.toLowerCase().startsWith(k.frag)).slice(0,8):[];
+  ac=k?ds(pn()).names.split(" ").filter(n=>n&&n.toLowerCase().startsWith(k.frag)).slice(0,8):[];
   $(".ac")?.remove();
   if(!ac.length)return;
   aci=Math.min(aci,ac.length-1);
   const box=el("div","ac");
-  box.append(...ac.map((n,i)=>Object.assign(el("div",i==aci?"on":"","@"+n),{onpointerdown:e=>{e.preventDefault();pk(t,i);}})));
+  box.append(...ac.map((n,i)=>Object.assign(el("div",i==aci?"on":"","@"+n),{onpointerdown:e=>{no(e);pk(t,i);}})));
   t.form.before(box);
 }
 const pk=(t,i)=>{const k=tok(t);if(k)t.setRangeText(ac[i]+" ",k.start,k.end,"end");drawAc();};
@@ -234,12 +239,12 @@ on("keydown",ev=>{
   else if(k=="Escape"){if(n)drawAc();else sr(null);}
   else if(k=="Enter"&&!ev.shiftKey&&!ev.isComposing)t.form.requestSubmit();
   else return;
-  ev.preventDefault();
+  no(ev);
 });
 on("submit",async ev=>{
   const f=ev.target,m=ds(f),p=m.createRoom||m.createMeld||m.createDm;
   if(p){
-    ev.preventDefault();
+    no(ev);
     const x=new FormData(f),e=await send(p,p[0]=="m"?{seats:x.getAll("seat"),topic:x.get("topic")}:Object.fromEntries(x));
     if(e)return $(".said",f).textContent=e;
     if(ans.note)sessionStorage.said=told;
@@ -247,8 +252,8 @@ on("submit",async ev=>{
     return
   }
   const t=tx(),words=t?.value.trim(),was=rp;
-  if(t?.form!==f)return;
-  ev.preventDefault();
+  if(t?.form!=f)return;
+  no(ev);
   if(!words)return;
   const a=el("article","mine pending");
   a.append(el("div","meta","sending…"),el("div","txt",words.replace(/\[image [^\]]*\/chat-images\/[^\]]*\]/g,"[picture]")));ds(a).words=words;fl.add(a);$(R).append(a);down();
@@ -258,16 +263,16 @@ on("submit",async ev=>{
   const mine=JSON.stringify([words,to,once]),{seat}=m;
   kp(uk,mine);t.value="";keep();sr(rp=null);drawAc();say("");
   const why=await send(seat?"dm":to?"reply":"chat",{room:ds(rm())?.room,seat,to,text:words,once});
-  if(!why){if(kp(uk)===mine)kp(uk,"");a.done=1;keep();if(win||ans?.context||ans?.note)say("",told);return pull();}
+  if(!why){if(kp(uk)==mine)kp(uk,"");a.done=1;keep();if(win||ans?.context||ans?.note)say("",told);return pull();}
   fl.delete(a);a.remove();t.value=words+(t.value&&"\n"+t.value);rp=was;keep();D.dispatchEvent(new Event("fleet:back"));
-  say(why===LOST?"No answer. Check the room before sending again.":"Not sent: "+why);pull();
+  say(why==LOST?"No answer. Check the room before sending again.":"Not sent: "+why);pull();
 });
 const seen=async ev=>{
-  const r=rm(),at=ds(r)?.unread&&ds(r).room+"@"+ds(r).unread;
+  const d=ds(rm()),at=d?.unread&&d.room+"@"+d.unread;
   if(win||!at||!ev.isTrusted||D.hidden||!D.hasFocus()||at===ak)return;
   ak=at;
-  if(await send("chat/read",{room:ds(r).room,rows:+ds(r).unread}))ak="";
-  else{delete ds(r).unread;all(".room h2 .pill, [data-read]").forEach(e=>e.remove());}
+  if(await send("chat/read",{room:d.room,rows:+d.unread}))ak="";
+  else{delete d.unread;all(".room h2 .pill, [data-read]").forEach(e=>e.remove());}
 };
 for(const k of["click","keydown","wheel","touchmove"])on(k,seen,cap);
 // task/357: one press for the tab he has open — the whole tab as seen up to the drawing of this page, then the list
@@ -275,11 +280,11 @@ for(const k of["click","keydown","wheel","touchmove"])on(k,seen,cap);
 on("click",async ev=>{
   const b=cl(ev.target,"[data-markall]");
   if(!b||!ev.isTrusted)return;
-  ev.preventDefault();
-  const why=await send("chat/read",{tab:ds(b).tab,drawn:Number(ds(b).drawn)});
-  if(why){say("Not marked as seen: "+why);return;}
+  no(ev);
+  const why=await send("chat/read",{tab:ds(b).tab,drawn:+ds(b).drawn});
+  if(why)return say("Not marked as seen: "+why);
   b.remove();
-  await pull();
+  $(R)?await pull():L.reload();
 });
 // What the page before this one was told of the message that opened this room.
 if(sessionStorage.said){say("",sessionStorage.said);delete sessionStorage.said;}

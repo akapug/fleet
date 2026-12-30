@@ -29,6 +29,7 @@ pub mod capverbs;
 pub mod clock;
 pub mod codexbudget;
 pub mod codexautoreset;
+pub mod codexreset;
 pub mod contextcost;
 pub mod codexstore;
 pub mod codexverbs;
@@ -108,7 +109,7 @@ pub type RunningReader =
 /// The duty this crate owns, as PLAN.md names it.
 pub const DUTY: &str = "planner, capacity, creds, quota";
 
-pub const VERBS: [&str; 20] = [
+pub const VERBS: &[&str] = &[
     "accounts", "accounts names", "accounts short", "accounts store",
     "autoswitch", "burn", "capacity", "codex capacity", "codex list", "codex pool", "codex pooled", "codex unpool", "creds",
     "offpeak", "q context-cost", "q cost", "q family-lanes", "q width",
@@ -142,6 +143,7 @@ pub struct Seams {
     pub trunk: Option<planlead::Trunk>,
     /// Duty 8's handoff door, by which the lead's tick moves a ready row to a seat with room.
     pub hand: Option<rowmove::Hand>,
+    pub forgotten: Option<planlead::Forgotten>,
 }
 
 /// Duty 10 on the front's seam, serving one state root, with its resident reading.
@@ -195,7 +197,7 @@ impl Planner {
             tasks: sources.tasks.clone(),
             lands: sources.lands.clone(),
         }));
-        Planner {
+        let planner = Planner {
             state_root: state_root.to_path_buf(),
             resident,
             sources,
@@ -214,13 +216,26 @@ impl Planner {
             codex_budget_live: false,
             codex_budget_home: None,
             codex_budget: std::sync::Mutex::new(None),
-        }
+        };
+        planner.set_board_budget_s(board::BOARD_BUDGET_S);
+        planner.set_board_fresh_s(board::BOARD_FRESH_S);
+        planner
     }
 
     /// Use the front's settings product, including its authored project registry, for scoped cap writes.
     pub fn with_settings(mut self, settings: Arc<fleetd_store::SettingsDuty>) -> Self {
         self.settings = Some(settings);
         self
+    }
+
+    /// Test-only override for the board wait budget (default 8 s).
+    pub fn set_board_budget_s(&self, secs: f64) {
+        self.board_budget.set_budget_s(secs);
+    }
+
+    /// Test-only override for the board fresh-cache window (default 30 s; 0 reads every call).
+    pub fn set_board_fresh_s(&self, secs: f64) {
+        self.board_budget.set_fresh_s(secs);
     }
 
     /// Configure the dedicated off-clock Codex budget worker, started on `Duty::serving` when `live` is true.
@@ -309,6 +324,7 @@ impl Planner {
                     full_rows: self.sources.full_rows.clone(),
                     lands: self.sources.lands.clone(),
                     carried: self.sources.carried.clone(),
+                    forgotten: seams.forgotten.clone(),
                 })),
             }),
             (key429::alarm::PASS_ID, Mount {
@@ -441,7 +457,7 @@ impl Duty for Planner {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     fn call(&self, call: &Call<'_>) -> Result<Value, Refusal> {
@@ -659,6 +675,10 @@ mod caller_seat_tests {
 #[cfg(test)]
 #[path = "../../../testsupport/wait.rs"]
 mod testwait;
+// The one-shot loopback listener for wire tests (rust/testsupport/loopback.rs).
+#[cfg(test)]
+#[path = "../../../testsupport/loopback.rs"]
+mod loopback;
 
 /// The unit tests' allocator: System's, counting each thread's heap high water for the ledger-stream memory teeth.
 #[cfg(test)]

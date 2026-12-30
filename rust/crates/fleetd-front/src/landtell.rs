@@ -14,6 +14,8 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::settings::read_setting_str;
+
 /// The machine sender a land's conflict DM is written from (VERIFY).
 const LAND: &str = "auto-land";
 /// The machine sender the bones kernel's wakes are written from (STATUS).
@@ -278,10 +280,7 @@ impl ActClose for ActCloseDoor {
         let store = ChatStore::new(&self.chat_dir, &self.state_root).with_settings_root(&self.global);
         let settings = fleetd_chat::settings::Settings::new(&self.global);
         let rows = sender_act_rows(&store, room, LAND)?;
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, room);
-        if let Some(why) = ack_fault {
-            return Err(why);
-        }
+        let acks = acks_of(&store, room)?;
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
         let mark = format!("fleet land, {project}:");
         let mut failed = Vec::new();
@@ -298,9 +297,7 @@ impl ActClose for ActCloseDoor {
             let back = after_mark.trim_start().split_once(" went out of ").is_some_and(|(out, _)| no_newer(out, lane));
             if !back && !refusal_for_lane(after_mark, lane) { continue }
             if already_acked(&store, &acks, &row.id, &row.seat) { continue }
-            let args = [row.id.clone(), "done".to_owned(), "--sha".to_owned(), sha.to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, None, None);
-            if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
+            ack_done(&acker, &row, Some(sha), None, &mut failed);
         }
         if let Err(why) = self.close_cures(&store, &acker, lane, sha, by) {
             failed.push(why);
@@ -315,10 +312,7 @@ impl ActClose for ActCloseDoor {
         let store = ChatStore::new(&self.chat_dir, &self.state_root).with_settings_root(&self.global);
         let settings = fleetd_chat::settings::Settings::new(&self.global);
         let rows = sender_act_rows(&store, room, LAND)?;
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, room);
-        if let Some(why) = ack_fault {
-            return Err(why);
-        }
+        let acks = acks_of(&store, room)?;
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
         // The ask is addressed to this reader; match by canonical name so aliases work.
         let mine: Vec<String> = fleetd_chat::ackop::mine_names(&store, seat)
@@ -341,9 +335,7 @@ impl ActClose for ActCloseDoor {
             let matches = sha.starts_with(asked_sha) || asked_sha.starts_with(sha);
             if !matches { continue }
             if already_acked(&store, &acks, &row.id, &row.seat) { continue }
-            let args = [row.id.clone(), "done".to_owned(), "--sha".to_owned(), sha.to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, None, None);
-            if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
+            ack_done(&acker, &row, Some(sha), None, &mut failed);
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
@@ -354,10 +346,7 @@ impl ActClose for ActCloseDoor {
         let store = ChatStore::new(&self.chat_dir, &self.state_root).with_settings_root(&self.global);
         let settings = fleetd_chat::settings::Settings::new(&self.global);
         let rows = sender_act_rows(&store, room, LAND)?;
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, room);
-        if let Some(why) = ack_fault {
-            return Err(why);
-        }
+        let acks = acks_of(&store, room)?;
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
         let mut failed = Vec::new();
         for row in rows {
@@ -376,9 +365,7 @@ impl ActClose for ActCloseDoor {
             if already_acked(&store, &acks, &row.id, &row.seat) {
                 continue;
             }
-            let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some("main is green again"), None);
-            if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
+            ack_done(&acker, &row, None, Some("main is green again"), &mut failed);
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
@@ -398,18 +385,13 @@ impl ActCloseDoor {
         }
         let Ok(dm) = store.resolve_dm_target(&dm_room(by)) else { return Ok(()) };
         let rows = sender_act_rows(store, &dm, BONES)?;
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(store, &dm);
-        if let Some(why) = ack_fault {
-            return Err(why);
-        }
+        let acks = acks_of(store, &dm)?;
         let mut failed = Vec::new();
         for row in rows {
             let red_on = row.text.split_once("cure-a-red: ").and_then(|(_, t)| t.split_once("your red on ")).and_then(|(_, t)| t.split_once(" at "));
             let ours = red_on.is_some_and(|(on, _)| no_newer(on.strip_prefix("main: went out: ").unwrap_or(on), lane));
             if !ours || already_acked(store, &acks, &row.id, &row.seat) { continue }
-            let args = [row.id.clone(), "done".to_owned(), "--sha".to_owned(), sha.to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, None, None);
-            if rc != 0 { failed.push(format!("{}: {}", row.id, notes.join(" "))) }
+            ack_done(acker, &row, Some(sha), None, &mut failed);
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
@@ -430,7 +412,7 @@ impl ActCloseDoor {
             .ok()
             .flatten()
             .filter(|s| !s.is_empty())
-            .or_else(|| read_integrator_seat(&self.global));
+            .or_else(|| read_setting_str(&self.global, "seats.integrator_seat"));
         let Some(granter) = granter else { return Ok(()) };
         let dm = match store.resolve_dm_target(&dm_room(&granter)) {
             Ok(r) => r,
@@ -440,10 +422,7 @@ impl ActCloseDoor {
         if rows.is_empty() {
             return Ok(());
         }
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(store, &dm);
-        if let Some(why) = ack_fault {
-            return Err(why);
-        }
+        let acks = acks_of(store, &dm)?;
         let team_tag = format!("(team:{project})");
         let lane_tag = format!("(lane: {lane})");
         let mut candidates: Vec<(LandActRow, String, bool)> = Vec::new();
@@ -489,24 +468,10 @@ impl ActCloseDoor {
             if !matched {
                 continue;
             }
-            let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(&why), None);
-            if rc != 0 {
-                failed.push(format!("{}: {}", row.id, notes.join(" ")));
-            }
+            ack_done(acker, &row, None, Some(&why), &mut failed);
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
-}
-
-fn read_integrator_seat(global: &Path) -> Option<String> {
-    let bytes = fleetd_infra::fs::read_regular(&global.join("settings.json")).ok()?;
-    let doc: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    doc.get("seats.integrator_seat")?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 fn parse_refusal_notice_body(after_recipient: &str) -> Option<(&str, &str)> {
@@ -547,10 +512,7 @@ pub(crate) fn refusal_notice_close(chat_dir: &Path, state_root: &Path, global: &
         if rows.is_empty() {
             return Ok(());
         }
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, &resolved);
-        if let Some(fault) = ack_fault {
-            return Err(fault);
-        }
+        let acks = acks_of(&store, &resolved)?;
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
         let mut failed = Vec::new();
         for row in rows {
@@ -568,11 +530,7 @@ pub(crate) fn refusal_notice_close(chat_dir: &Path, state_root: &Path, global: &
             if !parse_refusal_notice_body(after).is_some_and(|(refused, _)| refused.eq_ignore_ascii_case(caller)) {
                 continue;
             }
-            let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(why), None);
-            if rc != 0 {
-                failed.push(format!("{}: {}", row.id, notes.join(" ")));
-            }
+            ack_done(&acker, &row, None, Some(why), &mut failed);
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     })
@@ -599,6 +557,25 @@ fn no_newer(asked: &str, landed: &str) -> bool {
     !l.0.is_empty() && a.0 == l.0 && a.1 <= l.1
 }
 
+/// The shared ack index of `room`, its fault as Err.
+fn acks_of(store: &ChatStore, room: &str) -> Result<Arc<fleetd_chat::pending::AckMap>, String> {
+    let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(store, room);
+    ack_fault.map_or(Ok(acks), Err)
+}
+
+/// Render one `done` ack for `row` by its seat, and push the row's fault when rc is not 0. `sha` and `note` add
+/// their arguments only when given.
+fn ack_done(acker: &fleetd_chat::ackop::Acker<'_>, row: &LandActRow, sha: Option<&str>, note: Option<&str>, failed: &mut Vec<String>) {
+    let mut args = vec![row.id.clone(), "done".to_owned()];
+    if let Some(sha) = sha {
+        args.extend(["--sha".to_owned(), sha.to_owned()]);
+    }
+    let (_lines, notes, rc) = acker.render(&args, &row.seat, note, None);
+    if rc != 0 {
+        failed.push(format!("{}: {}", row.id, notes.join(" ")));
+    }
+}
+
 /// Whether `seat` (or any of its recut/rename aliases) has already recorded an ack on `id`.
 fn already_acked(store: &ChatStore, acks: &fleetd_chat::pending::AckMap, id: &str, seat: &str) -> bool {
     let Some(toks) = acks.get(id) else { return false };
@@ -618,10 +595,7 @@ pub fn mood_ask_close(chat_dir: &Path, state_root: &Path, global: &Path) -> flee
         if rows.is_empty() {
             return Ok(());
         }
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, &resolved);
-        if let Some(fault) = ack_fault {
-            return Err(fault);
-        }
+        let acks = acks_of(&store, &resolved)?;
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
         let mut failed = Vec::new();
         for row in rows {
@@ -641,11 +615,7 @@ pub fn mood_ask_close(chat_dir: &Path, state_root: &Path, global: &Path) -> flee
             if already_acked(&store, &acks, &row.id, &row.seat) {
                 continue;
             }
-            let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(why), None);
-            if rc != 0 {
-                failed.push(format!("{}: {}", row.id, notes.join(" ")));
-            }
+            ack_done(&acker, &row, None, Some(why), &mut failed);
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     })
@@ -696,10 +666,7 @@ pub fn main_reds(chat_dir: &Path, state_root: &Path, global: &Path, keeper: flee
         said: Arc::new(move |seat: &str, mark: &str| {
             let store = ChatStore::new(&chat_dir, &state_root).with_settings_root(&global);
             let room = store.resolve_dm_target(&dm_room(seat)).map_err(|e| e.to_string())?;
-            let (acks, fault) = fleetd_chat::pending::ack_map_shared(&store, &room);
-            if let Some(fault) = fault {
-                return Err(fault);
-            }
+            let acks = acks_of(&store, &room)?;
             let ids: Vec<String> = sender_act_rows(&store, &room, BONES)?.into_iter().filter(|row| row.seat.eq_ignore_ascii_case(seat) && row.text.contains(&marked(mark)) && already_acked(&store, &acks, &row.id, seat)).map(|row| row.id).collect();
             if ids.is_empty() {
                 return Ok(Vec::new());
@@ -732,10 +699,7 @@ fn bones_asks_close(chat_dir: &Path, state_root: &Path, global: &Path, opens: fn
         if rows.is_empty() {
             return Ok(());
         }
-        let (acks, ack_fault) = fleetd_chat::pending::ack_map_shared(&store, &room);
-        if let Some(fault) = ack_fault {
-            return Err(fault);
-        }
+        let acks = acks_of(&store, &room)?;
         let acker = fleetd_chat::ackop::Acker { store: &store, settings: &settings };
         let mut failed = Vec::new();
         for row in rows {
@@ -745,11 +709,7 @@ fn bones_asks_close(chat_dir: &Path, state_root: &Path, global: &Path, opens: fn
                 continue;
             }
             let Some(why) = over(&row.text, &row.ts) else { continue };
-            let args = [row.id.clone(), "done".to_owned()];
-            let (_lines, notes, rc) = acker.render(&args, &row.seat, Some(&why), None);
-            if rc != 0 {
-                failed.push(format!("{}: {}", row.id, notes.join(" ")));
-            }
+            ack_done(&acker, &row, None, Some(&why), &mut failed);
         }
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     })

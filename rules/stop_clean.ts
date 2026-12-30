@@ -344,7 +344,7 @@ function formatHeld(
     if (past > 0) {
       effects.push({
         op: "record_event",
-        args: { name: `hooktext.over-budget:${kind}:${past} chars past hooktext.stop_line_chars` },
+        args: { name: `hooktext.over-budget:${kind}:${past} chars past stop line budget` },
       });
     }
     lines.push(items.length === 1 ? line : `${i + 1}. ${line}`);

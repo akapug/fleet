@@ -2,10 +2,13 @@
 //! mtime: a draw re-reads only a room whose file changed since the last draw, and the console's page hold
 //! (console.chat_ttl_s) serves draws in between, retired by the owner's own writes.
 
+pub(crate) mod shared;
+
 use crate::render::{ago_words, esc};
+use crate::roster::epoch_secs;
 use crate::sensors::Agent;
 use crate::settings::ConsoleSettings;
-use crate::voice_call::TurnSource;
+use crate::voice::call_record::TurnSource;
 use fleetd_chat::meld;
 use fleetd_chat::needs_act::sender_is_machine;
 use fleetd_chat::owneraway;
@@ -48,6 +51,9 @@ const VOICE_TTS_DEFAULT_TIMEOUT_S: f64 = 15.0;
 const VOICE_TTS_DEFAULT_MAX_TEXT: usize = 8192;
 const VOICE_TTS_DEFAULT_MAX_AUDIO: usize = 4 * 1024 * 1024;
 const VOICE_STT_DEFAULT_TIMEOUT_S: f64 = 15.0;
+/// `console.voice_stt_first_url` gets this long for a turn (it takes 0.3 s, nine of ten 0.5), and is not asked again for this long after it failed.
+const VOICE_STT_FIRST_TIMEOUT_S: f64 = 2.5;
+const VOICE_STT_FIRST_RESTS: Duration = Duration::from_secs(60);
 /// Shipped audio byte cap for `/api/owner/voice/stt` (4 MiB).
 const VOICE_STT_DEFAULT_MAX_AUDIO: usize = 4 * 1024 * 1024;
 /// Upper bound for the millisecond knobs `console.voice_stt_redemption_ms` and
@@ -156,9 +162,6 @@ fn web_opts() -> PostOptions {
     PostOptions { origin: Some("web".into()), ..Default::default() }
 }
 
-/// The fleet notice's file, the same one the away card writes (`DecisionStore::write_notice`).
-const NOTICE_FILE: &str = "owner-notice";
-
 /// The words a message carries AFTER his word, as the fleet notice a pane's `/away <message>` writes. "" when he typed
 /// none after it. [`owneraway::verb_of`]'s reading of a word, punctuation and all.
 fn notice_after(text: &str, verb: &str) -> String {
@@ -168,21 +171,6 @@ fn notice_after(text: &str, verb: &str) -> String {
         if word.trim_matches(|c: char| PUNCT.contains(c) || c.is_whitespace()) == verb { return words.collect::<Vec<_>>().join(" "); }
     }
     String::new()
-}
-
-/// Maximum characters kept in an owner notice.
-const AWAY_NOTICE_MAX: usize = 240;
-
-/// The notice his word carries, written under the same bar as the flag itself: private parent, 0600, atomic, capped at
-/// `AWAY_NOTICE_MAX`. A word of his carrying no words goes without one.
-fn write_notice(chat_dir: &Path, owner: &str, text: &str) -> Result<(), String> {
-    if text.is_empty() { return Ok(()); }
-    let notice: String = text.chars().take(AWAY_NOTICE_MAX).collect();
-    let rec = json!({"v": 1, "text": notice, "by": owner, "door": CONSOLE_DOOR, "ts": now_s()});
-    let mut bytes = serde_json::to_vec(&rec).map_err(|e| format!("encode notice: {e}"))?;
-    bytes.push(b'\n');
-    fleetd_infra::fs::replace_atomic(&owneraway::private_parent(chat_dir)?.join(NOTICE_FILE), &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 })
-        .map_err(|e| format!("could not write notice: {e}"))
 }
 
 /// `answer` with what he is told beside it; none when there is nothing to tell.
@@ -976,10 +964,37 @@ fn group_of(name: &str, row: &Map<String, Value>, quiet_s: f64) -> &'static str 
     if name.starts_with("meld-") { "melds" }
     else if spoke.or(row["age_s"].as_i64()).is_some_and(|a| a as f64 > quiet_s) { "quiet" }
     else if spoke.is_none() && row["rows"].as_u64().unwrap_or(0) > 0 { "auto" }
+    else if row.get("marked").is_some_and(|m| truthy(Some(m))) && row["rows"].is_null() && spoke.is_none() && row["age_s"].is_null() { "quiet" }
     else { "rooms" }
 }
 
 fn tab_of(group: &str) -> &str { if group == "auto" { "quiet" } else { group } }
+
+#[cfg(test)]
+mod group_of_tests {
+    use super::*;
+
+    #[test]
+    fn a_shared_room_with_no_word_is_quiet_not_rooms() {
+        let row: Map<String, Value> = json!({"room": "x", "rows": null, "marked": true, "age_s": null, "spoke_s": null}).as_object().unwrap().clone();
+        assert_eq!(group_of("x", &row, 86_400.0), "quiet");
+    }
+
+    /// An empty room of our own chat (rows 0, not marked) stays where it is today.
+    #[test]
+    fn an_empty_room_of_our_own_chat_stays_in_rooms() {
+        let row: Map<String, Value> = json!({"room": "y", "rows": 0, "age_s": null, "spoke_s": null}).as_object().unwrap().clone();
+        assert_eq!(group_of("y", &row, 86_400.0), "rooms");
+    }
+
+    /// A joined room that HAS a word stands among the live rooms, marked or not: `marked` says the room came from a
+    /// joined project, not that it is empty. `rows` null alone would drop it out of Rooms (shared_joined_17164).
+    #[test]
+    fn a_joined_room_with_a_word_stays_among_the_rooms() {
+        let row: Map<String, Value> = json!({"room": "z", "rows": null, "marked": true, "age_s": 60, "spoke_s": 60}).as_object().unwrap().clone();
+        assert_eq!(group_of("z", &row, 86_400.0), "rooms");
+    }
+}
 
 /// Single `read_dir` pass over `chat_dir` collecting `.owner-read` and `.owner-unread` slugs.
 fn chat_dir_flags(store: &ChatStore) -> (BTreeSet<String>, BTreeSet<String>) {
@@ -1130,6 +1145,8 @@ fn mark_of(store: &ChatStore, room: &str) -> (Option<String>, Option<u64>) {
 /// The Chat page over duty 9's store.
 pub struct ChatPage {
     pub(crate) store: ChatStore,
+    /// The rooms shared with other Fleets; unset while there are none.
+    shared: OnceLock<Arc<shared::Rooms>>,
     settings: ChatSettings,
     rows: Arc<RoomRows>,
     /// The CHAT tile as last read, for a draw that does not wait out a new reading.
@@ -1139,6 +1156,7 @@ pub struct ChatPage {
     pub voice_front_wait_s: Arc<Mutex<Option<f64>>>,
     /// Disambiguates voice turn captures written inside the same clock tick.
     voice_turn_seq: AtomicU64,
+    voice_stt_first_failed: Mutex<Option<Instant>>,
     /// The end of the record of his words, and what [`ChatPage::wrote_last`] took from it, until he says more.
     wrote: Mutex<Option<WroteHeld>>,
 }
@@ -1174,10 +1192,13 @@ impl ChatPage {
         let dir_stamp = pre_dir_stamp.filter(|pre| crate::backing::settled_dir_stamp(&self.store.chat_dir).as_ref() == Some(pre));
         let mut out = UnreadSummary::default();
         let mut targets = Vec::new();
+        // Asked here, beside the draws; a file of the same name as a shared room is no room of his.
+        let mut shared: BTreeSet<String> = self.shared.get().map(|rooms| rooms.listed(&names)).into_iter().flat_map(|(rows, unread)| { out.not_read += unread; rows }).filter_map(|r| r["room"].as_str().map(str::to_owned)).collect();
+        if let Some(rooms) = self.shared.get() { shared.extend(rooms.configured()); }
         for dms in [false, true] {
             let (listed, skipped) = partial_rooms(&self.store, dms);
             out.not_read += skipped;
-            for room in listed {
+            for room in listed.into_iter().filter(|room| !shared.contains(room)) {
                 let meta = match regular_meta(&self.store.room_path(&room)) {
                     Meta::File(m) => m,
                     Meta::Missing => continue,
@@ -1278,7 +1299,12 @@ impl ChatPage {
                 None => { st.rooms.remove(&room); }
             }
         }
-        lock_unpoison(cache).count()
+        let mut sum = lock_unpoison(cache).count()?;
+        if let Some(rooms) = self.shared.get() {
+            let there = rooms.counted();
+            sum = UnreadSummary { unread: sum.unread + there.unread, mentions: sum.mentions + there.mentions, more: sum.more || there.more, ..sum };
+        }
+        Some(sum)
     }
     /// Over the chat store at \`chat_dir\`, whose global dir (keys, settings) is \`state_root\`, as duty 9 binds it.
     pub fn new(chat_dir: &Path, state_root: &Path) -> Self {
@@ -1291,6 +1317,7 @@ impl ChatPage {
         let voice_front_wait_s = Arc::new(Mutex::new(None));
         Self {
             store: ChatStore::new(chat_dir, state_root).with_settings_root(settings_root),
+            shared: OnceLock::new(),
             settings: ChatSettings::new(settings_root),
             rows: Arc::default(),
             tile: crate::cache::Kept::default(),
@@ -1303,6 +1330,7 @@ impl ChatPage {
             )),
             voice_front_wait_s,
             voice_turn_seq: AtomicU64::new(0),
+            voice_stt_first_failed: Mutex::new(None),
             wrote: Mutex::new(None),
         }
     }
@@ -1331,11 +1359,8 @@ impl ChatPage {
 
     /// Build a bounded live status digest from `loop.md` NOW and cached room summaries.
     fn voice_front_digest(&self, cfg: &crate::voice_front::FrontConfig) -> crate::voice_front::LiveDigest {
-        let scoreboard = String::new();
         let loop_now = crate::voice_front::extract_loop_now(Path::new(&cfg.loop_md));
         let (roster, _) = fleetd_chat::roster::roster_checked(&self.store);
-        let roster_seats: HashSet<String> = roster.keys().map(|k| k.to_lowercase()).collect();
-        let owner_names = self.owner_names();
         let (listed, _) = partial_rooms(&self.store, false);
         let mut ordered_rooms: Vec<String> = Vec::with_capacity(12);
         let preferred = slug(&cfg.room);
@@ -1362,8 +1387,6 @@ impl ChatPage {
                 room_tails.push((name, (*window).clone()));
             }
         }
-        let (open_asks, seat_last_rows) =
-            crate::voice_front::digest_from_room_rows(&room_tails, &roster_seats, &owner_names);
         let lead_headlines = crate::voice_front::extract_lead_headlines(&room_tails, &cfg.lead, 3);
         let mut briefing = self
             .briefing
@@ -1375,39 +1398,16 @@ impl ChatPage {
         }
         let routing_table = crate::voice_front::build_routing_table(&self.store, cfg, &roster);
         crate::voice_front::LiveDigest {
-            scoreboard,
             loop_now,
-            open_asks,
-            seat_last_rows,
             lead_headlines,
             briefing,
             routing_table,
-            dm_history: Vec::new(),
             ask_id: String::new(),
             heard: None,
             call: Default::default(),
             via: TurnSource::Page,
             made_ms: crate::voice_call::now_epoch_ms(),
         }
-    }
-
-    fn voice_front_dm_history(
-        &self,
-        cfg: &crate::voice_front::FrontConfig,
-        owner: &str,
-        exclude_id: Option<&str>,
-    ) -> Vec<(String, String)> {
-        let lane = fleetd_chat::store::dm_room(&cfg.seat);
-        let (src, _) = self.rows.get(&self.store, &lane);
-        if src.is_unreadable() {
-            return Vec::new();
-        }
-        let total = src.total();
-        let start = total.saturating_sub(24);
-        let Some(window) = read_row_range(&self.store, &lane, &src, start) else {
-            return Vec::new();
-        };
-        crate::voice_front::extract_recent_dm_turns(&window, owner, &cfg.seat, exclude_id, 2)
     }
 
     /// Configure the entry and byte caps on the room-summary hold.
@@ -1424,6 +1424,19 @@ impl ChatPage {
 
     fn owner_names(&self) -> Vec<String> {
         fleetd_chat::needs_act::owner_names(&self.settings)
+    }
+
+    /// Whether a message he writes to this agent is read, by the rule [`Self::dm_with`] refuses one: it is on the roster and
+    /// not set aside. A roster that does not read proves nothing against it.
+    pub(crate) fn reads(&self, seat: &str) -> bool {
+        fleetd_chat::roster::on_roster(&self.store, seat) != Some(false)
+            && crate::owner_writes_b2::set_aside_word(self.store.fleet_global(), &self.store.global_dir, seat).is_none()
+    }
+
+    /// Whether chat's own list, read, holds no agent of this name: one added and not yet heard from.
+    pub(crate) fn unheard(&self, seat: &str) -> bool {
+        let (rows, failed) = fleetd_chat::roster::roster_checked_shared(&self.store);
+        !failed && fleetd_chat::roster::canonical_keys(seat, &rows).is_empty()
     }
 
     pub fn owner_name(&self) -> String {
@@ -1443,7 +1456,15 @@ impl ChatPage {
         let now = now_s();
         let (mut rows, mut owner_unread, mut rows_total): (Vec<Listed>, usize, usize) = (Vec::with_capacity(names.len()), 0, 0);
         let mut arg_exists = false;
-        for name in &names {
+        if let Some(rooms) = self.shared.get().filter(|_| !dms) {
+            let (shared, unread) = rooms.listed(&self.owner_names());
+            not_indexed += unread;
+            rows.extend(shared.into_iter().map(|row| (row, None)));
+        }
+        arg_exists |= rows.iter().any(|(r, _)| r["room"] == arg);
+        let mut shared: BTreeSet<String> = rows.iter().filter_map(|(r, _)| r["room"].as_str().map(str::to_owned)).collect();
+        if let Some(rooms) = self.shared.get().filter(|_| !dms) { shared.extend(rooms.configured()); }
+        for name in names.iter().filter(|name| !shared.contains(*name)) {
             // Membership comes from partial_rooms, before we hide rooms nobody wrote in.
             arg_exists |= name == arg;
             let (src, mtime) = self.rows.get(&self.store, name);
@@ -1497,7 +1518,8 @@ impl ChatPage {
         tabs.insert("agents", lanes.rows.len());
         let lanes_new = lane_news.values().filter(|(n, _)| *n > 0).count();
         let namespace = if arg_dm { &lanes } else { &rooms };
-        let arg_exists = !arg.is_empty() && namespace.arg_exists;
+        // The voice front's lane is there before its first row: a fresh install's first call draws it.
+        let arg_exists = !arg.is_empty() && (namespace.arg_exists || arg_dm && self.front_seat().is_some_and(|front| fleetd_chat::store::dm_room(&front) == arg));
         let arg_row = namespace.rows.iter().find(|(r, _)| r["room"] == arg);
         let tab = asked.unwrap_or_else(|| match arg_row {
             _ if arg_dm => "agents",
@@ -1514,11 +1536,13 @@ impl ChatPage {
             .find(|n| *n != alerts && !n.starts_with("meld-")).map(str::to_owned);
         let needle = q("q").to_lowercase();
         let mut shown: Vec<Listed> = rows.into_iter()
-            .filter(|(r, _)| { let room = r["room"].as_str().unwrap_or(""); needle.is_empty() || room.to_lowercase().contains(&needle) || given(room).is_some_and(|n| n.contains(&needle)) })
+            .filter(|(r, _)| { let room = r["room"].as_str().unwrap_or(""); needle.is_empty() || room.to_lowercase().contains(&needle) || given(room).is_some_and(|n| n.contains(&needle)) || r.get("title").and_then(Value::as_str).is_some_and(|t| t.to_lowercase().contains(&needle)) })
             .collect();
         let unread_only = q("unread") == "1";
         let fill_for_you = |list: &mut [Listed]| {
             for (row, src) in list {
+                // A shared room brought its own.
+                if row.contains_key("for_you") { continue; }
                 let name = row["room"].as_str().unwrap_or("");
                 let total = row["rows"].as_u64().map(|n| n as usize);
                 let marked = marked_slugs.contains(&slug(name));
@@ -1592,11 +1616,36 @@ impl ChatPage {
             "tab": tab, "tabs": tabs, "tabs_new": tabs_new, "lanes_new": lanes_new, "all": q("all") == "1",
         }));
         if arg.is_empty() { return (200, Value::Object(data)); }
+        let count = bounded(q("last"), cs.chat_rows_shown);
+        let thread = Some(q("thread")).filter(|t| !t.is_empty());
+        if let Some((rooms, found)) = self.shared_lookup(arg) {
+            match found {
+                shared::SharedRoom::Open(p, r) => {
+                    let mut room = rooms.opened(&(p, r), &self.owner_name(), &names, count, (q("full") == "1", q("tome") == "1"), thread);
+                    let status = if truthy(room.get("not_read")) { 503 } else { 200 };
+                    room["gen"] = json!(gen);
+                    data.insert("room".into(), room);
+                    return (status, Value::Object(data));
+                }
+                shared::SharedRoom::NotRead(project) => {
+                    let mut room = rooms.unopened(&project, arg, &names, count, (q("full") == "1", q("tome") == "1"), thread);
+                    room["gen"] = json!(gen);
+                    data.insert("room".into(), room);
+                    return (503, Value::Object(data));
+                }
+                shared::SharedRoom::Refused => {
+                    data.insert("missing".into(), json!(arg));
+                    data.insert("let_in".into(), json!(false));
+                    return (404, Value::Object(data));
+                }
+                shared::SharedRoom::Ordinary => {}
+            }
+        }
         if !arg_exists {
             data.insert("missing".into(), json!(arg));
+            if self.shared.get().is_some_and(|rooms| rooms.any()) { data.insert("let_in".into(), json!(false)); }
             return (404, Value::Object(data));
         }
-        let count = bounded(q("last"), cs.chat_rows_shown);
         let (src, _) = self.rows.get(&self.store, arg);
         let v = verifier.as_ref().expect("verifier built when arg_exists");
         let mut room = self.room_view(arg, &src, count, q("full") == "1", q("tome") == "1", marked_slugs.contains(&slug(arg)), arg_dm, &names, cs, v);
@@ -1690,6 +1739,18 @@ impl ChatPage {
         last
     }
 
+    /// When he last wrote to this agent, at its pane (`wrote`, of [`Self::wrote_last`]) or in their lane, which is read only if it
+    /// moved after `since`; 0 where he never did.
+    pub(crate) fn wrote_at(&self, seat: &str, wrote: &HashMap<String, Wrote>, since: f64) -> f64 {
+        let lane = dm_room(seat);
+        let typed = wrote.get(&lane.to_lowercase()).and_then(|w| fleetd_infra::time::parse_ts_epoch(&w.at));
+        let moved = match regular_meta(&self.store.room_path(&lane)) { Meta::File(m) => m.modified().ok().and_then(|at| at.duration_since(UNIX_EPOCH).ok()).is_none_or(|at| at.as_secs_f64() > since), _ => false };
+        let names = self.owner_names();
+        let rows = if moved { crate::voice_lookups::recent_rows(&self.store, &lane, ORDER_ROWS) } else { Vec::new() };
+        let here = rows.iter().find(|row| fleetd_chat::needs_act::owner_message_with_names(row, &names)).and_then(|row| fleetd_infra::time::parse_ts_epoch(row.get("ts")?.as_str()?));
+        typed.into_iter().chain(here).fold(0.0, f64::max)
+    }
+
     /// What he last wrote to this agent, in their lane or of [`Self::wrote_last`], while Chat holds the lane open
     /// (console.chat_quiet_days), and its answer: the newest words it wrote there since, its helpers' notes to it aside, or what
     /// it said to them in its own session (`answers`, crate::sensors::answers). Without one, when it was shown them (`shown`).
@@ -1705,17 +1766,8 @@ impl ChatPage {
         let said = rows.iter().find(|row| row.get("from").and_then(Value::as_str) == Some(seat) && !row.contains_key("helper")).and_then(told).filter(|(then, _)| *then > at);
         let answer = from_typed.then(|| answers.get(&lane.to_lowercase()).cloned()).flatten();
         let said = said.map(|(at, text)| json!({"at": at, "text": text})).or(answer);
-        let shown = row.filter(|_| said.is_none()).and_then(|row| self.shown_at(seat, row.get("id")?.as_str()?));
+        let shown = row.filter(|_| said.is_none()).and_then(|row| shown_at(&self.store, seat, row.get("id")?.as_str()?).0);
         json!({"at": at, "text": text, "said": said, "shown": shown})
-    }
-
-    /// When the agent was first shown this row, where the end of the chat's delivery record still holds it.
-    fn shown_at(&self, seat: &str, id: &str) -> Option<f64> {
-        const TAIL: usize = 1 << 20;
-        let (bytes, _) = crate::backing::read_cached_append_tail_bytes(&fleetd_chat::delivery::delivery_log_path(&self.store), TAIL).ok()?;
-        let held = String::from_utf8_lossy(&bytes);
-        let row = held.lines().filter(|line| line.contains(id)).filter_map(|line| parse_obj(line.as_bytes())).find(|row| row.get("row_id").is_some_and(|r| r == id) && row.get("seat").is_some_and(|s| s == seat))?;
-        crate::sensors::parse_epoch(row.get("ts"))
     }
 
     /// His lane with one agent as its room draws the rows, for a page that is not Chat's: `said` is its own session's part.
@@ -1726,10 +1778,10 @@ impl ChatPage {
         data["room"]["seat"] = json!(seat);
         data["room"]["said"] = said;
         let room = &data["room"];
-        rows_html(room, room["total"].as_u64().unwrap_or(0), &tones(room), Talk::of(room, &data))
+        rows_html(room, room["total"].as_u64().unwrap_or(0), &tones(room), false, Talk::of(room, &data))
     }
 
-    pub fn tile_summary(&self, cs: &ConsoleSettings) -> Value { tile_of(&self.store, &self.rows, cs.chat_rooms_shown) }
+    pub fn tile_summary(&self, cs: &ConsoleSettings) -> Value { tile_of(&self.store, &self.rows, self.shared.get().map(|rooms| (&**rooms, self.owner_names())), cs.chat_rooms_shown) }
 
     /// [`ChatPage::tile_summary`] as [`crate::cache::Kept::read`] gives it, with its age in seconds.
     pub(crate) fn tile_by(&self, cs: &ConsoleSettings, by: Option<std::time::Instant>) -> Option<(Value, u64)> {
@@ -1738,14 +1790,21 @@ impl ChatPage {
             self.tile.put(tile.clone());
             return Some((tile, 0));
         }
-        let (store, rows, shown) = (self.store.clone(), Arc::clone(&self.rows), cs.chat_rooms_shown);
-        self.tile.read(0.0, by, move || tile_of(&store, &rows, shown))
+        let (store, rows, shown, shared) = (self.store.clone(), Arc::clone(&self.rows), cs.chat_rooms_shown, self.shared.get().map(|rooms| (Arc::clone(rooms), self.owner_names())));
+        self.tile.read(0.0, by, move || tile_of(&store, &rows, shared.as_ref().map(|(rooms, names)| (&**rooms, names.clone())), shown))
     }
 
     /// A number that changes whenever `room`'s log does; `None` when there is no such room. One stat, so an open page can
     /// wait on it (`/chat/ROOM?stream=1`) and a held page can be told from a moved one.
     pub fn generation(&self, room: &str) -> Option<u64> {
         if room.is_empty() { return None; }
+        if let Some((_, found)) = self.shared_lookup(room) {
+            match found {
+                shared::SharedRoom::Open(project, _) => return Some(project.1.head),
+                shared::SharedRoom::NotRead(_) | shared::SharedRoom::Refused => return None,
+                shared::SharedRoom::Ordinary => {}
+            }
+        }
         match regular_meta(&self.store.room_path(room)) {
             Meta::File(m) => {
                 let s = crate::backing::FileStamp::from_meta(&m);
@@ -1895,18 +1954,8 @@ impl ChatPage {
             room["seat"] = json!(names.iter().find(|n| dm_room(n) == lane));
             if room["seat"].is_string() && cs.write_routes.contains("/api/owner/dm") && self.voice_off().is_none() {
                 let on = |k: &str, d: bool| self.settings.foreign(k).and_then(|v| v.as_bool()).unwrap_or(d);
-                let mode = self.settings.foreign("console.voice_tts");
-                let tts = match mode.as_ref().and_then(Value::as_str) {
-                    Some("none") => "none",
-                    Some("kokoro") if cs.write_routes.contains("/api/owner/voice/tts") => "kokoro",
-                    _ => "browser",
-                };
-                let stt_mode = self.settings.foreign("console.voice_stt");
-                let stt = match stt_mode.as_ref().and_then(Value::as_str) {
-                    Some("none") => "none",
-                    Some("parakeet") if cs.write_routes.contains("/api/owner/voice/stt") => "parakeet",
-                    _ => "browser",
-                };
+                let tts = self.voice_engine(cs, "console.voice_tts", "console.voice_kokoro_url", "kokoro", "/api/owner/voice/tts");
+                let stt = self.voice_engine(cs, "console.voice_stt", "console.voice_stt_url", "parakeet", "/api/owner/voice/stt");
                 voice = json!({"browser_speech": on("console.voice_browser_speech", false),
                                "auto_send": on("console.voice_auto_send", true),
                                "mock": on("console.voice_mock", false),
@@ -1941,7 +1990,6 @@ impl ChatPage {
                 for (key, out, min, max) in [
                     ("console.voice_stt_redemption_ms", "stt_redemption_ms", 0, VOICE_STT_MAX_TIMING_MS),
                     ("console.voice_stt_min_speech_ms", "stt_min_speech_ms", 0, VOICE_STT_MAX_TIMING_MS),
-                    ("console.voice_quiet_end_min", "quiet_end_min", 0, 240),
                 ] {
                     if let Some(n) = self.settings.foreign(key)
                         .and_then(|v| v.as_u64())
@@ -1953,6 +2001,9 @@ impl ChatPage {
                         voice[out] = json!(n.clamp(min, max));
                     }
                 }
+                /// Minutes a voice call stays open after quiet; formerly `console.voice_quiet_end_min`.
+                const VOICE_QUIET_END_MIN: usize = 3;
+                voice["quiet_end_min"] = json!(VOICE_QUIET_END_MIN);
             }
         }
         if voice.is_object() { data.insert("voice".into(), voice); }
@@ -1963,6 +2014,12 @@ impl ChatPage {
         // console.chat_exchanges: how many of an agent's own turns stand at the foot of its lane. Read here, beside
         // the write controls, so a draw for a reader who cannot write keeps the page's own default.
         data.insert("exchanges".into(), json!(cs.chat_exchanges));
+        // A shared room calls its own agents; a picture kept by this console does not reach the others in it.
+        if let Some(calls) = data.get("room").and_then(|r| r.get("calls")).cloned() {
+            data.insert("names".into(), calls);
+            data.insert("reacts".into(), json!(shared::marks::offered(&cs.chat_reacts)));
+            data.remove("pictures");
+        }
     }
 
     fn room_of(&self, payload: &Map<String, Value>) -> Result<String, String> {
@@ -2012,45 +2069,54 @@ impl ChatPage {
         }
     }
 
-    /// The words are `away.prompt_verbs` as that setting spells them (shipped `/away`, `/afk`, `/back`); a word matches as
+    /// The words are [`owneraway::PROMPT_VERBS`] (`/away`, `/afk`, `/back`); a word matches as
     /// a WHOLE token of the message, so `/awayx` is not `/away`, and a word inside a code span is text he quoted rather
     /// than his word (`owneraway::verb_of` over `address::strip_code_spans`, the reading the door already uses for an
     /// addressee). A word that declares sets the flag through the one keeper, under the door the console's own away card
     /// writes (`web`), so the card reads the same state a typed one does.
     ///
-    /// -> a note when the flag could not be moved, or "". The message is out already, so a refusal is said, never a failed
-    /// send (the rule [`ChatPage::keep_typed`] already follows for the record).
+    /// -> a note when the flag could not be moved or his notice was not saved (over the bar), or "". The message is out
+    /// already, so a refusal is said, never a failed send (the rule [`ChatPage::keep_typed`] already follows for the record).
     fn posture_of(&self, text: &str, typed: Option<&Typed>) -> String {
         if typed.is_none_or(|typed| typed.from.from != SentFrom::Device) { return String::new(); }
         let verbs = self.posture_verbs();
         let stripped = fleetd_chat::address::strip_code_spans(text);
         let word = owneraway::verb_of(&stripped, &verbs);
+        let mut notice_note = String::new();
         let moved = match word.as_deref() {
             Some(owneraway::LIFT_VERB) => owneraway::lift(&self.store.chat_dir).map(|_| ()),
             // A word that declares wins inside this message; a message of his naming no word of his ends what came before.
-            // The words it carries after it are his notice, as a pane's `/away <message>` writes it.
-            Some(verb) => write_notice(&self.store.chat_dir, &self.owner_name(), &notice_after(&stripped, verb))
-                .and_then(|()| owneraway::declare(&self.store.chat_dir, &self.owner_name(), CONSOLE_DOOR).map(|_| ())),
+            // The words it carries after it are his notice, as a pane's `/away <message>` writes it: through the ONE writer
+            // (`DecisionStore::write_owner_notice`), so it keeps the card's own time, door and bar, and one over that bar
+            // is not saved at all. His away word counts whether or not the notice saved: the flag is declared whatever the
+            // notice did, and a notice he is told was not saved is a note beside his message, never a failed move.
+            Some(verb) => {
+                notice_note = match crate::decisions::DecisionStore::write_owner_notice(
+                    &self.store.chat_dir,
+                    &self.owner_name(),
+                    crate::decisions::DecisionStore::notice_max(),
+                    &notice_after(&stripped, verb),
+                ) {
+                    Ok(()) => String::new(),
+                    Err(why) => format!(" {}", crate::decisions::not_saved(&why)),
+                };
+                owneraway::declare(&self.store.chat_dir, &self.owner_name(), CONSOLE_DOOR).map(|_| ())
+            }
             None => owneraway::lift(&self.store.chat_dir).map(|_| ()),
         };
         match moved {
-            Ok(()) => String::new(),
-            Err(why) => format!(" Your away posture was not moved ({why})."),
+            Ok(()) => notice_note,
+            Err(why) => format!("{notice_note} Your away posture was not moved ({why})."),
         }
     }
 
-    /// `away.prompt_verbs` as that setting spells them (shipped `/away`, `/afk`, `/back`). A key no catalog carries is read
-    /// through `foreign`, not `value`: `value` panics on a key its own catalog does not define, and this key belongs to
-    /// the hooks' away door, which `decisions.rs` also reads this way. A setting that does not read leaves the shipped
-    /// words, never an empty door.
+    /// Shipped away prompt verbs (`/away`, `/afk`, `/back`).
     fn posture_verbs(&self) -> Vec<String> {
-        match self.settings.foreign(owneraway::PROMPT_VERBS_KEY).and_then(|v| v.as_array().cloned()) {
-            Some(items) if !items.is_empty() => items.iter().filter_map(|v| v.as_str().map(str::to_owned)).collect(),
-            _ => owneraway::PROMPT_VERBS.iter().map(|s| (*s).to_owned()).collect(),
-        }
+        owneraway::PROMPT_VERBS.iter().map(|s| (*s).to_owned()).collect()
     }
 
     fn post_with(&self, payload: &Map<String, Value>, opts: &PostOptions, from: Option<Sender>) -> (u16, Value) {
+        if let Some(answer) = self.say_shared(payload, from.as_ref()) { return answer; }
         let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
         let name = roomname::shown(&self.settings, &room);
@@ -2091,7 +2157,7 @@ impl ChatPage {
         let room = roomname::key(&self.settings, raw.strip_prefix('#').unwrap_or(&raw));
         if room.starts_with(DM_PREFIX) { return err_json(400, "a dm-* lane is opened by writing to its seat, never as a room"); }
         let Some(text) = trimmed_str(payload, "text") else { return err_json(400, "text is required"); };
-        if self.store.room_path(&room).exists() {
+        if self.store.room_path(&room).exists() || self.shared.get().is_some_and(|rooms| rooms.owns(&room)) {
             return err_json(409, format!("There is already a room called {room}. Nothing was sent. Choose another name, or write in that room."));
         }
         let opts = typed_opts(&web_opts(), payload, None, Some(from.into()));
@@ -2169,10 +2235,11 @@ impl ChatPage {
 
     /// POST /api/owner/chat/read: his read mark moved over the `rows` his page had (the room's end without it), or — with `tab` and `drawn` — every chat of
     /// that tab marked as seen up to the time the page was drawn (task/357). -> (status, answer).
-    pub fn mark_read(&self, payload: &Map<String, Value>) -> (u16, Value) {
+    pub fn mark_read(&self, payload: &Map<String, Value>, from: Option<&Sender>) -> (u16, Value) {
         if let Some(tab) = trimmed_str(payload, "tab") {
-            return self.mark_tab_read(payload, tab);
+            return self.mark_tab_read(payload, tab, from);
         }
+        if let Some(answer) = self.read_shared(payload, from) { return answer; }
         let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         match ownerread::mark_read(&self.store, &room, payload.get("rows").and_then(Value::as_u64).map(|n| n as usize)) {
             Ok(Some((room, read))) => (200, json!({"ok": true, "said": format!("Marked {room} read."), "room": room, "read": read})),
@@ -2204,7 +2271,7 @@ impl ChatPage {
     /// The tab arm of the read mark (task/357): the page's own drawn time is the cap. Rooms, melds and quiet rooms take
     /// the read mark up to their last row at or before it; the Agents tab keeps ONE time per lane, the later of his
     /// last word and the drawn time, in `<lane>.lane-seen` beside the log — nothing else moves that floor.
-    fn mark_tab_read(&self, payload: &Map<String, Value>, tab: &str) -> (u16, Value) {
+    fn mark_tab_read(&self, payload: &Map<String, Value>, tab: &str, from: Option<&Sender>) -> (u16, Value) {
         if !TABS.iter().any(|(key, _)| *key == tab) { return err_json(400, format!("no tab named {tab}")); }
         let Some(drawn) = payload.get("drawn").and_then(Value::as_f64).filter(|ms| *ms > 0.0) else {
             return err_json(400, "drawn is required: the time the page was drawn, in milliseconds");
@@ -2219,8 +2286,9 @@ impl ChatPage {
         // task/357 (the press cost): read each room's tail from the end, bounded to the unread cap, instead of the whole
         // file from row 0. A room wider than the cap widens once.
         let cap = CHAT_UNREAD_CAP;
-        let mut marked = Vec::new();
-        for room in &names_listed {
+        let mut marked = self.read_shared_tab(drawn, from, |room, row| tab_of(group_of(room, row, quiet_s)) == tab);
+        let shared_skip: BTreeSet<String> = self.shared.get().filter(|_| !dms).map(|rooms| rooms.configured()).unwrap_or_default();
+        for room in names_listed.iter().filter(|room| !shared_skip.contains(*room)) {
             let (src, mtime) = self.rows.get(&self.store, room);
             if src.is_unreadable() { continue; }
             let total = src.total();
@@ -2279,6 +2347,7 @@ impl ChatPage {
     }
 
     fn reply_with(&self, payload: &Map<String, Value>, opts: &PostOptions, from: Option<Sender>) -> (u16, Value) {
+        if let Some(answer) = self.say_shared(payload, from.as_ref()) { return answer; }
         let room = match self.room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         let to = trimmed_field(payload, "to");
         let (false, Some(text)) = (to.is_empty(), trimmed_str(payload, "text")) else {
@@ -2309,7 +2378,8 @@ impl ChatPage {
         Ok(room)
     }
 
-    pub fn react(&self, payload: &Map<String, Value>) -> (u16, Value) {
+    pub fn react(&self, payload: &Map<String, Value>, from: Option<&Sender>) -> (u16, Value) {
+        if let Some(answer) = self.react_shared(payload, from) { return answer; }
         let room = match self.react_room_of(payload) { Ok(r) => r, Err(why) => return err_json(400, why) };
         let rid = trimmed_field(payload, "id");
         let (false, Some(emoji)) = (rid.is_empty(), trimmed_str(payload, "emoji")) else {
@@ -2337,6 +2407,25 @@ impl ChatPage {
         let own = !failed && cfg.enabled() && self.voice_off().is_none() && fleetd_chat::roster::canonical_keys(&cfg.seat, &roster).is_empty()
             && matches!(self.store.read_dm_redirect(&dm_room(&cfg.seat)), Ok(None));
         own.then_some(cfg.seat)
+    }
+
+    pub(crate) fn voice_rules_why(&self) -> Option<String> {
+        self.voice_front.rules_why()
+    }
+
+    /// The first piece of the voice that a call to the release's own program lacks, in words. That program runs the voice
+    /// page with no browser under it, so only servers of one's own hear and speak.
+    pub(crate) fn call_lacks(&self) -> Option<&'static str> {
+        let set = |key: &str| self.settings.foreign(key).as_ref().and_then(Value::as_str).map_or_else(String::new, str::to_owned);
+        if !self.voice_front.config().enabled() {
+            Some(crate::voice_front::NO_MODEL)
+        } else if set("console.voice_stt") != "parakeet" || set("console.voice_stt_url").is_empty() {
+            Some("Calls need a server that hears: set console.voice_stt to parakeet and console.voice_stt_url.")
+        } else if set("console.voice_tts") != "kokoro" || set("console.voice_kokoro_url").is_empty() {
+            Some("Calls need a server that speaks: set console.voice_tts to kokoro and console.voice_kokoro_url.")
+        } else {
+            None
+        }
     }
 
     /// What he said by phone, with the Call window `window`: to the voice front alone, and to nobody once that window is over.
@@ -2379,7 +2468,7 @@ impl ChatPage {
         };
         let vf_cfg = self.voice_front.config();
         // Guard against hijacking a real rostered seat's private DM lane if the voice-front seat collides with it.
-        let is_voice_front = !on_roster && vf_cfg.enabled() && seat.eq_ignore_ascii_case(&vf_cfg.seat);
+        let is_voice_front = self.unheard(&seat) && vf_cfg.enabled() && seat.eq_ignore_ascii_case(&vf_cfg.seat);
         if window.is_some() && !is_voice_front {
             return err_json(403, "A call speaks to the voice front alone.");
         }
@@ -2404,8 +2493,7 @@ impl ChatPage {
                 let note = self.keep_typed(&row, &room, text, opts.typed.as_ref());
                 let note = format!("{note}{}", self.posture_of(text, opts.typed.as_ref().or(heard.as_ref())));
                 if is_voice_front {
-                    let mut digest = self.voice_front.digest(Instant::now(), false, || self.voice_front_digest(&vf_cfg));
-                    digest.dm_history = self.voice_front_dm_history(&vf_cfg, &owner, row.id.as_deref());
+                    let mut digest = self.voice_front_digest(&vf_cfg);
                     digest.ask_id = row.id.clone().unwrap_or_default();
                     if heard.is_some() {
                         // One approved phone window can host several calls: the page's own name for the call, which its End call gives too.
@@ -2436,17 +2524,13 @@ impl ChatPage {
     }
 
     /// POST /api/owner/voice/warm: he begins to speak, so the quick model reads the prompt now. It writes no row and says nothing.
-    pub fn voice_warm(self: &Arc<Self>) {
+    pub fn voice_warm(self: &Arc<Self>, window: Option<&str>) {
         let cfg = self.voice_front.config();
         if !cfg.enabled() || self.voice_off().is_some() {
             return;
         }
-        let page = Arc::clone(self);
-        self.voice_front.warm(cfg, move |cfg| {
-            let mut digest = page.voice_front.digest(Instant::now(), true, || page.voice_front_digest(cfg));
-            digest.dm_history = page.voice_front_dm_history(cfg, &page.owner_name(), None);
-            digest
-        });
+        let (page, via) = (Arc::clone(self), window.map_or(TurnSource::Page, |_| TurnSource::Phone));
+        self.voice_front.warm(cfg, move |cfg| crate::voice_front::LiveDigest { via, ..page.voice_front_digest(cfg) });
     }
 
     pub fn voice_call(self: &Arc<Self>, payload: &Map<String, Value>, window: Option<&str>) -> (u16, Value) {
@@ -2471,7 +2555,7 @@ impl ChatPage {
         match event.as_str() {
             "open" => {
                 self.voice_front.on_call_open(window);
-                self.voice_warm();
+                self.voice_warm(window);
                 (200, json!({"ok": true}))
             }
             "close" => {
@@ -2508,13 +2592,12 @@ impl ChatPage {
             }
             "whole" => (200, json!({"ok": true, "whole": self.voice_front.whole(&trimmed_field(payload, "text"), &vf_cfg)})),
             "try" => {
-                let now = Instant::now();
                 let words = trimmed_field(payload, "text");
                 let digest = if words.is_empty() {
                     crate::voice_front::LiveDigest::default()
                 } else {
-                    // The turn that follows uses the same status, or it would not ask the same question.
-                    self.voice_front.digest(now, !self.voice_front.is_warm(now), || self.voice_front_digest(&vf_cfg))
+                    // The way his words come in stands in the prompt: his turn asks with the same words only when this names it too.
+                    crate::voice_front::LiveDigest { via: window.map_or(TurnSource::Page, |_| TurnSource::Phone), ..self.voice_front_digest(&vf_cfg) }
                 };
                 let no = payload.get("no").and_then(Value::as_u64).unwrap_or(0);
                 (200, json!({"ok": true, "say": self.voice_front.try_ahead(no, &words, &vf_cfg, &digest)}))
@@ -2655,7 +2738,6 @@ impl ChatPage {
             return json(400, json!({"error": "Content-Type audio/* is required"}));
         }
         let meta = turn.cloned().unwrap_or_default();
-        self.voice_front.heard(Instant::now());
         let asked = Instant::now();
         let (status, mut body) = self.voice_stt_turn(audio, media);
         // The page names it again beside the words it sends: words not said to the voice take it with them.
@@ -2671,10 +2753,7 @@ impl ChatPage {
     /// the answer it produced.
     fn voice_stt_turn(&self, audio: &[u8], media: &str) -> (u16, Value) {
         let json = |status: u16, body: Value| (status, body);
-        let url = self.settings.foreign("console.voice_stt_url")
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
-        let Some(url) = url else {
+        let Some(url) = self.voice_url("console.voice_stt_url") else {
             return json(503, json!({"error": "no STT upstream is configured: set console.voice_stt_url to the Parakeet transcriptions endpoint (…/v1/audio/transcriptions)"}));
         };
         let boundary = format!(
@@ -2693,35 +2772,69 @@ impl ChatPage {
         );
         body.extend_from_slice(audio);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let timeout = fleetd_infra::time::safe_duration_secs(VOICE_STT_DEFAULT_TIMEOUT_S);
-        match fleetd_infra::http::post_reply_bytes(&url, &format!("multipart/form-data; boundary={boundary}"), &body, &[], timeout) {
-            Err(e) => json(502, json!({"error": format!("the STT upstream did not answer: {e}")})),
-            Ok(reply) => {
-                let transcript = serde_json::from_slice::<Value>(&reply.body)
-                    .ok()
-                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned));
-                match transcript {
-                    Some(text) => json(200, json!({"transcript": text})),
-                    None => json(502, json!({"error": "the STT upstream's reply was not a JSON transcript"})),
+        let hear = |url: &str, seconds: f64| {
+            let timeout = fleetd_infra::time::safe_duration_secs(seconds);
+            let reply = fleetd_infra::http::post_reply_bytes(url, &format!("multipart/form-data; boundary={boundary}"), &body, &[], timeout)
+                .map_err(|e| format!("the STT upstream did not answer: {e}"))?;
+            serde_json::from_slice::<Value>(&reply.body)
+                .ok()
+                .and_then(|v| {
+                    let mut said = json!({"transcript": v.get("text").and_then(Value::as_str)?});
+                    // A server with two ears says which words both heard: the page lets those alone stop her.
+                    if let Some(both) = v.get("both").and_then(Value::as_str) { said["both"] = json!(both); }
+                    Some(said)
+                })
+                .ok_or_else(|| "the STT upstream's reply was not a JSON transcript".to_owned())
+        };
+        // The server asked first may be away or slow: then the other one hears the same turn, and for a while alone.
+        if let Some(first) = self.voice_url("console.voice_stt_first_url") {
+            let rests = |at: &Mutex<Option<Instant>>| at.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < VOICE_STT_FIRST_RESTS);
+            if !rests(&self.voice_stt_first_failed) {
+                match hear(&first, VOICE_STT_FIRST_TIMEOUT_S) {
+                    Ok(said) => return json(200, said),
+                    Err(e) => {
+                        eprintln!("[fleetd-console] voice: console.voice_stt_first_url: {e}; console.voice_stt_url hears for {} s", VOICE_STT_FIRST_RESTS.as_secs());
+                        *self.voice_stt_first_failed.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+                    }
                 }
             }
         }
+        match hear(&url, VOICE_STT_DEFAULT_TIMEOUT_S) {
+            Ok(said) => json(200, said),
+            Err(e) => json(502, json!({"error": e})),
+        }
+    }
+
+    /// The address under `key`; `None` when it is unset or blank.
+    fn voice_url(&self, key: &str) -> Option<String> {
+        self.settings.foreign(key).and_then(|v| v.as_str().map(|s| s.trim().to_owned())).filter(|s| !s.is_empty())
+    }
+
+    /// Whether the voice speaks through the page: the owner's own speech server is named, and its route is admitted.
+    /// Effective voice input/output engine: when `mode_key` is unset and `url_key` is configured,
+    /// selects `server` automatically while `route` is admitted; explicit `"browser"` or `"none"` wins.
+    pub(crate) fn voice_engine(&self, cs: &ConsoleSettings, mode_key: &str, url_key: &str, server: &'static str, route: &str) -> &'static str {
+        let has_url = self.settings.foreign(url_key)
+            .and_then(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(|_| ()))
+            .is_some();
+        match self.settings.foreign(mode_key).as_ref().and_then(Value::as_str) {
+            Some("none") => "none",
+            Some("browser") => "browser",
+            Some(w) if w == server && cs.write_routes.contains(route) => server,
+            None if has_url && cs.write_routes.contains(route) => server,
+            _ => "browser",
+        }
+    }
+
+    pub(crate) fn speaks(&self, cs: &ConsoleSettings) -> bool {
+        self.voice_engine(cs, "console.voice_tts", "console.voice_kokoro_url", "kokoro", "/api/owner/voice/tts") == "kokoro"
     }
 
     pub fn voice_eot_url(&self) -> Option<String> {
-        if let Some(explicit) = self
-            .settings
-            .foreign("console.voice_eot_url")
-            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
-            .filter(|s| !s.is_empty())
-        {
+        if let Some(explicit) = self.voice_url("console.voice_eot_url") {
             return Some(explicit);
         }
-        let stt = self
-            .settings
-            .foreign("console.voice_stt_url")
-            .and_then(|v| v.as_str().map(str::trim).map(str::to_owned))
-            .filter(|s| !s.is_empty())?;
+        let stt = self.voice_url("console.voice_stt_url")?;
         stt.trim_end_matches('/')
             .strip_suffix("/v1/audio/transcriptions")
             .map(|prefix| format!("{prefix}/v1/audio/eot"))
@@ -2800,7 +2913,8 @@ impl ChatPage {
 
     fn persist_voice_turn(&self, audio: &[u8], media: &str, meta: &VoiceTurnMeta, ear: Duration, status: u16, body: &Value) -> Option<String> {
         let keep_failed = || self.settings.foreign("console.voice_stt_keep_failed").and_then(|v| v.as_bool()) == Some(true);
-        if status == 503 || (status != 200 && !keep_failed()) || matches!(self.voice_keep_turns(), None | Some(0)) {
+        // Heard while she speaks, to learn whether it is him (reason "listen"): the turn itself comes later, whole.
+        if meta.end_reason == "listen" || status == 503 || (status != 200 && !keep_failed()) || matches!(self.voice_keep_turns(), None | Some(0)) {
             return None;
         }
         let root = std::path::absolute(&self.store.global_dir).and_then(|p| HeldDirectory::open(&p)).ok()?;
@@ -2841,14 +2955,17 @@ impl ChatPage {
 }
 
 /// What [`ChatPage::tile_summary`] says, of one store and its hold.
-fn tile_of(store: &ChatStore, rows: &RoomRows, shown: usize) -> Value {
+fn tile_of(store: &ChatStore, rows: &RoomRows, shared: Option<(&shared::Rooms, Vec<String>)>, shown: usize) -> Value {
     let (listed, mut not_indexed) = partial_rooms(store, false);
+    let configured = shared.as_ref().map(|(rooms, _)| rooms.configured()).unwrap_or_default();
+    let (shared, unread) = shared.map(|(rooms, names)| rooms.listed(&names)).unwrap_or_default();
+    not_indexed += unread;
     let now = now_s();
     let age = |at: f64| (now - at).max(0.0) as i64;
     let mut total_rows = 0usize;
-    let mut room_count = 0usize;
-    let mut order: Vec<((bool, i64), &str, Option<i64>)> = Vec::with_capacity(listed.len());
-    for name in &listed {
+    let mut room_count = shared.len();
+    let mut order: Vec<((bool, i64), &str, Option<i64>)> = shared.iter().map(|r| (r["title"].as_str().unwrap_or(""), r["age_s"].as_i64())).map(|(title, age_s)| ((age_s.is_none(), age_s.unwrap_or(i64::MAX)), title, age_s)).collect();
+    for name in listed.iter().filter(|name| !configured.contains(name.as_str()) && !shared.iter().any(|r| r["room"] == name.as_str())) {
         let (src, mtime) = rows.get(store, name);
         let readable = !src.is_unreadable();
         let total = readable.then(|| src.total());
@@ -2966,7 +3083,7 @@ fn split_stamp(s: &str, strict_digits: bool) -> Option<(&str, &str)> {
     ok.then(|| (&s[..day + 6], &s[day + 7..]))
 }
 
-fn split_line(line: &str) -> Option<(&str, &str, &str, &str)> {
+pub(crate) fn split_line(line: &str) -> Option<(&str, &str, &str, &str)> {
     let rest = line.trim_start();
     let rest = match rest.strip_prefix('[') {
         Some(r) => r.split_once(']')?.1.trim_start(),
@@ -2982,6 +3099,14 @@ fn split_line(line: &str) -> Option<(&str, &str, &str, &str)> {
     Some((id, stamp, &rest[..end], text))
 }
 
+/// Row `i` of a room as [`split_line`] parts it. A shared room says beside each row who speaks: there a name may be two words.
+fn part_of(room: &Value, i: usize) -> Option<(&str, &str, &str, &str)> {
+    let line = room["lines"][i].as_str()?;
+    let Some(who) = room["who"][i].as_str() else { return split_line(line) };
+    let (stamp, rest) = split_stamp(line, true)?;
+    Some(("", stamp, who, rest.strip_prefix(who)?.strip_prefix(": ")?))
+}
+
 fn opt_attr(name: &str, val: Option<&str>) -> String {
     val.map_or_else(String::new, |v| format!(r#" {name}="{}""#, esc(v)))
 }
@@ -2990,19 +3115,19 @@ fn opt_attr(name: &str, val: Option<&str>) -> String {
 fn kind_of(run: &[(usize, &Row)], names: &[String]) -> String {
     let row = run[0].1;
     if fleetd_chat::needs_act::owner_message_with_names(row, names) { return "mine".to_owned(); }
-    if ownerread::mentions(row.get("text").and_then(Value::as_str).unwrap_or(""), names) { return "you to-owner".to_owned(); }
+    if ownerread::mentions(fleetd_infra::chat_lead::heard(row).unwrap_or(""), names) { return "you to-owner".to_owned(); }
     if automatic(row) { "auto".to_owned() } else { String::new() }
 }
 
 /// A receipt, a reaction or a service's own row: nobody said it.
-fn automatic(row: &Row) -> bool {
+pub(crate) fn automatic(row: &Row) -> bool {
     let unit = row.get("from").and_then(Value::as_str).is_some_and(|f| f.ends_with(".service"));
     truthy(row.get("react")) || !ack_ids(row).is_empty() || unit || sender_is_machine(row)
 }
 
 /// A row the console writes under his name after a press, for agents to act on, as one line in his words; None for every
 /// other row. `who` and `said` are the line as read: words he typed open with their proof, so they never match a shape.
-fn console_note(who: &str, said: &str, owners: &[String]) -> Option<String> {
+pub(crate) fn console_note(who: &str, said: &str, owners: &[String]) -> Option<String> {
     let (who, arrow) = who.split_once(" -> @").map_or((who, None), |(who, to)| (who, Some(to.trim_end_matches(" (dm)"))));
     if !owners.iter().any(|o| o.eq_ignore_ascii_case(who)) { return None; }
     let (mut to, mut text) = (arrow.into_iter().collect::<Vec<_>>(), said);
@@ -3053,7 +3178,7 @@ fn console_note(who: &str, said: &str, owners: &[String]) -> Option<String> {
 }
 
 /// One row of an opened room, as `room_view`'s parallel lists hold it.
-struct Msg<'a> { line: &'a str, ts: &'a Value, id: Option<&'a str>, foreign: bool, reply_to: Option<&'a str>, reacts: &'a Value, reactors: &'a Value, owner_names: &'a [String], quote: &'a Value, kind: &'a str, cut: bool, full: bool, most: usize, faces: Option<&'a Map<String, Value>>, same: bool, tone: Option<usize>, sent_from: Option<&'a str> }
+struct Msg<'a> { line: &'a str, part: Option<(&'a str, &'a str, &'a str, &'a str)>, shared: bool, away: bool, about: Option<&'a str>, under: String, ts: &'a Value, id: Option<&'a str>, foreign: bool, reply_to: Option<&'a str>, reacts: &'a Value, reactors: &'a Value, owner_names: &'a [String], quote: &'a Value, kind: &'a str, cut: bool, full: bool, most: usize, faces: Option<&'a Map<String, Value>>, same: bool, tone: Option<usize>, sent_from: Option<&'a str> }
 
 /// How far back in a lane his order and its answer are looked for at each draw of the Team tab.
 const ORDER_ROWS: usize = 20;
@@ -3071,38 +3196,42 @@ impl Msg<'_> {
     fn html(&self) -> String {
         let badge = if self.foreign { r#" <span class="foreign-badge">another fleet</span>"# } else { "" };
         let foreign = if self.foreign { "foreign " } else { "" };
-        let Some((_, stamp, who, text)) = split_line(self.line) else {
+        let Some((_, stamp, who, text)) = self.part else {
             return format!(r#"<article class="{foreign}{}"><div class="txt">{}{badge}</div></article>"#, self.kind, esc(self.line));
         };
-        let note = console_note(who, text, self.owner_names);
+        // The marks a read of this console's own log puts into a line are none in a shared room: there they are words.
+        let own = !self.shared;
+        let mine = own && self.kind == "mine";
+        let note = own.then(|| console_note(who, text, self.owner_names)).flatten();
         // The proof beside his name is for agents that read the row; his own page shows his words.
-        let proof = if self.kind == "mine" { fleetd_chat::names::TYPED_MARK } else { fleetd_chat::names::QUOTING_HEADER };
-        let text = text.strip_prefix(proof).and_then(|rest| rest.split_once(')'))
+        let proof = if mine { fleetd_chat::names::TYPED_MARK } else { fleetd_chat::names::QUOTING_HEADER };
+        let text = text.strip_prefix(proof).filter(|_| own).and_then(|rest| rest.split_once(')'))
             .map_or(text, |(_, words)| words.strip_prefix(':').unwrap_or(words).trim_start());
         let mark = fleetd_chat::names::PHONE_MARK;
-        let said = (self.kind == "mine").then(|| text.strip_prefix(mark)).flatten().filter(|t| [":", " \u{21b3}", " -> @"].iter().any(|next| t.starts_with(next)));
+        let said = mine.then(|| text.strip_prefix(mark)).flatten().filter(|t| [":", " \u{21b3}", " -> @"].iter().any(|next| t.starts_with(next)));
         let text = said.map_or(text, |words| words.strip_prefix(':').unwrap_or(words).trim_start());
         let when = self.ts.as_str().map_or_else(|| esc(stamp), |t| format!(r#"<time datetime="{}">{}</time>"#, esc(t), esc(stamp)));
         let (mut text, mut tags, mut quote) = (text, String::new(), String::new());
         if said.is_some() { tags = r#" <span class="pill">by phone</span>"#.into(); }
         if let (Some(from), Some(said)) = (self.quote[0].as_str(), self.quote[1].as_str()) {
-            if let Some(rest) = text.strip_prefix(&format!("\u{21b3}{from} \"{said}\"")) {
-                text = rest.strip_prefix(": ").unwrap_or(rest).trim_start();
+            if let Some(rest) = if own { text.strip_prefix(&format!("\u{21b3}{from} \"{said}\"")) } else { Some(text) } {
+                text = rest.strip_prefix(": ").filter(|_| own).unwrap_or(rest).trim_start();
                 quote = format!(r#"<div class="quote"><b>{}</b> {}</div>"#, esc(from), esc(&crate::chat_image::named(said)));
             }
         }
-        if let Some((_, rest)) = text.strip_prefix("-> @").and_then(|t| t.split_once(" (dm): ")) { text = rest; }
+        if let Some((_, rest)) = text.strip_prefix("-> @").filter(|_| own).and_then(|t| t.split_once(" (dm): ")) { text = rest; }
         // The door a message came through travels in its words; beside the writer's name it reads as what it is.
         let words;
-        if let Some((before, after)) = (self.kind == "mine").then(|| text.split_once(WINDOW_MARK.as_str())).flatten() {
+        if let Some((before, after)) = mine.then(|| text.split_once(WINDOW_MARK.as_str())).flatten() {
             words = format!("{before}{after}");
             text = &words;
             tags = format!(r#" <span class="pill">{}</span>"#, fleetd_chat::owner_cards::WINDOW_DOOR);
         }
+        if let Some(about) = self.about { tags.push_str(&format!(" <small>{}</small>", esc(about))); }
         if let Some(device) = self.sent_from { tags.push_str(&format!(" <small>from {}</small>", esc(device))); }
         // What the reader's check said of the row stands at its end. It is taken off first, so shortening a long message can
         // never cut away the mark that says its signature is bad.
-        while let Some((rest, note)) = text.strip_suffix(']').and_then(|t| t.rsplit_once(" [")) {
+        while let Some((rest, note)) = text.strip_suffix(']').filter(|_| own).and_then(|t| t.rsplit_once(" [")) {
             let pill = |cls: &str, word: &str| format!(r#" <span class="pill{cls}" title="{}">{word}</span>"#, esc(note));
             let mark = if note.starts_with("BAD-SIG: ") { pill(" bad", "bad signature") }
                 else if note == "unsigned" { pill("", "unsigned") }
@@ -3112,7 +3241,7 @@ impl Msg<'_> {
             tags.push_str(&mark);
             text = rest;
         }
-        if let Some((rest, n)) = text.rsplit_once(" \u{21a9}").and_then(|(rest, n)| Some((rest, n.parse::<u64>().ok()?))) {
+        if let Some((rest, n)) = text.rsplit_once(" \u{21a9}").filter(|_| own).and_then(|(rest, n)| Some((rest, n.parse::<u64>().ok()?))) {
             text = rest;
             tags.push_str(&format!(r#" <button>{n} repl{}</button>"#, if n == 1 { "y" } else { "ies" }));
         }
@@ -3127,8 +3256,7 @@ impl Msg<'_> {
         if !self.full { text = &text[..shown]; }
         let long = cut || text.len() > shown || (note.is_none() && text.lines().count() > LONG_LINES);
         let under = match self.reacts.as_object() {
-            Some(m) if !m.is_empty() => format!(
-                r#"<div class="rx">{}</div>"#,
+            Some(m) if !m.is_empty() =>
                 m.iter()
                     .map(|(e, n)| {
                         let who_list: Vec<&str> = self
@@ -3151,17 +3279,19 @@ impl Msg<'_> {
                             other => other.to_string(),
                         };
                         format!(
-                            r#"<button type="button" class="{cls}" data-emoji="{}"{title}>{} {}</button>"#,
+                            r#"<button type="button" class="{cls}" data-emoji="{}"{title}{}>{} {}</button>"#,
                             esc(e),
+                            // A sign over there is set over there.
+                            if self.away { " disabled" } else { "" },
                             esc(e),
                             esc(&count)
                         )
                     })
                     .collect::<Vec<_>>()
-                    .join(" ")
-            ),
+                    .join(" "),
             _ => String::new(),
-        };
+        } + &self.under;
+        let under = if under.is_empty() { under } else { format!(r#"<div class="rx">{under}</div>"#) };
         let more = if long { format!(r#"<a class="whole" href="?full=1"{}>Show more</a>"#, if cut { " data-cut" } else { "" }) } else { String::new() };
         let face = self.faces.and_then(|m| m.get(who)).and_then(Value::as_str)
             .filter(|f| !f.trim().is_empty())
@@ -3170,7 +3300,8 @@ impl Msg<'_> {
             r#"<article class="{foreign}{}{}"{}{}{}{}><div class="meta"><b>{}</b>{face}{badge} {when}{tags}</div>{quote}{}{more}{under}</article>"#,
             self.kind, if long { " long" } else { "" }, if self.same { " data-same" } else { "" }, tone_attr(self.tone), opt_attr("data-id", self.id), opt_attr("data-reply", self.reply_to), esc(who), match note {
                 Some(note) => format!(r#"<div class="txt">{}</div><details class="auto" data-t="n{}"><summary>Full text, as agents read it</summary><div class="txt">{}</div></details>"#, esc(&note), esc(self.id.unwrap_or(stamp)), esc(text)),
-                None => format!(r#"<div class="txt">{}</div>"#, drawn(text)),
+                // No picture kept here is meant by words from far away.
+                None => format!(r#"<div class="txt">{}</div>"#, if self.away { esc(text) } else { drawn(text) }),
             }
         )
     }
@@ -3301,7 +3432,7 @@ pub fn draw(data: &Value) -> String {
         };
         let item = format!(
             r#"<a href="/chat/{}"{}><span class="rn">{}<small>{}</small>{pill}</span><span class="{class}">{}</span></a>"#,
-            quote(name), if name == current { r#" class="on""# } else { "" }, esc(&row["shown"].as_str().map_or_else(|| room_words(name), str::to_owned)), age.map_or("?".to_string(), ago_words),
+            quote(name), if name == current { r#" class="on""# } else { "" }, esc(&shown(row).map_or_else(|| room_words(name), str::to_owned)), age.map_or_else(|| if row["title"].is_string() { String::new() } else { "?".to_owned() }, ago_words),
             esc(&words)
         );
         if truthy(row.get("part")) { parts.push(item); }
@@ -3320,17 +3451,25 @@ pub fn draw(data: &Value) -> String {
         format!(r#"<a class="more" href="?tab={}&amp;all=1&amp;q={}">All {total} {kind}</a>"#, esc(tab), quote(q))
     } else { String::new() };
     let pane = if let Some(missing) = data["missing"].as_str() {
-        format!(r#"<section class="room empty"><p class="notice warn">No room named {}.</p></section>"#, esc(missing))
+        // One word for a room that is not there and for one that is shared without him.
+        let open = if data["let_in"] == false { ", or you are not let in" } else { "" };
+        format!(r#"<section class="room empty"><p class="notice warn"><a class="back" href="/chat?tab=rooms">Rooms</a> No room named {}{open}.</p></section>"#, esc(missing))
     } else if let Some(room) = room {
         room_pane(data, room)
     } else {
-        r#"<section class="room empty"><p>Pick one on the left.</p></section>"#.to_string()
+        // Only when every tab's count read as a number is the home empty; a count that did not read is not a zero.
+        let counted: Vec<u64> = data["tabs"].as_object().into_iter().flatten().map(|(_, v)| v.as_u64().unwrap_or(u64::MAX)).collect();
+        let words = if !counted.is_empty() && counted.iter().all(|&n| n == 0) { "Nobody has written here yet. Open a room on the left." } else { "Pick one on the left." };
+        format!(r#"<section class="room empty"><p>{words}</p></section>"#)
     };
     // His agents come first; starting a lane with one that has none stands under them.
     items.insert_str(if dms { items.len() } else { 0 }, &creation_controls(data, dms));
     let side = format!(r#"<section class="list{}"><h1>Chat</h1>{lanes}{form}<div class="items"{}>{items}</div>{more}{head}</section>"#, if current.is_empty() { "" } else { " has-room" }, opt_attr("data-first", data["first"].as_str()));
     format!(r#"<div class="chat">{side}<div class="raildrag" id="chatrail" title="drag to resize — double-click resets"></div>{pane}</div>"#)
 }
+
+/// What a room is called where that is not its key; a shared room by its project, which a visitor reads too.
+fn shown(room: &Value) -> Option<&str> { room["shown"].as_str().or_else(|| room["title"].as_str()) }
 
 /// A room's name in words, where nothing better is at hand.
 pub(crate) fn room_words(room: &str) -> String { meeting_name(room, &[]).unwrap_or_else(|| shown_name(room).to_owned()) }
@@ -3341,12 +3480,36 @@ fn shown_name(room: &str) -> &str {
     lane.rsplit_once('-').filter(|(_, key)| key.len() == 8 && key.bytes().all(|b| b.is_ascii_hexdigit())).map_or(lane, |(name, _)| name)
 }
 
+/// A line without the marks that would draw it as a title, a point of a list, bold or code.
+fn bare(line: &str) -> String { line.trim_start_matches(['#', '>', '-', '*', ' ']).replace("**", "").replace('`', "") }
+
+/// The beginning of what an agent said, as one paragraph.
+pub(crate) fn opening(text: &str) -> String {
+    const SHOWN: usize = 200;
+    let words = unmarked(text).0.lines().map(bare).collect::<Vec<_>>().join(" ");
+    let words = words.split_whitespace().collect::<Vec<_>>().join(" ");
+    let short = crate::look_home::clipped(&words, SHOWN);
+    // Cut between two words, so that no address stands there half.
+    short.rsplit_once(' ').filter(|_| short != words).map_or(short.clone(), |(whole, _)| format!("{whole}..."))
+}
+
+/// When the agent was first shown this row, where the end of the chat's delivery record still holds it, and when that end
+/// begins if more stood before it.
+pub(crate) fn shown_at(store: &ChatStore, seat: &str, id: &str) -> (Option<f64>, Option<f64>) {
+    const TAIL: usize = 1 << 20;
+    let Ok((bytes, start)) = crate::backing::read_cached_append_tail_bytes(&fleetd_chat::delivery::delivery_log_path(store), TAIL) else { return (None, None) };
+    let held = String::from_utf8_lossy(&bytes);
+    let at = |row: Row| row.get("ts").and_then(epoch_secs);
+    let shown = held.lines().filter(|line| line.contains(id)).filter_map(|line| parse_obj(line.as_bytes())).find(|row| row.get("row_id").is_some_and(|r| r == id) && row.get("seat").is_some_and(|s| s == seat)).and_then(at);
+    (shown, held.lines().filter(|_| start > 0).find_map(|line| parse_obj(line.as_bytes())).and_then(at))
+}
+
 /// The first line of an agent's newest answer, without the marks around it, and how long ago it gave it.
 pub(crate) fn answer_line(row: &Value) -> Option<(String, i64)> {
     const SHOWN: usize = 140;
     let since = (now_s() - row["said"]["at"].as_f64()?).max(0.0) as i64;
     let words = unmarked(crate::sensors::one_line(row["said"]["text"].as_str()?, row["face"].as_str().unwrap_or(""))).0;
-    let line = words.lines().map(|l| l.trim_start_matches(['#', '>', '-', '*', ' ']).replace("**", "").replace('`', "")).find(|l| l.chars().any(char::is_alphanumeric))?;
+    let line = words.lines().map(bare).find(|l| l.chars().any(char::is_alphanumeric))?;
     Some((if line.chars().count() <= SHOWN { line } else { line.chars().take(SHOWN - 1).collect::<String>().trim_end().to_owned() + "\u{2026}" }, since))
 }
 
@@ -3362,7 +3525,7 @@ fn preview(line: &str) -> String {
 
 /// The opened room's rows, oldest first: a run of automatic ones is one folded line, so people's words stand out.
 /// In an agent's lane they stand in `talk` by their time: what he wrote here is as much his words to it as what he typed to it.
-fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>, mut talk: Talk<'_>) -> String {
+fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>, may: bool, mut talk: Talk<'_>) -> String {
     let null = Value::Null;
     let at = |k: &str, i: usize| room[k].as_array().and_then(|a| a.get(i)).unwrap_or(&null);
     let owner_names: Vec<String> = room["owner_names"]
@@ -3403,8 +3566,10 @@ fn rows_html(room: &Value, total: u64, tones: &HashMap<&str, usize>, mut talk: T
             match slot { Some(k) => { talk.exchanges[k].rows.push_str(&new); talk.new_in = slot; } None => out.push_str(&new) }
         }
         let faces = room.get("faces").and_then(Value::as_object);
-        let who = split_line(line.as_str().unwrap_or("")).map_or("", |(_, _, who, _)| who);
+        let part = part_of(room, i);
+        let who = part.map_or("", |(_, _, who, _)| who);
         let msg = Msg {
+            part, shared: truthy(room.get("shared")), away: room["away"].is_object(), about: at("about", i).as_str(), under: shared::under_html(at("under", i), may),
             same: !who.is_empty() && who == before,
             tone: tones.get(who).copied(),
             line: line.as_str().unwrap_or(""), ts: at("ts", i), id: at("ids", i).as_str(), foreign: truthy(Some(at("foreign", i))),
@@ -3462,9 +3627,9 @@ fn tone_attr(tone: Option<usize>) -> String { tone.map_or_else(String::new, |t| 
 /// name starts on them.
 fn tones(room: &Value) -> HashMap<&str, usize> {
     const ALL: usize = 7;
-    let speakers: BTreeSet<&str> = room["lines"].as_array().into_iter().flatten().zip(room["kinds"].as_array().into_iter().flatten())
+    let speakers: BTreeSet<&str> = room["kinds"].as_array().into_iter().flatten().enumerate()
         .filter(|(_, kind)| !matches!(kind.as_str(), Some("auto" | "mine")))
-        .filter_map(|(line, _)| split_line(line.as_str()?).map(|(_, _, who, _)| who)).collect();
+        .filter_map(|(i, _)| part_of(room, i).map(|(_, _, who, _)| who)).collect();
     let (mut got, mut taken) = (HashMap::new(), [false; ALL]);
     for who in speakers {
         let h = who.bytes().fold(0u32, |h, b| h.wrapping_mul(31).wrapping_add(u32::from(b)));
@@ -3476,14 +3641,15 @@ fn tones(room: &Value) -> HashMap<&str, usize> {
     got
 }
 
-/// Whose doings the side column asks for.
-pub(crate) fn speakers(room: &Value) -> BTreeSet<String> { tones(room).into_keys().map(str::to_owned).collect() }
+/// Whose doings the side column asks for; none of a shared room, whose agents may bear the name of another one here.
+pub(crate) fn speakers(room: &Value) -> BTreeSet<String> { if truthy(room.get("shared")) { return BTreeSet::new(); } tones(room).into_keys().map(str::to_owned).collect() }
 
 const SIDE_PEOPLE: usize = 12;
 
 /// What a wide window shows beside the room: the messages to the reader that they have not answered, and what each speaker
 /// does now, as the Agents page has it (`room.doing`, crate::http add_doing). Narrow windows hide it.
 fn side_column(room: &Value, tones: &HashMap<&str, usize>) -> String {
+    if truthy(room.get("shared")) { return String::new(); }
     let null = Value::Null;
     let at = |k: &str, i: usize| room[k].as_array().and_then(|a| a.get(i)).unwrap_or(&null);
     let (mut asks, mut people) = (Vec::<(usize, &str)>::new(), Vec::<(usize, &str)>::new());
@@ -3674,26 +3840,45 @@ impl<'a> Talk<'a> {
 fn room_pane(data: &Value, room: &Value) -> String {
     let (name, total, last) = (room["name"].as_str().unwrap_or(""), room["total"].as_u64().unwrap_or(0), room["last"].as_u64().unwrap_or(0));
     let tones = tones(room);
-    let body = if truthy(room.get("not_read")) {
+    let shared = truthy(room.get("shared"));
+    // An approved window reads a shared room and does not speak for him there.
+    let may_write = truthy(data.get("write")) && !(shared && truthy(data.get("window")));
+    // A room whose home is far away is read here, by whoever has these pages open as him, and written in over there.
+    let there = shared::there_html(&room["away"]).filter(|_| truthy(data.get("write")) || truthy(data.get("window")));
+    let body = if let Some(why) = room["not_read_why"].as_str() {
+        format!(r#"<p class="notice">{}</p>"#, esc(why))
+    } else if shared && truthy(room.get("not_read")) {
+        r#"<p class="notice">The room did not answer. Reload the page in a moment.</p>"#.to_owned()
+    } else if truthy(room.get("not_read")) {
         format!(
             r#"<p class="notice">The room can't be read yet; it shows here once it can (<a href="/health">Health</a> says why).<span class="cli"> <code>fleet chat read --room {} --last 40</code> reads it whole.</span></p>"#,
             esc(name)
         )
-    } else { rows_html(room, total, &tones, Talk::of(room, data)) };
+    } else { rows_html(room, total, &tones, may_write && there.is_none(), Talk::of(room, data)) + there.as_ref().map_or("", |t| &t.late) };
     let tab = data["tab"].as_str().unwrap_or(TABS[0].0);
     // Nothing shown above it, nothing to go back from: a reader without a session gets no lines.
-    let older = if total > last && room["lines"].as_array().is_some_and(|l| !l.is_empty()) { format!(r#"<a class="more" data-earlier href="?last={}{}">Earlier messages</a>"#, last * 2, if truthy(room.get("tome")) { "&tome=1" } else { "" }) } else { String::new() };
-    let (dm, seat, may_write) = (truthy(room.get("dm")), room["seat"].as_str(), truthy(data.get("write")));
+    let thread = room["thread"].as_str().filter(|t| !t.is_empty());
+    let older = if total > last && room["lines"].as_array().is_some_and(|l| !l.is_empty()) {
+        format!(
+            r#"<a class="more" data-earlier href="?last={}{}{}">Earlier messages</a>"#,
+            last * 2,
+            if truthy(room.get("tome")) { "&amp;tome=1" } else { "" },
+            thread.map_or_else(String::new, |t| format!("&amp;thread={}", quote(t))),
+        )
+    } else { String::new() };
+    let (dm, seat) = (truthy(room.get("dm")), room["seat"].as_str());
     // The change stream is for a session, as the words are.
     let live = if truthy(data.get("hidden")) { String::new() } else { format!("/chat/{}?stream=1{}", quote(name), room["said"]["read_to"].as_u64().map_or_else(String::new, |n| format!("&amp;said={n}"))) };
     let mut attrs = format!(r#" data-live="{live}" data-gen="{}""#, esc(&room["gen"].to_string()));
+    if shared { attrs.push_str(" data-shared"); }
     let mut read = "";
     let write = if truthy(data.get("hidden")) { r#"<p class="readonly">Sign in to read this room and write in it.</p>"#.to_owned() }
+        else if let Some(there) = &there { there.write.clone() }
         else if !may_write { r#"<p class="readonly">You can read this room. Sign in to write.</p>"#.to_owned() }
         else if dm && seat.is_none() { r#"<p class="readonly">No agent owns this lane now, so it only reads.</p>"#.to_owned() }
         else {
             let meeting = in_a_sentence(name).map(|title| room["shown"].as_str().map_or(title, with_the));
-            composer(meeting.as_deref().unwrap_or(name), seat.filter(|_| dm), truthy(data.get("pictures")) && !truthy(data.get("window")))
+            composer(meeting.as_deref().or(room["title"].as_str()).unwrap_or(name), seat.filter(|_| dm), truthy(data.get("pictures")) && !truthy(data.get("window")))
         };
     if may_write {
         let words = |k: &str| data[k].as_array().map(|a| a.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).unwrap_or_default();
@@ -3704,9 +3889,10 @@ fn room_pane(data: &Value, room: &Value) -> String {
             attrs.push_str(&format!(
                 r#" data-room="{}"{}{} data-reacts="{}""#,
                 esc(name),
-                if dm { r#" data-dm="1""# } else { "" },
-                if unread { format!(r#" data-unread="{total}""#) } else { String::new() },
-                esc(&words("reacts"))
+                // As a private lane it has no Reply and no sign to press.
+                if dm || there.is_some() { r#" data-dm="1""# } else { "" },
+                if unread { format!(r#" data-unread="{}""#, room["up_to"].as_u64().unwrap_or(total)) } else { String::new() },
+                if there.is_some() { String::new() } else { esc(&words("reacts")) }
             ));
             if let Some(v) = data.get("voice") {
                 attrs.push_str(&format!(r#" data-voice="{}""#, esc(&v.to_string())));
@@ -3714,16 +3900,17 @@ fn room_pane(data: &Value, room: &Value) -> String {
         }
         attrs.push_str(&format!(r#" data-names="{}""#, esc(&words("names"))));
     }
-    let tome = if truthy(room.get("tome")) {
+    let tome = if truthy(room.get("tome")) || thread.is_some() {
         r#" <a href="?">All messages</a>"#
     } else if room["kinds"].as_array().is_some_and(|k| k.iter().any(|v| v.as_str().is_some_and(|s| s.contains("to-owner")))) {
         r#" <a href="?tome=1">To me</a>"#
     } else { "" };
     // The command answers whoever may read the room; a page that shows no words names none.
-    let same = if truthy(data.get("hidden")) { String::new() } else { format!(r#"<span class="cli"> Same rows: <code>fleet chat read --room {} --last {last}</code>.</span>"#, esc(name)) };
+    let same = if truthy(data.get("hidden")) { String::new() }
+        else if shared { format!(r#"<script type="module" src="{}/console_shared.js"></script>"#, *crate::http::ASSETS_AT) } else { format!(r#"<span class="cli"> Same rows: <code>fleet chat read --room {} --last {last}</code>.</span>"#, esc(name)) };
     format!(
-        r#"<section class="room"{attrs}><h2><a class="back" href="/chat{}">{}</a> <span>{}</span>{}{read}{tome}</h2>{}<div class="rows" id="rows">{older}{body}</div><button class="jump" type="button" hidden>Latest</button>{write}{same}</section>{}"#,
-        format_args!("?tab={}", esc(tab)), TABS.iter().find(|(key, _)| *key == tab).map_or(TABS[0].1, |(_, label)| label), esc(&seat.filter(|_| dm).or_else(|| room["shown"].as_str()).map_or_else(|| room_words(name), str::to_owned)), for_you_pill(&room["for_you"]), presence_strip(room.get("presence")), side_column(room, &tones)
+        r#"<section class="room"{attrs}><h2><a class="back" href="/chat{}">{}</a> <span>{}</span>{}{}{read}{tome}</h2>{}<div class="rows" id="rows">{older}{body}</div><button class="jump" type="button" hidden>Latest</button>{write}{same}</section>{}"#,
+        format_args!("?tab={}", esc(tab)), TABS.iter().find(|(key, _)| *key == tab).map_or(TABS[0].1, |(_, label)| label), esc(&seat.filter(|_| dm).or_else(|| shown(room)).map_or_else(|| room_words(name), str::to_owned)), there.as_ref().map_or("", |t| &t.on), for_you_pill(&room["for_you"]), presence_strip(room.get("presence")), side_column(room, &tones)
     )
 }
 
@@ -3815,7 +4002,7 @@ mod room_rows_cap_tests {
         let typed = format!("{}ab12) {ask}", fleetd_chat::names::TYPED_MARK);
         let phone = format!("{}: {ask}", fleetd_chat::names::PHONE_MARK);
         let room = |said: &str| json!({"lines": [format!("20:00Z Robin: -> @anna (dm): {said}")], "kinds": ["mine"], "owner_names": ["robin"]});
-        let draw = |said: &str| rows_html(&room(said), 1, &HashMap::new(), Talk::default());
+        let draw = |said: &str| rows_html(&room(said), 1, &HashMap::new(), false, Talk::default());
         // The same line with no proof is the console's note: it proves the lines below reach the rule.
         let note = draw(ask);
         assert!(note.contains(r#"<div class="txt">You asked anna: Descale the kettle</div><details"#) && note.contains(&esc(ask)), "{note}");
@@ -4326,5 +4513,18 @@ mod room_rows_cap_tests {
         let order = page.order_to("seat-a", &(wrote, answers), &cs);
         assert_eq!(order["text"], "do A");
         assert_eq!(order["said"]["text"], "Done A");
+    }
+}
+
+#[cfg(test)]
+mod empty_home {
+    /// With no room at all the right side says how to open one, not to pick one.
+    #[test]
+    fn a_chat_with_no_room_says_how_to_open_one() {
+        let none = super::draw(&serde_json::json!({"tab": "rooms", "tabs": {"rooms": 0}, "rooms": []}));
+        assert!(!none.contains("Pick one on the left"), "{none}");
+        assert!(none.contains("Nobody has written here yet. Open a room on the left."), "{none}");
+        let quiet = super::draw(&serde_json::json!({"tab": "rooms", "tabs": {"rooms": 0, "quiet": 2}, "rooms": []}));
+        assert!(quiet.contains("Pick one on the left"), "{quiet}");
     }
 }

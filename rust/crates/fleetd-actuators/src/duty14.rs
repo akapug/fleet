@@ -4,9 +4,9 @@ use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
 
 /// The words this duty answers.
-pub const VERBS: [&str; 2] = ["secrets", "notify"];
+pub const VERBS: &[&str] = &["secrets", "notify"];
 
-const WRITES: [(&str, &str); 7] = [
+const WRITES: [(&str, &str); 9] = [
     ("notify", "push"),
     ("secrets", "put"),
     ("secrets", "bind"),
@@ -14,6 +14,8 @@ const WRITES: [(&str, &str); 7] = [
     ("secrets", "rotate"),
     ("secrets", "remove"),
     ("secrets", "admin-grant"),
+    ("secrets", "render-proxy"),
+    ("secrets", "run"),
 ];
 
 const CALLER_ENV_VERBS: [&str; 1] = ["notify"];
@@ -56,6 +58,9 @@ fn words_write(request: &Map<String, Value>) -> bool {
     {
         return false;
     }
+    if verb == "secrets" && child == "id" {
+        return words[2..].iter().take_while(|w| w.as_str() != "--").any(|w| w.as_str() == "--mint");
+    }
     WRITES.iter().any(|(v, c)| v == verb && c == child)
 }
 
@@ -67,7 +72,7 @@ impl Duty for SecretsNotify {
         &[]
     }
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
     /// [`CALLER_ENV`] for a notify call ([`reads_caller_env`]), none for any other.
     fn caller_env(&self, request: &Map<String, Value>) -> &'static [&'static str] {

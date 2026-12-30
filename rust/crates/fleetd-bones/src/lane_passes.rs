@@ -661,22 +661,6 @@ pub fn lanecap_offer_text(offer: &LaneCapOffer<'_>) -> String {
     )
 }
 
-/// The idle-lane offer for a seat with no unclaimed row of its project: the standing briefs in `offer.rows`, each written
-/// against its fixed measure.
-pub fn lanecap_standing_text(offer: &LaneCapOffer<'_>) -> String {
-    let briefs: Vec<&str> = offer.rows.iter().take(4).map(String::as_str).collect();
-    format!(
-        "[ACT] @{} idle-lane offer: {} ran {}% of its lanes for the last {} min with budget to draw (mode {}); you have {} idle lane(s) and no unclaimed row of your project waits. Start helpers on a standing workflow, one slice each, every slice written against the workflow's fixed measure; report the measure before and after, and a helper whose slice does not move it stops: {}. Optional work, said once an idle spell: nobody is paged if you leave it.",
-        offer.seat,
-        offer.fam,
-        offer.pct,
-        offer.window_s / 60,
-        offer.mode.unwrap_or("metered, no mode row"),
-        offer.effective.saturating_sub(offer.running),
-        briefs.join(" || ")
-    )
-}
-
 // ============================================================================
 // 4. Lane End & Reader (`laneend.py` + `laneendread.py`)
 // ============================================================================
@@ -950,15 +934,32 @@ pub struct LaneFillRow {
     pub startable: Option<Vec<String>>,
     /// The revision of each row in `rows` and `startable`: a started row waits for it to move.
     pub revs: BTreeMap<String, String>,
-    /// How many helpers in a row may end with nothing moved before refilling stops (`lanefill.headless_fail_stop`).
+    /// How many helpers in a row may end with nothing moved before refilling stops (3).
     pub headless_fail_stop: u64,
     /// The computer this seat runs on when it is a guest (`seats.guest_sessions` or its gate file stands); None here.
     pub far: Option<String>,
 }
 
+/// Default per-section seat limit for `fleet q lane-fill` (with `(+N more)` for the rest).
+pub const LANEFILL_SHOWN: usize = 20;
+
+/// A sampled seat where the filler starts no helper (e.g. unread lanes/budget/tasks, held-out rows, finish-first,
+/// or seat hold) while not at full budget: kept with its first-seen instant and whole reason for `fleet q lane-fill`.
+#[derive(Clone, Debug)]
+pub struct LaneFillBlocked {
+    pub since: f64,
+    pub at: f64,
+    pub cap: Option<i64>,
+    pub running: Option<i64>,
+    pub queued_n: usize,
+    pub why: String,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct LaneFillState {
     pub seats: BTreeMap<String, LaneFillRow>,
+    /// Seats where nothing starts and a reason was recorded (unread lanes/budget/tasks, held-out rows, etc.).
+    pub blocked: BTreeMap<String, LaneFillBlocked>,
     /// Every sampled seat's last living count that read, at its full width too.
     pub running: BTreeMap<String, i64>,
 }
@@ -970,10 +971,12 @@ impl LaneFillState {
         };
         let under = data.get("under").and_then(Value::as_bool).unwrap_or(false);
         let queued = data.get("queued").and_then(Value::as_bool).unwrap_or(false);
+        let cap = data.get("cap").and_then(Value::as_i64);
         let running = data.get("running").and_then(Value::as_i64);
         let alive = running.and_then(|taken| data.get("alive").and_then(Value::as_i64).or(Some(taken)));
         let was = alive.and_then(|n| self.running.insert(seat.to_string(), n));
         if under && queued {
+            self.blocked.remove(seat);
             let since = self.seats.get(seat).map_or(ev_at, |h| h.since);
             let owed_at = if was > alive || data["freed"] == true { Some(ev_at) } else { self.seats.get(seat).and_then(|h| h.owed_at) };
             let words = |key: &str| -> Vec<String> {
@@ -999,7 +1002,7 @@ impl LaneFillState {
                         .filter_map(|(row, rev)| Some((row.clone(), rev.as_str()?.to_owned()))).collect(),
                     headless_fail_stop: data.get("headless_fail_stop").and_then(Value::as_u64).unwrap_or(3),
                     far: data.get("far").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned),
-                    cap: data.get("cap").and_then(Value::as_i64),
+                    cap,
                     running,
                     alive,
                     helpers: data.get("helpers").and_then(Value::as_i64).unwrap_or(0),
@@ -1010,26 +1013,101 @@ impl LaneFillState {
             );
         } else {
             self.seats.remove(seat);
+            let free = data
+                .get("free")
+                .and_then(Value::as_i64)
+                .or_else(|| Some(cap? - running?));
+            let why = data
+                .get("why")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    data.get("unread")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                });
+            if let Some(why) = why.filter(|_| free.is_none_or(|n| n > 0)) {
+                let since = self.blocked.get(seat).map_or(ev_at, |h| h.since);
+                let queued_n = data
+                    .get("queued_n")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or_else(|| data.get("rows").and_then(Value::as_array).map_or(0, Vec::len));
+                self.blocked.insert(
+                    seat.to_string(),
+                    LaneFillBlocked {
+                        since,
+                        at: ev_at,
+                        cap,
+                        running,
+                        queued_n,
+                        why: why.to_owned(),
+                    },
+                );
+            } else {
+                self.blocked.remove(seat);
+            }
         }
     }
 
     pub fn query(&self) -> Vec<String> {
-        if self.seats.is_empty() {
+        self.query_capped(LANEFILL_SHOWN)
+    }
+
+    pub fn query_capped(&self, limit: usize) -> Vec<String> {
+        if self.seats.is_empty() && self.blocked.is_empty() {
             return vec!["lane-fill: no seat is under its lane budget with rows queued".into()];
         }
-        let mut out = vec![format!(
-            "lane-fill: {} seat(s) under their lane budget with owned rows queued",
-            self.seats.len()
-        )];
-        for (seat, r) in &self.seats {
-            let r_s = r.running.map_or_else(|| "None".into(), |n| n.to_string());
-            let c_s = r.cap.map_or_else(|| "None".into(), |n| n.to_string());
-            let why_s = r.why.as_deref().map_or_else(String::new, |w| format!(" ({w})"));
+        let flat = |s: &str| s.replace(['\r', '\n'], " ");
+        let mut out = Vec::new();
+        if !self.seats.is_empty() {
             out.push(format!(
-                "  {seat:<20} {r_s}/{c_s} lanes, {} row(s) queued since {}{why_s}",
-                r.queued_n,
-                clock_day_hm(r.since)
+                "lane-fill: {} seat(s) under their lane budget with owned rows queued",
+                self.seats.len()
             ));
+            let mut ranked: Vec<(&String, &LaneFillRow)> = self.seats.iter().collect();
+            ranked.sort_by(|(sa, a), (sb, b)| a.since.total_cmp(&b.since).then_with(|| sa.cmp(sb)));
+            for (seat, r) in ranked.iter().take(limit) {
+                let r_s = r.running.map_or_else(|| "None".into(), |n| n.to_string());
+                let c_s = r.cap.map_or_else(|| "None".into(), |n| n.to_string());
+                let why_s = r.why.as_deref().map_or_else(String::new, |w| format!(" ({})", flat(w)));
+                out.push(format!(
+                    "  {seat:<20} {r_s}/{c_s} lanes, {} row(s) queued since {}{why_s}",
+                    r.queued_n,
+                    clock_day_hm(r.since)
+                ));
+            }
+            if ranked.len() > limit {
+                out.push(format!("  (+{} more)", ranked.len() - limit));
+            }
+        }
+        if !self.blocked.is_empty() {
+            let head = if self.seats.is_empty() {
+                format!(
+                    "lane-fill: no seat is under its lane budget with rows queued; {} seat(s) not starting",
+                    self.blocked.len()
+                )
+            } else {
+                format!("lane-fill: {} seat(s) not starting", self.blocked.len())
+            };
+            out.push(head);
+            let mut ranked: Vec<(&String, &LaneFillBlocked)> = self.blocked.iter().collect();
+            ranked.sort_by(|(sa, a), (sb, b)| a.since.total_cmp(&b.since).then_with(|| sa.cmp(sb)));
+            for (seat, b) in ranked.iter().take(limit) {
+                let r_s = b.running.map_or_else(|| "None".into(), |n| n.to_string());
+                let c_s = b.cap.map_or_else(|| "None".into(), |n| n.to_string());
+                let queued_s = if b.queued_n > 0 { format!("{} row(s) queued ", b.queued_n) } else { String::new() };
+                out.push(format!(
+                    "  {seat:<20} {r_s}/{c_s} lanes, {queued_s}since {}: {}",
+                    clock_day_hm(b.since),
+                    flat(&b.why)
+                ));
+            }
+            if ranked.len() > limit {
+                out.push(format!("  (+{} more)", ranked.len() - limit));
+            }
         }
         out
     }

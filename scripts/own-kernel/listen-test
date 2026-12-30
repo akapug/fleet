@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""listen-test OWN-KERNEL: what a program in the machine listens on stays in the machine, and its calls out still go.
+Run it on a computer with /dev/kvm: fab test --require kvm -- scripts/own-kernel/listen-test PATH/own-kernel
+danger: logins: a server a job starts for itself is reached by anybody on that computer."""
+import os, socket, subprocess, sys, tempfile, threading, time
+
+# 3000: the control service of a container base image (it runs what it is told); 7433: the console.
+TCP = [(socket.AF_INET, "127.0.0.1", 7433), (socket.AF_INET, "0.0.0.0", 3000), (socket.AF_INET6, "::", 47435)]
+UDP = 47436
+LOCAL = {socket.AF_INET: "127.0.0.1", socket.AF_INET6: "::1"}
+
+
+def serve(sock, word, heard=None):
+    def loop():
+        while True:
+            if sock.type == socket.SOCK_STREAM:
+                c, _ = sock.accept()
+                c.sendall(word)
+                c.close()
+            else:
+                said, who = sock.recvfrom(100)
+                if said == b"intruder" and heard:
+                    open(heard, "w").close()
+                sock.sendto(word, who)
+    threading.Thread(target=loop, daemon=True).start()
+
+
+def ask(family, host, port, kind=socket.SOCK_STREAM, source=None):
+    with socket.socket(family, kind) as s:
+        s.settimeout(5)
+        try:
+            if source is not None:
+                s.bind(("", source))
+            s.connect((host, port))
+            if kind == socket.SOCK_DGRAM:
+                s.send(b"?")
+            return s.recv(100).decode()
+        except OSError as e:
+            return type(e).__name__
+
+
+def want(what, got, wanted):
+    print(f"{'ok' if got == wanted else 'FAIL'}: {what}: {got!r}", flush=True)
+    if got != wanted:
+        sys.exit(1)
+
+
+def outside_of(family, port):
+    """The computer's own loopback, and every other address it has: what another box would dial."""
+    others = subprocess.run(["hostname", "-I"], capture_output=True, text=True).stdout.split()
+    return [LOCAL[family]] + [a for a in others if (":" in a) == (family == socket.AF_INET6) and not a.startswith("fe80")]
+
+
+def udp_ports():
+    found = set()
+    with open("/proc/net/udp") as table:
+        for row in table.read().splitlines()[1:]:
+            found.add(int(row.split()[1].split(":")[1], 16))
+    return found
+
+
+def shut(name):
+    for family, _, port in TCP:
+        for host in outside_of(family, port):
+            want(f"port {port} on {host} from outside the {name} machine", ask(family, host, port), "ConnectionRefusedError")
+
+
+def inside(name, out_tcp, out_udp, flags):
+    held = []
+    for family, host, port in TCP:
+        s = socket.socket(family, socket.SOCK_STREAM)
+        s.bind((host, port))
+        s.listen()
+        serve(s, name.encode())
+        held.append(s)
+        want(f"{name} reaches its own listener on {host}:{port}", ask(family, LOCAL[family], port), name)
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("0.0.0.0", UDP))
+    serve(u, name.encode(), os.path.join(flags, name + ".heard"))
+    want(f"{name} reaches its own UDP socket", ask(socket.AF_INET, "127.0.0.1", UDP, socket.SOCK_DGRAM), name)
+    want(f"{name} calls out over TCP", ask(socket.AF_INET, "127.0.0.1", out_tcp), "outside")
+    want(f"{name} calls out over UDP", ask(socket.AF_INET, "127.0.0.1", out_udp, socket.SOCK_DGRAM), "outside")
+    want(f"{name} calls out over UDP from a port it named", ask(socket.AF_INET, "127.0.0.1", out_udp, socket.SOCK_DGRAM, 47437), "outside")
+    open(os.path.join(flags, name), "w").close()
+    for _ in range(600):
+        if os.path.exists(os.path.join(flags, "done")):
+            return
+        time.sleep(0.1)
+
+
+def alone(kernel):
+    """own-kernel -n: no network but its own loopback."""
+    code = ("import socket,sys,time\n"
+            "held=[socket.create_server(('0.0.0.0',p)) for p in (3000,7433)]\n"
+            "socket.create_connection(('127.0.0.1',3000),5)\n"
+            "open(sys.argv[1],'w').close()\ntime.sleep(5)\n")
+    ready = os.path.abspath(".listen-test-alone")
+    m = subprocess.Popen([kernel, "-n", "--", sys.executable, "-c", code, ready])
+    for _ in range(600):
+        if os.path.exists(ready) or m.poll() is not None:
+            break
+        time.sleep(0.1)
+    want("the -n machine listens inside", os.path.exists(ready), True)
+    shut("-n")
+    want("the -n machine ended well", m.wait(timeout=90), 0)
+    os.unlink(ready)
+
+
+def main(kernel):
+    flags = tempfile.mkdtemp(dir=".")
+    out_tcp = socket.create_server(("127.0.0.1", 0))
+    out_udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    out_udp.bind(("127.0.0.1", 0))
+    serve(out_tcp, b"outside")
+    serve(out_udp, b"outside")
+    ports = [str(s.getsockname()[1]) for s in (out_tcp, out_udp)]
+    machines = []
+    for family, _, port in TCP:
+        want(f"port {port} is free here before any machine", ask(family, LOCAL[family], port), "ConnectionRefusedError")
+    before = udp_ports()
+    try:
+        for name in ("first", "second"):
+            m = subprocess.Popen([kernel, "--", sys.executable, os.path.abspath(__file__), "--inside", name, *ports, flags])
+            machines.append(m)
+            for _ in range(600):
+                if os.path.exists(os.path.join(flags, name)) or m.poll() is not None:
+                    break
+                time.sleep(0.1)
+            want(f"the {name} machine stands, beside {len(machines) - 1} other", os.path.exists(os.path.join(flags, name)), True)
+            shut(name)
+            # Every UDP port that stands now and did not before, the named one among them: none may reach the guest.
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as intruder:
+                for port in sorted(udp_ports() - before | {UDP}):
+                    intruder.sendto(b"intruder", ("127.0.0.1", port))
+            time.sleep(1)
+            want(f"the {name} machine heard a stranger over UDP", os.path.exists(os.path.join(flags, name + ".heard")), False)
+    finally:
+        open(os.path.join(flags, "done"), "w").close()
+        codes = [m.wait(timeout=90) for m in machines]
+        for f in os.listdir(flags):
+            os.unlink(os.path.join(flags, f))
+        os.rmdir(flags)
+    want("both machines ended well", codes, [0, 0])
+    alone(kernel)
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--inside":
+        inside(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), sys.argv[5])
+    else:
+        main(os.path.abspath(os.path.expanduser(sys.argv[1])))

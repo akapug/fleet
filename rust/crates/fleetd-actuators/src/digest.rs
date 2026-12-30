@@ -16,7 +16,7 @@ use std::time::Duration;
 pub const USAGE: &str =
     "usage: fleet digest [--json]   (actuator receipts, custody items, and the durable red-fixer/overdue obligation record)";
 
-const VERBS: [&str; 2] = ["digest", "actuators"];
+const VERBS: &[&str] = &["digest", "actuators"];
 const ACTUATORS_DB: &str = "actuators.sqlite";
 const LEARNED_DB: &str = ".state/owner-actuators.sqlite";
 const LEDGER_LIMIT: i64 = 100;
@@ -24,9 +24,6 @@ const CUSTODY_LIMIT: usize = 30;
 
 /// Bound custody digest callback (duty 8 `Tasks::custody_digest(limit)`).
 pub type CustodyReader = Arc<dyn Fn(usize) -> Value + Send + Sync>;
-/// Bound goal summary callback (`None` when no resident goal loop is mounted).
-#[cfg(test)]
-type GoalReader = Arc<dyn Fn() -> Option<Value> + Send + Sync>;
 
 /// Duty 14 `fleet digest` handler.
 pub struct Digest {
@@ -34,8 +31,6 @@ pub struct Digest {
     state_root: PathBuf,
     custody: Option<CustodyReader>,
     recovery: Option<RecoveryReader>,
-    #[cfg(test)]
-    goal: Option<GoalReader>,
 }
 
 impl Digest {
@@ -45,8 +40,6 @@ impl Digest {
             state_root: state_root.to_owned(),
             custody: None,
             recovery: None,
-            #[cfg(test)]
-            goal: None,
         }
     }
 
@@ -57,12 +50,6 @@ impl Digest {
 
     pub fn with_recovery(mut self, recovery: RecoveryReader) -> Self {
         self.recovery = Some(recovery);
-        self
-    }
-
-    #[cfg(test)]
-    fn with_goal(mut self, goal: GoalReader) -> Self {
-        self.goal = Some(goal);
         self
     }
 
@@ -83,12 +70,6 @@ impl Digest {
         let actuators = actuator_rows(&self.state_root, caller)?;
         let custody = custody_part(self.custody.as_ref());
         let learned = learned_part(&self.global)?;
-        #[cfg(test)]
-        let goal = match self.goal.as_ref().and_then(|f| f()) {
-            Some(held) => goal_part(&held)?,
-            None => unmounted_goal(),
-        };
-        #[cfg(not(test))]
         let goal = unmounted_goal();
         let recovery = recovery_view(self.recovery.as_ref());
         let obligations = recovery.get("obligations").cloned().unwrap_or(Value::Null);
@@ -117,7 +98,7 @@ impl Duty for Digest {
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &VERBS
+        VERBS
     }
 
     fn writes(&self, op: &str) -> Option<Writes> {
@@ -326,55 +307,6 @@ fn unmounted_goal() -> Value {
 }
 
 #[cfg(test)]
-fn goal_part(held: &Value) -> Result<Value, String> {
-    let headline = held
-        .get("headline")
-        .cloned()
-        .ok_or_else(|| "goal summary missing headline".to_owned())?;
-    let changes = match held.get("changes") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(Value::Array(cs)) => cs
-            .iter()
-            .filter(|c| c.get("to").and_then(Value::as_str) == Some("lead"))
-            .cloned()
-            .collect(),
-        Some(_) => return Err("goal summary changes is not an array".to_owned()),
-    };
-    let items = held
-        .get("items")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "goal summary missing items array".to_owned())?;
-    let mut kept = Vec::new();
-    for i in items {
-        let state = i
-            .get("state")
-            .ok_or_else(|| "goal summary item missing state".to_owned())?;
-        if state.as_str() == Some("OK") {
-            continue;
-        }
-        let mut row = Map::new();
-        for key in ["item", "title"] {
-            let v = i
-                .get(key)
-                .cloned()
-                .ok_or_else(|| format!("goal summary item missing {key}"))?;
-            row.insert(key.into(), v);
-        }
-        row.insert("state".into(), state.clone());
-        for key in ["since", "slowed"] {
-            row.insert(key.into(), i.get(key).cloned().unwrap_or(Value::Null));
-        }
-        kept.push(Value::Object(row));
-    }
-    Ok(json!({
-        "changes": changes,
-        "headline": headline,
-        "held": kept,
-        "state": "OK",
-    }))
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -397,24 +329,16 @@ mod tests {
     }
 
     #[test]
-    fn absent_stores_and_bound_goal_format_json_and_text() {
+    fn absent_stores_format_json_and_text() {
         let dir = scratch("absent");
-        let summary = json!({
-            "headline": "h",
-            "changes": [{"to": "lead", "item": "a"}, {"to": "x"}],
-            "items": [
-                {"item": "a", "title": "A", "state": "OK"},
-                {"item": "b", "title": "B", "state": "FAIL", "since": 5.0}
-            ]
-        });
-        let duty = Digest::new(&dir, &dir).with_goal(Arc::new(move || Some(summary.clone())));
+        let duty = Digest::new(&dir, &dir);
         let ans = duty.serve("seat-a", &words("--json"));
         assert_eq!(ans.rc, 0);
         assert!(ans.notes.is_empty());
         assert_eq!(
             ans.lines,
             vec![
-                r#"{"actuators": [], "custody": {"items": [], "state": "OK", "why": null}, "goal": {"changes": [{"item": "a", "to": "lead"}], "headline": "h", "held": [{"item": "b", "since": 5.0, "slowed": null, "state": "FAIL", "title": "B"}], "state": "OK"}, "learned": [], "obligations": null, "recovery": {"obligations": null, "state": "UNKNOWN", "why": "no recovery oversight is mounted"}}"#
+                r#"{"actuators": [], "custody": {"items": [], "state": "OK", "why": null}, "goal": {"changes": null, "held": null, "state": "UNKNOWN", "why": "no resident goal loop is mounted here"}, "learned": [], "obligations": null, "recovery": {"obligations": null, "state": "UNKNOWN", "why": "no recovery oversight is mounted"}}"#
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

@@ -4,6 +4,8 @@ use crate::activity_lanes::{self, Agent, Cell, Lanes, FLEET, REST_COLOR};
 use crate::look::{self, nice, Bars, Note, Series};
 use crate::pages_b2::{qenc, qv, sopt};
 use crate::render::esc;
+use crate::settings::ConsoleSettings;
+use crate::decisions::owner_zone;
 use fleetd_bones::lanecap_sample::{half_hour_of, HALF_HOUR_S};
 use fleetd_infra::time::Zone;
 use serde_json::{Map, Value};
@@ -33,13 +35,16 @@ pub(crate) struct Ask {
     line: bool,
     /// The bar that is on; the address counts half hours, a third shorter on each of its bars.
     at: Option<i64>,
+    /// The owner's zone for formatting times.
+    pub zone: Zone,
 }
 
 impl Ask {
-    pub(crate) fn read(route: &str, query: &Map<String, Value>) -> Ask {
+    pub(crate) fn read(route: &str, query: &Map<String, Value>, settings: &ConsoleSettings) -> Ask {
         let place = |key: &str, words: &[&str], first: usize| words.iter().position(|w| *w == qv(query, key)).unwrap_or(first);
         let lanes = qv(query, "by") == "lanes";
         let range = place("range", &RANGES.map(|r| r.0), RANGE_FIRST);
+        let zone = owner_zone(settings);
         Ask {
             route: route.to_owned(),
             lanes,
@@ -48,6 +53,7 @@ impl Ask {
             only: qv(query, "only").split(',').filter(|w| !w.is_empty()).map(str::to_owned).collect(),
             line: qv(query, "line") == "on",
             at: qv(query, "at").parse::<i64>().ok().and_then(|n| n.checked_mul(HALF_HOUR_S)),
+            zone,
         }
     }
 
@@ -87,14 +93,14 @@ impl Ask {
     /// Where a press on a bar leads: its time, or now again when it is on already.
     pub(crate) fn bar(&self) -> impl Fn(i64) -> String + '_ { |at| self.with(|a| a.at = Some(at).filter(|at| a.at != Some(*at))) }
 
-    /// The heading, the switch between the two views and the choices of this one. The axis speaks the host's wall clock,
-    /// so the heading names its designation too.
+    /// The heading, the switch between the two views and the choices of this one. The axis speaks the owner's clock
+    /// (`self.zone`, `clock.zone`), so the heading names its designation too.
     pub(crate) fn head(&self, what: &str) -> String {
         let pill = |on: bool, href: String, word: &str| if on { format!("<b class=\"pill ok\">{word}</b>") } else { format!("<a class=\"pill\" href=\"{href}\">{word}</a>") };
-        let zone = Zone::local().abbr_at(fleetd_infra::time::now_epoch() as i64);
+        let zone = self.zone.abbr_at(fleetd_infra::time::now_epoch() as i64);
         let zone = if zone.is_empty() { String::new() } else { format!(" ({})", esc(&zone)) };
         let window = if self.hours() > 48 { "last 7 days".to_owned() } else { format!("last {} h", self.hours()) };
-        let to = |lanes: bool| self.with(|a| *a = Ask { route: a.route.clone(), lanes, range: a.range.min(RANGE_FIRST), group: 0, only: if a.group == 0 { a.only.clone() } else { Vec::new() }, line: a.line, at: a.at });
+        let to = |lanes: bool| self.with(|a| *a = Ask { route: a.route.clone(), lanes, range: a.range.min(RANGE_FIRST), group: 0, only: if a.group == 0 { a.only.clone() } else { Vec::new() }, line: a.line, at: a.at, zone: a.zone.clone() });
         let mut out = format!(
             // The page is already called Activity, so the chart's own heading says what it charts and no more.
             "<h2><small>{what}, {window}{zone}</small></h2><p class=\"chips switch\">{}{}</p><div class=\"ctl view\"><span>Last",
@@ -142,7 +148,7 @@ impl Ask {
         let go = |to: Option<&i64>, word: &str| to.map_or(String::new(), |at| format!("<a href=\"{}\">{word}</a>", self.with(|a| a.at = Some(*at))));
         Some(format!(
             "<span class=\"steps\">{}{}{}<a href=\"{}\">now</a></span>",
-            esc(&look::stretch(buckets[i], buckets[i] + step_s)),
+            esc(&look::stretch(buckets[i], buckets[i] + step_s, &self.zone)),
             go(i.checked_sub(1).and_then(|p| buckets.get(p)), "earlier"),
             go(buckets.get(i + 1), "later"),
             self.with(|a| a.at = None)
@@ -204,7 +210,8 @@ fn over(agent: &Agent, halves: &Halves) -> Option<Cell> {
 }
 
 /// The lanes view: lanes running, stacked, under the lanes allowed as one line, and the same figures for one moment.
-pub(crate) fn lanes_sheet(facts: &Value, ask: &Ask) -> String {
+pub(crate) fn lanes_sheet(facts: &Value, ask: &Ask, settings: &ConsoleSettings) -> String {
+    let zone = owner_zone(settings);
     let head = ask.head(&format!("lanes running, by {}, per {}", GROUPS[ask.group].1, if ask.hours() > 48 { "two hours" } else { "half hour" }));
     let lanes = sopt(facts, "record").and_then(activity_lanes::held);
     let Some(lanes) = lanes.filter(|l| !l.samples.is_empty()) else {
@@ -214,13 +221,13 @@ pub(crate) fn lanes_sheet(facts: &Value, ask: &Ask) -> String {
             None => format!("{head}<p class=\"sub\">Nothing recorded yet. This fills in while helpers run.</p>"),
         };
     };
-    draw(&lanes, facts, ask, fleetd_infra::time::now_epoch(), &head)
+    draw(&lanes, facts, ask, fleetd_infra::time::now_epoch(), &head, &zone)
 }
 
-fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str) -> String {
+fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str, zone: &Zone) -> String {
     let step_s = if ask.hours() > 48 { 4 * HALF_HOUR_S } else { HALF_HOUR_S };
     // A bar of two hours begins on an even hour of the wall clock, so a day begins with one.
-    let zone_s = Zone::local().offset_at(now as i64);
+    let zone_s = zone.offset_at(now as i64);
     let newest = (half_hour_of(now) + zone_s).div_euclid(step_s) * step_s - zone_s;
     let bars = ask.hours() * 3600 / step_s + 1;
     let buckets: Vec<i64> = (0..bars).map(|i| newest - (bars - 1 - i) * step_s).collect();
@@ -293,7 +300,7 @@ fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str) -> String
     let (mut notes, mut said) = (Vec::new(), String::new());
     let begins = lanes.samples.keys().next().copied().unwrap_or(from);
     if let Some(first) = halves.iter().position(|h| !h.is_empty()).filter(|i| *i > 0 && begins >= from) {
-        notes.push(Note { from: 0.0, to: place(buckets[first]), kind: "before", says: format!("recorded since {}", look::moment(begins as f64)) });
+        notes.push(Note { from: 0.0, to: place(buckets[first]), kind: "before", says: format!("recorded since {}", look::moment_in(zone, begins as f64)) });
     }
     for a in &shown {
         let again: Vec<(i64, f64, f64)> = a.halves.range(from..to).filter_map(|(at, c)| Some((*at, c.was?, c.running))).collect();
@@ -301,14 +308,14 @@ fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str) -> String
         let most = |f: fn(&(i64, f64, f64)) -> f64| nice(again.iter().map(f).fold(0.0, f64::max));
         let words = format!(
             "{}: {} is counted again from its transcripts, at most {} lanes where the record says up to {}: {}.",
-            look::stretch(start.0, end.0 + HALF_HOUR_S), a.name, most(|x| x.2), most(|x| x.1), a.why
+            look::stretch(start.0, end.0 + HALF_HOUR_S, zone), a.name, most(|x| x.2), most(|x| x.1), a.why
         );
         let _ = write!(said, "<p class=\"sub\"><i class=\"redo\"></i>{}</p>", esc(&words));
         notes.push(Note { from: place(start.0), to: place(end.0 + HALF_HOUR_S), kind: "redo", says: String::new() });
     }
     for mark in facts["marks"].as_array().into_iter().flatten() {
         let Some(at) = mark["at"].as_i64().filter(|at| (from..to).contains(at)) else { continue };
-        let words = format!("{}: {}.", look::moment(at as f64), sopt(mark, "title").unwrap_or("limits changed"));
+        let words = format!("{}: {}.", look::moment_in(zone, at as f64), sopt(mark, "title").unwrap_or("limits changed"));
         let _ = write!(said, "<p class=\"sub\"><i class=\"mark\"></i>{}</p>", esc(&words));
         notes.push(Note { from: place(at), to: place(at), kind: "mark", says: String::new() });
     }
@@ -318,7 +325,7 @@ fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str) -> String
     let chart = look::stacked_bars(&Bars {
         step_s, unread: &unread, href: Some(&bar), on, notes: &notes,
         over: Some(("allowed", &allowed)), over_hidden: !ask.line,
-        ..Bars::of(&buckets, &series, "Stacked bars: lanes running over time, with the lanes allowed as a line")
+        ..Bars::of(&buckets, &series, "Stacked bars: lanes running over time, with the lanes allowed as a line", zone)
     });
 
     // One moment: the bar that is on, or the newest sample.
@@ -326,7 +333,7 @@ fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str) -> String
     let has_limit = |who: &[&Agent]| who.iter().any(|a| !no_limit.contains(a.name.as_str()));
     let when = ask.steps(&buckets, step_s).unwrap_or_else(|| {
         match lanes.newest_at.filter(|_| facts["newest_is_now"].as_bool() != Some(true)) {
-            Some(at) => format!("<span class=\"steps\">At the last sample, {}</span>", esc(&look::moment(at))),
+            Some(at) => format!("<span class=\"steps\">At the last sample, {}</span>", esc(&look::moment_in(zone, at))),
             None => "<span class=\"steps\">Now</span>".to_owned(),
         }
     });
@@ -367,7 +374,7 @@ fn draw(lanes: &Lanes, facts: &Value, ask: &Ask, now: f64, head: &str) -> String
         how.push_str("</li>");
     }
     if let Some(at) = read_back {
-        let _ = write!(how, "<li>Until {} the record kept what an agent ran where that was more than its limit. Those limits are read back from the settings' history.</li>", esc(&look::moment((at + HALF_HOUR_S) as f64)));
+        let _ = write!(how, "<li>Until {} the record kept what an agent ran where that was more than its limit. Those limits are read back from the settings' history.</li>", esc(&look::moment_in(zone, (at + HALF_HOUR_S) as f64)));
     }
     how.push_str("<li>It does not show whether an account has credit left.</li><li>A press on a bar shows its time, a press on a name shows it alone, and the same press again takes it back. A press on the word allowed draws the limits as a line over the bars.</li>");
     format!("{head}{chart}<p class=\"moment\">{when} {answer}</p>{keys}{table}{said}<details><summary>How this is counted</summary><ul class=\"lines\">{how}</ul></details>")

@@ -225,7 +225,7 @@ impl PinnedSource {
             }
         }
         // Lock-free parse outside the mutex, reusing settled Arc<StoreEntry> across lenses and 1-file edits.
-        let racy = fleetd_store::store_jit::racy_s(store_dir);
+        let racy = fleetd_store::store_jit::RACY_S;
         let read = rows_of_read_shared(store_dir, &roots, &files, racy, now);
         let eligible = eligible_rows(&read.rows, project, now);
         let until = eligible
@@ -326,7 +326,7 @@ impl PinnedSource {
         }
         let roots = scoped_roots_in_release(store_dir, &environ, project.as_deref(), self.release_root.as_deref());
         let files = scoped_files(&roots);
-        let racy = fleetd_store::store_jit::racy_s(store_dir);
+        let racy = fleetd_store::store_jit::RACY_S;
         let read = rows_of_read_shared(store_dir, &roots, &files, racy, now);
         for e in eligible_rows(&read.rows, project.as_deref(), now).into_iter().filter(|e| e.load_class != "always") {
             let full = format!("{}:{}", e.entry_type, e.id);

@@ -22,13 +22,23 @@ const FLEET_LEVERS: [(&str, &str); 6] = [
 ];
 
 const USAGE: &str = "usage: fleet fleet [--json] | drain [flags] | wake [flags]";
+const STOP_USAGE: &str = "usage: fleet stop SEAT | --project P | --all [--because TEXT] [--dry-run]\nEvery named agent is held first (nothing wakes it, also after a restart), then what runs of it is ended now: its turn, its helpers, the commands it started. `fleet start` with the same words brings back exactly those.";
+const START_USAGE: &str = "usage: fleet start SEAT | --project P | --all [--dry-run]";
+/// How long the cut waits for an agent's processes to end before it signals them.
+const CUT_EXIT_S: f64 = 6.0;
+/// And how long a command left behind has after each signal.
+const LEFT_EXIT_S: f64 = 1.0;
+/// Programs that serve more than the agent whose shell happened to start them, and so are never ended as its own.
+const SHARED: &[&str] = &["tmux", "fleetd", "sccache"];
+/// How long after its answer an agent that stopped itself is cut.
+const SELF_CUT_AFTER_S: f64 = 4.0;
 const DRAIN_USAGE: &str = "usage: fleet fleet drain [--because TEXT] [--until T] [--soft-until T] [--seat S]... [--family F]... [--dry-run] [--json] [--status]\n--soft-until T: from now no seat of the scope starts a new helper and running ones go on; the drain comes when none runs, at T at the latest. `fleet fleet wake` calls it off.";
 const WAKE_USAGE: &str = "usage: fleet fleet wake [--epoch E] [--seat S]... [--family F]... [--others-stay-down TEXT] [--idle S]... [--dry-run] [--json] [--status]";
 
 /// Whether `fleet fleet <rest...>` writes state (drain or wake without `--dry-run`, `--status`, or help).
 pub fn writes<S: AsRef<str>>(rest: &[S]) -> bool {
     match rest.first().map(AsRef::as_ref) {
-        Some("drain" | "wake") => !rest[1..].iter().any(|w| matches!(w.as_ref(), "--dry-run" | "--status" | "--help" | "-h")),
+        Some("drain" | "wake" | "stop" | "start") => !rest[1..].iter().any(|w| matches!(w.as_ref(), "--dry-run" | "--status" | "--help" | "-h")),
         _ => false,
     }
 }
@@ -58,6 +68,8 @@ pub(crate) fn serve_call(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>,
         match first.as_str() {
             "drain" => return serve_drain(duty, call, &rest[1..]),
             "wake" => return serve_wake(duty, call, &rest[1..]),
+            "stop" => return serve_stop(duty, call, &rest[1..]),
+            "start" => return serve_start(duty, call, &rest[1..]),
             "reboot-plan" => return reboot_plan(duty),
             _ => {}
         }
@@ -230,8 +242,9 @@ fn serve_drain(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[S
         None => "whole-fleet drain".to_owned(),
     };
     let now = crate::record::now_epoch();
+    let zone = crate::lifecycle::owner_zone(duty.global());
     let time = |word: Option<String>, flag: &str| match word {
-        Some(word) => match crate::lifecycle::parse_until(&word, now) {
+        Some(word) => match crate::lifecycle::parse_until(&word, now, &zone) {
             (Some(ts), None) => Ok(Some(ts)),
             (_, why) => Err(CliAnswer::refuse(2, format!("fleet fleet drain: {}", why.unwrap_or_else(|| format!("invalid {flag}"))))),
         },
@@ -370,7 +383,7 @@ fn serve_wake(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[St
         Ok(Some(said)) => return CliAnswer::out(0, vec![format!("{label}: {said}")]),
         Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")),
     }
-    let ports = DutyWakePorts { duty, by: by.clone() };
+    let ports = DutyWakePorts { duty, by: by.clone(), started_is_running: false };
     let req = fd::WakeRequest { by, epoch, scope, others_down, idle, dry };
     match fd::wake(&ports, duty.global(), &req, &cfg) {
         Ok(report) => {
@@ -384,6 +397,340 @@ fn serve_wake(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[St
             }
         }
         Err(why) => CliAnswer::refuse(1, format!("{label}: {why}")),
+    }
+}
+
+/// The agents a stop or a start names: one, a project's, or all. `Ok(None)` is all.
+fn named(duty: &crate::duty::SeatsDuty, rest: &[String], label: &str, usage: &str, because: &mut Option<String>) -> Result<Option<Vec<String>>, CliAnswer> {
+    let (mut seats, mut project, mut all) = (Vec::new(), None, false);
+    let mut i = 0;
+    while i < rest.len() {
+        let value = || rest.get(i + 1).filter(|v| !v.starts_with("--") && !v.trim().is_empty()).cloned()
+            .ok_or_else(|| CliAnswer::refuse(2, format!("{label}: {} wants one value\n{usage}", rest[i])));
+        match rest[i].as_str() {
+            "--project" => { project = Some(value()?); i += 1; }
+            "--because" if label == "fleet stop" => { *because = Some(value()?.trim().to_owned()); i += 1; }
+            "--all" => all = true,
+            "--dry-run" => {}
+            "--help" | "-h" => return Err(as_help(rest, CliAnswer::refuse(2, usage.to_owned()))),
+            word if !word.starts_with('-') => seats.push(word.to_owned()),
+            _ => return Err(CliAnswer::refuse(2, usage.to_owned())),
+        }
+        i += 1;
+    }
+    if usize::from(!seats.is_empty()) + usize::from(project.is_some()) + usize::from(all) != 1 {
+        return Err(CliAnswer::refuse(2, usage.to_owned()));
+    }
+    if all {
+        return Ok(None);
+    }
+    let records = duty.records().map_err(|why| CliAnswer::refuse(1, format!("{label}: the register did not read ({why}); nothing was changed")))?;
+    if let Some(wanted) = project {
+        let (key, of_it) = crate::team::agents_of(duty.global(), &wanted, &records)
+            .map_err(|why| CliAnswer::refuse(1, format!("{label}: the projects did not read ({why}); nothing was changed")))?
+            .ok_or_else(|| CliAnswer::refuse(1, format!("{label}: no project {wanted} is registered")))?;
+        seats = of_it;
+        if seats.is_empty() {
+            return Err(CliAnswer::refuse(1, format!("{label}: no agent's record names the project {key}")));
+        }
+    } else if let Some(unknown) = seats.iter().find(|seat| !records.contains_key(*seat)) {
+        return Err(CliAnswer::refuse(1, format!("{label}: no seat named {unknown}")));
+    }
+    Ok(Some(seats))
+}
+
+/// Those of `seats` the caller may `act` on, by the one right a single stop or start asks ([`SeatsDuty::may_run`]), and a
+/// line for each it may not.
+fn permitted(duty: &crate::duty::SeatsDuty, call: &Call<'_>, label: &str, act: &str, seats: Vec<String>) -> (Vec<String>, Vec<(String, String)>) {
+    let (mut may, mut may_not) = (Vec::new(), Vec::new());
+    for seat in seats {
+        match duty.may_run(call, label, act, &seat) {
+            Ok(()) => may.push(seat),
+            Err(why) => may_not.push((seat, why)),
+        }
+    }
+    (may, may_not)
+}
+
+fn serve_stop(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
+    let label = "fleet stop";
+    let mut because = None;
+    let named = match named(duty, rest, label, STOP_USAGE, &mut because) { Ok(n) => n, Err(answer) => return answer };
+    let Some(call) = call else { return CliAnswer::refuse(2, format!("{label}: refused - caller identity is required")) };
+    let Some(by) = call.caller_text("name").filter(|n| !n.is_empty()).map(str::to_owned) else { return CliAnswer::refuse(2, format!("{label}: refused - caller identity has no name")) };
+    let seats = match named {
+        Some(seats) => seats,
+        None => {
+            if let Err(denied) = require_manage(duty, call, "fleet stop --all", None) {
+                return denied;
+            }
+            match duty.records() {
+                Ok(records) => records.into_keys().collect(),
+                Err(why) => return CliAnswer::refuse(1, format!("{label}: the register did not read ({why}); nothing was stopped")),
+            }
+        }
+    };
+    let (seats, denied) = permitted(duty, call, label, "stop", seats);
+    if rest.iter().any(|w| w == "--dry-run") {
+        let pending = CliAnswer::refuse(1, format!("{label} --dry-run: the preview was not read when this answer was due; nothing was changed"));
+        return duty.answer_in_time(call.deadline, "fleet", label, pending, move |duty| preview_stop(duty, by, &seats, &denied));
+    }
+    if seats.is_empty() {
+        return CliAnswer::refuse(2, denied.first().map_or_else(|| format!("{label}: there is nobody to stop"), |(_, why)| why.clone()));
+    }
+    let because = match because {
+        Some(words) => format!("stopped by {by}: {words}"),
+        None => format!("stopped by {by}"),
+    };
+    let own = seats.iter().find(|s| s.eq_ignore_ascii_case(&by)).cloned();
+    let pending = CliAnswer::out(0, vec![format!("{label}: {} agent(s) are being stopped and this answer was due before the last one ended; `fleet stop` with the same words says how each stands", seats.len())]);
+    let req = fd::StopRequest { by, because, seats, spare: own.clone() };
+    duty.answer_in_time(call.deadline, "fleet", label, pending, move |duty| {
+        let ports = DutyDrainPorts { duty, by: req.by.clone(), one: OneRead::over(duty, Some(&fd::Scope::Seat(req.seats.clone()))), dry: true };
+        let said = fd::stop(&ports, duty.global(), &req);
+        duty.invalidate_census_cache();
+        if let Some(own) = own {
+            let (later, req) = (duty.sibling(), fd::StopRequest { seats: vec![own], spare: None, ..req.clone() });
+            std::thread::spawn(move || {
+                std::thread::sleep(fleetd_infra::time::safe_duration_secs(SELF_CUT_AFTER_S));
+                finish_stop(&later, &req);
+            });
+        }
+        match said {
+            Err(why) => CliAnswer::refuse(1, format!("{label}: {why}")),
+            Ok(said) => {
+                let failed = !denied.is_empty() || said.iter().any(|(_, line)| matches!(line, fd::StopSaid::Failed(_)));
+                let mut lines: Vec<String> = said.iter().map(|(seat, line)| format!("{seat}: {}", line.words())).collect();
+                lines.extend(denied.iter().map(|(seat, why)| format!("{seat}: could not be stopped: {why}")));
+                CliAnswer::out(i32::from(failed), lines)
+            }
+        }
+    })
+}
+
+/// What a stop of `seats` would find and do, one line each; reads only.
+fn preview_stop(duty: &crate::duty::SeatsDuty, by: String, seats: &[String], denied: &[(String, String)]) -> CliAnswer {
+    use fd::DrainPorts as _;
+    let label = "fleet stop";
+    let records = match duty.records() {
+        Ok(records) => records,
+        Err(why) => return CliAnswer::refuse(1, format!("{label}: the register did not read ({why}); nothing was changed")),
+    };
+    let ports = DutyDrainPorts { duty, by, one: OneRead::over(duty, Some(&fd::Scope::Seat(seats.to_vec()))), dry: true };
+    let processes = of_agents(duty, &seats.iter().map(String::as_str).collect::<Vec<_>>());
+    let book = fd::read_stop(duty.global());
+    let now = crate::record::now_epoch();
+    let mut lines = Vec::new();
+    for seat in seats {
+        let Some(record) = records.get(seat) else { continue };
+        let state = ports.state(seat);
+        if state.as_ref().is_ok_and(|s| s.retired) {
+            lines.push(format!("{seat}: left out: it is retired"));
+            continue;
+        }
+        let standing = match fd::standing_rest(&ports, seat, now) {
+            Ok(standing) => standing,
+            Err(why) => {
+                lines.push(format!("{seat}: could not be stopped: {why}"));
+                continue;
+            }
+        };
+        let own = crate::relaunchstop::would_end(seat, record, &ports.one.census, duty.proc_root());
+        let mut runs = Vec::new();
+        if !own.is_empty() {
+            runs.push(match &state {
+                Ok(s) if s.busy => "a turn is running".to_owned(),
+                Ok(s) => format!("its program ({})", s.state),
+                Err(why) => format!("its program (state unread: {why})"),
+            });
+            runs.extend(crate::seatmem::what_ends(duty, record, &own));
+        }
+        let started: Vec<&str> = processes.iter().filter(|(s, pid, ..)| s == seat && !i32::try_from(*pid).is_ok_and(|p| own.contains(&p))).map(|(.., program)| program.as_str()).collect();
+        if !started.is_empty() {
+            runs.push(format!("{} process(es) it started ({})", started.len(), started.iter().copied().collect::<std::collections::BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", ")));
+        }
+        let runs = if runs.is_empty() { "nothing of it runs".to_owned() } else { runs.join("; ") };
+        let stopped_by = standing.as_ref().filter(|rest| matches!(&book, Reader::Read(b) if b.woken_at.is_none() && b.members.iter().any(|m| &m.seat == seat && m.rest_at == Some(rest.at))));
+        lines.push(match (stopped_by, &standing) {
+            (Some(rest), _) => format!("{seat}: already stopped ({}); {runs}", rest.because),
+            (None, Some(rest)) => format!("{seat}: at rest already ({}), and would rest still after a start; {runs}", rest.because),
+            (None, None) => format!("{seat}: would be stopped: {runs}"),
+        });
+    }
+    lines.extend(denied.iter().map(|(seat, why)| format!("{seat}: could not be stopped: {why}")));
+    if lines.is_empty() {
+        lines.push(format!("{label}: there is nobody to stop"));
+    }
+    lines.push(format!("{label} --dry-run: nothing was changed"));
+    CliAnswer::out(0, lines)
+}
+
+/// A stop asked again of what it has not cut: its own asker, and one a dead server left between hold and cut.
+fn finish_stop(duty: &crate::duty::SeatsDuty, req: &fd::StopRequest) -> String {
+    let ports = DutyDrainPorts { duty, by: req.by.clone(), one: OneRead::over(duty, Some(&fd::Scope::Seat(req.seats.clone()))), dry: true };
+    let said = fd::stop(&ports, duty.global(), req);
+    duty.invalidate_census_cache();
+    said.map_or_else(|why| format!("a stop was not finished: {why}"), |said| said.iter().map(|(seat, line)| format!("{seat}: {}", line.words())).collect::<Vec<_>>().join(" | "))
+}
+
+/// The seat waker's look: finish a stop whose cut did not end.
+pub(crate) fn stop_unfinished_look(duty: &crate::duty::SeatsDuty) -> Option<String> {
+    fd::stop_unfinished(duty.global(), crate::record::now_epoch()).map(|req| finish_stop(duty, &req))
+}
+
+fn serve_start(duty: &crate::duty::SeatsDuty, call: Option<&Call<'_>>, rest: &[String]) -> CliAnswer {
+    let label = "fleet start";
+    let named = match named(duty, rest, label, START_USAGE, &mut None) { Ok(n) => n, Err(answer) => return answer };
+    let Some(call) = call else { return CliAnswer::refuse(2, format!("{label}: refused - caller identity is required")) };
+    let by = call.caller_text("name").unwrap_or("owner").to_owned();
+    let book = match fd::read_stop(duty.global()) {
+        Reader::Read(book) if book.woken_at.is_none() => book,
+        Reader::Read(_) | Reader::Absent => return CliAnswer::out(0, vec![format!("{label}: nobody is stopped")]),
+        Reader::Unknown(why) => return CliAnswer::refuse(1, format!("{label}: the stop book does not read ({why}); nobody was started. `fleet seat rest SEAT --end` then `fleet seat resume SEAT` starts one by hand")),
+    };
+    let stopped: Vec<String> = fd::stopped(&book).map(|m| m.seat.clone()).collect();
+    let asked = named.clone();
+    let seats = match named {
+        Some(seats) => seats.into_iter().filter(|s| stopped.contains(s)).collect(),
+        None => {
+            if let Err(denied) = require_manage(duty, call, "fleet start --all", None) {
+                return denied;
+            }
+            stopped.clone()
+        }
+    };
+    let (seats, denied): (Vec<String>, _) = permitted(duty, call, label, "start", seats);
+    if rest.iter().any(|w| w == "--dry-run") {
+        let mut lines: Vec<String> = seats.iter().filter_map(|seat| book.members.iter().find(|m| &m.seat == seat)).map(|m| {
+            let would = if m.was_resting {
+                "was at rest before the stop, and would rest still"
+            } else if m.live {
+                "would be started"
+            } else {
+                "was not running before the stop; only its hold would end"
+            };
+            format!("{}: {would}", m.seat)
+        }).collect();
+        lines.extend(asked.iter().flatten().filter(|s| !stopped.contains(s)).map(|seat| format!("{seat}: left out: it is not stopped")));
+        lines.extend(denied.iter().map(|(seat, why)| format!("{seat}: left out: {why}")));
+        lines.push(format!("{label} --dry-run: nothing was changed"));
+        return CliAnswer::out(0, lines);
+    }
+    if seats.is_empty() {
+        return match denied.first() {
+            Some((_, why)) => CliAnswer::refuse(2, why.clone()),
+            None => CliAnswer::out(0, vec![format!("{label}: none of those is stopped")]),
+        };
+    }
+    let hs = DutyHostSettings { global: duty.global(), state_root: duty.state_root() };
+    let cfg = match fd::WakeConfig::read(&hs) { Ok(c) => c, Err(why) => return CliAnswer::refuse(1, format!("{label}: {why}")) };
+    let pending = CliAnswer::out(0, vec![format!("{label}: {} agent(s) are being started, and they were not all up when this answer was due: {}", seats.len(), seats.join(", "))]);
+    let req = fd::WakeRequest { by: by.clone(), epoch: None, scope: Some(fd::Scope::Seat(seats.clone())), others_down: None, idle: Vec::new(), dry: false };
+    duty.answer_in_time(call.deadline, "fleet", label, pending, move |duty| {
+        let ports = DutyWakePorts { duty, by, started_is_running: true };
+        match fd::start(&ports, duty.global(), &req, &cfg) {
+            Err(why) => CliAnswer::refuse(1, format!("{label}: {why}")),
+            Ok(report) => {
+                let mut lines: Vec<String> = seats.iter().map(|seat| {
+                    let said = if report.woken.contains(seat) {
+                        fd::STARTED.to_owned()
+                    } else if report.kept_resting.contains(seat) {
+                        "was at rest before the stop, and rests still".to_owned()
+                    } else if report.dormant.contains(seat) {
+                        "was not running before the stop; its hold ended".to_owned()
+                    } else {
+                        let why = report.held.iter().find(|h| h.seat.as_deref() == Some(seat.as_str())).map_or("stopped again meanwhile", |h| h.why.as_str());
+                        format!("could not be started: {why}")
+                    };
+                    format!("{seat}: {said}")
+                }).collect();
+                lines.extend(denied.iter().map(|(seat, why)| format!("{seat}: could not be started: {why}")));
+                CliAnswer::out(i32::from(!report.held.is_empty() || !denied.is_empty()), lines)
+            }
+        }
+    })
+}
+
+/// End at once what runs of one agent, over the stop `fleet seat stop` uses (its pane's process, then whatever it started,
+/// by signal), with a short exit bound.
+fn cut_one(duty: &crate::duty::SeatsDuty, seat: &str, record: &Map<String, Value>) -> fd::Cut {
+    let started = std::time::Instant::now();
+    let census = duty.walk_census();
+    let pids = crate::relaunchstop::would_end(seat, record, &census, duty.proc_root());
+    let doing = if pids.is_empty() { Vec::new() } else { crate::seatmem::what_ends(duty, record, &pids) };
+    let had = crate::duty::end_for_stop(duty, seat, record).and_then(|left| match left {
+        None => Ok(false),
+        Some(left) => match left.into_iter().find(|line| line.contains("(did not end)")) {
+            Some(line) => Err(line),
+            None => Ok(true),
+        },
+    });
+    fd::Cut { seat: seat.to_owned(), had, took_s: started.elapsed().as_secs_f64(), doing }
+}
+
+/// What runs under one of these agents' names, its program included: after the program ended, what it started and
+/// nothing above it leads back to. Its own environment names it and this fleet's state folder, as every start sets both. -> (seat, pid, start time, program).
+fn of_agents(duty: &crate::duty::SeatsDuty, seats: &[&str]) -> Vec<(String, u32, u64, String)> {
+    let root = duty.proc_root();
+    // fail-open-allow: with no process list the cut's own census has refused this agent already
+    let Ok(listed) = std::fs::read_dir(root) else { return Vec::new() };
+    let ours = duty.state_root().to_string_lossy().into_owned();
+    let mut found = Vec::new();
+    for pid in listed.flatten().filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok())) {
+        if pid == std::process::id() {
+            continue;
+        }
+        let dir = root.join(pid.to_string());
+        // fail-open-allow: an environment that does not read is another user's process, which no start of ours made
+        let Ok(raw) = std::fs::read(dir.join("environ")) else { continue };
+        let env = crate::wake::waiters::env_of(&raw);
+        let Some(raw_seat) = env.get("FLEET_CHAT_NAME").filter(|name| !name.is_empty()) else { continue };
+        let seat = crate::record::current_name(duty.global(), duty.state_root(), raw_seat.clone());
+        if !seats.contains(&seat.as_str()) { continue; }
+        if env.get("FLEET_STATE_ROOT") != Some(&ours) {
+            continue;
+        }
+        let Ok((_, born)) = fleetd_infra::proc::process_state_and_starttime(pid) else { continue };
+        // fail-open-allow: an unread name is one of a process that is gone, and the start-time check signals none
+        let program = std::fs::read_to_string(dir.join("comm")).map(|c| c.trim().to_owned()).unwrap_or_default();
+        if SHARED.iter().any(|shared| program.starts_with(shared)) {
+            continue;
+        }
+        found.push((seat, pid, born, program));
+    }
+    found
+}
+
+/// Ends what [`of_agents`] still finds (by its process group where it leads one) and says so in each agent's cut.
+fn end_left_behind(duty: &crate::duty::SeatsDuty, cuts: &mut [fd::Cut]) {
+    use fleetd_infra::proc::{signal_verified, SIGKILL, SIGTERM};
+    let names: Vec<String> = cuts.iter().map(|c| c.seat.clone()).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let found = of_agents(duty, &names);
+    for signal in [SIGTERM, SIGKILL] {
+        let still = of_agents(duty, &names);
+        if still.is_empty() {
+            break;
+        }
+        let until = std::time::Instant::now() + fleetd_infra::time::safe_duration_secs(LEFT_EXIT_S);
+        for (_, pid, born, _) in &still {
+            // Gone meanwhile, or another process now: the look below decides.
+            let _ = signal_verified(*pid, *born, signal);
+        }
+        for (_, pid, ..) in &still {
+            let _ = fleetd_infra::wait::wait_gone(*pid, Some(until.saturating_duration_since(std::time::Instant::now())));
+        }
+    }
+    let still = of_agents(duty, &names);
+    for cut in cuts {
+        for (_, pid, born, program) in found.iter().filter(|(seat, ..)| *seat == cut.seat) {
+            if still.iter().any(|(_, p, b, _)| p == pid && b == born) {
+                cut.had = Err(format!("{program} (pid {pid}), which it started, still runs after SIGKILL"));
+            } else {
+                cut.had = cut.had.clone().map(|_| true);
+                cut.doing.push(format!("{program} (pid {pid}), left running by one of its commands"));
+            }
+        }
     }
 }
 
@@ -525,7 +872,8 @@ struct DutyDrainPorts<'a> {
     duty: &'a crate::duty::SeatsDuty,
     by: String,
     one: OneRead,
-    /// A dry run stops nothing, so [`OneRead`] answers all of it.
+    /// A dry run stops nothing, so [`OneRead`] answers all of it. A stop asks that too: it holds from the one read, and its
+    /// cut ([`cut_one`]) reads each agent again.
     dry: bool,
 }
 
@@ -672,6 +1020,9 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
         let at = crate::record::now_epoch();
         let mut extra = Map::new();
         extra.insert(fd::DRAIN_REST_FIELD.into(), json!({"epoch": epoch}));
+        if epoch.starts_with("stop-") {
+            extra.insert(fd::STOP_REST_FIELD.into(), json!(true));
+        }
         let rec = crate::wake::rest::mark_with(self.duty.global(), seat, because, &self.by, "integrator", until, at, extra)?;
         let _ = crate::notes::leave_rest(self.duty.global(), seat, &self.by, because, at);
         Ok(rec)
@@ -710,6 +1061,28 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
         crate::duty::cuts::owed_stop(self.duty, seat, record, "fleet fleet drain", &self.by, left, "fleet fleet wake", false);
     }
 
+    fn cut_all(&self, seats: &[(String, Map<String, Value>)]) -> Vec<fd::Cut> {
+        // An agent with no process and no pane of its own costs no walk of its own.
+        let panes = self.duty.read_panes().unwrap_or_default();
+        let gone = |seat: &str, record: &Map<String, Value>| {
+            let handle = record.get("handle").and_then(Value::as_str).filter(|h| !h.is_empty());
+            self.is_live(seat, record) == Some(false) && !panes.iter().any(|p| Some(p.handle.as_str()) == handle)
+        };
+        let (gone, seats): (Vec<_>, Vec<_>) = seats.iter().cloned().partition(|(seat, record)| gone(seat, record));
+        let mut cuts: Vec<fd::Cut> = gone.into_iter().map(|(seat, _)| fd::Cut { seat, had: Ok(false), took_s: 0.0, doing: Vec::new() }).collect();
+        let quick: Vec<crate::duty::SeatsDuty> = seats.iter().map(|_| {
+            let mut duty = self.duty.sibling();
+            duty.timings.relaunch_now_exit_s = Some(duty.timings.relaunch_now_exit_s.map_or(CUT_EXIT_S, |s| s.min(CUT_EXIT_S)));
+            duty
+        }).collect();
+        cuts.extend(std::thread::scope(|scope| {
+            let running: Vec<_> = quick.iter().zip(&seats).map(|(duty, (seat, record))| (seat, scope.spawn(move || cut_one(duty, seat, record)))).collect();
+            running.into_iter().map(|(seat, handle)| handle.join().unwrap_or_else(|_| fd::Cut { seat: seat.clone(), had: Err("its cut did not report".to_owned()), took_s: 0.0, doing: Vec::new() })).collect::<Vec<_>>()
+        }));
+        end_left_behind(self.duty, &mut cuts);
+        cuts
+    }
+
     fn boot_id(&self) -> Option<String> {
         crate::waketick::host_boot_id()
     }
@@ -726,9 +1099,17 @@ impl fd::DrainPorts for DutyDrainPorts<'_> {
 struct DutyWakePorts<'a> {
     duty: &'a crate::duty::SeatsDuty,
     by: String,
+    started_is_running: bool,
 }
 
 impl fd::WakePorts for DutyWakePorts<'_> {
+    fn recut(&self, seat: &str) {
+        if let Ok(Some(record)) = self.duty.register().get_map(seat) {
+            let _ = cut_one(self.duty, seat, &record);
+            self.duty.invalidate_census_cache();
+        }
+    }
+
     fn rest(&self, seat: &str) -> Reader<RestRecord> {
         crate::wake::read::rest_record(self.duty.global(), seat)
     }
@@ -775,7 +1156,8 @@ impl fd::WakePorts for DutyWakePorts<'_> {
     }
 
     fn resume(&self, seat: &str, idle: bool) -> Result<String, String> {
-        self.duty.wake_resume_as_kernel(seat, idle)
+        // Its start went in and only the record did not take it: no failed start (as expertwake.rs reads it); `verify` looks next.
+        self.duty.wake_resume_as_kernel(seat, idle).or_else(|why| if why.contains("IS RUNNING in ") { Ok(why) } else { Err(why) })
     }
 
     fn verify(&self, seat: &str, idle: bool) -> Result<(), String> {
@@ -783,11 +1165,12 @@ impl fd::WakePorts for DutyWakePorts<'_> {
         if facts.program != crate::Fact::word(crate::state::RUNNING) {
             return Err(format!("{seat} reads {}: no live process observed after resume", v.state));
         }
-        if !idle {
+        // `fleet start` asks only that its program runs: not every program arms a chat waiter.
+        if !idle && !self.started_is_running {
             let proc = crate::census::RealProc { root: self.duty.proc_root().to_path_buf() };
             match crate::census::seat_waiter_with_lazy_options(&proc, Some(self.duty.global()), seat, || self.duty.walk_options()) {
                 Ok(Some(_)) => {}
-                Ok(None) => return Err(format!("{seat}: its chat waiter is not armed (census seat_waiter)")),
+                Ok(None) => return Err(format!("{seat}: its chat waiter is not armed (census seat_waiter_with_lazy_options)")),
                 Err(e) => return Err(format!("{seat}: whether its chat waiter is armed is UNKNOWN ({e})")),
             }
         }
@@ -803,31 +1186,17 @@ impl fd::WakePorts for DutyWakePorts<'_> {
     }
 }
 
-fn reboot_plan(duty: &crate::duty::SeatsDuty) -> CliAnswer {
-    let key = "fleet_reboot.command";
-    let settings = crate::duty::read_settings_map(duty.global()).unwrap_or_default();
-    let cmd = settings.get(key).cloned().unwrap_or_else(|| json!(["systemctl", "reboot"]));
-    let words = match cmd.as_array() {
-        Some(arr) if !arr.is_empty() => {
-            let all_valid = arr.iter().all(|v| v.as_str().is_some_and(|s| !s.is_empty()));
-            if all_valid {
-                arr.iter().filter_map(|v| v.as_str()).map(str::to_owned).collect::<Vec<_>>()
-            } else {
-                return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {key} is empty or malformed"));
-            }
-        }
-        _ => {
-            return CliAnswer::refuse(1, format!("fleet fleet reboot-plan: not in fleet 0.1 yet. {key} is empty or malformed"));
-        }
-    };
+/// Default reboot command; formerly `fleet_reboot.command`.
+const REBOOT_COMMAND: &[&str] = &["systemctl", "reboot"];
+
+fn reboot_plan(_duty: &crate::duty::SeatsDuty) -> CliAnswer {
     const REBOOT_TIMEOUT_S: f64 = 60.0;
     const REBOOT_DRAIN_UNTIL: &str = "3h";
     CliAnswer::refuse(
         1,
         format!(
-            "fleet fleet reboot-plan: not in fleet 0.1 yet. The command `fleet reboot --apply` would run \"{}\" ({}, up to {}s, drain until {}).",
-            words.join(" "),
-            key,
+            "fleet fleet reboot-plan: not in fleet 0.1 yet. The command `fleet reboot --apply` would run \"{}\" (up to {}s, drain until {}).",
+            REBOOT_COMMAND.join(" "),
             REBOOT_TIMEOUT_S,
             REBOOT_DRAIN_UNTIL,
         ),
@@ -901,5 +1270,35 @@ mod one_walk_tests {
         assert_eq!(got.by_seat.get("corrupt"), Some(&MemoCount::Unread));
         assert_eq!(got.by_seat.get("missing"), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn renamed_agent_of_agents_finds_processes_with_old_chat_name() {
+        let dir = std::env::temp_dir().join(format!("fleet-of-agents-renamed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let global = dir.join("_global");
+        let state_root = global.join("fleetd-front");
+        std::fs::create_dir_all(global.join(".state")).unwrap();
+        std::fs::create_dir_all(&state_root).unwrap();
+        std::fs::write(
+            global.join(".state/actors.json"),
+            r#"{"by_name":{"old-cut":"a1"},"actors":{"a1":{"canonical_name":"new-cut"}}}"#,
+        ).unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .env("FLEET_CHAT_NAME", "old-cut")
+            .env("FLEET_STATE_ROOT", &state_root)
+            .spawn()
+            .unwrap();
+        let cpid = child.id();
+        let duty = crate::duty::SeatsDuty::new(&global, &state_root, None);
+        let found = of_agents(&duty, &["new-cut"]);
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            found.iter().any(|(seat, p, _, _)| seat == "new-cut" && *p == cpid),
+            "of_agents missed renamed seat's child process: {found:?}"
+        );
     }
 }

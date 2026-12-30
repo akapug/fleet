@@ -119,7 +119,6 @@ impl Default for Config {
             weight: DEFAULT_WEIGHT,
             units: words(&[
                 "fleet-.service",
-                "fleet-fleetd-current.service=1000",
                 "fleet-fabd.service=1000",
                 "cv-index.service=10",
                 "fab-gate-run-.scope",
@@ -130,7 +129,6 @@ impl Default for Config {
             caps: words(&[
                 "cv-index.service=200,8",
                 "cv-index-subagents.service=200,8",
-                "fleet-fleetd-current.service=1200,16,infinity",
                 "fleet-fabd.service=800,14,infinity",
                 "fleet-wallfront.service=400,8,infinity",
                 "fleet-proxy-.service=400,8,infinity",
@@ -153,21 +151,73 @@ impl Config {
             Err(err) if err.kind() == ErrorKind::NotFound => Map::new(),
             Err(err) => return Err(format!("{}: {err}", settings_file.display())),
         };
+        // The owner's own words, before the merge: a word the owner wrote (or wrote away with `<word>=`) is the
+        // owner's voice on that unit, and the front's own row below must not answer it.
+        let raw = flat.clone();
         fleetd_infra::settings_keyed::merge_shipped(&mut flat, fleetd_store::settings::catalog::shipped_fleet_json());
         let d = Self::default();
+        let mut units = read_words(&flat, "box_weight.units", d.units)?;
+        let mut caps = read_words(&flat, "box_weight.caps", d.caps)?;
+        // The front keeps the foreground weight and the cap under the unit its record names. One word on the same
+        // unit wins, whichever list it is on: the row here is a default, not a second voice over the owner's.
+        let front = front_unit(&flat);
+        if !front.is_empty()
+            && !names(&units).contains(&front)
+            && !owner_named(raw.get("box_weight.units"), &front)
+        {
+            units.push(format!("{front}=1000"));
+        }
+        if !front.is_empty()
+            && !names(&caps).contains(&front)
+            && !owner_named(raw.get("box_weight.caps"), &front)
+        {
+            caps.push(format!("{front}=1200,16,infinity"));
+        }
         Ok(Self {
             weight: DEFAULT_WEIGHT,
-            units: read_words(&flat, "box_weight.units", d.units)?,
+            units,
             cpu_quota_pct: read_int(&flat, "box_weight.cpu_quota_pct", d.cpu_quota_pct, 25, 9600)?,
             memory_max_gb: d.memory_max_gb,
             cpu_max_s: d.cpu_max_s,
-            caps: read_words(&flat, "box_weight.caps", d.caps)?,
+            caps,
             dropin: d.dropin,
             reload_timeout_s: RELOAD_TIMEOUT_S,
             pane_slices: read_words(&flat, "box_weight.pane_slices", d.pane_slices)?,
             pane_memory_high_gb: d.pane_memory_high_gb,
         })
     }
+}
+
+fn front_unit(flat: &Map<String, Value>) -> String {
+    flat.get("release.follow.front_unit")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_text("release.follow.front_unit"))
+}
+
+/// Whether the owner's own override of `key` speaks of `unit` at all: a list of words, or a keyed `{add, drop}`
+/// list whose `add` or `drop` names it (`<word>=` is the documented way to take a word off a keyed list).
+fn owner_named(over: Option<&Value>, unit: &str) -> bool {
+    let words: Vec<&str> = match over {
+        Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).collect(),
+        Some(Value::Object(o)) => ["add", "drop"]
+            .iter()
+            .filter_map(|k| o.get(*k).and_then(Value::as_array))
+            .flat_map(|a| a.iter().filter_map(Value::as_str))
+            .collect(),
+        _ => Vec::new(),
+    };
+    words.iter().any(|w| w.split_once('=').map_or(*w, |(name, _)| name) == unit)
+}
+
+/// The unit name an entry of `box_weight.units` / `box_weight.caps` names, without its `=weight` or `=cap` row.
+fn names(entries: &[String]) -> Vec<String> {
+    entries
+        .iter()
+        .map(|e| e.split_once('=').map_or(e.as_str(), |(name, _)| name).to_owned())
+        .collect()
 }
 
 fn read_int(flat: &Map<String, Value>, key: &str, default: i64, min: i64, max: i64) -> Result<i64, String> {

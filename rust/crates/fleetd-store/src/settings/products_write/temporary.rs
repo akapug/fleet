@@ -5,11 +5,11 @@ use fleetd_infra::time::UtcTimestamp;
 
 use super::super::timed;
 use super::super::val::{self, Value};
-use super::{condition_word_values, phrase_at, temporary_phrase, SetOpts, WriteResult, TEMPORARY_WORDS};
+use super::{condition_word_values, phrase_at, temporary_phrase, temporary_word_values, SetOpts, WriteResult};
 use crate::settings::products::Product;
 
 /// The hours a temporary reason that names no time lasts.
-const TEMPORARY_HOURS: f64 = 24.0;
+const TEMPORARY_HOURS: &str = "settings.temporary_hours";
 
 /// Key areas, beside every `authority.act=owner` key, whose writes are never ended by a guess.
 const NEVER_GUESSED: [&str; 3] = ["judge.", "custody.", "hub_load_guard."];
@@ -41,17 +41,11 @@ impl Product {
             return Ok(None);
         }
         let because = without_options(opts.because);
-        let phrase_of = |key: &str| {
-            self.lookup(key, None)
-                .map(|(v, _)| v)
-                .as_ref()
-                .and_then(val::as_list)
-                .and_then(|w| temporary_phrase(&because, w).map(str::to_string))
-        };
-        let (temporary, phrase, key) = match phrase_of(TEMPORARY_WORDS) {
-            Some(phrase) => (true, phrase, TEMPORARY_WORDS),
+        let temp_words = temporary_word_values();
+        let (temporary, phrase, label) = match temporary_phrase(&because, &temp_words) {
+            Some(phrase) => (true, phrase.to_string(), "temporary phrases"),
             None => match temporary_phrase(&because, &condition_word_values()) {
-                Some(phrase) => (false, phrase.to_string(), "settings.condition_words"),
+                Some(phrase) => (false, phrase.to_string(), "condition phrases"),
                 None => return Ok(None),
             },
         };
@@ -63,7 +57,7 @@ impl Product {
             || NEVER_GUESSED.iter().any(|area| canon.starts_with(area));
         if owners || programmatic {
             return Err(format!(
-                "the reason reads as temporary or conditional ({phrase:?}, one of {key}) and {canon} is not ended by a \
+                "the reason reads as temporary or conditional ({phrase:?}, one of {label}) and {canon} is not ended by a \
                  guess: name the end with --until TIME (30m, 2h, 1d or an ISO UTC instant), or, if the change is meant to \
                  stand or ends by hand, say so in --because without those words"
             ));
@@ -77,10 +71,8 @@ impl Product {
             "conditional"
         };
         let spanned = || {
-            let words = self.lookup(TEMPORARY_WORDS, None).map(|(v, _)| v);
-            let words = words.as_ref().and_then(val::as_list).unwrap_or(&[]);
-            let span = named_span(&because, words)?;
-            timed::parse_until(&format!("{span}s"), now)
+            let span = named_span(&because, &temp_words)?;
+            timed::parse_until(&format!("{span}s"), now, &self.owner_zone(opts.project))
                 .ok()
                 .map(|(_, iso)| iso)
         };
@@ -93,13 +85,16 @@ impl Product {
         if !temporary {
             return Ok(Some(Reason::Open { phrase }));
         }
-        let hours = TEMPORARY_HOURS;
+        let hours = self
+            .lookup(TEMPORARY_HOURS, None)
+            .and_then(|(v, _)| val::as_f64(&v))
+            .unwrap_or(0.0);
         let iso = timed::format_iso((now + hours * 3600.0).floor()).ok_or_else(|| {
-            format!("temporary_hours = {hours} is out of range; name the end with --until TIME")
+            format!("{TEMPORARY_HOURS} = {hours} is out of range; name the end with --until TIME")
         })?;
         Ok(Some(Reason::Ends {
             iso,
-            why: format!("the reason reads as temporary ({phrase:?}) and names no time, so default {hours} h"),
+            why: format!("the reason reads as temporary ({phrase:?}) and names no time, so {TEMPORARY_HOURS} = {hours}"),
         }))
     }
 

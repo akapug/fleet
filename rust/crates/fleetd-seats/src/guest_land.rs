@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 const GUEST_LAND_WAIT_S: u64 = 1200;
 /// `fleet land enter` ends with it when it has no answer yet (fleetd-land words.rs exit_code).
 const NOT_YET: i32 = 3;
+/// It is up as a branch for the people who keep main (fleetd-land words.rs, HANDED).
+const HANDED: i32 = 5;
 /// The front ends a call long before this.
 const ONE_ASK: Duration = Duration::from_secs(600);
 const ASK_AGAIN: Duration = Duration::from_secs(2);
@@ -185,6 +187,7 @@ impl Gate {
                 "\nIt is on the trunk. To take it out again, ask in the room.\n".to_owned()
             }
             NOT_YET => format!("\nIt goes on by itself, and its answer comes with news, wait or inbox. land {name} waits for the same answer.\n"),
+            HANDED => "\nPeople keep main of this project: it is up as a branch, and one of them merges it. There is nothing to cure.\n".to_owned(),
             _ => format!("\nIt did not land. Cure it on your computer and commit, then push {name} and land {name}. A step you have no call for, ask for in the room.\n"),
         };
         let (mut out, mut err) = (self.no_folders(&own(out)), self.no_folders(&own(err)));

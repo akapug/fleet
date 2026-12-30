@@ -339,6 +339,8 @@ pub struct SourceStore {
     pending_inputs: Mutex<PendingInputs>,
     repos_dir: PathBuf,
     inputs_dir: PathBuf,
+    /// The root of inputs_dir is not this store's to make (input.store_dir).
+    given: bool,
     store_max_bytes: u64,
     /// The cap of one input: one blob or tar, or the total file bytes of a manifest before deduplication.
     input_max_bytes: u64,
@@ -369,13 +371,30 @@ impl SourceStore {
         store_max_bytes: u64,
         file_mode: u32,
     ) -> Result<Self, FabError> {
+        Self::open(repos_dir, inputs_dir, false, store_max_bytes, file_mode)
+    }
+
+    /// [`Self::new`] for an inputs' root that input.store_dir named: it stands, and this store never makes it, now or
+    /// later, so a drive that goes away is not filled under its mount point.
+    pub(crate) fn under_given_root(repos_dir: PathBuf, inputs_dir: PathBuf, store_max_bytes: u64, file_mode: u32) -> Result<Self, FabError> {
+        Self::open(repos_dir, inputs_dir, true, store_max_bytes, file_mode)
+    }
+
+    fn open(
+        repos_dir: PathBuf,
+        inputs_dir: PathBuf,
+        given: bool,
+        store_max_bytes: u64,
+        file_mode: u32,
+    ) -> Result<Self, FabError> {
         fs::create_dir_all(&repos_dir)?;
-        fs::create_dir_all(&inputs_dir)?;
+        if !given { fs::create_dir_all(&inputs_dir)?; }
         let inputs_dir = std::path::absolute(inputs_dir)?;
         let index = Self::index_of(&inputs_dir);
         Ok(Self {
             repos_dir,
             inputs_dir,
+            given,
             store_max_bytes,
             input_max_bytes: crate::DEFAULT_INPUT_MAX_BYTES,
             retention_ms: crate::DEFAULT_INPUT_RETENTION_MIN.saturating_mul(60_000),
@@ -392,6 +411,22 @@ impl SourceStore {
             compact_packs: SOURCE_COMPACT_PACKS,
             in_use: RwLock::new(()),
         })
+    }
+
+    /// Make a folder of the inputs. Under a given root, only the parts below it: with the root gone this fails.
+    fn make_input_dir(&self, dir: &Path) -> Result<(), FabError> {
+        if !self.given { return Ok(fs::create_dir_all(dir)?); }
+        let gone = |e: std::io::Error| FabError::internal(format!("input.store_dir {}: {e}. Is its drive mounted?", self.inputs_dir.display()));
+        let mut at = self.inputs_dir.clone();
+        for part in dir.strip_prefix(&self.inputs_dir).map_err(|_| FabError::internal("an input folder outside the input store"))? {
+            at.push(part);
+            match fs::create_dir(&at) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(gone(e)),
+            }
+        }
+        Ok(())
     }
 
     /// The cap of one input, input.retention_min, and input.store_min_free_gb (FabConfig input_max_bytes,
@@ -1046,7 +1081,7 @@ impl SourceStore {
     pub fn put_blob_range(&self, project: &str, digest: &str, offset: u64, total_size: u64, data: &[u8]) -> Result<Value, FabError> {
         self.check_input_size(total_size)?;
         let (final_path, part_path) = self.blob_paths(project, digest)?;
-        if let Some(parent) = final_path.parent() { fs::create_dir_all(parent)?; }
+        if let Some(parent) = final_path.parent() { self.make_input_dir(parent)?; }
         let lock_path = final_path.with_extension("lock");
         let guard = LockGuard::exclusive_until(
             &lock_path,
@@ -1205,7 +1240,7 @@ impl SourceStore {
         validate_input_manifest(raw, max_bytes.min(self.input_max_bytes))?;
         let path = self.manifest_path(project, sha256)?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+            self.make_input_dir(parent)?;
         }
         let space = self.keep_disk_floor(&format!("{project}/{sha256}"), raw.len() as u64)?;
         replace_atomic(&path, raw, ReplaceOptions { mode: self.file_mode })
@@ -1238,7 +1273,7 @@ impl SourceStore {
     pub fn put_manifest(&self, project: &str, manifest: &Value) -> Result<Value, FabError> {
         let p = Self::sanitize_segment(project)?;
         let dir = self.inputs_dir.join(p).join("manifests");
-        fs::create_dir_all(&dir)?;
+        self.make_input_dir(&dir)?;
         let bytes = serde_json::to_vec(manifest)?;
         // The JSON RPC also accepts legacy metadata. Only a DATA manifest names files to materialize.
         if manifest.get("format").and_then(Value::as_str) == Some(INPUT_MANIFEST_FORMAT) {

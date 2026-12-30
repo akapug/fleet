@@ -5,7 +5,8 @@ use crate::backing::{
     read_cached_append_tail_bytes, read_cached_bounded_bytes, read_json_document,
     FileStamp, ReadError, ReadLimits,
 };
-use crate::owner_reads::mask_identity;
+use crate::owner_reads::mask_dotted_email;
+use crate::roster::epoch_secs;
 use fleetd_infra::filecache::AppendProbe;
 use fleetd_infra::fs::{open_no_follow, read_no_follow};
 use fleetd_infra::time::UtcTimestamp;
@@ -74,14 +75,6 @@ fn read_json_opt(path: &Path, max_bytes: usize) -> Result<Option<(Value, u64)>, 
 
 fn str_field(v: &Value, key: &str) -> Option<String> {
     v.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
-}
-
-pub(crate) fn parse_epoch(v: Option<&Value>) -> Option<f64> {
-    match v? {
-        Value::Number(n) => n.as_f64(),
-        Value::String(s) => UtcTimestamp::parse_iso_utc(s).map(|t| { let (sec, ns) = t.unix_parts(); sec as f64 + ns as f64 / 1e9 }),
-        _ => None,
-    }
 }
 
 fn read_seat_records(root: &Path, limits: &ReadLimits) -> Result<(BTreeMap<String, SeatEntry>, u64), String> {
@@ -233,7 +226,7 @@ impl Scope {
 
 }
 
-fn mask_emails(text: &str) -> String { each_email(text, mask_identity) }
+fn mask_emails(text: &str) -> String { each_email(text, mask_dotted_email) }
 
 /// The text with what `shown` gives in the place of every mail address in it: a whole one, one a cut title ends in, and
 /// the half of one, a name and its "@" with nothing after ("your kit@ account").
@@ -285,7 +278,7 @@ static PLACES: Mutex<BTreeMap<(String, String), Place>> = Mutex::new(BTreeMap::n
 const NOWHERE_STANDS: Duration = Duration::from_secs(30);
 const NOWHERE: &str = "no readable regular transcript found for session";
 
-/// [`find_transcript`] for a page that shows many agents: the place it was found at last, while it stands there. A
+/// [`seat_transcript`] for a page that shows many agents: the place it was found at last, while it stands there. A
 /// look is two stats in every folder of the home's `projects`, and one home held 924 of them for 36 agents. The
 /// Agents page's read looks anew for all of them, behind the draw, so a session that went on in another folder is
 /// found there.
@@ -298,13 +291,13 @@ fn known_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
             _ => {}
         }
     }
-    find_transcript(entry)
+    seat_transcript(entry)
 }
 
 #[cfg(test)]
 thread_local! { static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-fn find_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
+fn seat_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
     #[cfg(test)]
     LOOKS.with(|n| n.set(n.get() + 1));
     let Some(session) = entry.session.as_deref() else { return (None, Some("seat session UNKNOWN".into())) };
@@ -312,18 +305,24 @@ fn find_transcript(entry: &SeatEntry) -> (Option<PathBuf>, Option<String>) {
     let Some(home) = entry.config_home.as_deref().map(Path::new).filter(|p| p.is_absolute()) else {
         return (None, Some("seat config home UNKNOWN".into()));
     };
-    let Ok(dirs) = fs::read_dir(home.join("projects")) else { return (None, Some("no transcript found under config home".into())) };
-    let mut best: Option<(SystemTime, PathBuf)> = None;
-    for d in dirs.flatten() {
-        let Some((cand, meta)) = fleetd_infra::transcript::in_folder(&d.path(), session) else { continue };
-        let mtime = meta.modified().unwrap_or(UNIX_EPOCH);
-        if best.as_ref().is_none_or(|(t, _)| mtime > *t) { best = Some((mtime, cand)); }
-    }
-    let path = best.map(|(_, p)| p);
+    let Ok(path) = find_transcript(home, session, None) else { return (None, Some("no transcript found under config home".into())) };
     let place = Place { session: session.to_owned(), path: path.clone(), looked: Instant::now() };
     PLACES.lock().unwrap_or_else(|p| p.into_inner()).insert((home.display().to_string(), entry.seat.clone()), place);
     let why = path.is_none().then(|| NOWHERE.to_owned());
     (path, why)
+}
+
+/// Sessions bounds the walk and ranks by whole seconds then path. Sensors keeps the first exact tie.
+pub(crate) fn find_transcript(home: &Path, session: &str, limit: Option<usize>) -> std::io::Result<Option<PathBuf>> {
+    let dirs = fs::read_dir(home.join("projects"))?;
+    let mut best: Option<(SystemTime, PathBuf)> = None;
+    for d in dirs.take(limit.unwrap_or(usize::MAX)).flatten() {
+        let Some((cand, meta)) = fleetd_infra::transcript::in_folder(&d.path(), session) else { continue };
+        let mut mt = meta.modified().unwrap_or(UNIX_EPOCH);
+        if limit.is_some() { mt = UNIX_EPOCH + Duration::from_secs(mt.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()); }
+        if best.as_ref().is_none_or(|(t, p)| mt > *t || (limit.is_some() && mt == *t && cand < *p)) { best = Some((mt, cand)); }
+    }
+    Ok(best.map(|(_, path)| path))
 }
 
 /// How much of an agent's newest message a seat record carries.
@@ -339,7 +338,7 @@ fn words_in(rec: &Value) -> Option<(String, Option<f64>)> {
     let blocks = rec.get("message")?.get("content")?.as_array()?;
     let said: Vec<&str> = blocks.iter().filter(|b| b.get("type").and_then(Value::as_str) == Some("text"))
         .filter_map(|b| b.get("text").and_then(Value::as_str)).map(str::trim).filter(|t| t.chars().any(char::is_alphanumeric)).collect();
-    (!said.is_empty()).then(|| (said.join("\n\n"), parse_epoch(rec.get("timestamp"))))
+    (!said.is_empty()).then(|| (said.join("\n\n"), rec.get("timestamp").and_then(epoch_secs)))
 }
 
 /// What was typed to an agent, or handed to it as if typed: a prompt of its own, or one that waited in its queue while it
@@ -348,12 +347,12 @@ struct Typed { text: String, kind: Option<String>, mode: Option<String>, meta: b
 
 /// The one reading of what was typed, for the seat's feed and for the exchanges of its lane. A tool's answer is none.
 fn typed(rec: &Value) -> Option<Typed> {
-    let at = parse_epoch(rec.get("timestamp"));
+    let at = rec.get("timestamp").and_then(epoch_secs);
     let (from, content, mode, at) = match rec.get("type").and_then(Value::as_str)? {
         "user" => (rec, rec.get("message")?.get("content")?, None, at),
         "attachment" => {
             let a = rec.get("attachment").filter(|a| a["type"] == "queued_command")?;
-            (a, a.get("prompt")?, Some(str_field(a, "commandMode").unwrap_or_else(|| "prompt".into())), parse_epoch(a.get("timestamp")).or(at))
+            (a, a.get("prompt")?, Some(str_field(a, "commandMode").unwrap_or_else(|| "prompt".into())), a.get("timestamp").and_then(epoch_secs).or(at))
         }
         _ => return None,
     };
@@ -555,7 +554,7 @@ pub(crate) fn answers(wrote: &HashMap<String, crate::chat::Wrote>, days: f64, ro
     out
 }
 
-/// [`find_transcript`], or [`known_transcript`].
+/// [`seat_transcript`], or [`known_transcript`].
 type Find = fn(&SeatEntry) -> (Option<PathBuf>, Option<String>);
 
 const NO_TRANSCRIPT: &str = "keeps no transcript this page can read";
@@ -627,25 +626,60 @@ const SAID_CACHE_MAX_ENTRIES: usize = 256;
 const STATUS_CACHE_MAX_ENTRIES: usize = 256;
 
 #[derive(Clone, Serialize, Deserialize)]
-struct SaidIncremental {
+pub(crate) struct SaidIncremental {
     probe: AppendProbe,
     said_line_start: Option<u64>,
 }
 
+/// One held answer of a transcript: the file state its read proved, the answer, and the append probe of the end it read to.
 #[derive(Clone, Serialize, Deserialize)]
-pub(crate) struct SaidEntry {
+pub(crate) struct HeldEntry<I> {
     tick: u64,
     stamp: FileStamp,
     val: Value,
-    inc: Option<SaidIncremental>,
+    inc: Option<I>,
 }
 
+pub(crate) type SaidEntry = HeldEntry<SaidIncremental>;
 type SaidKey = (PathBuf, u64, u64);
 
-#[derive(Default)]
-struct SaidCache {
+/// What a front holds of the transcripts it read, keyed and stamped: the answer serves while its file stands as it was
+/// read, the append probe serves a file that has grown since, and the oldest tick goes at the cap.
+struct HeldCache<K, I> {
     tick: u64,
-    entries: HashMap<SaidKey, SaidEntry>,
+    entries: HashMap<K, HeldEntry<I>>,
+}
+
+impl<K, I> Default for HeldCache<K, I> { fn default() -> Self { Self { tick: 0, entries: HashMap::new() } } }
+
+impl<K: Clone + Eq + std::hash::Hash, I: Clone> HeldCache<K, I> {
+    /// The answer held for `key` while its file stands at `stamp`, its tick moved to now.
+    fn hit(&mut self, key: &K, stamp: FileStamp) -> Option<Value> {
+        if self.entries.get(key)?.stamp != stamp { return None; }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.get_mut(key).map(|slot| { slot.tick = tick; slot.val.clone() })
+    }
+
+    /// The value and append probe held at another stamp, for a file that has grown past them.
+    fn grew(&mut self, key: &K, stamp: FileStamp) -> Option<(Value, I)> {
+        let held = self.entries.get(key)?;
+        if held.stamp == stamp { return None; }
+        Some((held.val.clone(), held.inc.clone()?))
+    }
+
+    /// Hold what a read proved at `stamp`: a key not held yet costs the oldest ticks up to `max`, then this one goes in.
+    fn put(&mut self, key: K, stamp: FileStamp, val: Value, inc: Option<I>, max: usize) {
+        if !self.entries.contains_key(&key) {
+            while self.entries.len() >= max {
+                let Some(oldest) = self.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else { break };
+                self.entries.remove(&oldest);
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        self.entries.insert(key, HeldEntry { tick, stamp, val, inc });
+    }
 }
 
 /// The agents' newest words with the state of the file each was read in, for the next front (roster.rs rules_kept).
@@ -655,42 +689,34 @@ pub(crate) fn hold_said(kept: Vec<(SaidKey, SaidEntry)>) {
     if let Ok(mut c) = said_cache().lock() { c.entries.extend(kept.into_iter().take(SAID_CACHE_MAX_ENTRIES)); }
 }
 
-static SAID_CACHE: OnceLock<Mutex<SaidCache>> = OnceLock::new();
+static SAID_CACHE: OnceLock<Mutex<HeldCache<SaidKey, SaidIncremental>>> = OnceLock::new();
 
-fn said_cache() -> &'static Mutex<SaidCache> {
-    SAID_CACHE.get_or_init(|| {
-        Mutex::new(SaidCache::default())
-    })
-}
+fn said_cache() -> &'static Mutex<HeldCache<SaidKey, SaidIncremental>> { SAID_CACHE.get_or_init(Default::default) }
 
 type OffsetValue = (u64, Value);
 
 #[derive(Clone)]
 struct StatusIncremental {
     probe: AppendProbe,
-    status_hit: Option<OffsetValue>,
-    text_hit: Option<OffsetValue>,
+    found: Newest,
 }
 
-#[derive(Clone)]
-struct StatusEntry {
-    tick: u64,
-    stamp: FileStamp,
-    val: Value,
-    inc: Option<StatusIncremental>,
-}
+type StatusKey = (PathBuf, u64, String, u64);
 
-#[derive(Default)]
-struct StatusCache {
-    tick: u64,
-    entries: HashMap<(PathBuf, u64, String, u64), StatusEntry>,
-}
+static STATUS_CACHE: OnceLock<Mutex<HeldCache<StatusKey, StatusIncremental>>> = OnceLock::new();
 
-static STATUS_CACHE: OnceLock<Mutex<StatusCache>> = OnceLock::new();
+fn status_cache() -> &'static Mutex<HeldCache<StatusKey, StatusIncremental>> { STATUS_CACHE.get_or_init(Default::default) }
 
-fn status_cache() -> &'static Mutex<StatusCache> {
-    STATUS_CACHE.get_or_init(|| {
-        Mutex::new(StatusCache::default())
+/// The append probe of a full read's end: the last complete line of the bytes it read, on a plain transcript that still
+/// stands at the stamp the read started from. None for a file that is not a plain transcript, or that moved meanwhile.
+fn probe_of_read(path: &Path, st: FileStamp, last_read: Option<(usize, Option<usize>)>) -> Option<AppendProbe> {
+    if !plain(path) { return None; }
+    last_read.and_then(|(read_len, last_nl)| {
+        let nl = last_nl?;
+        let complete_end = st.len.saturating_sub(read_len as u64) + nl as u64 + 1;
+        let (mut file, fstamp) = open_regular_no_follow(path)?;
+        if fstamp != st { return None; }
+        AppendProbe::capture(&mut file, st, complete_end).ok()
     })
 }
 
@@ -750,22 +776,8 @@ fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits,
     let stamp = FileStamp::of_file(&path);
     let mut cached_inc: Option<(Value, SaidIncremental)> = None;
     if let Some(st) = stamp {
-        if let Ok(mut c) = said_cache().lock() {
-            if let Some(e) = c.entries.get(&key) {
-                if e.stamp == st {
-                    c.tick = c.tick.wrapping_add(1);
-                    let tick = c.tick;
-                    if let Some(slot) = c.entries.get_mut(&key) {
-                        slot.tick = tick;
-                        return slot.val.clone();
-                    }
-                } else if plain(&path) {
-                    if let Some(inc) = e.inc.as_ref() {
-                        cached_inc = Some((e.val.clone(), inc.clone()));
-                    }
-                }
-            }
-        }
+        if let Some(val) = said_cache().lock().ok().and_then(|mut c| c.hit(&key, st)) { return val; }
+        if plain(&path) { cached_inc = said_cache().lock().ok().and_then(|mut c| c.grew(&key, st)); }
     }
 
     // Incremental O(delta) fast path for growing plain `.jsonl` transcripts: verify prefix with AppendProbe
@@ -793,11 +805,7 @@ fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits,
                                 .then(|| AppendProbe::capture(&mut file, post_stamp, new_complete_end).ok())
                                 .flatten()
                                 .map(|probe| SaidIncremental { probe, said_line_start: new_line_start });
-                            if let Ok(mut c) = said_cache().lock() {
-                                c.tick = c.tick.wrapping_add(1);
-                                let tick = c.tick;
-                                c.entries.insert(key, SaidEntry { tick, stamp: post_stamp, val: out.clone(), inc: new_inc });
-                            }
+                            if let Ok(mut c) = said_cache().lock() { c.put(key, post_stamp, out.clone(), new_inc, SAID_CACHE_MAX_ENTRIES); }
                         }
                         return out;
                     }
@@ -831,32 +839,8 @@ fn said_of(entry: &SeatEntry, program: &str, scope: &Scope, limits: &ReadLimits,
 
     if let Some(st) = stamp {
         if FileStamp::of_file(&path) == Some(st) {
-            let inc = if plain(&path) {
-                last_read.and_then(|(read_len, last_nl)| {
-                    let nl = last_nl?;
-                    let base_off = st.len.saturating_sub(read_len as u64);
-                    let complete_end = base_off + nl as u64 + 1;
-                    let (mut file, fstamp) = open_regular_no_follow(&path)?;
-                    if fstamp != st { return None; }
-                    let probe = AppendProbe::capture(&mut file, st, complete_end).ok()?;
-                    Some(SaidIncremental { probe, said_line_start: found_line_start })
-                })
-            } else {
-                None
-            };
-            if let Ok(mut c) = said_cache().lock() {
-                if !c.entries.contains_key(&key) {
-                    while c.entries.len() >= SAID_CACHE_MAX_ENTRIES {
-                        let Some(oldest) = c.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                            break;
-                        };
-                        c.entries.remove(&oldest);
-                    }
-                }
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                c.entries.insert(key, SaidEntry { tick, stamp: st, val: out.clone(), inc });
-            }
+            let inc = probe_of_read(&path, st, last_read).map(|probe| SaidIncremental { probe, said_line_start: found_line_start });
+            if let Ok(mut c) = said_cache().lock() { c.put(key, st, out.clone(), inc, SAID_CACHE_MAX_ENTRIES); }
         }
     }
     out
@@ -870,7 +854,7 @@ pub(crate) fn lane_said(seat: &str, root: &Path, global: &Path, limits: &ReadLim
     let members = match read_seat_records(root, limits) { Ok((members, _)) => members, Err(why) => return json!({"why": format!("seat records: {why}")}) };
     let scope = build_scope(root, global, limits, &members);
     let Some(entry) = members.get(seat) else { return json!({"why": "it has no seat record to find its transcript by"}) };
-    let path = match own_transcript(entry, "its program", &scope, find_transcript) { Ok(path) => path, Err(why) => return json!({"why": why}) };
+    let path = match own_transcript(entry, "its program", &scope, seat_transcript) { Ok(path) => path, Err(why) => return json!({"why": why}) };
     // Taken before the read: what is written in between is told twice, never missed.
     let read_to = Some(&path).filter(|p| plain(p)).and_then(|p| regular_meta(p)).map(|m| m.len());
     let mut step = page_tail(limits);
@@ -905,7 +889,7 @@ pub(crate) fn follow(lane: &str, at: u64, root: &Path, global: &Path, limits: &R
     let (members, _) = read_seat_records(root, limits).ok()?;
     let entry = members.values().find(|e| fleetd_chat::store::dm_room(&e.seat) == lane)?;
     if build_scope(root, global, limits, &members).is_seat_closed(&entry.seat) { return None; }
-    find_transcript(entry).0.filter(|p| plain(p)).map(|path| Follow { path, at })
+    seat_transcript(entry).0.filter(|p| plain(p)).map(|path| Follow { path, at })
 }
 
 impl Follow {
@@ -938,43 +922,73 @@ fn status_in<'a>(text: &'a str, face: &str) -> Option<&'a str> { text.lines().re
 /// What a page reads where it shows one line of an agent's words: [`status_in`], else the words as they are.
 pub(crate) fn one_line<'a>(text: &'a str, face: &str) -> &'a str { status_in(text, face).unwrap_or(text) }
 
-/// The newest status line (`{status, at}`) and newest assistant words (`{text, at}`) with their file byte offsets.
-fn newest_status_at(
-    bytes: &[u8],
-    base_offset: u64,
-    cut: bool,
-    face: &str,
-    scope: &Scope,
-) -> (Option<OffsetValue>, Option<OffsetValue>) {
-    let holds = |line: &[u8], word: &str| std::str::from_utf8(line).is_ok_and(|l| l.contains(word));
-    let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
-    let start = if cut {
-        bytes[..end].iter().position(|&b| b == b'\n').map_or(end, |nl| nl + 1)
-    } else {
-        0
-    };
-    let mut newest_text: Option<(u64, Value)> = None;
-    let mut cursor = end;
-    while cursor > start {
-        let line_end = cursor - 1;
-        let line_start = bytes[start..line_end]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(start, |p| start + p + 1);
-        let line = &bytes[line_start..line_end];
-        cursor = line_start;
-        if line.is_empty() { continue; }
-        // With its newest words in hand, only a line that can hold a status line is worth reading.
-        if !holds(line, if newest_text.is_some() { "ACL" } else { "\"assistant\"" }) { continue; }
-        let Some((text, at)) = words_of(line) else { continue };
-        let text = scope.screen(&text);
-        let off = base_offset + line_start as u64;
-        if let Some(status) = status_in(&text, face) {
-            return (Some((off, json!({"status": status, "at": at}))), newest_text);
+/// How many ended turns are looked through for what an agent said to him.
+const TURNS_BACK: usize = 8;
+
+/// What the end of a transcript holds, each with the place of its line: the newest status line (`{status, at}`), the newest
+/// words (`{text, at}`), and how the newest turns ended, newest first: `{text, at, cut}` without the status line, null for one
+/// that said no more than that.
+#[derive(Clone, Default)]
+struct Newest { status: Option<OffsetValue>, text: Option<OffsetValue>, ends: Vec<OffsetValue> }
+
+impl Newest {
+    fn read(bytes: &[u8], base_offset: u64, cut: bool, face: &str, scope: &Scope) -> Self {
+        let holds = |line: &[u8], word: &str| std::str::from_utf8(line).is_ok_and(|l| l.contains(word));
+        let end = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |p| p + 1);
+        let start = if cut {
+            bytes[..end].iter().position(|&b| b == b'\n').map_or(end, |nl| nl + 1)
+        } else {
+            0
+        };
+        let mut found = Self::default();
+        let mut cursor = end;
+        while cursor > start && (found.status.is_none() || found.ends.len() < TURNS_BACK) {
+            let line_end = cursor - 1;
+            let line_start = bytes[start..line_end]
+                .iter()
+                .rposition(|&b| b == b'\n')
+                .map_or(start, |p| start + p + 1);
+            let line = &bytes[line_start..line_end];
+            cursor = line_start;
+            if line.is_empty() { continue; }
+            // Only a line that can hold what is still looked for is worth reading.
+            let ends = found.ends.len() < TURNS_BACK && holds(line, "\"end_turn\"");
+            if !ends && (found.status.is_some() || !holds(line, if found.text.is_some() { "ACL" } else { "\"assistant\"" })) { continue; }
+            let Ok(rec) = serde_json::from_slice::<Value>(line) else { continue };
+            let Some((text, at)) = words_in(&rec) else { continue };
+            let (text, off) = (scope.screen(&text), base_offset + line_start as u64);
+            if found.status.is_none() {
+                match status_in(&text, face) {
+                    Some(status) => found.status = Some((off, json!({"status": status, "at": at}))),
+                    None => { found.text.get_or_insert_with(|| (off, json!({"text": text, "at": at}))); }
+                }
+            }
+            if ends && rec["message"]["stop_reason"] == "end_turn" {
+                let said = text.lines().filter(|l| !fleetd_infra::statusline::is(l)).collect::<Vec<_>>().join("\n");
+                found.ends.push((off, if fleetd_infra::statusline::is_reply(&said) { said_words(said.trim(), at, scope) } else { Value::Null }));
+            }
         }
-        newest_text.get_or_insert_with(|| (off, json!({"text": text, "at": at})));
+        found
     }
-    (None, newest_text)
+
+    /// With what stood before it, in a transcript that is `len` long now.
+    fn over(self, older: Self, len: u64) -> Self {
+        let near = |(off, _): &OffsetValue| line_visible_in_tail(*off, len, TAIL_BYTES);
+        Self {
+            status: self.status.or(older.status).filter(near),
+            text: self.text.or(older.text).filter(near),
+            ends: self.ends.into_iter().chain(older.ends).filter(near).take(TURNS_BACK).collect(),
+        }
+    }
+
+    /// The status line, else the newest words, else `{why}`; `answers` beside it are the turns that ended with more.
+    fn told(&self, cut: bool) -> Value {
+        let why = || json!({"why": if cut { "it wrote no words lately" } else { "it wrote no words yet" }});
+        let mut told = self.status.as_ref().or(self.text.as_ref()).map_or_else(why, |(_, said)| said.clone());
+        let answers: Vec<&Value> = self.ends.iter().map(|(_, said)| said).filter(|said| !said.is_null()).collect();
+        if !answers.is_empty() { told["answers"] = json!(answers); }
+        told
+    }
 }
 
 fn status_of(path: &Path, near_cap: u64, face: &str, scope: &Scope, sfp: u64) -> Value {
@@ -982,20 +996,8 @@ fn status_of(path: &Path, near_cap: u64, face: &str, scope: &Scope, sfp: u64) ->
     let stamp = FileStamp::of_file(path);
     let mut cached_inc: Option<StatusIncremental> = None;
     if let Some(st) = stamp {
-        if let Ok(mut c) = status_cache().lock() {
-            if let Some(e) = c.entries.get(&key) {
-                if e.stamp == st {
-                    c.tick = c.tick.wrapping_add(1);
-                    let tick = c.tick;
-                    if let Some(slot) = c.entries.get_mut(&key) {
-                        slot.tick = tick;
-                        return slot.val.clone();
-                    }
-                } else if plain(path) {
-                    cached_inc = e.inc.clone();
-                }
-            }
-        }
+        if let Some(val) = status_cache().lock().ok().and_then(|mut c| c.hit(&key, st)) { return val; }
+        if plain(path) { cached_inc = status_cache().lock().ok().and_then(|mut c| c.grew(&key, st)).map(|(_, inc)| inc); }
     }
 
     if let Some(inc) = cached_inc {
@@ -1008,31 +1010,14 @@ fn status_of(path: &Path, near_cap: u64, face: &str, scope: &Scope, sfp: u64) ->
                             .iter()
                             .rposition(|&b| b == b'\n')
                             .map_or(inc.probe.read_to, |p| inc.probe.read_to + p as u64 + 1);
-                        let (delta_st, delta_txt) = newest_status_at(&buf, inc.probe.read_to, false, face, scope);
-                        let status_hit = delta_st
-                            .or(inc.status_hit)
-                            .filter(|(off, _)| line_visible_in_tail(*off, post_stamp.len, TAIL_BYTES));
-                        let text_hit = delta_txt
-                            .or(inc.text_hit)
-                            .filter(|(off, _)| line_visible_in_tail(*off, post_stamp.len, TAIL_BYTES));
-                        let out = if let Some((_, v)) = &status_hit {
-                            v.clone()
-                        } else if let Some((_, v)) = &text_hit {
-                            v.clone()
-                        } else {
-                            let why = if post_stamp.len > TAIL_BYTES { "it wrote no words lately" } else { "it wrote no words yet" };
-                            json!({"why": why})
-                        };
+                        let found = Newest::read(&buf, inc.probe.read_to, false, face, scope).over(inc.found, post_stamp.len);
+                        let out = found.told(post_stamp.len > TAIL_BYTES);
                         if FileStamp::of_file(path) == Some(post_stamp) {
                             let new_inc = (new_complete_end > 0)
                                 .then(|| AppendProbe::capture(&mut file, post_stamp, new_complete_end).ok())
                                 .flatten()
-                                .map(|probe| StatusIncremental { probe, status_hit, text_hit });
-                            if let Ok(mut c) = status_cache().lock() {
-                                c.tick = c.tick.wrapping_add(1);
-                                let tick = c.tick;
-                                c.entries.insert(key, StatusEntry { tick, stamp: post_stamp, val: out.clone(), inc: new_inc });
-                            }
+                                .map(|probe| StatusIncremental { probe, found });
+                            if let Ok(mut c) = status_cache().lock() { c.put(key, post_stamp, out.clone(), new_inc, STATUS_CACHE_MAX_ENTRIES); }
                         }
                         return out;
                     }
@@ -1042,76 +1027,35 @@ fn status_of(path: &Path, near_cap: u64, face: &str, scope: &Scope, sfp: u64) ->
     }
 
     // Progressive tail via read_no_follow (avoiding FILE_CACHE churn): 64 KiB -> near_cap -> TAIL_BYTES.
-    let mut fallback: Option<(u64, Value)> = None;
-    let mut status_hit: Option<(u64, Value)> = None;
-    let mut last_cut = false;
-    let mut last_read: Option<(usize, Option<usize>)> = None;
-    let mut prev_step = 0u64;
-    let out = 'scan: {
-        for step in [SAID_TAIL_INITIAL.min(near_cap), near_cap, TAIL_BYTES] {
-            if step <= prev_step { continue; }
-            prev_step = step;
-            let (bytes, cut) = match read_no_follow(path, step, true) {
-                Ok(read) => read,
-                Err(e) if e.kind() == ErrorKind::NotFound => {
-                    break 'scan json!({"why": "its transcript vanished before it was read"});
-                }
-                Err(why) => break 'scan json!({"why": format!("its transcript did not read: {why}")}),
-            };
-            last_cut = cut;
-            let base_off = stamp.map_or(0, |st| st.len.saturating_sub(bytes.len() as u64));
-            last_read = Some((bytes.len(), bytes.iter().rposition(|&b| b == b'\n')));
-            let (st_hit, txt_hit) = newest_status_at(&bytes, base_off, cut, face, scope);
-            if fallback.is_none() {
-                fallback = txt_hit;
-            }
-            if let Some((off, v)) = st_hit {
-                status_hit = Some((off, v.clone()));
-                break 'scan v;
-            }
-            if !cut {
-                break 'scan fallback.as_ref().map(|(_, v)| v.clone()).unwrap_or_else(|| json!({"why": "it wrote no words yet"}));
-            }
-        }
-        fallback.as_ref().map(|(_, v)| v.clone()).unwrap_or_else(|| {
-            json!({"why": if last_cut { "it wrote no words lately" } else { "it wrote no words yet" }})
-        })
-    };
+    let (mut found, mut last_cut, mut last_read, mut prev_step) = (Newest::default(), false, None, 0u64);
+    for step in [SAID_TAIL_INITIAL.min(near_cap), near_cap, TAIL_BYTES] {
+        if step <= prev_step { continue; }
+        prev_step = step;
+        let (bytes, cut) = match read_no_follow(path, step, true) {
+            Ok(read) => read,
+            Err(e) if e.kind() == ErrorKind::NotFound => return json!({"why": "its transcript vanished before it was read"}),
+            Err(why) => return json!({"why": format!("its transcript did not read: {why}")}),
+        };
+        last_cut = cut;
+        let base_off = stamp.map_or(0, |st| st.len.saturating_sub(bytes.len() as u64));
+        last_read = Some((bytes.len(), bytes.iter().rposition(|&b| b == b'\n')));
+        found = Newest::read(&bytes, base_off, cut, face, scope);
+        // The longest look is for one that ended its newest turns with little.
+        let enough = found.ends.len() >= TURNS_BACK || step >= near_cap && found.ends.iter().any(|(_, said)| !said.is_null());
+        if !cut || found.status.is_some() && enough { break; }
+    }
+    let out = found.told(last_cut);
 
     if let Some(st) = stamp {
         if FileStamp::of_file(path) == Some(st) {
-            let inc = if plain(path) {
-                last_read.and_then(|(read_len, last_nl)| {
-                    let nl = last_nl?;
-                    let base_off = st.len.saturating_sub(read_len as u64);
-                    let complete_end = base_off + nl as u64 + 1;
-                    let (mut file, fstamp) = open_regular_no_follow(path)?;
-                    if fstamp != st { return None; }
-                    let probe = AppendProbe::capture(&mut file, st, complete_end).ok()?;
-                    Some(StatusIncremental { probe, status_hit, text_hit: fallback })
-                })
-            } else {
-                None
-            };
-            if let Ok(mut c) = status_cache().lock() {
-                if !c.entries.contains_key(&key) {
-                    while c.entries.len() >= STATUS_CACHE_MAX_ENTRIES {
-                        let Some(oldest) = c.entries.iter().min_by_key(|(_, e)| e.tick).map(|(k, _)| k.clone()) else {
-                            break;
-                        };
-                        c.entries.remove(&oldest);
-                    }
-                }
-                c.tick = c.tick.wrapping_add(1);
-                let tick = c.tick;
-                c.entries.insert(key, StatusEntry { tick, stamp: st, val: out.clone(), inc });
-            }
+            let inc = probe_of_read(path, st, last_read).map(|probe| StatusIncremental { probe, found });
+            if let Ok(mut c) = status_cache().lock() { c.put(key, st, out.clone(), inc, STATUS_CACHE_MAX_ENTRIES); }
         }
     }
     out
 }
 
-/// What each of `seats` (its name, its program and its face) last said has changed, by [`newest_status_at`]; or `{why}`.
+/// What each of `seats` (its name, its program and its face) last said has changed, and what it ended its turns with, by [`Newest`]; or `{why}`.
 pub(crate) fn statuses(seats: &[(&str, &str, &str)], root: &Path, global: &Path, limits: &ReadLimits) -> Vec<Value> {
     let read = read_seat_records(root, limits).map(|(members, _)| {
         let scope = build_scope(root, global, limits, &members);
@@ -1164,7 +1108,7 @@ pub(crate) fn enrich_said(records: &mut [Value], root: &Path, global: &Path, lim
             Ok((members, scope)) => match members.get(seat) {
                 Some(entry) => {
                     let program = str_field(rec, "program").or_else(|| str_field(rec, "harness")).unwrap_or_else(|| "its program".into());
-                    let mut said = said_of(entry, &program, scope, limits, if known { known_transcript } else { find_transcript });
+                    let mut said = said_of(entry, &program, scope, limits, if known { known_transcript } else { seat_transcript });
                     // The agent's own page alone reads rooms: the table draws every seat.
                     if only.is_some() && said["why"].as_str().is_some_and(|why| why.ends_with(NO_TRANSCRIPT)) {
                         let posts = own_posts(root, global, entry, scope);
@@ -1503,5 +1447,21 @@ mod asked_speaker_tests {
         assert_eq!(rw[0]["said"]["text"], "ACL88 // rewritten | :o");
         assert_eq!(st3[0]["status"], "rewritten");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_cache_holds_an_answer_while_its_file_stands_and_drops_the_oldest_tick() {
+        let mut cache: HeldCache<String, u32> = HeldCache::default();
+        let at = |len: u64| FileStamp { len, ..FileStamp::default() };
+        let key = |name: &str| name.to_owned();
+        cache.put(key("a"), at(10), json!("one"), Some(1), 2);
+        cache.put(key("b"), at(20), json!("two"), Some(2), 2);
+        assert_eq!(cache.hit(&key("a"), at(10)), Some(json!("one")), "a file that stands serves what it was read at");
+        assert_eq!(cache.grew(&key("b"), at(21)), Some((json!("two"), 2)), "a file that grew hands back its probe");
+        assert!(cache.grew(&key("a"), at(10)).is_none(), "a file that stands has nothing to grow from");
+        cache.put(key("c"), at(30), json!("three"), None, 2);
+        assert_eq!(cache.hit(&key("b"), at(20)), None, "the cap dropped the oldest tick, b, and a was hit since");
+        assert_eq!(cache.hit(&key("a"), at(10)), Some(json!("one")), "a is held still");
+        assert_eq!(cache.hit(&key("c"), at(31)), None, "a moved stamp is read again, not served");
     }
 }

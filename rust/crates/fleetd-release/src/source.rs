@@ -5,7 +5,7 @@
 //! this is not known is passed over, and said. So is one that a row keeps from going live (`fab release follow not-without`). None is taken for want of a better one, and no setting takes a part of it away.
 
 use crate::answers;
-use crate::proofs::{expand_path, flips, harm1_gate, harm1_receipt, harm1_store, STATE_DIR};
+use crate::proofs::{flips, harm1_gate, harm1_receipt, harm1_store, STATE_DIR};
 use crate::release_follow_rows;
 use crate::release_follow_watch::WATCH_ENDS_KEPT;
 use crate::release_follower::RealHost;
@@ -98,7 +98,7 @@ pub(crate) fn newest(ask: &Ask) -> Result<Source, String> {
         }
     }
     let stood: Vec<String> = ran.iter().filter(|(_, stood)| stood.is_ok()).map(|(sha, _)| sha.clone()).collect();
-    // Of main, and no round stopped at them; a project that names no parts has nothing to list them by.
+    // Of main, and no round stopped at them or it left [`much`] open; a project that names no parts has nothing to list them by.
     let mut unlisted = BTreeSet::new();
     let mut stands = if stood.is_empty() {
         BTreeMap::new()
@@ -107,7 +107,7 @@ pub(crate) fn newest(ask: &Ask) -> Result<Source, String> {
         let own: Vec<OwnRun> = stood.iter().filter_map(|sha| answers::own_run(ask.global, sha)).collect();
         let said = answered::on_with_checks(&kept.log, &stood, ask.now_secs.saturating_mul(1000), RequiredChecks::from_project(&kept.project), &own).map_err(|e| e.0)?;
         if !kept.project.tests_parts.is_empty() {
-            unlisted = &said.landed - &said.stands.keys().cloned().collect();
+            unlisted = said.landed.iter().filter(|sha| said.stands.get(*sha).is_none_or(much)).cloned().collect();
         }
         said.stands
     };
@@ -242,6 +242,12 @@ pub(crate) fn few(stand: &Stand) -> Option<Vec<answers::Owed>> {
     stand.open.iter().map(|n| owed(n, false)).chain(stand.red.iter().map(|n| owed(n, true))).collect()
 }
 
+/// A round of main listed it and left more open than is asked one by one, and none of its tests is red: it is asked
+/// its whole list as one that no round listed.
+pub(crate) fn much(stand: &Stand) -> bool {
+    stand.red.is_empty() && stand.open.len() > answers::MOST
+}
+
 /// What the landing log holds of a commit.
 pub(crate) enum Standing {
     /// It did not land on main, or so long ago that the log left it out.
@@ -278,13 +284,8 @@ fn unanswered(stand: Option<&Stand>) -> Option<(usize, String)> {
 
 /// The landing engine settings of this repository, found as the release follower finds them.
 fn landing_kept(ask: &Ask) -> Result<Kept, String> {
-    let settings = match ask.cfg.get("release.follow.land_settings").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-        Some(named) => PathBuf::from(expand_path(named, ask.global)),
-        None => {
-            let folder = ask.global.join(lands::FOLDER);
-            lands::settings_of(&folder, &project_identity(ask.repo))
-                .ok_or_else(|| format!("no landing log in {} is of {}, so no test is known to have passed", folder.display(), ask.repo.display()))?
-        }
-    };
+    let folder = ask.global.join(lands::FOLDER);
+    let settings = lands::settings_of(&folder, &project_identity(ask.repo))
+        .ok_or_else(|| format!("no landing log in {} is of {}, so no test is known to have passed", folder.display(), ask.repo.display()))?;
     Kept::read(&settings).map_err(|e| e.0)
 }

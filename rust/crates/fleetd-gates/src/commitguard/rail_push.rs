@@ -257,7 +257,7 @@ fn builds_on(repo: &Repo, lane: &str, tip: &str, remote: &str) -> bool {
     let o = repo.git(&["ls-remote", remote, &format!("refs/heads/{LANE_PREFIX}{lane}")]);
     let text = o.text();
     let Some(head) = text.split_whitespace().next().filter(|_| o.ok()) else { return false };
-    repo.git(&["merge-base", "--is-ancestor", head, tip]).ok()
+    matches!(repo.ancestor(head, tip), Ok(true))
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -239,6 +239,10 @@ impl Resident {
 
     /// `start_with`, plus duty 2's seat verdicts, which the spawn reading's rows carry.
     pub fn start_full(root: &Path, program: Option<LiveReader>, verdicts: Option<LiveReader>) -> Resident {
+        Self::start_with_floor(root, program, verdicts, MEMO_ROUND_FLOOR_S)
+    }
+
+    fn start_with_floor(root: &Path, program: Option<LiveReader>, verdicts: Option<LiveReader>, memo_floor: f64) -> Resident {
         let init_settings = Settings::load(root).unwrap_or_else(|_| Settings::empty());
         let buffer = init_settings
             .spec()
@@ -274,7 +278,7 @@ impl Resident {
                 let s = Arc::clone(&shared);
                 match std::thread::Builder::new()
                     .name("planner-resident".into())
-                    .spawn(move || watch(&s, waiter))
+                    .spawn(move || watch(&s, waiter, memo_floor))
                 {
                     Ok(t) => (Some(waker), Some(t), None),
                     Err(e) => (None, None, Some(format!("no thread to watch on: {e}"))),
@@ -473,16 +477,16 @@ impl Resident {
         Some(Ok(answer))
     }
 
-    /// `{held, window, end}` when the helper the message wakes holds `subagent_cap.full_share` of its seat's window less the 20,000 tokens Claude Code keeps for a reply.
+    /// `{held, window, end}` when the helper the message wakes holds the nearly-full share (`qwen4=0.60`) of its seat's window less the 20,000 tokens Claude Code keeps for a reply.
     fn nearly_full(&self, held: &Held, seat: &str, payload: &Value) -> Option<Value> {
+        const FULL_SHARE_WORDS: [&str; 1] = ["qwen4=0.60"];
         let settings = held.inputs.settings.as_ref().ok()?;
         let record = held.inputs.register.as_ref().ok()?.get(seat)?.record.as_ref()?.as_object()?;
         if record.get("harness").and_then(Value::as_str) != Some(fleetd_seats::recipe::CLAUDE_PROXY) {
             return None;
         }
-        let words = settings.words("subagent_cap.full_share");
         let who = fleetd_infra::scoped_words::Who { seat: Some(seat), family: record.get("family").and_then(Value::as_str), tier: None };
-        let share = fleetd_infra::scoped_words::pick(words.iter().map(String::as_str), who, fleetd_infra::scoped_words::fraction)?;
+        let share = fleetd_infra::scoped_words::pick(FULL_SHARE_WORDS, who, fleetd_infra::scoped_words::fraction)?;
         let tokens = crate::census::Census::held_tokens(payload, &Knobs::of(settings))?;
         let (window, _) = fleetd_seats::duty::window_said(&self.shared.root, record, seat)?;
         let end = (share * (window - 20_000) as f64) as i64;
@@ -642,13 +646,8 @@ fn watch_sets(root: &Path, settings: &Result<Settings, String>) -> (WatchList, W
     (watched_with(root, s), memo_watched_with(root, s))
 }
 
-/// `planner.memo_round_floor_s` under the held settings (0: a memo is read at once, the old behaviour).
-fn memo_floor_s(held: &Held) -> f64 {
-    let s = held.inputs.settings.as_ref().ok();
-    s.and_then(|s| s.number("planner.memo_round_floor_s"))
-        .filter(|f| f.is_finite() && *f > 0.0)
-        .map_or(0.0, |f| f.min(86_400.0))
-}
+/// Fixed seconds past the resident's last round before a moved free-slots memo is read.
+const MEMO_ROUND_FLOOR_S: f64 = 10.0;
 
 /// Whether a signal names an entry of one of `dirs`.
 fn names(dirs: &[(PathBuf, Option<Vec<WatchEntry>>)], sig: &Signal) -> bool {
@@ -668,7 +667,7 @@ fn names(dirs: &[(PathBuf, Option<Vec<WatchEntry>>)], sig: &Signal) -> bool {
 /// The thread: watch every input directory that exists, wait for a change or the next expiry, recompute. A bursty input
 /// is read at its floor past the last round, never once per write: a free-slots memo at `planner.memo_round_floor_s`. Settings, register and catalog
 /// changes are read at once.
-fn watch(shared: &Shared, mut waiter: Waiter) {
+fn watch(shared: &Shared, mut waiter: Waiter, memo_floor: f64) {
     let (mut dirs, mut memo_dirs) = watch_sets(&shared.root, &shared.held().inputs.settings);
     let mut pending: Option<f64> = None;
     loop {
@@ -696,7 +695,7 @@ fn watch(shared: &Shared, mut waiter: Waiter) {
         let moved = signals.iter().any(|sig| names(&dirs, sig));
         let memo = signals.iter().any(|sig| names(&memo_dirs, sig));
         // The floor of the one bursty input, a memo, when it moved: one round then reads all that wrote.
-        let floor = memo.then(|| held.at + memo_floor_s(&held));
+        let floor = memo.then(|| held.at + memo_floor);
         if let (Some(floor), false, false) = (floor, moved, timed_out) {
             if now() < floor {
                 pending = Some(pending.map_or(floor, |p| p.min(floor)));
@@ -850,12 +849,8 @@ mod tests {
     #[test]
     fn a_burst_of_memo_writes_is_one_round_at_the_floor() {
         let root = root();
-        let doc = json!({"planner.memo_round_floor_s": 0.6});
-        let tmp = root.join("settings.json.tmp");
-        fs::write(&tmp, fleetd_infra::json::encode(&doc).unwrap()).unwrap();
-        fs::rename(tmp, root.join("settings.json")).unwrap();
         fs::create_dir_all(root.join(".state")).unwrap();
-        let r = Resident::start(&root);
+        let r = Resident::start_with_floor(&root, None, None, 0.6);
         assert!(r.watch_why.is_none(), "{:?}", r.watch_why);
         let before = r.rounds();
         for i in 0..20 {
@@ -901,18 +896,16 @@ mod tests {
     }
 
     #[test]
-    fn wave3_start_clamps_huge_watch_buffer_and_memo_floor() {
+    fn wave3_start_clamps_huge_watch_buffer() {
         let root = root();
         let doc = json!({
             "planner.watch_buffer_bytes": 1e30,
-            "planner.memo_round_floor_s": 1e30,
         });
         fs::write(root.join("settings.json"), fleetd_infra::json::encode(&doc).unwrap()).unwrap();
         let r = Resident::start(&root);
-        let floor = memo_floor_s(&r.held());
         assert!(
-            Duration::try_from_secs_f64(floor).is_ok() && floor <= 86_400.0,
-            "memo_floor_s must stay bounded for Duration::from_secs_f64: {floor}"
+            Duration::try_from_secs_f64(MEMO_ROUND_FLOOR_S).is_ok() && MEMO_ROUND_FLOOR_S <= 86_400.0,
+            "MEMO_ROUND_FLOOR_S must stay bounded: {MEMO_ROUND_FLOOR_S}"
         );
         r.stop();
         let _ = fs::remove_dir_all(root);
@@ -1034,11 +1027,6 @@ mod tests {
     #[test]
     fn the_memo_writers_count_stands_on_an_older_process_pass_than_the_doors() {
         let root = root();
-        // The door's window sits under any count's own duration, so every count past the first pays a pass on the
-        // old knobs; the memo's 30 s window reuses it. No sleeps: each old-knob count itself takes longer than the
-        // door's window, so the next count finds the pass stale.
-        let doc = json!({"subagent_cap.shell_snapshot_s": 0.0001, "stopguard.slots_shell_snapshot_s": 30});
-        fs::write(root.join("settings.json"), fleetd_infra::json::encode(&doc).unwrap()).unwrap();
         let r = Resident::start(&root);
         let session = format!("memo-pass-{}", std::process::id());
         let transcript = root.join(format!("projects/p/{session}.jsonl"));
@@ -1050,8 +1038,10 @@ mod tests {
                 .find_map(|l| l.strip_prefix("rchar:")?.trim().parse::<u64>().ok())
                 .expect("rchar")
         };
-        // The first count pays the cold walks (registry, resume index); the memo's recounts are the warm ones.
+        // The first count pays the cold walks (registry, resume index); age the pass 3 s so it is past the 2 s door
+        // window yet inside the 15 s memo window.
         let _ = r.live_split(&payload);
+        r.shared.census.lock().unwrap_or_else(|p| p.into_inner()).age_holders(std::time::Duration::from_secs(3));
         let mut read = 0u64;
         for _ in 0..8 {
             let before = rchar();
@@ -1059,13 +1049,13 @@ mod tests {
             read += rchar().saturating_sub(before);
         }
         assert!(read < 32 * 1024, "eight memo-writer counts inside their window read {read} B — each took a fresh /proc pass");
-        // Control: the door's own count still takes a fresh pass inside the same gap, so a pass reads real bytes.
+        // Control: the door's own count (2 s window) sees the 3 s-old pass as stale and takes a fresh pass.
         let before = rchar();
         let _ = r.fact(facts::CENSUS, &json!({}), &payload);
         let door = rchar().saturating_sub(before);
         assert!(door > 4 * 1024, "control: one door count read only {door} B — the pass proves nothing");
         r.stop();
-        let _ = fs::remove_dir_all(root);
+        let _ = fs::remove_dir_all(&root);
     }
 
     // danger: refusal: a keyless Devin seat with fleet-launched helpers undercounts them and overshoots its cap

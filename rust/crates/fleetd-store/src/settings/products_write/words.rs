@@ -107,7 +107,8 @@ impl Product {
             return Ok(None);
         };
         if let Some(asked) = until {
-            let at = |iso: &str| timed::parse_until(iso, now).map(|(at, _)| at);
+            let zone = self.owner_zone(opts.project);
+            let at = |iso: &str| timed::parse_until(iso, now, &zone).map(|(at, _)| at);
             if at(asked) == at(&end) {
                 return Ok(None);
             }
@@ -189,7 +190,8 @@ impl Product {
             match until {
                 None => endless.extend(timed_kept),
                 Some(asked) if end.as_deref().is_some_and(|e| {
-                    matches!((timed::parse_until(asked, now), timed::parse_until(e, now)), (Ok((a, _)), Ok((b, _))) if a != b)
+                    let zone = self.owner_zone(opts.project);
+                    matches!((timed::parse_until(asked, now, &zone), timed::parse_until(e, now, &zone)), (Ok((a, _)), Ok((b, _))) if a != b)
                 }) => moved_end.extend(timed_kept),
                 Some(_) => {}
             }

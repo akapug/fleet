@@ -36,10 +36,18 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-/// burnverbs.py `USAGE`.
+/// burnverbs.py `USAGE`. The first line is the usage alone, byte for byte, as other tests and scenarios read it; the
+/// sentences below say what the call does and show one that can be typed, each checked against [`serve_read`]: every
+/// form reads the pace records beneath the state root (even-pace.json, burn-flags.json and the rest, SOURCES above)
+/// and prints how fast each account's allowance is used and which agents still have room (account_blocks,
+/// roster_lines); every form is reading only, but `certify` writes its certification to burn-certifications.json
+/// (roster.rs). The page is the tail of the refusals ending in code 2 (unknown subcommand, `why` with the wrong
+/// word count); no flag, code or behaviour changes.
 const USAGE: &str = concat!(
     "usage: fleet burn [--json] [--fleet] | burn why <family> [--json] | burn runway [--json] [--window <hours>] | burn horizon | burn roster [--json] [--offer] | burn certify <seat> --until <iso|duration> [evidence...] | burn certify <seat> --revoke [note...]\n",
-    "       spend, declare, reset-seen, certify-local, calibrate and horizon anthropic <instant>|--clear run on the old release",
+    "       spend, declare, reset-seen, certify-local, calibrate and horizon anthropic <instant>|--clear run on the old release\n",
+    "How fast each account's allowance is used, and which agents still have room. Reading only, but certify writes.\n",
+    "example: fleet burn why claude",
 );
 const HORIZON_USAGE: &str = "fleet burn horizon [anthropic <utc-iso> [--max-rate PCT] [reason...] | anthropic --clear]";
 const SUBS: [&str; 11] = [
@@ -262,12 +270,16 @@ const WALLED_UNTIL_MAX_S: f64 = 21_600.0;
 impl BurnCfg {
     /// The settings this verb reads, or the first key that does not read as its type.
     fn load(settings: &Settings) -> Result<Self, String> {
+        Self::load_in(settings, None)
+    }
+
+    fn load_in(settings: &Settings, root: Option<&Path>) -> Result<Self, String> {
         let need = |v: Option<String>, k: &str| v.ok_or_else(|| format!("setting {k} does not read"));
         let num = |k: &str| setting_f64(settings, k).ok_or_else(|| format!("setting {k} does not read"));
         let flag = |k: &str| setting_bool(settings, k).ok_or_else(|| format!("setting {k} does not read"));
         let pass_unit = "fleet-proxywatch";
         let cadence = setting_strings(settings, "timerhealth.cadence").unwrap_or_default();
-        let interval_s = num("proxywatch.interval_s")? as i64;
+        let interval_s = crate::settings::PROXYWATCH_INTERVAL_S as i64;
         let margin_s = crate::publisher::CACHE_FRESH_MARGIN_S as i64;
         let mut period_s = interval_s;
         for word in &cadence {
@@ -291,13 +303,16 @@ impl BurnCfg {
         Ok(Self {
             max_age_s: period_s.saturating_mul(2).saturating_add(margin_s),
             snapshot_name: crate::publisher::SNAPSHOT_NAME.to_owned(),
-            freeze_record_dir: need(setting_str(settings, "proxy.freeze_record_dir"), "proxy.freeze_record_dir")?,
+            freeze_record_dir: fleetd_seats::lifecycle::FREEZE_RECORD_DIR.to_owned(),
             cgroup_root: need(setting_str(settings, "seat_availability.cgroup_root"), "seat_availability.cgroup_root")?,
             overdue_grace_s: OVERDUE_GRACE_S,
             bonus_tokens_per_credit: if raw_bonus > 0.0 { raw_bonus } else { 0.0 },
             clock_zone,
             dry_window: need(setting_str(settings, "poolfold.dry_window"), "poolfold.dry_window")?,
-            baseline_capacity_weight: num("claudepace.baseline_capacity_weight")?,
+            baseline_capacity_weight: root.map_or(
+                crate::settings::CLAUDE_BASELINE_CAPACITY_WEIGHT,
+                crate::settings::claude_baseline_capacity_weight,
+            ),
             account_classes: setting_strings(settings, "capacity_pool.account_classes")
                 .ok_or("setting capacity_pool.account_classes does not read")?,
             wall_min_hours: crate::publisher::WALL_MIN_HOURS as f64,
@@ -567,7 +582,7 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
             .int(&fleetd_infra::settings_spec::planner::BURN_RECORD_MAX_BYTES) as u64,
         Ordering::Relaxed,
     );
-    let cfg = BurnCfg::load(&settings);
+    let cfg = BurnCfg::load_in(&settings, Some(call.state_root));
     let state_dir = call.state_root.join(".state");
     if sub == Some("certify") {
         return roster::serve_certify(call, &args[1..], now);
@@ -658,6 +673,12 @@ fn refuse(text: &str) -> Read {
 }
 
 
+/// Whether `fleet burn`'s reader admits one published pool row.
+#[cfg(test)]
+pub(crate) fn reader_admits(pool: &serde_json::Value, ts: f64) -> bool {
+    fleetd_infra::pyjson::loads(&pool.to_string()).is_some_and(|p| read::valid_pool(&p, ts, &read::POOL_STATES))
+}
+
 #[cfg(test)]
 mod tests {
     use super::PathBuf;
@@ -667,5 +688,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+}
+
+#[cfg(test)]
+mod burn_help {
+    use super::*;
+
+    /// The help keeps its first line, says in a sentence what the call does and shows one that can be typed.
+    #[test]
+    fn help_of_burn_says_what_it_reads() {
+        for (page, first, example) in [
+            (USAGE, "usage: fleet burn [--json] [--fleet] | burn why <family> [--json] | burn runway [--json] [--window <hours>] | burn horizon | burn roster [--json] [--offer] | burn certify <seat> --until <iso|duration> [evidence...] | burn certify <seat> --revoke [note...]", "example: fleet burn why "),
+        ] {
+            assert_eq!(page.lines().next(), Some(first));
+            assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");
+            assert!(page.lines().skip(1).any(|l| l.trim_end().ends_with('.') && l.split_whitespace().count() > 6), "no sentence in: {page}");
+        }
     }
 }

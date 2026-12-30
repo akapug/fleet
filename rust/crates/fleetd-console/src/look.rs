@@ -68,6 +68,8 @@ pub(crate) struct Bars<'a> {
     pub notes: &'a [Note],
     /// The series a phone labels even where their band is thinner than a word.
     pub lead: &'a [String],
+    /// The owner's zone (`clock.zone`), so the axis and hover name the zone the times are in.
+    pub zone: &'a Zone,
 }
 
 /// What stands over a stretch of the plot: a time before the record, bars counted again, a moment something changed. Its
@@ -75,8 +77,8 @@ pub(crate) struct Bars<'a> {
 pub(crate) struct Note { pub from: f64, pub to: f64, pub kind: &'static str, pub says: String }
 
 impl<'a> Bars<'a> {
-    pub(crate) fn of(buckets: &'a [i64], series: &'a [Series], what: &'a str) -> Bars<'a> {
-        Bars { buckets, step_s: 1800, series, over: None, over_hidden: false, what, unread: &[], href: None, on: None, notes: &[], lead: &[] }
+    pub(crate) fn of(buckets: &'a [i64], series: &'a [Series], what: &'a str, zone: &'a Zone) -> Bars<'a> {
+        Bars { buckets, step_s: 1800, series, over: None, over_hidden: false, what, unread: &[], href: None, on: None, notes: &[], lead: &[], zone }
     }
 }
 
@@ -111,7 +113,7 @@ pub(crate) fn stacked_bars(b: &Bars) -> String {
         let _ = write!(scale, "<b style=\"top:{:.1}%\">{g}</b>", y(g as f64) / PLOT_H * 100.0);
     }
 
-    let zone = Zone::local();
+    let zone = b.zone;
     let mut paths = vec![String::new(); series.len()];
     let mut pens: Vec<Option<(i64, i64)>> = vec![None; series.len()];
     let mut hits = String::new();
@@ -190,7 +192,7 @@ pub(crate) fn stacked_bars(b: &Bars) -> String {
             }
             _ => {}
         }
-        let wall = Wall::at(&zone, *at);
+        let wall = Wall::at(zone, *at);
         let abbr = zone.abbr_at(*at);
         let zone_word = if abbr.is_empty() { String::new() } else { format!(" {}", esc(&abbr)) };
         let on = if b.on == Some(i) { " class=\"on\"" } else { "" };
@@ -224,7 +226,7 @@ pub(crate) fn stacked_bars(b: &Bars) -> String {
     format!(
         "<div class=\"stack-chart\"><div class=\"scale\">{scale}</div><svg viewBox=\"0 0 {n} {PLOT_H}\" preserveAspectRatio=\"none\" role=\"img\" aria-label=\"{}\"><path class=\"grid\" d=\"{grid}\"/><g transform=\"translate(.5)\" stroke-width=\"0.86\">{bars}</g>{line_svg}<g class=\"hit\">{hits}</g></svg><div class=\"names\">{names}</div>{}</div>",
         esc(b.what),
-        time_axis(buckets, b.step_s, &zone)
+        time_axis(buckets, b.step_s, zone)
     )
 }
 
@@ -450,10 +452,9 @@ fn plot(t: &Track, values: bool) -> String {
 
 /// The axis under tracks that share the times `from` to `to`: at most eight labels on round local times, a phone
 /// keeping every other one. Hours below a day's step, with midnight said as its date; dates above it.
-pub(crate) fn span_axis(from: f64, to: f64) -> String {
+pub(crate) fn span_axis(from: f64, to: f64, zone: &Zone) -> String {
     const STEPS: [i64; 11] = [300, 600, 1800, 3600, 10_800, 21_600, 43_200, 86_400, 172_800, 604_800, 2_592_000];
     const ROOM: f64 = 5.0;
-    let zone = Zone::local();
     let span = (to - from).max(1.0);
     let step = STEPS.into_iter().find(|s| span / *s as f64 <= 8.0).unwrap_or(STEPS[10]);
     let (first, last) = (from.ceil() as i64, to.floor() as i64);
@@ -463,7 +464,7 @@ pub(crate) fn span_axis(from: f64, to: f64) -> String {
     while at <= last {
         let left = (at as f64 - from) / span * 100.0;
         if (ROOM..=100.0 - ROOM).contains(&left) {
-            let wall = Wall::at(&zone, at);
+            let wall = Wall::at(zone, at);
             let time = if wall.minute == 0 { wall.hour_word() } else { wall.clock() };
             // The first label carries its date: a phone, which keeps every other one, may show no other that does.
             let word = if step >= 86_400 || (wall.hour == 0 && wall.minute == 0) { wall.date_word() } else if k == 0 { format!("{} {time}", wall.date_word()) } else { time };
@@ -475,15 +476,15 @@ pub(crate) fn span_axis(from: f64, to: f64) -> String {
     format!("<div class=\"track axis\"><div class=\"says\"></div><div class=\"hours\" title=\"times are {}\">{out}</div></div>", esc(&zone.abbr_at(last)))
 }
 
-/// A moment on the reader's wall clock, "Dec 21, 6:30 PM".
-pub(crate) fn moment(epoch: f64) -> String {
-    let wall = Wall::at(&Zone::local(), epoch as i64);
+/// A moment on the owner's clock, "Dec 21, 6:30 PM". The zone is `clock.zone` (the owner's own), never the computer's.
+pub(crate) fn moment_in(zone: &Zone, epoch: f64) -> String {
+    let wall = Wall::at(zone, epoch as i64);
     format!("{}, {}", wall.date_word(), wall.clock())
 }
 
-/// A stretch of time on the reader's wall clock, "Dec 21, 6:30 PM to 7:00 PM", its second day named where it is another.
-pub(crate) fn stretch(from: i64, to: i64) -> String {
-    let (a, b) = (Wall::at(&Zone::local(), from), Wall::at(&Zone::local(), to));
+/// A stretch of time on the owner's clock, "Dec 21, 6:30 PM to 7:00 PM", its second day named where it is another.
+pub(crate) fn stretch(from: i64, to: i64, zone: &Zone) -> String {
+    let (a, b) = (Wall::at(zone, from), Wall::at(zone, to));
     let day = if a.date == b.date || (b.hour, b.minute) == (0, 0) { String::new() } else { format!("{}, ", b.date_word()) };
     format!("{}, {} to {day}{}", a.date_word(), a.clock(), b.clock())
 }
@@ -627,7 +628,7 @@ mod tests {
         for hours in [1.0, 6.0, 24.0, 72.0, 168.0] {
             for shift in 0..24 {
                 let to = 1_797_919_200.0 + f64::from(shift) * 3700.0;
-                let html = span_axis(to - hours * 3600.0, to);
+                let html = span_axis(to - hours * 3600.0, to, &Zone::local());
                 let labels = axis(&html, "hours");
                 assert!((2..=9).contains(&labels.len()), "{hours} h: {labels:?}");
                 for (plot, all) in [(700.0, true), (300.0, false)] {
@@ -646,7 +647,7 @@ mod tests {
     fn a_bar_hover_names_the_zone_its_times_are_in() {
         let buckets = [1_797_919_200, 1_797_921_000];
         let series = [Series { label: "a".into(), color: "var(--c-build)", values: vec![1.0, 2.0], href: String::new() }];
-        let html = stacked_bars(&Bars::of(&buckets, &series, "zone"));
+        let html = stacked_bars(&Bars::of(&buckets, &series, "zone", &Zone::local()));
         let zone = Zone::local();
         let abbr = zone.abbr_at(buckets[0]);
         if abbr.is_empty() {
@@ -665,13 +666,13 @@ mod tests {
             Series { label: "a".into(), color: "var(--c-build)", values: vec![i64::MAX as f64, i64::MAX as f64 / 2.0], href: String::new() },
             Series { label: "b".into(), color: "var(--c-land)", values: vec![i64::MAX as f64, i64::MAX as f64 / 2.0 + 2.0], href: String::new() },
         ];
-        let html = stacked_bars(&Bars::of(&buckets, &huge, "huge values"));
+        let html = stacked_bars(&Bars::of(&buckets, &huge, "huge values", &Zone::local()));
         assert!(html.contains("<svg") && !html.contains("NaN") && !html.contains("inf"), "{html}");
 
         let thin = [
             Series { label: "a".into(), color: "var(--c-build)", values: vec![1.0, 240.0], href: String::new() },
         ];
-        let thin_html = stacked_bars(&Bars::of(&buckets, &thin, "thin bar"));
+        let thin_html = stacked_bars(&Bars::of(&buckets, &thin, "thin bar", &Zone::local()));
         assert!(
             !thin_html.contains(" 100V100") && !thin_html.contains(" 100v0"),
             "non-zero bar segment must not collapse to zero height: {thin_html}"

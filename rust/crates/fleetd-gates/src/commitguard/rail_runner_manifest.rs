@@ -444,12 +444,7 @@ fn findings<'a>(
     Ok(out)
 }
 
-fn lower_hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
-}
+use fleetd_infra::crypto::is_lower_hex as lower_hex;
 
 fn octal_mode(value: &str) -> bool {
     value.len() == 6 && value.bytes().all(|b| matches!(b, b'0'..=b'7'))

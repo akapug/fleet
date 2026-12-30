@@ -20,9 +20,8 @@ use super::owners::{OwnerReader, OwnerWord, Taken};
 use super::replies::Reply;
 use crate::facts::ownerwords::{with_index, Row};
 
-/// How many days of the owner's words to this seat a carry holds across its sessions (0: this session's alone).
-pub const DAYS_SETTING: &str = "compaction.carry_days";
-const DAYS_DEFAULT: i64 = 14;
+/// How many days of the owner's words to this seat a carry holds across its sessions.
+pub(super) const DAYS_DEFAULT: i64 = 14;
 /// How a carry opens that lacks the seat's earlier sessions.
 pub(super) const SHORT_MARK: &str = "CARRY SHORT:";
 /// The `family` of a word that no program's transcript holds: it was heard by phone, and he typed it nowhere.
@@ -51,14 +50,6 @@ pub struct Lineage {
     pub short: Option<String>,
 }
 
-/// The seat's memory profile's days, else the setting's.
-pub(super) fn carry_days(settings: &BTreeMap<String, Value>, global_dir: &Path, seat: Option<&str>) -> i64 {
-    fleetd_seats::profiles::int(settings, None, global_dir, seat, DAYS_SETTING)
-        .or_else(|| settings.get(DAYS_SETTING).or_else(|| crate::facts::catalog_default(DAYS_SETTING)).and_then(Value::as_i64))
-        .unwrap_or(DAYS_DEFAULT)
-        .clamp(0, DAYS_MAX)
-}
-
 /// A row of the record as a carry's word; one he said by phone is of the family [`BY_PHONE`].
 fn word(row: &Row) -> Option<OwnerWord> {
     let family = if row.by_phone() { BY_PHONE } else { "claude" };
@@ -85,9 +76,9 @@ pub fn session_words(global_dir: &Path, settings: &BTreeMap<String, Value>, sess
 }
 
 /// `own` (this session's words, newest first) with what the owner said to `seat` in its other sessions over the last
-/// `compaction.carry_days` days. This session's own words are never dropped for their age.
+/// 14 days. This session's own words are never dropped for their age.
 pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<&str>, session: &str, own: Vec<OwnerWord>, now: f64, mark_replies: bool) -> Lineage {
-    let days = carry_days(settings, global_dir, seat);
+    let days = DAYS_DEFAULT;
     // What the last publish of this session found: whose session it is where a call names no seat, and whether the record
     // held earlier words then.
     let last = fleetd_infra::fs::read_regular(&heard_path(global_dir, session)).ok().and_then(|b| fleetd_infra::json::decode::<Value>(&b).ok()).unwrap_or(Value::Null); // fail-open-allow: no earlier publish says nothing about this one
@@ -131,7 +122,7 @@ pub fn across_sessions(global_dir: &Path, settings: &BTreeMap<String, Value>, se
         Ok(read) => read,
         Err(why) => return Lineage { words: own, short: Some(why), ..Lineage::default() },
     };
-    let older = older.map_or_else(String::new, |at| format!("OLDER WORDS NOT HERE: of what the owner said to this seat in its other sessions this carry holds the last {days} days (compaction.carry_days). What they said before, back to {at}, is verbatim in {} (each row names its seat or session).", record.display()));
+    let older = older.map_or_else(String::new, |at| format!("OLDER WORDS NOT HERE: of what the owner said to this seat in its other sessions this carry holds the last {days} days. What they said before, back to {at}, is verbatim in {} (each row names its seat or session).", record.display()));
     let said_in: BTreeMap<String, String> = heard.iter().map(|(session, w)| (w.id.clone(), session.clone())).collect();
     let mut earlier: Vec<OwnerWord> = heard.into_iter().map(|(_, w)| w).collect();
     let count = earlier.len();

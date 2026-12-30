@@ -3,11 +3,11 @@ use super::active_job_index_tests::{make_job, make_node, test_config, MemStore, 
 use super::overtaken::lane_head_spec;
 use super::*;
 
-const MIN: u64 = 60_000;
+pub(super) const MIN: u64 = 60_000;
 
-struct Rig { engine: JobEngine, store: Arc<Mutex<Box<dyn FabStore>>> }
+pub(super) struct Rig { pub(super) engine: JobEngine, pub(super) store: Arc<Mutex<Box<dyn FabStore>>> }
 
-fn rig(tag: &str, jobs: Vec<JobRecord>) -> Rig {
+pub(super) fn rig(tag: &str, jobs: Vec<JobRecord>) -> Rig {
     let mut snap = StoreSnapshot::new("dom", 1, "inst".into());
     snap.audit_head_hash = crate::store::ZERO_HASH.to_owned();
     let mut node = make_node("n", 16);
@@ -22,7 +22,7 @@ fn rig(tag: &str, jobs: Vec<JobRecord>) -> Rig {
 }
 
 impl Rig {
-    fn job(&self, id: &str) -> Option<JobRecord> { self.store.lock().unwrap().snapshot().jobs.get(id).cloned() }
+    pub(super) fn job(&self, id: &str) -> Option<JobRecord> { self.store.lock().unwrap().snapshot().jobs.get(id).cloned() }
     fn submit(&self, lane_head: Value) -> String {
         let mut req: SubmitRequest = serde_json::from_value(json!({ "project": "p", "repo": "r", "command": ["true"], "min_cores": 2, "max_cores": 2, "kind": "TEST",
             "scratch_bytes": 1u64 << 30, "memory_need_bytes": 8u64 << 30, "lane_head": lane_head })).unwrap();
@@ -32,9 +32,9 @@ impl Rig {
 }
 
 /// A source store: `base`, then `one` and `two` on a lane, `again` (the lane rebuilt on base) and `main`, which merged `one`.
-struct Commits { bare: PathBuf, base: String, one: String, two: String, again: String, main: String }
+pub(super) struct Commits { pub(super) bare: PathBuf, pub(super) base: String, pub(super) one: String, pub(super) two: String, again: String, pub(super) main: String }
 
-fn commits(tag: &str) -> Commits {
+pub(super) fn commits(tag: &str) -> Commits {
     let bare = std::env::temp_dir().join(format!("fabd-overtaken-{tag}-{}.git", std::process::id()));
     let _ = fs::remove_dir_all(&bare);
     let git = |args: &[&str]| {
@@ -60,7 +60,7 @@ impl Drop for Commits { fn drop(&mut self) { let _ = fs::remove_dir_all(&self.ba
 
 impl Commits {
     /// A background job that has waited `min` minutes at `tip`, sent when its lane stood at `head` and main at `base`.
-    fn waits(&self, id: &str, min: u64, tip: &str, head: &str) -> JobRecord {
+    pub(super) fn waits(&self, id: &str, min: u64, tip: &str, head: &str) -> JobRecord {
         let mut j = make_job(id, "p", "alice", JobState::Accepted, None, 2);
         (j.created_ms, j.queued_ms) = (now_ms() - min * MIN, now_ms() - min * MIN);
         j.priority = "background".into();

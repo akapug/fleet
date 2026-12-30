@@ -5,7 +5,7 @@
 //!
 //! Every verb that touches the store refuses unless fabd is quiesced: no job DISPATCHED, RUNNING or CANCEL_REQUESTED and
 //! every node held (`fab maint`), read from the store itself. It holds `<root>/.follow.lock`, so no fabd-node pass restarts
-//! fabd mid-act, stops the writer (fabd_node.front_unit), checkpoints each sqlite store's WAL (TRUNCATE), and proves every
+//! fabd mid-act, stops the writer (`fleet-fabd`), checkpoints each sqlite store's WAL (TRUNCATE), and proves every
 //! table's row count, jobs by state and `PRAGMA integrity_check` equal before and after.
 //!
 //!   state plan   --fleet-home H                    the root, the unit's --state-root, the last move, quiesced or not
@@ -17,6 +17,11 @@
 //!   state import --fleet-home H --from DIR [--start]  verify the manifest, restore into the configured root (never over
 //!   one), prove the counts and that every node is still held; --start
 //!   starts fabd, fail-closed behind those holds
+//!   state shrink --fleet-home H [--apply]           the one VACUUM that gives fabd's freed pages back to the disk, at a
+//!   planned restart: quiesced, it stops fabd, checkpoints, VACUUMs,
+//!   proves every table's rows and integrity equal, starts fabd again and
+//!   leaves the sizes before and after on the ledger; under 64 MiB free
+//!   there is nothing to reclaim
 //!
 //! Each act appends one row to `<global>/store-moves.jsonl`, the ledger scripts/store-home-move kept for this store.
 
@@ -47,7 +52,7 @@ const LOCK_WAIT: Duration = Duration::from_secs(30);
 const LOCK_POLL: Duration = Duration::from_millis(25);
 const TAR_TIMEOUT: Duration = Duration::from_secs(4 * 3600);
 const UNIT_TIMEOUT_S: u64 = 300;
-pub(crate) const USAGE: &str = "usage: fabd_node state {plan,move,back,export,import} --fleet-home H [--to DIR] [--from DIR] [--apply] [--restart] [--start]";
+pub(crate) const USAGE: &str = "usage: fabd_node state {plan,move,back,export,import,shrink} --fleet-home H [--to DIR] [--from DIR] [--apply] [--restart] [--start]";
 
 struct Site {
     conf: Conf,
@@ -67,7 +72,7 @@ fn site(home: &Path) -> Result<Site, String> {
     if !root.is_absolute() {
         return Err(format!("fabd-state: fabd_node.root is {}, not an absolute path", root.display()));
     }
-    let unit = node::conf_str(&conf, "fabd_node.front_unit").to_string();
+    let unit = node::FRONT_UNIT.to_string();
     Ok(Site { conf, home: home.to_path_buf(), root, unit })
 }
 
@@ -206,7 +211,7 @@ fn start_writer(s: &Site, say: Say) -> Result<(), String> {
     let (rc, said) = systemctl(s, "start");
     if rc != 0 { return Err(format!("fabd-state: {} did not start (rc {rc}): {said}", s.unit)); }
     let sock = s.root.join("state/run/fabd.sock");
-    let ready = u64::try_from(node::conf_i64(&s.conf, "fabd_node.ready_s", 60)).unwrap_or(60);
+    let ready = node::READY_S;
     let until = Instant::now() + fleetd_infra::time::safe_duration_secs(ready as f64);
     loop {
         if unit_active(s) && fleetd_infra::accept::connect(&sock).is_ok() { break; }
@@ -215,6 +220,17 @@ fn start_writer(s: &Site, say: Say) -> Result<(), String> {
     }
     say(&format!("fabd-state: started {}; it answers on {}", s.unit, sock.display()));
     Ok(())
+}
+
+/// Free pages of a store, and the bytes they hold: what a VACUUM would give back. `None` when either pragma does not
+/// read, which no bound is then trusted to.
+/// The bytes of a store's free pages: `None` only when a pragma does not read, so a store that reads none free is
+/// `Some(0)` and says there is nothing to reclaim, not that the reading failed.
+fn free_bytes(db: &Path) -> Option<u64> {
+    let conn = open_ro(db).ok()?;
+    let free: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0)).ok()?;
+    let size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).ok()?;
+    (size > 0).then(|| (free.max(0) as u64) * (size as u64))
 }
 
 /// Quiesce proof, lock, stop, checkpoint and measure every store under `root`: what each writing verb starts with. A
@@ -246,7 +262,7 @@ fn quiet(s: &Site, root: &Path, say: Say) -> Result<(LockGuard, Vec<(PathBuf, Va
         Ok(m) => Ok((lock, m)),
         Err(e) => {
             let again = start_writer(s, say).err().map(|x| format!("; and {x}")).unwrap_or_default();
-            Err(format!("fabd-state: {e}; nothing was moved and {} was started again{again}", s.unit))
+            Err(format!("fabd-state: {e}; nothing was changed and {} was started again{again}", s.unit))
         }
     }
 }
@@ -512,6 +528,87 @@ fn import(s: &Site, src: &Path, start: bool, say: Say) -> Result<i32, String> {
     Ok(0)
 }
 
+/// The smallest free room a shrink acts on: a file whose freed pages are less than a thousandth of itself, or under
+/// 64 MiB, is left alone — the file gains nothing from the stop and the VACUUM for so little.
+const SHRINK_MIN_BYTES: u64 = 64 << 20;
+const SHRINK_MIN_FRACTION: u64 = 1000;
+
+fn gib(bytes: u64) -> String { format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64) }
+
+/// `fleetd tick fabd_node state shrink`: the one VACUUM that gives fabd's freed pages back to the disk, as a step of a
+/// planned restart instead of a hand act.
+///
+/// The VACUUM that gives them back was always a hand act at a restart nobody scheduled, and no restart ever came to
+/// it. This verb is that act: quiesced, it stops fabd, checkpoints the WAL, VACUUMs the store, proves every table's
+/// rows and integrity_check equal, starts fabd on the same file and leaves the sizes before and after on the
+/// ledger. A file with less than SHRINK_MIN_BYTES free is left alone, and a second shrink at the same restart finds
+/// nothing to reclaim.
+fn shrink(s: &Site, apply: bool, say: Say) -> Result<i32, String> {
+    let root = s.root.clone();
+    let db = db_of(&root);
+    if !db.is_file() { return Err(format!("fabd-state: {} is not here; nothing to shrink", db.display())); }
+    let before = fs::metadata(&db).map(|m| m.len()).map_err(|e| format!("fabd-state: {}: {e}", db.display()))?;
+    let least = SHRINK_MIN_BYTES.max(before / SHRINK_MIN_FRACTION);
+    let free = free_bytes(&db);
+    match free {
+        Some(f) if f < least => {
+            say(&format!("fabd-state: {} has {} of freed pages, under {}: nothing to reclaim (the file is {before} bytes)", db.display(), gib(f), gib(least)));
+            return Ok(0);
+        }
+        Some(f) => say(&format!("fabd-state: {} holds {} of freed pages of {} bytes", db.display(), gib(f), before)),
+        // The bound is what says a shrink is worth the stop; a reading that does not come cannot say it, so the act
+        // refuses rather than stopping fabd to VACUUM a file whose room it cannot read.
+        None => return Err(format!("fabd-state: REFUSED: {}'s free pages did not read, so the bound cannot say a shrink is owed; nothing was changed", db.display())),
+    }
+    if !apply {
+        say(&format!("fabd-state: plan: would stop {}, checkpoint and VACUUM {}, prove every table's rows and integrity_check equal and start it again, leaving the sizes on {}", s.unit, db.display(), LEDGER));
+        say("fabd-state: plan: nothing was changed (--apply acts)");
+        return Ok(0);
+    }
+    let need = before.saturating_add(before / 4);
+    match avail_bytes(db.parent().unwrap_or(&root)) {
+        Some(avail) if avail < need => return Err(format!("fabd-state: {} has {avail} bytes free and the VACUUM needs about {need}; nothing was changed", db.parent().map(|p| p.display()).unwrap_or_else(|| root.display()))),
+        Some(_) => {},
+        None => say(&format!("fabd-state: WARNING: free space at {} did not read; the VACUUM needs about {need} bytes", root.display())),
+    }
+    let (lock, measured) = quiet(&s, &root, say)?;
+    let shrunk = (|| -> Result<u64, String> {
+        let conn = Connection::open(&db).map_err(|e| format!("opening {} to write: {e}", db.display()))?;
+        conn.execute("VACUUM", []).map_err(|e| format!("VACUUM {}: {e}", db.display()))?;
+        // The WAL holds the pages VACUUM took out; checkpoint it in, or the size read here is not the file's.
+        let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0)).map_err(|e| format!("checkpointing {} after the VACUUM: {e}", db.display()))?;
+        if busy != 0 { return Err(format!("checkpointing {} after the VACUUM: busy, something still holds the store open", db.display())); }
+        fs::metadata(&db).map(|m| m.len()).map_err(|e| format!("stat {}: {e}", db.display()))
+    })();
+    // A VACUUM that fails leaves the file as it was: fabd is started again and told so.
+    let bytes = match shrunk {
+        Ok(b) => b,
+        Err(e) => {
+            let again = start_writer(s, say).err().map(|x| format!("; and {x}")).unwrap_or_default();
+            return Err(format!("fabd-state: {e}; {} was not shrunk and {} was started again{again}; {} is still here at {before} bytes", db.display(), s.unit, db.display()));
+        }
+    };
+    // Same rows, same jobs by state, same integrity: a VACUUM moves pages, never data. A store that fails this proof
+    // is not started: it is stopped and left here, as a move that does not prove equal leaves it (fabd_state.rs quiet).
+    let proved = (|| -> Result<(), String> {
+        for (rel, want) in &measured {
+            let got = measure(&root.join(rel))?;
+            if &got != want { return Err(format!("{}: {} / {}", rel.display(), one_line(want), one_line(&got))); }
+        }
+        Ok(())
+    })();
+    if let Err(e) = proved {
+        return Err(format!("fabd-state: {} is not what it was before the VACUUM ({e}); {} is stopped, {} is stopped and left at {bytes} bytes; the store is here and no copy was made", db.display(), s.unit, db.display()));
+    }
+    say(&format!("fabd-state: {} shrank {before} -> {bytes} bytes ({} given back), integrity ok, every table's rows equal", db.display(), gib(before.saturating_sub(bytes))));
+    let row = json!({ "verb": "shrink", "db": shown(&db), "bytes_before": before, "bytes_after": bytes, "free_bytes_before": free.unwrap_or(0), "by": "fleetd tick fabd_node state shrink --apply" });
+    drop(lock);
+    // fabd comes back first: a ledger that cannot be appended must not leave it down.
+    start_writer(s, say)?;
+    ledger(s, row)?;
+    Ok(0)
+}
+
 /// `fleetd tick fabd_node state VERB ...`, wired from fabd_node.rs tick_main.
 pub(crate) fn tick(verb: &str, vals: &std::collections::BTreeMap<String, Vec<String>>, sw: &std::collections::BTreeSet<String>, say: Say) -> Result<i32, String> {
     let flag = |k: &str| vals.get(k).and_then(|v| v.first()).map(PathBuf::from);
@@ -523,6 +620,7 @@ pub(crate) fn tick(verb: &str, vals: &std::collections::BTreeMap<String, Vec<Str
         "back" => move_back(&s, sw.contains("--apply"), say),
         "export" => export(&s, &flag("--to").ok_or("fabd-state: export needs --to DIR")?, sw.contains("--restart"), say),
         "import" => import(&s, &flag("--from").ok_or("fabd-state: import needs --from DIR")?, sw.contains("--start"), say),
+        "shrink" => shrink(&s, sw.contains("--apply"), say),
         _ => Err(format!("fabd-state: no verb {verb}\n{USAGE}")),
     }
 }

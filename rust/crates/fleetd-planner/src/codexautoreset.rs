@@ -5,7 +5,7 @@
 //! `.state/codex-autoreset.json`. Off (`codex.autoreset.enabled` false) reads nothing and spends
 //! nothing.
 
-use fleetd_infra::codexreset as core;
+use crate::codexreset as core;
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -21,15 +21,13 @@ pub const STATE_MAX_BYTES: u64 = 16 << 20;
 const LOCK_WAIT: Duration = Duration::from_millis(500);
 const LOCK_POLL: Duration = Duration::from_millis(20);
 
-/// `Send` as `fleetd_infra::codexreset` wants it, in an `Arc` so the pass can hand it on.
+/// `Send` as `crate::codexreset` wants it, in an `Arc` so the pass can hand it on.
 #[allow(clippy::type_complexity)]
 pub type Transport = Arc<dyn Fn(&str, &str, Option<&str>, Option<&[u8]>) -> Result<(u16, Vec<u8>), String> + Send + Sync>;
 
 
 const MIN_DAYS_LEFT: f64 = 3.0;
 const STAGGER_MIN_HOURS: f64 = 24.0;
-pub(crate) const USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
-const USAGE_BASE: &str = "https://chatgpt.com/backend-api/wham";
 
 /// The explicit opt-in and guard thresholds, or None when disabled:
 /// `(reset_floor_s, stagger_s)`.
@@ -149,9 +147,15 @@ pub struct NativeAccount {
     pub plan: Option<String>,
 }
 
-/// The vendor base for codex autoreset requests.
-pub fn url_base(_s: &Settings) -> Option<String> {
-    Some(USAGE_BASE.to_owned())
+/// The vendor base from `codexbudget.usage_url` (its `/usage` suffix dropped), or None when it is
+/// not an https origin + path ending in `/usage`. An absent key is the shipped default
+/// (settings.rs); an explicit empty string is no base, so the pass sends nothing.
+pub fn url_base(s: &Settings) -> Option<String> {
+    let url = s.text("codexbudget.usage_url");
+    if !url.starts_with("https://") || url.contains(['?', '#']) || !url.ends_with("/usage") {
+        return None;
+    }
+    Some(url.trim_end_matches("/usage").trim_end_matches('/').to_owned())
 }
 
 fn ledger_path(root: &Path) -> std::path::PathBuf {
@@ -1075,6 +1079,66 @@ mod tests {
         assert!(rep.spent, "{rep:?}");
         assert!(rep.lines.iter().any(|l| l.contains("stated Codex weekly wall") && l.contains("re-read live")), "{rep:?}");
         assert_eq!(calls.lock().unwrap().iter().filter(|c| c.ends_with("/usage")).count(), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A synthetic transport that answers a spent week with a spendable credit and records every URL.
+    fn url_send<'a>(calls: &'a Mutex<Vec<String>>) -> Box<core::Send<'a>> {
+        Box::new(move |u, _t, _a, body| {
+            calls.lock().unwrap().push(u.to_owned());
+            Ok((200, match body {
+                None if u.ends_with("/usage") => usage_body(100),
+                None => br#"{"available_count":1,"credits":[{"status":"available","is_supported_by_plan":true}]}"#.to_vec(),
+                Some(_) => br#"{"code": "reset"}"#.to_vec(),
+            }))
+        })
+    }
+
+    #[test]
+    fn an_absent_usage_url_is_the_shipped_base_and_a_blank_one_sends_nothing() {
+        // The unit read: absent is the shipped default, blank is no base, a valid opt-in is unchanged.
+        assert_eq!(url_base(&Settings::empty()), Some("https://chatgpt.com/backend-api/wham".to_owned()));
+        let blank = Settings::from_doc(serde_json::from_value(json!({"codexbudget.usage_url": ""})).unwrap());
+        assert_eq!(url_base(&blank), None, "an explicit empty override is no base");
+        let opt_in = Settings::from_doc(serde_json::from_value(json!({"codexbudget.usage_url": "https://vendor.invalid/api/usage"})).unwrap());
+        assert_eq!(url_base(&opt_in), Some("https://vendor.invalid/api".to_owned()));
+
+        // The pass read on a full week with a spendable credit, through the resident entry.
+        let root = pool("blank-url", 100.0);
+        let calls = Mutex::new(Vec::<String>::new());
+        let send = url_send(&calls);
+        let blank = Settings::from_doc(serde_json::from_value(json!({
+            "codex.autoreset.enabled": true, "codexbudget.usage_url": ""})).unwrap());
+        let rep = resident_pass(&root, &blank, 1_797_000_100.0, &send, None);
+        assert!(!rep.spent, "{rep:?}");
+        assert!(calls.lock().unwrap().is_empty(), "a blank usage address sends nothing: {:?}", calls.lock().unwrap());
+        assert!(rep.lines.iter().any(|l| l.contains("names no https /usage base")), "{rep:?}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Absent key: the shipped base carries the pass end to end.
+        let root = pool("absent-url", 100.0);
+        let calls = Mutex::new(Vec::<String>::new());
+        let send = url_send(&calls);
+        let rep = resident_pass(&root, &settings(true), 1_797_000_100.0, &send, None);
+        assert!(rep.spent, "{rep:?}");
+        let urls = calls.lock().unwrap();
+        assert!(!urls.is_empty());
+        assert!(urls.iter().all(|u| u.starts_with("https://chatgpt.com/backend-api/wham")), "{urls:?}");
+        drop(urls);
+        let _ = std::fs::remove_dir_all(&root);
+
+        // A valid opt-in base is used unchanged.
+        let root = pool("optin-url", 100.0);
+        let calls = Mutex::new(Vec::<String>::new());
+        let send = url_send(&calls);
+        let opt_in = Settings::from_doc(serde_json::from_value(json!({
+            "codex.autoreset.enabled": true, "codexbudget.usage_url": "https://vendor.invalid/api/usage"})).unwrap());
+        let rep = resident_pass(&root, &opt_in, 1_797_000_100.0, &send, None);
+        assert!(rep.spent, "{rep:?}");
+        let urls = calls.lock().unwrap();
+        assert!(!urls.is_empty());
+        assert!(urls.iter().all(|u| u.starts_with("https://vendor.invalid/api")), "{urls:?}");
+        drop(urls);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

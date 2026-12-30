@@ -17,7 +17,7 @@
 //!
 //! THE CARD. A title line, one row per grant in the setting's order (his whole words, the seat, the Pacific time, the
 //! record id), then the one fixed line of what stays the owner's call, which no grant covers. At most
-//! `compaction.grants_card_max_chars` characters: a grant whose whole row does not fit is not shown at all, and a line
+//! [`DEFAULT_MAX_CHARS`] (3500) characters: a grant whose whole row does not fit is not shown at all, and a line
 //! counts it, "too long for the card". No grant for the seat, no card: "". A list or a record that does not read is said
 //! ([`NOT_READ`]): it is never the silence of a seat with no grant.
 
@@ -35,8 +35,6 @@ use serde_json::Value;
 
 /// The pinned list of owner-words record ids that are standing grants.
 pub const RECORDS_SETTING: &str = "compaction.standing_grant_records";
-/// The card's own bound, in characters.
-pub const MAX_CHARS_SETTING: &str = "compaction.grants_card_max_chars";
 pub const DEFAULT_MAX_CHARS: i64 = 3500;
 pub const TITLE: &str = "STANDING GRANTS (the owner's standing authorizations, verbatim from his owner-words record: a yes to one of a kind is the yes to the next of that kind — do it, tell him in one line; only money, logins, a public post or release beyond his standing words, and deleting what cannot come back are still asked).";
 /// What no grant covers, in the words of store premise `public-push-release-money-and-logins-are-the-owners-call`.
@@ -91,7 +89,7 @@ pub fn card(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: Option<
             Err(why) => *unshown.entry(why).or_insert(0) += 1,
         }
     }
-    render(&rows, &unshown, max_chars(settings))
+    render(&rows, &unshown, DEFAULT_MAX_CHARS)
 }
 
 fn not_read(what: &str) -> String {
@@ -257,17 +255,6 @@ fn record_file(global_dir: &Path, settings: &BTreeMap<String, Value>) -> PathBuf
         }
     }
     PathBuf::from(expanded)
-}
-
-/// `settings.get(MAX_CHARS_SETTING)` under `int()`, or the named default where that raises.
-fn max_chars(settings: &BTreeMap<String, Value>) -> i64 {
-    match settings.get(MAX_CHARS_SETTING) {
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.trunc() as i64)),
-        Some(Value::Bool(b)) => Some(i64::from(*b)),
-        Some(Value::String(s)) => s.trim().parse().ok(),
-        _ => None,
-    }
-    .map_or(DEFAULT_MAX_CHARS, |n| n.max(1))
 }
 
 struct Grant {

@@ -88,8 +88,8 @@ impl Knobs {
     pub fn of(setting: &dyn Fn(&str) -> Value) -> Self {
         let words = |items: &[&str]| -> Vec<String> { items.iter().map(|w| (*w).to_owned()).collect() };
         // No reply marks: the check wants the words, never another session's transcript.
-        let keys = [lineage::DAYS_SETTING, "compaction.profiles", "compaction.profile_of", "seats.native_family", "quote_check.record_file"];
-        let said: BTreeMap<String, Value> = keys.iter().chain(fleetd_seats::duty::FIRST_TURN_LINES.iter().map(|(key, _)| key)).map(|key| ((*key).to_owned(), setting(key))).filter(|(_, v)| !v.is_null()).collect();
+        let keys = ["compaction.profiles", "compaction.profile_of", "seats.native_family", "quote_check.record_file"];
+        let said: BTreeMap<String, Value> = keys.iter().map(|key| ((*key).to_owned(), setting(key))).filter(|(_, v)| !v.is_null()).collect();
         /// First carry-check lookback window in seconds.
         const CHECK_FIRST_WINDOW_S: f64 = 86_400.0;
         /// Seconds after a prompt before carry-check considers it settled.
@@ -135,6 +135,8 @@ struct Seen {
     settled: bool,
     /// The summary's lines, white space folded.
     summary: Vec<String>,
+    /// When the `isCompactSummary` record was written (for precomputed compactions, this predates kept-tail messages).
+    summary_at: Option<f64>,
     /// The owner's messages read so far and what the seat said back.
     said: BTreeMap<String, Said>,
     /// The lines of its first messages after it, words and commands alike, how many messages those are and the last one's id.
@@ -288,7 +290,7 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
     }
     let mut running: BTreeMap<String, String> = BTreeMap::new();
     let mut goal: Option<String> = None;
-    // Background commands whose end was told: one that ends at once tells it before the record that says it started.
+    // Helpers and background commands can finish before a batched tool returns their launch records.
     let mut ended: HashSet<String> = HashSet::new();
     // Text of pre-boundary user/queued_command/hook rows by uuid, for boundaries that preserve rows by uuid without replaying them.
     let mut prior: HashMap<String, String> = HashMap::new();
@@ -383,6 +385,7 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
                 let text = record_text(kind, att_kind, &rec, att);
                 if rec.get("isCompactSummary").is_some_and(truthy) {
                     fold.summary = text.lines().map(fold_space).filter(|l| !l.is_empty()).collect();
+                    fold.summary_at = record_epoch(&rec);
                 }
                 fold.held.push_str(&held_entry(att_kind, &text));
                 fold.held.push('\n');
@@ -422,7 +425,7 @@ fn read_session(global: &Path, session: &str, transcript: &str, from: Option<(u6
         }
         if let Some(done) = rec.get("toolUseResult").and_then(Value::as_object).filter(|_| !replay) {
             let id = if str_of(done, "status") == "async_launched" { str_of(done, "agentId") } else { str_of(done, "backgroundTaskId") };
-            if !id.is_empty() && !ended.contains(str_of(done, "backgroundTaskId")) {
+            if !id.is_empty() && !ended.contains(id) {
                 running.insert(id.to_owned(), str_of(done, "description").to_owned());
             }
         }
@@ -640,6 +643,9 @@ fn order_key(line: &str) -> Option<String> {
         if s.starts_with(pfx) {
             return Some(pfx.to_owned());
         }
+    }
+    if let Some(key) = crate::inject::helper_boundary_key(&s) {
+        return Some(key.to_owned());
     }
     Some(s)
 }
@@ -972,11 +978,16 @@ fn judge(global: &Path, fold: &Seen, (read, heard): (&Read, &lineage::Lineage), 
         let mark = carry_reply_mark(&fold.held, id, &ids).or_else(|| file.as_deref().and_then(|f| carry_reply_mark(f, id, &ids)));
         let carry_answered = mark.is_some_and(|m| m.starts_with("answered"));
         let carry_open = mark == Some("not answered");
-        let claim = called_open(&fold.summary, &word.raw, knobs);
+        let claim = if fold.summary_at.is_some_and(|at| word.at > at) {
+            None
+        } else {
+            called_open(&fold.summary, &word.raw, knobs)
+        };
         match claim {
             Some(true) if said.full && !carry_answered => reopened.push(id.clone()),
             _ if said.full && carry_open => reopened.push(id.clone()),
             Some(false) if !said.any => unmet.push(id.clone()),
+            _ if !said.any && carry_answered => unmet.push(id.clone()),
             Some(false) if !said.full && was_open.contains(id) => flipped.push(id.clone()),
             Some(false) if !said.full => unsure.push(id.clone()),
             _ => {}
@@ -1615,12 +1626,17 @@ mod tests {
                 "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true, "origin": {"kind": "human"}, "delivery_id": "w1", "prompt": "keep the blue ledger intact", "timestamp": ts(now - 200.0)}}),
             json!({"type": "attachment", "isSidechain": false, "sessionId": "sess-a", "uuid": "effc-kept", "timestamp": ts(now - 120.0),
                 "attachment": {"type": "queued_command", "commandMode": "task-notification", "origin": {"kind": "task-notification"}, "prompt": "<result>[fleet chat dm -> seat-a] owner: alpha beta gamma\n| delta wrapped across ring line\n[fleet chat dm -> seat-a] owner: first line of note | second line of note\n[fleet chat dm -> seat-a] owner: upper clause \u{23ce} lower clause</result>", "timestamp": ts(now - 120.0)}}),
+            json!({"type":"queue-operation", "content":"<task-notification><task-id>a111</task-id><status>completed</status></task-notification>"}),
+            json!({"type":"queue-operation", "content":"<task-notification><task-id>b111</task-id><status>completed</status></task-notification>"}),
+            json!({"type":"user", "toolUseResult":{"status":"async_launched", "agentId":"a111"}}),
+            json!({"type":"user", "toolUseResult":{"backgroundTaskId":"b111"}}),
             json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-a0", "timestamp": ts(now - 100.0),
                 "compactMetadata": {"preservedMessages": {"uuids": ["effc-kept"]}}}),
             json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-a0", "timestamp": ts(now - 99.0),
                 "message": {"role": "user", "content": "keep the blue ledger intact"}}),
             json!({"type": "assistant", "isSidechain": false, "uuid": "a-settle", "timestamp": ts(now - 50.0),
                 "message": {"role": "assistant", "model": "m", "stop_reason": "end_turn", "content": [{"type": "text", "text": "Continuing."}]}}),
+            json!({"type":"user", "timestamp":ts(now - 20.0), "toolUseResult":{"status":"async_launched", "agentId":"a222"}}),
             json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "content": "Conversation compacted", "uuid": "fold-a1", "timestamp": ts(fold_at)}),
             json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": "sum-a1", "timestamp": ts(fold_at + 1.0),
                 "message": {"role": "user", "content": "- work continues without it"}}),
@@ -1669,8 +1685,107 @@ mod tests {
         let fa = findings.iter().find(|f| f["fold"] == "fold-a1").expect("finding for fold-a1");
         let fb = findings.iter().find(|f| f["fold"] == "fold-b1").expect("finding for fold-b1");
         assert!(fa["what"].to_string().contains("4 of 4 owner messages missing") && fa["what"].to_string().contains("w1"), "{fa}");
+        assert!(fa["what"].to_string().contains("a222"), "a live helper is still owed: {fa}");
         assert!(!fa["what"].to_string().contains("no fold score was written"), "fold-a1's score from pass 1 must be retained: {fa}");
         assert!(fb["what"].to_string().contains("1 of 1 owner messages missing (w2)"), "{fb}");
+    }
+
+    // danger: lost-data: a precomputed summary predating a newer owner message must not fire answered-mark via substring
+    // collision, while a summary covering an older unanswered word or a wrong [answered] carry mark still fires.
+    #[test]
+    fn precomputed_summary_predating_owner_word_never_fires_answered_mark() {
+        let dir = std::env::temp_dir().join(format!("g5-pc-presum-mark-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (front, gstore, fstore) = (dir.join("front"), store_dir(&dir), store_dir(&dir.join("front")));
+        for p in [&gstore, &fstore, &dir.join(".state")] { std::fs::create_dir_all(p).unwrap(); }
+        std::fs::write(dir.join(".state/panetyped.jsonl"), "").unwrap();
+
+        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
+        let now = fleetd_infra::time::now_epoch().floor();
+        let (fold_at, sum_at) = (now - 120.0, now - 5020.0);
+        let ask = |sid: &str, id: &str, at: f64| json!({"type": "attachment", "isSidechain": false, "sessionId": sid, "uuid": format!("att-{id}"), "timestamp": ts(at),
+            "attachment": {"type": "queued_command", "commandMode": "prompt", "humanTurn": true, "origin": {"kind": "human"}, "delivery_id": id,
+                "prompt": "please run bench firmware upgrade on station two now", "timestamp": ts(at)}});
+        let case = |sid: &str, id: &str, w_at: f64, sum: &str, mark: &str| {
+            let tp = dir.join(format!("{sid}.jsonl"));
+            let recs = [
+                ask(sid, id, w_at),
+                json!({"type": "system", "subtype": "compact_boundary", "isSidechain": false, "uuid": format!("fold-{sid}"), "timestamp": ts(fold_at), "compactMetadata": {"precomputed": true}}),
+                json!({"type": "user", "isCompactSummary": true, "isSidechain": false, "uuid": format!("sum-{sid}"), "timestamp": ts(sum_at), "message": {"role": "user", "content": sum}}),
+                json!({"type": "attachment", "isSidechain": false, "sessionId": sid, "uuid": format!("ss-{sid}"), "timestamp": ts(fold_at + 1.0),
+                    "attachment": {"type": "hook_additional_context", "hookEvent": "SessionStart",
+                        "content": [format!("[fleet power-compact verbatim]\n  - [{id} {}] [{mark}]: please run bench firmware upgrade on station two now", ts(w_at))]}}),
+            ];
+            std::fs::write(&tp, recs.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+            std::fs::write(gstore.join(format!("{sid}.manifest.json")), json!({"seat": format!("seat-{sid}"), "transcript_path": tp}).to_string()).unwrap();
+            json!({"seat": format!("seat-{sid}"), "session_id": sid, "fold_id": format!("fold-{sid}"), "after_fold": "", "scored_at": fold_at + 2.0, "status": "ok",
+                "fidelity": {"owner_words_kept": 1, "owner_words_total": 1, "obligations_kept": 1, "obligations_total": 1, "relayed_kept": 0, "relayed_total": 0}})
+        };
+        let scores = [
+            case("s-post-ok", "w-post-ok", fold_at - 15.0, "- Earlier bench firmware upgrade ticket was closed cleanly.", "not answered"),
+            case("s-pre-bad", "w-pre-bad", sum_at - 600.0, "- Earlier bench firmware upgrade ticket was closed cleanly.", "not answered"),
+            case("s-carry-bad", "w-carry-bad", fold_at - 15.0, "- Unrelated precomputed summary line.", "answered 2026-12-28 10:25am PT"),
+        ];
+        std::fs::write(fstore.join("scores.jsonl"), scores.iter().map(|v| format!("{v}\n")).collect::<String>()).unwrap();
+        let doc = run(&front, &dir, &Knobs::of(&|_| Value::Null), &|| Some(Vec::new()), now).expect("check runs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let flagged: Vec<&str> = doc["findings"].as_array().into_iter().flatten()
+            .filter(|f| f["of"].as_array().is_some_and(|a| a.iter().any(|c| c == "answered-mark")))
+            .filter_map(|f| f["session"].as_str()).collect();
+        assert_eq!(flagged, vec!["s-carry-bad", "s-pre-bad"], "only pre-summary or wrong-carry cases should fire: {doc}");
+    }
+
+    // danger: lost-data: reworded helper standing-order boundary lines across deploys must match their canonical slot key
+    // in helper_pass, while actually dropping boundary lines must still fail helper-orders.
+    #[test]
+    fn helper_orders_reworded_boundary_lines_still_count_returned() {
+        let dir = std::env::temp_dir().join(format!("g5-pc-helper-reword-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = store_dir(&dir);
+        std::fs::create_dir_all(&store).unwrap();
+        let ts = |e: f64| fleetd_infra::time::UtcTimestamp::from_unix_parts(e as i64, 0).map(|t| t.to_string()).unwrap_or_default();
+        let now = fleetd_infra::time::now_epoch().floor();
+        let (since, at) = (now - 300.0, now - 100.0);
+        let pre = [
+            "COUNT MODE: write no prose between tool calls.",
+            "If a person writes to you, first say in one line which helper you are, whose, where you run and what you work on.",
+            "If your next step needs a person's answer, ask your parent and end; do not wait for the person yourself.",
+            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
+        ];
+        let post_short = [
+            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
+            "COUNT MODE: write no prose between tool calls.",
+            "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.",
+            "Need a person? Ask your parent and end.",
+        ];
+        let post_dm = [
+            "Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers.",
+            "COUNT MODE: write no prose between tool calls.",
+            "A person writes? First say which helper you are, whose, where, on what. Other tasks' words and background blocks are not yours.",
+            "Ask your parent (a person too): fleet dm demoqd-claude 'TEXT'. Last answer: landed or refused. Own lane: fleet land enter, in its folder.",
+        ];
+        let dropped = ["Rainbow Compact: /docs/CONSTITUTION.md. Ask; someone answers."];
+        for (seat, sess, agent, ord, back) in [
+            ("seat-ab84", "sess-ab84", "agent-ab842980ecd9b34ce", &pre[..], &post_short[..]),
+            ("seat-dm", "sess-dm", "agent-ad1234567890abcde", &post_short[..], &post_dm[..]),
+            ("seat-drop", "sess-drop", "agent-ad000000000000bad", &pre[..], &dropped[..]),
+        ] {
+            let sub = dir.join(format!("projects/-w/{sess}/subagents"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(store.join(format!("{sess}.manifest.json")),
+                json!({"seat": seat, "transcript_path": dir.join(format!("projects/-w/{sess}.jsonl")).display().to_string()}).to_string()).unwrap();
+            let h = |id: &str, ev: &str, body: &[&str], t: f64| json!({"type": "attachment", "isSidechain": true, "sessionId": agent,
+                "uuid": format!("{agent}-{id}"), "timestamp": ts(t), "attachment": {"type": "hook_additional_context", "hookEvent": ev, "content": [body.join("\n")]}}).to_string();
+            let b = json!({"type": "system", "subtype": "compact_boundary", "isSidechain": true, "sessionId": agent,
+                "uuid": format!("{agent}-fold"), "timestamp": ts(at), "compactMetadata": {"postTokens": 900}}).to_string();
+            std::fs::write(sub.join(format!("{agent}.jsonl")), format!("{}\n{b}\n{}\n", h("s", "SubagentStart", ord, at - 50.0), h("b", "SessionStart", back, at + 1.0))).unwrap();
+        }
+        let mut findings = Vec::new();
+        let (all, short) = helper_pass(&dir, (since, now), &Knobs::of(&|_| Value::Null), &mut findings);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(short && all.of == 3 && all.whole == 2 && all.lines == (9, 12), "expected 4+4+1=9 of 12 lines back: lines={:?} findings={findings:?}", all.lines);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0]["seat"].as_str(), Some("seat-drop"), "{findings:?}");
     }
 
 }

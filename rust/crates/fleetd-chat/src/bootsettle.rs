@@ -1,6 +1,6 @@
 //! This module is the SELECTION half: given each room's rows above its marker, the seats, and the seat's own last row,
-//! it returns the asks per seat, and [`digest_line`] names at most `chat.boot_digest_rows` of them, newest first, the
-//! rest counted. The window is `chat.boot_digest_window_s` before a room's newest row; a row at or before the seat's
+//! it returns the asks per seat, and [`digest_line`] names at most 20 of them, newest first, the
+//! rest counted. The window is 14 days before a room's newest row; a row at or before the seat's
 //! own last row above any marker is one its hooks ran on, so it is not listed.
 //!
 //! The moving of read positions (`settle_room`) is separate machinery and is not here.
@@ -18,19 +18,19 @@ use crate::store::ChatStore;
 use fleetd_infra::duty::CliAnswer;
 use serde_json::Value;
 
-/// The two settings the digest reads (both in the shipped catalog).
+/// The two built-in bounds the digest uses.
 pub struct DigestSettings {
     pub window_s: i64,
     pub rows: i64,
 }
 
 impl DigestSettings {
-    pub fn of(store: &ChatStore) -> Self {
-        let s = store.settings();
+    pub fn of(_store: &ChatStore) -> Self {
         const BOOT_DIGEST_WINDOW_S: i64 = 1_209_600;
+        const BOOT_DIGEST_ROWS: i64 = 20;
         Self {
             window_s: BOOT_DIGEST_WINDOW_S,
-            rows: s.int("chat.boot_digest_rows").max(1),
+            rows: BOOT_DIGEST_ROWS,
         }
     }
 }
@@ -232,7 +232,7 @@ fn discover_seats(
             if let Some(rf) = row.get("rfrom").and_then(Value::as_str) {
                 maybe_add_addressee(rf);
             }
-            if let Some(text) = row.get("text").and_then(Value::as_str) {
+            if let Some(text) = fleetd_infra::chat_lead::heard(row) {
                 for tok in crate::address::addressed_tokens(text) {
                     maybe_add_addressee(&tok);
                 }

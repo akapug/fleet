@@ -18,7 +18,7 @@ export const descriptor: RungDescriptor = {
   cost: "cheap",
   facts: [
     "payload:session_id", "payload:cwd", "payload:agent_id", "payload:tool_response", "payload:error", "git.calls",
-    "setting:door.skill_rows", "setting:door.line_bytes", "registry.project", "caller.cwd", "skill.automatic", "door.said",
+    "setting:door.line_bytes", "registry.project", "caller.cwd", "skill.automatic", "door.said",
   ],
   effects: ["mark_scope_note"],
 };
@@ -147,11 +147,11 @@ function slug(text: string): string {
   return Array.from(text.replace(/[^A-Za-z0-9_-]/gu, "-").replace(/^-+|-+$/g, "").toLowerCase()).slice(0, 60).join("") || "default";
 }
 
-function rows(host: Host): { [moment: string]: string } {
+const SKILL_ROWS: readonly string[] = ["failure=fix", "landed=dogfood"];
+
+function rows(): { [moment: string]: string } {
   const out: { [moment: string]: string } = {};
-  const said = host.fact("setting", "door.skill_rows");
-  for (const word of truthy(said) ? each(said) : []) {
-    const text = pyStr(word);
+  for (const text of SKILL_ROWS) {
     const at = text.indexOf("=");
     if (at < 0) continue;
     const moment = text.slice(0, at);
@@ -211,7 +211,7 @@ export function judge(facts: Facts, host: Host): Verdict {
     if (typeof host.fact("payload", "error") !== "string") return ABSTAIN;
     moment = "failure";
   }
-  const skill = rows(host)[moment];
+  const skill = rows()[moment];
   if (!skill) return ABSTAIN;
   const scope = host.fact("registry.project", cwd);
   if (!scope) return ABSTAIN;

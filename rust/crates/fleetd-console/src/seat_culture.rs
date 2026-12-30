@@ -303,7 +303,7 @@ pub(crate) fn in_a_turn(state: Option<&str>) -> bool {
 }
 
 /// The beacon badge: live proven waiter -> green; unproven / absent / unmeasured -> yellow (never fail-open). A seat only its
-/// pane wakes (fleetd_seats::recipe::hookless) owes no waiter: its rows are typed there, so having none is green. A seat
+/// pane wakes (fleetd_seats::recipe::fleet_wakes) owes no waiter: its rows are typed there, so having none is green. A seat
 /// taking a turn (the row's own state word, never a second reading of it) owes none either: its rows reach it at its next
 /// step. Between turns with no waiter it stays yellow, word for word, and an unread state never turns it green by guess.
 pub(crate) fn eval_waiter(waiter: &WaiterState, rec: &Map<String, Value>, state: Option<&str>) -> Value {
@@ -314,8 +314,12 @@ pub(crate) fn eval_waiter(waiter: &WaiterState, rec: &Map<String, Value>, state:
         WaiterState::Unproven(_, why) => {
             badge("yellow", format!("a waiter of this seat could not be proven to wake it: {why}"))
         }
-        WaiterState::Live(_) | WaiterState::None if fleetd_seats::recipe::hookless(str_opt(rec, "harness").unwrap_or(""), Some(rec)) => {
-            badge("green", "only its pane wakes it: its rows are typed there, and no waiter is owed")
+        WaiterState::Live(_) | WaiterState::None if fleetd_seats::recipe::fleet_wakes(str_opt(rec, "harness").unwrap_or(""), Some(rec)) => {
+            if fleetd_seats::recipe::headless(rec) {
+                badge("green", "it has no window: a message starts its next turn, and no waiter is owed")
+            } else {
+                badge("green", "only its pane wakes it: its rows are typed there, and no waiter is owed")
+            }
         }
         WaiterState::Live(_) | WaiterState::None if in_a_turn(state) => {
             badge("green", "in a turn: its rows reach it at its next step; a waiter is owed when the turn ends")
@@ -1071,7 +1075,7 @@ mod claude_json_held_tests {
     #[test]
     fn claude_json_names_holds_an_unsettled_file_by_stamp() {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("fleet-demotb-claude-json-{}-{n}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("fleet-demowb-claude-json-{}-{n}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".claude.json");

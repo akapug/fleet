@@ -1,6 +1,7 @@
 //! The stack look: the hub layer's per-look readings of the residents and the pane slices, and the pane-weigh remedy that acts on them.
 
 use super::births::{self, Births, BirthsSettings, SeatOf, Storm};
+use super::layers::{timed, SourceCost};
 use super::hub::{
     self, Bars, ConsolePageSample, ConsolePagesRead, CostRead, CostSettings, CostWindow, DiscardProbe, HookCalls,
     HubReading, PhoneDoorRead, PhoneDoorStatus, ServiceSliceReading, SkillsRead, SkillsSnapshot, TimedPass,
@@ -19,6 +20,7 @@ use crate::health_passes::andon::{
 use crate::clock::{hold, Body, Ctx, Input, Mount, Outcome};
 use crate::kernel::{clock_hm, secs, Answer, Breach, Obligation};
 use fleetd_infra::glob::fnmatch_case;
+use fleetd_infra::helperplaces::helper_short_id as short_helper_id;
 use crate::settings::{file_values, value};
 use crate::{Bones, Opener};
 use serde_json::{json, Map, Value};
@@ -51,6 +53,8 @@ const PANE_MEMORY_HIGH_GB: u64 = 32;
 const ACCEPT_TREND_S: f64 = 30.0;
 /// Seconds one stack pass may spend setting pane slices' weights.
 const PANE_PASS_S: f64 = 5.0;
+/// Globs of systemd scope names that carry the tool-call cgroup line.
+const TOOL_SCOPES: [&str; 2] = ["fleet-call-*.scope", "fleet-escape-run-*.scope"];
 /// Memory pressure `full` percent threshold for stalled tool calls.
 const TOOL_STALL_PCT: f64 = 20.0;
 /// Seconds a tool call must stand at its memory line before its seat is told.
@@ -161,6 +165,8 @@ const FSTRIM_SUSTAINED_S: f64 = 600.0;
 const DISCARD_PROBE_TIMEOUT_S: u64 = 3;
 /// Default CPUWeight / IOWeight for a box_weight.units entry that names no `=N`.
 const DEFAULT_BOX_WEIGHT: u64 = 40;
+/// Expected `cpu.weight` on the fleet service slice (`fleet.slice`).
+const SLICE_CPU_WEIGHT: u64 = 100;
 
 impl LookSettings {
     pub fn read(values: &Map<String, Value>) -> Result<LookSettings, String> {
@@ -174,12 +180,12 @@ impl LookSettings {
         };
         Ok(LookSettings {
             look_s: num("stack.look_s")?,
-            slice_cpu_weight: get("servicetier.slice_cpu_weight")?.as_u64().unwrap_or_else(|| fleetd_infra::settings_read::fleet_default_u64("servicetier.slice_cpu_weight")),
+            slice_cpu_weight: SLICE_CPU_WEIGHT,
             resident_slice: RESIDENT_SLICE.to_owned(),
             resident_units: RESIDENT_UNITS.iter().map(|s| (*s).to_owned()).collect(),
             residents: ResidentSettings {
                 read_window_s: RESIDENT_READ_WINDOW_S,
-                read_mbps: num("stack.hub.resident_read_mbps")?,
+                read_mbps: 2.0,
                 cores: RESIDENT_CORES,
                 read_warmup_s: hub::HOOK_START_GRACE_S,
                 write_mbps: 2.0,
@@ -197,7 +203,7 @@ impl LookSettings {
             pane_high: Some(PANE_MEMORY_HIGH_GB << 30),
             pane_watch: true,
             pane_pass_s: PANE_PASS_S,
-            tool_scopes: words("box_weight.tool_scopes")?.unwrap_or_default(),
+            tool_scopes: TOOL_SCOPES.iter().map(|s| (*s).to_owned()).collect(),
             tool_memory_high_mb: get("box_weight.tool_memory_high_mb")?.as_u64().unwrap_or_default(),
             tool_io_weight: get("box_weight.tool_io_weight")?.as_u64().unwrap_or_default(),
             tool_watch: true,
@@ -214,7 +220,10 @@ impl LookSettings {
             accept_queue_floor: 100.0,
             accept_trend_s: ACCEPT_TREND_S,
             accept_start_grace_s: ACCEPT_START_GRACE_S,
-            attempt_age_max_s: num("front.attempt_age_max_s")?,
+            attempt_age_max_s: {
+                const ATTEMPT_AGE_MAX_S: f64 = 1800.0;
+                ATTEMPT_AGE_MAX_S
+            },
             deadline_window_s: DEADLINE_WINDOW_S,
             deadline_share_pct: DEADLINE_SHARE_PCT,
             deadline_min_count: DEADLINE_MIN_COUNT,
@@ -300,7 +309,7 @@ impl LookSettings {
         (high, io)
     }
 
-    /// Whether a unit name is a tool call's scope (`box_weight.tool_scopes` globs, rejecting path traversal or leading `-`).
+    /// Whether a unit name is a tool call's scope (`TOOL_SCOPES` globs, rejecting path traversal or leading `-`).
     pub fn is_tool_scope(&self, name: &str) -> bool {
         name.ends_with(".scope")
             && !name.contains('/')
@@ -419,6 +428,13 @@ fn identities(proc: &Path, pids: &[u32]) -> Option<Vec<(u32, u64)>> {
         .collect()
 }
 
+/// (read, written) bytes of a cgroup's `io.stat`, summed over its devices; None when it does not read.
+fn cgroup_io(unit: &Path) -> Option<(u64, u64)> {
+    let raw = text(&unit.join("io.stat"))?;
+    let of = |key: &str| raw.split_whitespace().filter_map(|w| w.strip_prefix(key)?.parse::<u64>().ok()).sum();
+    Some((of("rbytes="), of("wbytes=")))
+}
+
 fn sum(parts: &[Option<u64>], stable: bool) -> Option<u64> {
     stable.then(|| parts.iter().copied().sum::<Option<u64>>()).flatten()
 }
@@ -453,6 +469,7 @@ pub fn sample_residents(
                     rss_kb: None,
                     smaps_rss_kb: None,
                     write_bytes: None,
+                    cgroup_io: cgroup_io(&unit),
                     procs: Some(BTreeMap::new()),
                     proc_io: Some(BTreeMap::new()),
                     own_cpu: Some(BTreeMap::new()),
@@ -518,6 +535,7 @@ pub fn sample_residents(
                 rss_kb: sum(&rss, stable),
                 smaps_rss_kb: sum(&smaps_rows, stable),
                 write_bytes: sum(&write_bytes, stable),
+                cgroup_io: cgroup_io(&unit),
                 procs: Some(procs),
                 proc_io: Some(proc_io),
                 proc_cpu: Some(proc_cpu),
@@ -798,6 +816,8 @@ pub struct Hub {
     seat_mains: Option<SeatMains>,
     pub accept: super::acceptq::AcceptState,
     pub deadlines: super::deadlines::DeadlineState,
+    /// What each part of the latest look spent of its thread, CPU-dearest first, as the layers look says of its own.
+    pub costs: Vec<SourceCost>,
     /// The layers above the hub as the layers look last read them (layers.rs, on `timer:kernel:tick:stack-fab`).
     pub layers: super::layers::LayerReads,
     /// Desktop-stall receipt reading (`timer-wake p99`, `keystroke echo`; stall.rs).
@@ -814,7 +834,7 @@ pub type Held = Arc<Mutex<Hub>>;
 pub type AndonHeld = Arc<Mutex<Andon>>;
 
 /// Bind the live front's oldest-running-attempt reader so each hub look judges `running attempts`
-/// against `front.attempt_age_max_s`.
+/// against the 1800 s hung-attempt age bar.
 pub fn bind_attempt_reader(hub: &Held, reader: super::deadlines::AttemptRead) {
     hold(hub).attempt_reader = Some(reader);
 }
@@ -910,6 +930,12 @@ impl Hub {
                         suffix.push_str(&format!("; reads {reads}"));
                     }
                     job.reading.push_str(&suffix);
+                }
+            }
+            if let Some(row) = clock.iter_mut().find(|i| i.reading.contains(LOOK)) {
+                if !self.costs.is_empty() {
+                    let dear: Vec<String> = self.costs.iter().take(5).map(|c| format!("{} {:.0}ms", c.source, c.cpu_ms)).collect();
+                    row.reading.push_str(&format!("; {LOOK} latest look: {}", dear.join(", ")));
                 }
             }
             items.extend(clock);
@@ -1081,7 +1107,7 @@ pub struct Sample {
 }
 
 pub fn sample(roots: &Roots, look: &LookSettings, hook: Option<&HookCalls>) -> Sample {
-    sample_in(roots, look, hook, None, None, None, true)
+    sample_in(roots, look, hook, None, None, None, true, &mut Vec::new())
 }
 
 fn sample_in(
@@ -1092,27 +1118,28 @@ fn sample_in(
     global_dir: Option<&Path>,
     state_root: Option<&Path>,
     smaps: bool,
+    costs: &mut Vec<SourceCost>,
 ) -> Sample {
     let manager = user_manager(roots);
     let residents = match (&manager, look.resident_units.is_empty()) {
-        (Some(m), false) => sample_residents(m, &roots.proc, look, smaps),
+        (Some(m), false) => timed(costs, "residents", || sample_residents(m, &roots.proc, look, smaps)),
         _ => None,
     };
-    let panes = manager.as_deref().map(|m| sample_pane_slices(m, look)).unwrap_or_default();
-    let (tools, call_usec) = manager.as_deref().map_or((Vec::new(), None), |m| {
+    let panes = timed(costs, "pane slices", || manager.as_deref().map(|m| sample_pane_slices(m, look)).unwrap_or_default());
+    let (tools, call_usec) = timed(costs, "call scopes", || manager.as_deref().map_or((Vec::new(), None), |m| {
         if look.bars.call_walk {
             sample_agents_scopes(m, look, true)
         } else {
             (sample_tool_scopes(m, look), None)
         }
-    });
+    }));
     let service_slice = sample_service_slice(manager.as_deref(), look);
     let uptime_s = sample_uptime(&roots.proc);
-    let stall = super::stall::sample(&look.stall, release_root, global_dir, state_root);
+    let stall = timed(costs, "stall receipts", || super::stall::sample(&look.stall, release_root, global_dir, state_root));
     let mut check_children = CheckChildrenSample::from_rows(&fleetd_infra::child::check_children());
     check_children.own = fleetd_infra::child::reaped_io();
     Sample {
-        reading: hub::sample_hub(roots, &look.bars, hook),
+        reading: timed(costs, "machine gauges", || hub::sample_hub(roots, &look.bars, hook)),
         service_slice,
         manager,
         residents,
@@ -1273,7 +1300,12 @@ struct Look {
     settings_cache: SettingsCache,
     /// The read of the busiest processes a look over a CPU bar started, on its own thread (births.rs `busiest`).
     busiest: Option<std::thread::JoinHandle<()>>,
+    hook_state_root: Option<PathBuf>,
+    helper_line: Option<HelperLine>,
 }
+
+/// Offers one helper of `seat` a line under `key` (the scope's obligation id), or takes it back with `None`.
+pub type HelperLine = Arc<dyn Fn(&str, &str, &str, Option<&str>) -> io::Result<bool> + Send + Sync>;
 
 impl Look {
     /// Starts one read of the busiest processes; its names land in the held reading while that is still broken. One
@@ -1347,13 +1379,14 @@ impl Body for Look {
         let release_root = self.front.as_ref().and_then(|f| f.release_root.as_deref());
         let global_dir = self.front.as_ref().and_then(|f| f.global_dir.as_deref());
         let smaps = hold(&self.hub).residents.smaps_due(at, &look.residents);
-        let mut got = sample_in(&self.roots, &look, self.hook.as_ref(), release_root, global_dir, Some(&self.state_root), smaps);
-        got.reading.disk_runways = global_dir.and_then(|g| super::runway::read(g, &look.bars.disk_paths, at));
+        let mut costs = Vec::new();
+        let mut got = sample_in(&self.roots, &look, self.hook.as_ref(), release_root, global_dir, Some(&self.state_root), smaps, &mut costs);
+        got.reading.disk_runways = timed(&mut costs, "disk runways", || global_dir.and_then(|g| super::runway::read(g, &look.bars.disk_paths, at)));
         if let Some(read) = self.front.as_ref().and_then(|f| f.dead_triggers.as_ref()) {
-            got.reading.dead_triggers = Some(read(&look.dead_trigger_ignore, crate::settings::UNITS_READ_TIMEOUT));
+            got.reading.dead_triggers = Some(timed(&mut costs, "dead triggers", || read(&look.dead_trigger_ignore, crate::settings::UNITS_READ_TIMEOUT)));
         }
-        got.reading.door_notes = self.front.as_ref().and_then(|f| f.door_notes.as_ref()).map(|read| read());
-        got.reading.guard_facts_over = self.front.as_ref().and_then(|f| f.guard_facts_over.as_ref()).map(|read| read());
+        got.reading.door_notes = timed(&mut costs, "door notes", || self.front.as_ref().and_then(|f| f.door_notes.as_ref()).map(|read| read()));
+        got.reading.guard_facts_over = timed(&mut costs, "guard facts", || self.front.as_ref().and_then(|f| f.guard_facts_over.as_ref()).map(|read| read()));
         // A fact over its cap is one guard gone blind: its keeper hears of it once per fact and live release. The key
         // carries both, so a restart of one release says nothing twice.
         let version = release_root.and_then(Path::file_name).map_or_else(|| "unreleased".into(), |n| n.to_string_lossy().into_owned());
@@ -1393,26 +1426,26 @@ impl Body for Look {
             .front
             .as_ref()
             .and_then(|f| f.skills_read.as_ref())
-            .map(|r| SkillsSnapshot { at, reading: r() });
-        let timed_passes = self.passes.as_ref().map(|read| read());
-        let clock = self.cost.as_ref().and_then(|read| read(at, look.cost.window_s));
+            .map(|r| SkillsSnapshot { at, reading: timed(&mut costs, "skills", || r()) });
+        let timed_passes = timed(&mut costs, "timed passes", || self.passes.as_ref().map(|read| read()));
+        let clock = timed(&mut costs, "clock cost", || self.cost.as_ref().and_then(|read| read(at, look.cost.window_s)));
         let (before, seat_mains) = {
             let h = hold(&self.hub);
             (h.births.clone(), h.seat_mains.clone())
         };
-        let mut born = match &self.births_slice {
+        let mut born = timed(&mut costs, "births", || match &self.births_slice {
             Some(slice) => {
                 births::look_with(&self.roots.proc, at, before.as_ref(), &look.births, slice.as_ref())
             }
             None => births::look(&self.roots.proc, at, before.as_ref(), &look.births),
-        };
-        births::seat_runs(
+        });
+        timed(&mut costs, "seat births", || births::seat_runs(
             &mut born,
             before.as_ref(),
             &look.births,
             self.seat_of.as_ref(),
             seat_mains.as_ref().map(|m| &m.0),
-        );
+        ));
         let births_s = look.births.clone();
         let watch = look.pane_watch;
         let tool_watch = look.tool_watch;
@@ -1420,6 +1453,7 @@ impl Body for Look {
         let tool_call = look.tool_call.clone();
         let stalled = toolcall::stalls(&got.tools, tool_want.0);
         let mut front_reads = None;
+        let front_from = fleetd_infra::proc::thread_cpu();
         if let Some(front) = self.front.as_ref().filter(|f| !f.root.as_os_str().is_empty()) {
             let reader: &dyn Fn() -> io::Result<super::acceptq::ListenerTable> = match front.listeners.as_deref() {
                 Some(f) => f,
@@ -1444,6 +1478,9 @@ impl Body for Look {
             }
             front_reads = Some((sample, phase_pid, candidates));
         }
+        if let (Some(from), Some(to)) = (front_from, fleetd_infra::proc::thread_cpu()) {
+            costs.push(SourceCost { source: "accept queue", cpu_ms: 1000.0 * to.saturating_sub(from).as_secs_f64(), read_bytes: None });
+        }
         let attempt_reader = hold(&self.hub).attempt_reader.clone();
         let attempt_sample = attempt_reader.as_ref().map(|r| r.read());
         {
@@ -1466,14 +1503,14 @@ impl Body for Look {
         );
         if let (Some(front), Some((sample, phase_pid, candidates))) = (&self.front, front_reads) {
             super::acceptq::derive(&mut hub.accept, sample, at, &look, &candidates, &self.roots.proc);
-            super::deadlines::derive(
+            timed(&mut costs, "handler deadlines", || super::deadlines::derive(
                 &mut hub.deadlines,
                 at,
                 &look,
                 front.deadline_folder.as_deref(),
                 &self.roots.proc,
                 phase_pid,
-            );
+            ));
         }
         if let Some(sample) = attempt_sample {
             super::deadlines::derive_attempts(&mut hub.deadlines, sample);
@@ -1506,6 +1543,8 @@ impl Body for Look {
             got.reading.busiest = hub.reading.busiest.clone();
         }
         let changed = hub.absorb(at, look, got) || moved || health_changed;
+        costs.sort_by(|a, b| b.cpu_ms.total_cmp(&a.cpu_ms));
+        hub.costs = costs;
         hub.clock = clock;
         hub.timed_passes = timed_passes;
         hub.phone_door = phone_door;
@@ -1554,7 +1593,9 @@ impl Body for Look {
         if !self.pending_rises.0.is_empty() {
             let route = super::wake::WakeSettings::load(&self.state_root);
             let asked = route.ask("hub", &self.duties);
-            if let Some(why) = self.pending_rises.open(asked.as_ref().map(|a| a.seat.as_str()), ctx.now, |ob| self.opener.obligate(ob)) {
+            let whose = self.seat_of.clone();
+            let whose = |unit: &str| whose.as_ref().and_then(|of| of(unit));
+            if let Some(why) = self.pending_rises.open(asked.as_ref().map(|a| a.seat.as_str()), ctx.now, whose, |ob| self.opener.obligate(ob)) {
                 hold(&self.hub).error = Some(why);
             }
         }
@@ -1580,12 +1621,22 @@ impl Body for Look {
     }
 }
 
+/// The seat resolver bound when none is: no unit is anyone's seat, so only the record can name a word's owner.
+fn no_seat(_unit: &str) -> Option<String> {
+    None
+}
+
 impl Look {
     /// One word about a tool call's memory line, to the seat whose slice holds it; a scope no seat is named for goes to
     /// who holds the hub layer, so it always has a reader where one is named at all.
     fn tell_call_seat(&self, word: toolcall::Word, now: SystemTime) {
         let toolcall::Word { step, scope, path, text } = word;
-        let owner = self.seat_of.as_ref().and_then(|of| toolcall::seat(&path, of.as_ref()));
+        let resolver: &dyn Fn(&str) -> Option<String> = match &self.seat_of {
+            Some(of) => of.as_ref(),
+            None => &no_seat,
+        };
+        let (owner, agent) =
+            toolcall::word_owner(self.hook_state_root.as_deref(), &self.roots.proc, &path, &scope, resolver);
         let Some(owner) = owner.or_else(|| {
             super::wake::WakeSettings::load(&self.state_root).ask("hub", &self.duties).map(|asked| asked.seat)
         }) else {
@@ -1593,11 +1644,24 @@ impl Look {
         };
         let runs = toolcall::runs(&self.roots, &path).map_or_else(String::new, |line| format!(" It runs {line}."));
         let id = format!("stack/tool-call/{step}/{scope}");
+        let offer_helper = |line: Option<&str>| {
+            let routed_to_agent = agent.as_deref().is_some_and(|a| *a == owner);
+            if let (Some(helper_line), Some(agent)) = (self.helper_line.as_ref(), agent.as_deref()) {
+                if !routed_to_agent {
+                    let _ = helper_line(&owner, agent, &id, line);
+                }
+            }
+        };
+        let agent_named = match &agent {
+            Some(a) if a != &owner => format!(" (helper {})", short_helper_id(&owner, a)),
+            _ => String::new(),
+        };
+        let owner_for_ob = owner.clone();
         let ob = Obligation {
             id: id.clone(),
-            args: json!({"tool_call": format!("@{owner} {text}.{runs}")}),
+            args: json!({"tool_call": format!("@{owner}{agent_named} {text}.{runs}")}),
             why: format!("tool call {scope}: {step}"),
-            owner,
+            owner: owner_for_ob,
             deadline: now,
             remedy: WAKE_REMEDY.into(),
             keep_breached: false,
@@ -1607,6 +1671,13 @@ impl Look {
         };
         if let Err(e) = self.opener.obligate(ob) {
             hold(&self.hub).error = Some(format!("{id}: {e}"));
+            return;
+        }
+        // Offer the helper its words now. No take-back is made here: the helper's held call may already have ended by
+        // the next look, so retracting the line would leave it unheard. The boundary layer keeps it until the helper's
+        // next call reads it (boundary.rs `helper_line` writes, `take_helper_lines` says and retires it).
+        if agent.is_some() {
+            offer_helper(Some(&text));
         }
     }
 }
@@ -1841,6 +1912,7 @@ impl PendingRises {
         &mut self,
         seat: Option<&str>,
         now: SystemTime,
+        whose: impl Fn(&str) -> Option<String>,
         mut open: impl FnMut(Obligation) -> Result<bool, String>,
     ) -> Option<String> {
         if self.0.is_empty() {
@@ -1853,12 +1925,17 @@ impl PendingRises {
         self.0.retain(|_, page| {
             let (kind, minute) = (page.kind.as_str(), page.minute);
             let id = format!("stack/births-rise/{kind}/{minute}");
+            let mut args = json!({"seat": seat, "births_rise": kind, "minute": minute, "text": page.text});
+            // The seat whose unit holds the top spawner: the wake tells its project's lead instead of the hub's.
+            if let Some(about) = page.unit.as_deref().and_then(&whose) {
+                args["about"] = about.into();
+            }
             let ob = Obligation {
                 id: id.clone(),
                 owner: seat.to_owned(),
                 deadline: now,
                 remedy: WAKE_REMEDY.into(),
-                args: json!({"seat": seat, "births_rise": kind, "minute": minute, "text": page.text}),
+                args,
                 why: format!("a births rise ({kind}) since {}: page once", clock_hm(Some(minute as f64 * 60.0))),
                 keep_breached: false,
                 revisable: None,
@@ -1884,11 +1961,11 @@ mod rise_tests {
     #[test]
     fn a_rise_waits_for_a_route_and_registry_acceptance_with_its_original_key() {
         let mut pending = PendingRises::default();
-        let original = RisePage { kind: RiseKind::Births, minute: 51, text: "original births reading".into() };
+        let original = RisePage { kind: RiseKind::Births, minute: 51, text: "original births reading".into(), unit: None };
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(3600);
         pending.remember(std::slice::from_ref(&original));
 
-        let no_route = pending.open(None, now, |_| panic!("no recipient, so do not open"));
+        let no_route = pending.open(None, now, |_| None, |_| panic!("no recipient, so do not open"));
         assert!(no_route.is_some_and(|why| why.contains("no stack.lead_seat")));
 
         let id = "stack/births-rise/births/51";
@@ -1903,7 +1980,7 @@ mod rise_tests {
             }));
             attempted.push(ob.id);
         };
-        let failed = pending.open(Some("lead-a"), now, |ob| {
+        let failed = pending.open(Some("lead-a"), now, |_| None, |ob| {
             check(ob);
             Err("registry did not accept it".into())
         });
@@ -1911,24 +1988,24 @@ mod rise_tests {
         pending.remember(&[RisePage { minute: 60, text: "a later rise".into(), ..original }]);
         assert_eq!(pending.0.len(), 1);
 
-        let accepted = pending.open(Some("lead-a"), now, |ob| {
+        let accepted = pending.open(Some("lead-a"), now, |_| None, |ob| {
             check(ob);
             Ok(true)
         });
         assert!(accepted.is_none());
         assert_eq!(attempted, [id, id]);
-        assert!(pending.open(Some("lead-a"), now, |_| panic!("accepted pages are not reopened")).is_none());
+        assert!(pending.open(Some("lead-a"), now, |_| None, |_| panic!("accepted pages are not reopened")).is_none());
     }
 
     #[test]
     fn an_already_registered_rise_is_done_and_does_not_block_the_other_kind() {
         let mut pending = PendingRises::default();
         pending.remember(&[
-            RisePage { kind: RiseKind::Births, minute: 11, text: "births".into() },
-            RisePage { kind: RiseKind::ShortLivedCores, minute: 11, text: "CPU".into() },
+            RisePage { kind: RiseKind::Births, minute: 11, text: "births".into(), unit: None },
+            RisePage { kind: RiseKind::ShortLivedCores, minute: 11, text: "CPU".into(), unit: None },
         ]);
         let mut attempted = Vec::new();
-        assert!(pending.open(Some("lead-a"), SystemTime::UNIX_EPOCH, |ob| {
+        assert!(pending.open(Some("lead-a"), SystemTime::UNIX_EPOCH, |_| None, |ob| {
             let newly_registered = ob.args["births_rise"].as_str() == Some("short-lived-cores");
             attempted.push(ob.id);
             Ok(newly_registered)
@@ -2105,7 +2182,7 @@ pub fn tool_weigh(state_root: PathBuf, hub: Held, run: Run) -> crate::kernel::Re
         }
         if !look.is_tool_scope(&name) {
             return Answer::Done(format!(
-                "box weight: {name} is no longer a tool scope the look reads (box_weight.tool_scopes) or has ended"
+                "box weight: {name} is no longer a tool scope the look reads or has ended"
             ));
         }
         let (want_high, want_io) = look.tool_want();
@@ -2197,7 +2274,7 @@ pub fn mount_with(
     cost: Option<CostRead>,
     front: Option<FrontRead>,
 ) -> Result<Held, String> {
-    mount_seat(bones, roots, run, hook, cost, None, None, front)
+    mount_seat(bones, roots, run, hook, cost, None, None, front, None, None)
 }
 
 #[allow(clippy::too_many_arguments, reason = "the look's bindings, each its own door the composition binds or leaves None")]
@@ -2210,6 +2287,8 @@ pub fn mount_seat(
     seat_of: Option<SeatOf>,
     births_slice: Option<births::SliceFn>,
     front: Option<FrontRead>,
+    hook_state_root: Option<PathBuf>,
+    helper_line: Option<HelperLine>,
 ) -> Result<Held, String> {
     let hub = Held::default();
     let andon: AndonHeld = Arc::new(Mutex::new(Andon::open(
@@ -2248,6 +2327,8 @@ pub fn mount_seat(
         andon,
         settings_cache: SettingsCache::default(),
         busiest: None,
+        hook_state_root,
+        helper_line,
     };
     bones.mount(
         LOOK,
@@ -2457,5 +2538,19 @@ mod hardening_w2_tests {
         assert!(cache.entry.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_headless_helpers_of_one_seat_are_distinguishable_and_opaque_ids_are_untouched() {
+        let seat = "fleet-demobc-codex";
+        let one = format!("helper-{seat}-task-1");
+        let two = format!("helper-{seat}-task-2");
+        let a = short_helper_id(seat, &one);
+        let b = short_helper_id(seat, &two);
+        assert_ne!(a, b, "two helpers of one seat must not print the same label: {a} vs {b}");
+        assert_eq!(a, "task-1");
+        assert_eq!(b, "task-2");
+        // An opaque id (no matching owner prefix) keeps the first-12 form the page has always used.
+        assert_eq!(short_helper_id(seat, "abcdef123456789"), "abcdef123456");
     }
 }

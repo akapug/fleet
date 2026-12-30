@@ -2,10 +2,12 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/akapug/fleet/client/internal/fabd"
 	"github.com/akapug/fleet/client/internal/fabdtest"
 )
 
@@ -218,6 +220,130 @@ func TestStatusLimitSpellings(t *testing.T) {
 			}
 			if len(s.Seen()) != 0 {
 				t.Fatalf("bad limit reached the resident: %+v", s.Seen())
+			}
+		})
+	}
+}
+
+func TestStatusWaitsAsksTheWindowAndPrintsTheSummary(t *testing.T) {
+	s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		if op != "status.read" || fields["waits"] != true {
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": op}
+		}
+		return map[string]any{"ok": true, "now": 1796749100.5, "scope": "all", "waits": map[string]any{
+			"since": 1796745600, "until": 1796749200, "window_s": 3600, "window_default_s": 3600,
+			"rows": []any{}, "summary": map[string]any{},
+		}}
+	})
+	code, out, errout := captureLogCommand(t, "status", "--waits", "--window-min", "60", "--until", "2026-12-08T17:00:00Z")
+	if code != 0 || errout != "" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errout)
+	}
+	seen := s.Seen()
+	if len(seen) != 1 || seen[0].Op != "status.read" {
+		t.Fatalf("seen = %+v", seen)
+	}
+	if seen[0].Fields["waits"] != true || fabd.NumInt(seen[0].Fields["window_s"]) != 3600 || fabd.NumInt(seen[0].Fields["until"]) != 1796749200 {
+		t.Fatalf("asked %v", seen[0].Fields)
+	}
+	if _, named := seen[0].Fields["project"]; named {
+		t.Fatalf("no --project asks every project the caller may read: %v", seen[0].Fields)
+	}
+	for _, want := range []string{"16:00:00Z .. 17:00:00Z, 0 jobs by submit time (scope all)"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("output lacks %q:\n%s", want, out)
+		}
+	}
+}
+
+// A --waits read with --json prints the doc whole, and --project names the project on the wire.
+func TestStatusWaitsJSONAndProject(t *testing.T) {
+	s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		if op != "status.read" || fields["waits"] != true {
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": op}
+		}
+		return map[string]any{"ok": true, "now": 1796749100, "scope": "all", "waits": map[string]any{
+			"since": 1796745600, "until": 1796749200, "window_s": 3600, "rows": []any{}, "summary": map[string]any{},
+		}}
+	})
+	code, out, errout := captureLogCommand(t, "status", "--waits", "--json", "--project", "demo")
+	if code != 0 || errout != "" {
+		t.Fatalf("json: code=%d out=%q err=%q", code, out, errout)
+	}
+	seen := s.Seen()
+	if len(seen) != 1 || seen[0].Fields["project"] != "demo" {
+		t.Fatalf("--project names the project: %+v", seen)
+	}
+	if _, has := seen[0].Fields["window_s"]; has {
+		t.Fatalf("no --window-min leaves fabd's read.waits_window_s: %v", seen[0].Fields)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal([]byte(out), &doc); err != nil || doc["scope"] != "all" || doc["waits"] == nil {
+		t.Fatalf("json doc %v (%v): %s", doc, err, out)
+	}
+}
+
+// fab status --pass-overs: fabd's placement pass-over table, summed by rule and node with the longest wait first.
+func TestStatusPassOversNamesTheRuleAndNodeJobsWaitedOn(t *testing.T) {
+	s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
+		if op != "status.read" || fields["pass_overs"] != true {
+			return map[string]any{"ok": false, "error": "UNKNOWN_OPERATION", "detail": op}
+		}
+		return map[string]any{"ok": true, "now": 1796749100, "window_s": 3600, "scope": "all", "pass_overs": map[string]any{
+			"rows": []any{
+				map[string]any{"job": "job_a", "rule": "insufficient_cores", "host": "n001", "first_ms": 1_000_000, "last_ms": 1_030_000},
+				map[string]any{"job": "job_a", "rule": "disk_blocked", "host": "n002", "first_ms": 1_000_000, "last_ms": 1_060_000},
+				map[string]any{"job": "job_b", "rule": "disk_blocked", "host": "n002", "first_ms": 1_000_000, "last_ms": 1_090_000},
+			},
+		}}
+	})
+	code, out, errout := captureLogCommand(t, "status", "--pass-overs", "--window-min", "60")
+	if code != 0 || errout != "" {
+		t.Fatalf("code=%d out=%q err=%q", code, out, errout)
+	}
+	seen := s.Seen()
+	if len(seen) != 1 || seen[0].Fields["pass_overs"] != true || fabd.NumInt(seen[0].Fields["window_s"]) != 3600 {
+		t.Fatalf("asked %+v", seen)
+	}
+	want := "fab status --pass-overs: 3 stretches of waiting in the last 3600 s (scope all); a job waits on several nodes at once\n" +
+		"      2.5 min  disk_blocked                 n002       2 jobs\n" +
+		"      0.5 min  insufficient_cores           n001       1 jobs\n"
+	if !strings.HasSuffix(out, want) {
+		t.Fatalf("got:\n%s\nwant the end:\n%s", out, want)
+	}
+}
+
+// The refusals land before the wire: --pass-overs with --waits, a bare --window-min, a zero or unreadable
+// window, an unreadable --until, and a stray positional beside --pass-overs.
+func TestStatusWindowReadsRefuseBadFlagsBeforeCallingFabd(t *testing.T) {
+	for _, tc := range []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"status", "--pass-overs", "--waits"}, "--pass-overs takes only"},
+		{[]string{"status", "--window-min", "60"}, "--window-min and --until go with --waits"},
+		{[]string{"status", "--waits", "--window-min", "0"}, "--window-min needs"},
+		{[]string{"status", "--waits", "--window-min", "x"}, "--window-min needs"},
+		{[]string{"status", "--waits", "--until", "yesterday"}, "--until needs"},
+		{[]string{"status", "--pass-overs", "stray"}, "--pass-overs takes only"},
+		{[]string{"status", "--waits", "--live"}, "--waits does not take"},
+		{[]string{"status", "--waits", "--job", "job_0123456789abcdef01234567"}, "--waits does not take"},
+		{[]string{"status", "--waits", "--job=job_0123456789abcdef01234567"}, "--waits does not take"},
+		// A flag this arm does not take is refused, never dropped: --window-mins (a misspelling of
+		// --window-min) used to be dropped, so the read answered for the default window with exit 0.
+		{[]string{"status", "--waits", "--window-mins", "1440"}, "--waits does not take"},
+	} {
+		t.Run(strings.Join(tc.argv, " "), func(t *testing.T) {
+			s := setupEnv(t, func(op string, fields map[string]any) map[string]any {
+				t.Errorf("a bad status read reached the wire: %s %+v", op, fields)
+				return nil
+			})
+			code, out, errout := captureLogCommand(t, tc.argv...)
+			if code == 0 || out != "" || !strings.Contains(errout, tc.want) {
+				t.Fatalf("exit=%d out=%q err=%q", code, out, errout)
+			}
+			if len(s.Seen()) != 0 {
+				t.Fatalf("bad status reached the resident: %+v", s.Seen())
 			}
 		})
 	}

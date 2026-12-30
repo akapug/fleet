@@ -132,15 +132,16 @@ impl SeatWalk for LiveWalk {
         let vendor_words = self.settings.get(fleetd_seats::home::VENDOR_SKILLS_KEY).ok()
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
             .unwrap_or_default();
-        let assistant: Vec<String> = self
+        let raw_assistant: Vec<String> = self
             .settings
             .get("assistant.command")
             .ok()
             .and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_str).map(str::to_owned).collect()))
             .unwrap_or_default();
+        let assistant = fleetd_infra::assistant::effective_command(&raw_assistant);
         let home = global_dir.parent().and_then(Path::parent);
         let assistant_on_path = assistant.first().is_some_and(|name| {
-            std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| is_executable_file(&d.join(name))))
+            fleetd_infra::assistant::bin_available(name, std::env::var_os("PATH").as_deref(), home)
                 || ASSISTANT_BIN_DIRS.iter().any(|dir| {
                     let dir = fleetd_infra::fs::configwrite::expand_path(dir.trim(), home);
                     is_executable_file(&dir.join(name))
@@ -242,8 +243,19 @@ fn read_orca_cached(look: &fleetd_seats::versionlag::OrcaLook<'_>, now: f64) -> 
 /// one lag bound (`seats.version_lag_releases`, `seats.version_lag_days`). It only reads. A bound that does not
 /// resolve leaves the reading UNKNOWN (`why`), never a guessed bar.
 pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path, now: f64) -> Value {
-    use fleetd_seats::versionlag::{judge_clients, judge_orca, read_clients, ClientRule, LagBound, OrcaLook, CLIENT_DIR_KEY, CLIENT_PAIRS_KEY,
-                                   CLIENT_STALE_S, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
+    versions_with_client_dir(settings, global_dir, proc_root, None, now)
+}
+
+/// [`versions`], with an optional override for the Orca client-version directory (for in-process test fixtures).
+pub fn versions_with_client_dir(
+    settings: &dyn SeatSettings,
+    global_dir: &Path,
+    proc_root: &Path,
+    client_dir_override: Option<&Path>,
+    now: f64,
+) -> Value {
+    use fleetd_seats::versionlag::{judge_clients, judge_orca, read_clients, ClientRule, LagBound, OrcaLook, CLIENT_PAIRS_KEY,
+                                   CLIENT_STALE_S, DEFAULT_CLIENT_DIR, LAG_DAYS_KEY, LAG_RELEASES_KEY, RELEASE_TAG_KEY, RUNTIME_KEY};
     use std::os::unix::fs::MetadataExt as _;
     let num = |key: &str| settings.get(key).ok().and_then(|v| v.as_u64());
     let harness: Map<String, Value> = fleetd_seats::harnessver::readings(global_dir).into_iter().collect();
@@ -256,7 +268,7 @@ pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path
     // On a pane host that is not Orca (a tmux install, a node's tmux), there is no Orca GUI or daemon to read: its
     // runtime and release-feed files are absent by design, and reading them anyway puts a file error on the Seats page.
     let pane_host = settings.get("seats.pane_host").ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();
-    let hosts_orca = pane_host.is_empty() || pane_host.split('@').next() == Some("orca");
+    let hosts_orca = pane_host.is_empty() || pane_host.trim() == fleetd_seats::host::AUTO_HOST || pane_host.split('@').next() == Some("orca");
     let mut out = serde_json::json!({"bound": {"releases": releases, "days": days}, "harness": harness});
     if hosts_orca {
         let (runtime, tag) = (path(RUNTIME_KEY), path(RELEASE_TAG_KEY));
@@ -281,9 +293,10 @@ pub fn versions(settings: &dyn SeatSettings, global_dir: &Path, proc_root: &Path
             Some(pairs) => Ok(ClientRule { pairs, stale_s: CLIENT_STALE_S }),
             None => Err(format!("{CLIENT_PAIRS_KEY} did not resolve")),
         };
-        if let Some(dir) = path(CLIENT_DIR_KEY) {
-            judge_clients(&mut out["orca"], &read_clients(&dir), now, rule);
-        }
+        let dir = client_dir_override
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| fleetd_infra::fs::configwrite::expand_path(DEFAULT_CLIENT_DIR, None));
+        judge_clients(&mut out["orca"], &read_clients(&dir), now, rule);
     }
     out
 }
@@ -319,7 +332,14 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-type WalkKey = (usize, PathBuf, Vec<String>);
+type WalkKey = (usize, PathBuf, Vec<String>, u64);
+/// How often the walks of a root were forgotten: a key part, so a walk begun before a press answers nobody after it.
+static FORGOTTEN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
+
+/// A press changed what a walk of `root` reads that its key does not hold (a rest ended): the next read walks anew.
+pub(crate) fn forget_walks(root: &Path) {
+    *FORGOTTEN.lock().unwrap_or_else(PoisonError::into_inner).entry(root.to_path_buf()).or_default() += 1;
+}
 type WalkSlot = Arc<(Mutex<Option<Option<WalkResult>>>, Condvar)>;
 type WalkMap = Mutex<BTreeMap<WalkKey, WalkSlot>>;
 static WALK_FLIGHTS: OnceLock<WalkMap> = OnceLock::new();
@@ -390,7 +410,8 @@ fn coalesced_walk_at(
     records: &[(String, Map<String, Value>)],
     now: Instant,
 ) -> WalkResult {
-    let key: WalkKey = (std::ptr::from_ref(walk).cast::<()>() as usize, root.to_path_buf(), records.iter().map(|(s, _)| s.clone()).collect());
+    let key: WalkKey = (std::ptr::from_ref(walk).cast::<()>() as usize, root.to_path_buf(), records.iter().map(|(s, _)| s.clone()).collect(),
+        FORGOTTEN.lock().unwrap_or_else(PoisonError::into_inner).get(root).copied().unwrap_or_default());
     let ttl = walk.cache_ttl();
     let seats_dir = root.join("seats");
     let cache_meta = if !ttl.is_zero() {

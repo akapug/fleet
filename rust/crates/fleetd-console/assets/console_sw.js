@@ -1,5 +1,8 @@
 const CARD = /^[A-Za-z0-9_.:-]{1,128}$/;
-const target = (card) => (typeof card === "string" && CARD.test(card) ? "/on-you?card=" + encodeURIComponent(card) : "/on-you");
+// A page of this console and nothing else: a second slash or a backslash would name another host.
+const PAGE = /^\/[a-z][\w\/.?=&#%-]{0,200}$/;
+const text = (x) => (typeof x === "string" ? x : "");
+const target = (d) => (CARD.test(text(d?.card)) ? "/on-you?card=" + encodeURIComponent(d.card) : PAGE.test(text(d?.page)) ? d.page : "/on-you");
 
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
@@ -11,13 +14,14 @@ self.addEventListener("push", (event) => {
   const card = typeof sent?.card === "string" && CARD.test(sent.card) ? sent.card : null;
   const alarm = typeof sent?.alarm === "string" && sent.alarm ? sent.alarm : null;
   const id = typeof sent?.id === "string" && /^[0-9a-f]{12}$/.test(sent.id) ? sent.id : null;
-  event.waitUntil(self.registration.showNotification("fleet", {
-    body: !alarm && !card && sent?.kind === "test" ? "Test: this device gets fleet's messages." : (alarm ?? "A card is waiting on you."),
+  const words = alarm ? text(sent.text) : "", page = text(sent?.page);
+  event.waitUntil(self.registration.showNotification(words ? alarm : "fleet", {
+    body: !alarm && !card && sent?.kind === "test" ? "Test: this device gets fleet's messages." : words || (alarm ?? "A card is waiting on you."),
     icon: "/icon-192.png",
     badge: "/icon-192.png",
-    tag: card ? "card:" + card : alarm ? "alarm:" + alarm : "fleet",
+    tag: card ? "card:" + card : alarm ? "alarm:" + alarm + page : "fleet",
     renotify: true,
-    data: { card, id },
+    data: { card, id, page, told: words && { title: alarm, text: words, at: Date.now() } },
   }).then(() => id && report("shown", id)));
 });
 
@@ -34,11 +38,14 @@ async function report(action, id) {
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const id = typeof event.notification.data?.id === "string" && /^[0-9a-f]{12}$/.test(event.notification.data.id) ? event.notification.data.id : null;
-  const url = new URL(target(event.notification.data?.card), self.location.origin).href;
+  const url = new URL(target(event.notification.data), self.location.origin).href;
   event.waitUntil((async () => {
+    // The phone drops the words with the press: the page that opens says them once more (console_push.js).
+    const told = event.notification.data?.told;
+    if (told) await caches.open("fleet-push").then((c) => c.put("/push-told", new Response(JSON.stringify(told)))).catch(() => {});
     // Only a page already on this very card is brought forward. Any other console page is left alone: it may hold a draft.
     const open = (await self.clients.matchAll({ type: "window", includeUncontrolled: true })).find((c) => c.url === url);
-    await (open ? open.focus() : self.clients.openWindow(url));
+    await (open ? (open.postMessage("told"), open.focus()) : self.clients.openWindow(url));
     if (id) await report("opened", id);
   })());
 });

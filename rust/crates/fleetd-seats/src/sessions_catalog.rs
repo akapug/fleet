@@ -12,15 +12,8 @@ pub use crate::sessions::CV_CLAUSE;
 /// defaults.d/sessions.json shipped defaults, used only if a read ever answers None.
 const DEFAULT_CV_EXE: &str = "cv";
 const DEFAULT_CV_TIMEOUT_S: f64 = 30.0;
-/// catalog.py `RESUME_UNSET`: the variables a resume line unsets first.
-pub const RESUME_UNSET: [&str; 6] = [
-    "CLAUDE_CODE_CHILD_SESSION",
-    "CLAUDE_CODE_SESSION_ID",
-    "CLAUDE_CODE_BRIDGE_SESSION_ID",
-    "ANTHROPIC_BASE_URL",
-    "ANTHROPIC_AUTH_TOKEN",
-    "ANTHROPIC_API_KEY",
-];
+/// A resume must shed the shell's sign-in just like a fresh start.
+pub use crate::duty::start_env::STRIPPED as RESUME_UNSET;
 const ENV_PAIR: [&str; 2] = ["CLAUDE_CONFIG_DIR", "CLAUDE_SECURESTORAGE_CONFIG_DIR"];
 
 pub enum Res {
@@ -328,6 +321,17 @@ pub fn resume_line_in(row: &Value, model: Option<&str>, home: Option<&Path>) -> 
         format!("cd {} && {}", shlex_quote(cwd), body)
     } else {
         body
+    }
+}
+
+#[test]
+fn printed_and_pane_resumes_strip_the_shell_sign_in() {
+    for harness in ["claude", "codex"] {
+        let row = serde_json::json!({"harness": harness, "id": "synthetic", "cwd": "/"});
+        let exec = resume_exec_in(&row, None, None);
+        assert_eq!(resume_line(&row, None), format!("cd / && {exec}"));
+        let (env, _) = exec.split_once(&format!(" {harness} ")).unwrap();
+        assert!(format!("{env} ").contains(" -u CLAUDE_CODE_OAUTH_TOKEN "), "{exec}");
     }
 }
 

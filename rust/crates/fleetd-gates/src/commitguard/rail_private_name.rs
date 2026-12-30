@@ -529,8 +529,8 @@ pub fn main(args: &[String], repo: &Repo, err: &mut dyn Write) -> i32 {
             let _ = writeln!(err, "{TAG} the pass word is gone and passes nothing: a name this project may hold has a row, with why, in checks/leak-allow.json or in the host file git config fab.privateNamesAllow names");
         }
         // fail-open-allow: a program that does not know its own place names no checks, which is not judged (2).
-        let checks = std::env::current_exe().unwrap_or_default().with_file_name("checks");
-        return judge(&Repo { root: top, env: repo.env.clone() }, &checks, err);
+        let here = std::env::current_exe().unwrap_or_default();
+        return judge(&Repo { root: top, env: repo.env.clone() }, &here.with_file_name("checks"), &here, err);
     }
     let Some((id_len, min_len_in_code)) = id_len.zip(min_len_in_code).filter(|_| staged && !stray && AUDIENCES.contains(&audience.as_str())) else {
         let _ = writeln!(err, "usage: fleetd commit-guard private-name --staged [--audience LOCAL|TEAM|WORLD] [--admit-file PATH] [--admit-id-len N] [--min-len-in-code N] (run by the fab pre-commit guard; cwd inside the repo)");
@@ -699,9 +699,9 @@ impl Drop for Room {
     }
 }
 
-/// What is staged as a commit whose objects land in `room`: the repository as git sees it from there, the commit, and its
-/// first parent, if it has one.
-fn scratch_commit(repo: &Repo, room: &Path) -> Result<(Repo, String, Option<String>), String> {
+/// What is staged as a commit whose objects land in `room`: the repository as git sees it from there, the commit, its first
+/// parent, if it has one, and in a merge why main's own lines are not credited, if they are not.
+fn scratch_commit(repo: &Repo, room: &Path) -> Result<(Repo, String, Option<String>, Option<String>), String> {
     let ask = |repo: &Repo, args: &[&str]| {
         let said = repo.git(args);
         if said.ok() { Ok(said.text().trim_end_matches('\n').to_owned()) } else { Err(format!("git {}: {}", args[0], show(said.err_text().as_bytes()))) }
@@ -720,11 +720,13 @@ fn scratch_commit(repo: &Repo, room: &Path) -> Result<(Repo, String, Option<Stri
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("the index cannot be read: {e}")),
         _ => {}
     }
-    let mut parents = git::commit_parents(repo);
+    let mut parents = git::merging_parents(repo);
+    let mut uncredited = None;
     if parents.len() > 1 {
-        let credit: Vec<String> = git::trunk_credit(repo, &parents).into_iter().map(|(oid, _)| oid).collect();
+        let (credit, why) = git::trunk_credit(repo, &parents);
+        uncredited = why;
         parents.truncate(1);
-        parents.extend(credit);
+        parents.extend(credit.into_iter().map(|(oid, _)| oid));
         parents.dedup();
     }
     let tree = ask(&aside, &["write-tree"])?;
@@ -735,13 +737,53 @@ fn scratch_commit(repo: &Repo, room: &Path) -> Result<(Repo, String, Option<Stri
         nobody.env.extend([(format!("GIT_{who}_NAME"), "staged".to_owned()), (format!("GIT_{who}_EMAIL"), "staged@example.invalid".to_owned())]);
     }
     let commit = ask(&nobody, &args)?;
-    Ok((aside, commit, parents.into_iter().next()))
+    Ok((aside, commit, parents.into_iter().next(), uncredited))
+}
+
+/// Every address of every remote, fetch and push alike (`remote.<name>.url` and `remote.<name>.pushurl`), each once. An
+/// empty set is an error: a repository with no remote is the question before it is made public, and refuses.
+fn remote_addresses(repo: &Repo) -> Result<Vec<String>, String> {
+    let said = repo.git(&["config", "--local", "--get-regexp", r"^remote\..*\.(push)?url$"]);
+    if !matches!(said.rc, Some(0 | 1)) {
+        return Err("the repository's own remotes cannot be read".to_owned());
+    }
+    let mut urls: Vec<String> = said.text().lines().filter_map(|l| l.split_once(' ').map(|(_, u)| u.to_owned())).collect();
+    urls.sort();
+    urls.dedup();
+    if urls.is_empty() {
+        return Err("the repository has no remote, so none is proven private".to_owned());
+    }
+    Ok(urls)
+}
+
+/// The one live question the push's `--readers` asks of one address, and nothing kept: `fleetd commit-guard hostpath
+/// --readers`. A kept answer is another push's, and this commit is judged now. The word is PRIVATE or the why it is not.
+fn readers_word(guard: &Path, repo: &Repo, url: &str, bound: std::time::Duration) -> Result<String, String> {
+    let mut ask = std::process::Command::new(guard);
+    ask.args(["commit-guard", "hostpath", "--readers", url, url]).current_dir(&repo.root).envs(repo.env.clone());
+    let said = fleetd_infra::child::capped_and_ended(&mut ask, None, bound, 1 << 20).map_err(|e| format!("{}: {e}", guard.display()))?;
+    if !said.finished() {
+        return Err("no answer in time".to_owned());
+    }
+    let text = String::from_utf8_lossy(&[said.out.as_slice(), &said.err].concat()).lines().next().unwrap_or_default().trim().to_owned();
+    if text.is_empty() {
+        return Err("it said nothing".to_owned());
+    }
+    Ok(text)
 }
 
 /// `--change`: `checks` judges, and its words are said as they are.
-fn judge(repo: &Repo, checks: &Path, err: &mut dyn Write) -> i32 {
+fn judge(repo: &Repo, checks: &Path, guard: &Path, err: &mut dyn Write) -> i32 {
+    // The hook's own `timeout` (CHANGE_TIMEOUT_S) counts from the start of this program, so the bound of the question of who
+    // can read a remote is taken from HERE, not from after checks has run: checks is the bulk of the time, and a question
+    // asked after it would run past the hook's timeout, which lets the commit go on. Two seconds of the bound are left for
+    // the words that are said. A caller with a longer FAB_PRIVATE_NAME_CHANGE_TIME_S may stay at the shorter one: it refuses,
+    // never passes.
+    let started = std::time::Instant::now();
+    let mut uncredited = None;
     let asked = Room::make().and_then(|room| {
-        let (aside, commit, parent) = scratch_commit(repo, &room.0)?;
+        let (aside, commit, parent, why) = scratch_commit(repo, &room.0)?;
+        uncredited = why;
         let mut ask = std::process::Command::new(checks);
         ask.args(["--pushed", "--commit", &ENTRY_KINDS.join(","), "--tip", &commit, "--old", parent.as_deref().unwrap_or("")])
             .arg("--root").arg(&repo.root).current_dir(&repo.root).envs(aside.env);
@@ -760,11 +802,54 @@ fn judge(repo: &Repo, checks: &Path, err: &mut dyn Write) -> i32 {
             None
         }
     };
+    let stand_in = |err: &mut dyn Write, uncredited: &Option<String>| {
+        if let Some(why) = uncredited {
+            let _ = writeln!(err, "{TAG} {why}");
+        }
+        let _ = writeln!(err, "{TAG} write a stand-in ('a sibling project', 'the operator's host', 'a teammate', node-a, project-b); the name is never printed here so this refusal can be pasted anywhere");
+    };
     match code {
         Some(0) => 0,
         Some(1) => {
-            let _ = writeln!(err, "{TAG} write a stand-in ('a sibling project', 'the operator's host', 'a teammate', node-a, project-b); the name is never printed here so this refusal can be pasted anywhere");
+            stand_in(err, &uncredited);
             1
+        }
+        Some(3) => {
+            let urls = match remote_addresses(repo) {
+                Ok(urls) => urls,
+                Err(why) => {
+                    let _ = writeln!(err, "{TAG} REFUSED by: export-private-names, {why}; a word marked as a project is noted only on the way to a proven private remote");
+                    stand_in(err, &uncredited);
+                    return 1;
+                }
+            };
+            for url in &urls {
+                // The hook's own `timeout` lets the commit go on when it is passed (CHANGE_TIMEOUT_S), so this bound ends
+                // inside it and a question with no answer counts as refused, never as a pass. Two seconds are left of it for
+                // the words that are said.
+                let left = std::time::Duration::from_secs(CHANGE_TIMEOUT_S - 2).saturating_sub(started.elapsed());
+                let bound = left.min(std::time::Duration::from_secs(READERS_TIMEOUT_S));
+                if bound.is_zero() {
+                    let _ = writeln!(err, "{TAG} REFUSED by: export-private-names, no time was left to ask who can read the remote");
+                    stand_in(err, &uncredited);
+                    return 1;
+                }
+                let state = match readers_word(guard, repo, url, bound) {
+                    Ok(state) => state,
+                    Err(why) => {
+                        let _ = writeln!(err, "{TAG} REFUSED by: export-private-names, who can read the remote: {why}");
+                        stand_in(err, &uncredited);
+                        return 1;
+                    }
+                };
+                if state != "PRIVATE" {
+                    let _ = writeln!(err, "{TAG} REFUSED by: export-private-names, who can read the remote: {state}");
+                    stand_in(err, &uncredited);
+                    return 1;
+                }
+            }
+            let _ = writeln!(err, "{TAG} named, not refused: every remote of this repository is proven private, so what checks noted stands");
+            0
         }
         _ => {
             let _ = writeln!(err, "{TAG} NOT JUDGED: private names were not looked for in this change");
@@ -1173,7 +1258,7 @@ impl Addresses {
 
     fn is_synthetic(&self, token: &str) -> bool {
         let token = token.to_lowercase();
-        self.synthetic.iter().any(|s| token == *s || s.strip_prefix('*').is_some_and(|end| token.ends_with(end)))
+        self.synthetic.iter().any(|s| fleetd_infra::glob::fnmatch_case(&token, &s.to_lowercase()))
     }
 }
 
@@ -1205,6 +1290,9 @@ fn own_setting(repo: &Repo, key: &str) -> Result<Option<String>, String> {
 pub const CHANGE_TIMEOUT_S: u64 = 25;
 /// The cap on a caller's `FAB_PRIVATE_NAME_CHANGE_TIME_S`: minutes of a stuck git is the most a commit waits.
 pub const CHANGE_TIMEOUT_MAX_S: u64 = 300;
+/// One address's bound for the question of who can read it. The hook's own `timeout` is `CHANGE_TIMEOUT_S`, and a bound
+/// passed there lets the commit go on, so this is a small part of it and what is left of it after `checks` has run.
+const READERS_TIMEOUT_S: u64 = 6;
 
 #[cfg(test)]
 mod tests {
@@ -1221,6 +1309,25 @@ mod tests {
         assert!(spans_in("zorblet", &names).is_empty(), "a word inside a longer word is no hit");
         assert_eq!(spans_in("the quux_frob x", &names), vec![(4, 13, "quux-frob".to_owned())]);
         assert!(spans_in("quux  frob", &names).is_empty());
+    }
+
+    #[test]
+    fn addresses_synthetic_matches_globs_and_masks_real_domains() {
+        let addresses = Addresses::shipped().unwrap();
+        let real = format!("{}@{}", "real", "corp.example.com");
+        for synthetic in [
+            "dev@foo.test",
+            "u@door.example",
+            "u@sub.invalid",
+            "u@box.localhost",
+            &format!("{}@{}", "noreply", "corp.com"),
+            &format!("{}@{}", "No-Reply", "corp.com"),
+        ] {
+            assert!(addresses.is_synthetic(synthetic), "{synthetic} must be synthetic");
+            assert_eq!(addresses.masked(synthetic, synthetic.to_owned()), synthetic, "{synthetic} must stay unmasked");
+        }
+        assert!(!addresses.is_synthetic(&real), "{real} must not be synthetic");
+        assert_eq!(addresses.masked(&real, real.clone()), "<address>", "{real} must be masked");
     }
 
     #[test]
@@ -1436,7 +1543,7 @@ mod tests {
         const KILLED: &str = "FLEET_TEST_JUDGE_KILLED";
         let checks = |root: &Path| root.with_extension("bin").join("checks");
         if let Some(root) = std::env::var_os(KILLED).map(PathBuf::from) {
-            judge(&Repo::at(&root), &checks(&root), &mut Vec::new());
+            judge(&Repo::at(&root), &checks(&root), &checks(&root), &mut Vec::new());
             unreachable!("the scan's stand-in kills this process");
         }
         let (root, repo) = scratch("judge", &[], &[("a.md", "staged\n")]);
@@ -1451,12 +1558,12 @@ mod tests {
         };
         let ask = || {
             let mut err = Vec::new();
-            let rc = judge(&repo, &bin, &mut err);
+            let rc = judge(&repo, &bin, &bin, &mut err);
             (rc, String::from_utf8(err).unwrap())
         };
         let git = |args: &[&str]| { let said = repo.git(args); assert!(said.ok(), "git {args:?}: {}", said.err_text()); said.text().trim().to_owned() };
         let (head, before) = (git(&["rev-parse", "HEAD"]), everything(&root));
-        for (how, want) in [("exit 0", 0), ("exit 1", 1), ("exit 2", 2), ("exit 3", 2), ("kill -9 $$", 2)] {
+        for (how, want) in [("exit 0", 0), ("exit 1", 1), ("exit 2", 2), ("exit 3", 1), ("kill -9 $$", 2)] {
             answers(how);
             let (rc, said) = ask();
             assert!(rc == want && said.contains(&format!("{TAG} parents {head}\n{TAG} staged\n")), "{how}: {rc} {said}");
@@ -1468,7 +1575,7 @@ mod tests {
         partial.env.push(("GIT_INDEX_FILE".into(), format!("../{}.index", root.file_name().unwrap().to_string_lossy())));
         assert!(partial.git(&["read-tree", &head]).ok());
         let mut err = Vec::new();
-        judge(&partial, &bin, &mut err);
+        judge(&partial, &bin, &bin, &mut err);
         assert!(!String::from_utf8_lossy(&err).contains("staged\n"), "that index is the one judged");
         std::fs::remove_file(&bin).unwrap();
         assert!(matches!(ask(), (2, said) if said.contains("NOT JUDGED")), "no program to ask");
@@ -1497,5 +1604,112 @@ mod tests {
         for dir in [root.clone(), root.with_extension("bin"), temp] {
             let _ = std::fs::remove_dir_all(dir);
         }
+    }
+
+    #[test]
+    fn a_merge_is_held_against_the_main_the_repository_names_and_no_other() {
+        let name = "zorbl".to_owned() + "ex";
+        let (root, repo) = scratch("named-trunk", &[], &[]);
+        let git = |args: &[&str]| { let said = repo.git(args); assert!(said.ok(), "git {args:?}: {}", said.err_text()); said.text().trim().to_owned() };
+        let write = |path: &str, text: &str| { std::fs::write(root.join(path), text).unwrap(); git(&["add", path]); };
+        let old = git(&["rev-parse", "HEAD"]);
+        // Main as published on a remote named github: a line with a name, and a blob over the size line.
+        write("a.md", &format!("one\nask {name}\nthree\n"));
+        write("big.bin", &"x".repeat((1 << 20) + 5));
+        git(&["commit", "-qm", "main"]);
+        let main = git(&["rev-parse", "HEAD"]);
+        git(&["update-ref", "refs/remotes/github/main", &main]);
+        git(&["update-ref", "refs/remotes/origin/main", &old]);
+        git(&["checkout", "-q", "-b", "lane", &old]);
+        write("b.md", "lane\n");
+        git(&["commit", "-qm", "lane"]);
+        git(&["merge", "-q", "--no-ff", "--no-commit", &main]);
+        // The scan's stand-in: refuses a line with the name that no parent of the commit it is asked about has.
+        let bin = root.with_extension("bin").join("checks");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, format!("#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = --tip ] && tip=$2; shift; done\ngit show --cc --format= \"$tip\" | grep -q '^+.*{name}' && exit 1\nexit 0\n")).unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        // Both rungs that credit main, asked of one staged merge: they must answer alike.
+        let ask = |why: &str, want: i32, word: &str| {
+            let (mut names, mut never) = (Vec::new(), Vec::new());
+            let rc = (judge(&repo, &bin, &bin, &mut names), super::super::nevertrack::main(&["--staged".into()], &repo, &mut never));
+            let (names, never) = (String::from_utf8(names).unwrap(), String::from_utf8(never).unwrap());
+            assert_eq!(rc, (want, want), "{why}: {names}{never}");
+            assert!(names.contains(word) && never.contains(word), "{why}, and a refusal says {word}: {names}{never}");
+        };
+        let missing = "refs/remotes/github/main";
+        ask("no trunk is named and origin is old", 1, "");
+        git(&["config", "fab.trunkremote", "github"]);
+        ask("main's own lines, main being the one that is named", 0, "");
+        git(&["config", "fab.trunkref", "refs/heads/main"]);
+        ask("the same with its branch named", 0, "");
+
+        write("a.md", &format!("one\nask {name}\nthree\nand {name} again\n"));
+        write("own.bin", &"y".repeat((1 << 20) + 5));
+        ask("a name and a blob of the merge's own", 1, "");
+        git(&["checkout", &main, "--", "a.md"]);
+        git(&["rm", "-qf", "own.bin"]);
+        ask("both gone again", 0, "");
+
+        // From here origin and the local main both hold it, and neither is the one that is named.
+        git(&["update-ref", "refs/remotes/origin/main", &main]);
+        git(&["update-ref", "refs/heads/main", &main]);
+        git(&["update-ref", "-d", missing]);
+        ask("the named one is not here", 1, missing);
+        git(&["update-ref", missing, &main]);
+        git(&["config", "--add", "fab.trunkremote", "github"]);
+        ask("the key stands twice", 1, "holds 2 values");
+        for (value, word) in [(".", "local branch main"), ("../heads", "no tracking ref"), ("", "is empty")] {
+            git(&["config", "--replace-all", "fab.trunkremote", value]);
+            ask("a value that names no remote", 1, word);
+        }
+        git(&["config", "--replace-all", "fab.trunkremote", "github"]);
+        let config = root.join(".git/config");
+        std::fs::rename(&config, root.join(".git/config-elsewhere")).unwrap();
+        std::os::unix::fs::symlink("config-elsewhere", &config).unwrap();
+        ask("git reads the config and this program does not", 1, "does not read");
+        std::fs::rename(root.join(".git/config-elsewhere"), &config).unwrap();
+        ask("the config is back", 0, "");
+        git(&["config", "--unset", "fab.trunkremote"]);
+        git(&["config", "--unset", "fab.trunkref"]);
+        ask("none is named, and origin holds it", 0, "");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(root.with_extension("bin"));
+    }
+
+    #[test]
+    fn a_word_checks_notes_goes_only_where_every_remote_is_proven_private() {
+        let (root, repo) = scratch("noted", &[], &[("a.md", "staged\n")]);
+        let git = |args: &[&str]| { let said = repo.git(args); assert!(said.ok(), "git {args:?}: {}", said.err_text()); };
+        let bin = root.with_extension("bin").join("checks");
+        std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        std::fs::write(&bin, "#!/bin/sh\nprintf 'this commit: EXPORT_PRIVATE_NAMES: 1 private name(s) added\\n'\nexit 3\n").unwrap();
+        std::fs::set_permissions(&bin, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let readers = root.with_extension("readers");
+        let stand_in = |word: &str, wait: &str| {
+            let sleep = if wait.is_empty() { String::new() } else { format!("sleep {wait}\n") };
+            std::fs::write(&readers, format!("#!/bin/sh\nprintf '%s\\n' '{word}'\n{sleep}")).unwrap();
+            std::fs::set_permissions(&readers, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        };
+        let ask = |word: &str, wait: &str| {
+            stand_in(word, wait);
+            let mut err = Vec::new();
+            let rc = judge(&repo, &bin, &readers, &mut err);
+            (rc, String::from_utf8(err).unwrap())
+        };
+        git(&["remote", "add", "origin", "https://example.invalid/private/thing.git"]);
+        git(&["config", "--add", "remote.origin.pushurl", "https://example.invalid/private/thing.git"]);
+        let (rc, said) = ask("PRIVATE", "");
+        assert!(rc == 0 && said.contains("named, not refused"), "PRIVATE: {rc} {said}");
+        for (word, wait) in [("PUBLIC", ""), ("UNKNOWN: gh repo view said nothing", ""), ("", ""), ("PRIVATE", "120")] {
+            let (rc, said) = ask(word, wait);
+            assert!(rc == 1 && said.contains("REFUSED by: export-private-names"), "{word} after {wait}s must refuse, not pass: {rc} {said}");
+        }
+        git(&["remote", "remove", "origin"]);
+        let (rc, said) = ask("PRIVATE", "");
+        assert!(rc == 1 && said.contains("REFUSED by: export-private-names"), "no remote: {rc} {said}");
+        let _ = std::fs::remove_file(&readers);
+        let _ = std::fs::remove_dir_all(root.with_extension("bin"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

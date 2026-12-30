@@ -61,51 +61,31 @@ In the 24 hours to 1:11 PM on 26 December, counted from the engine's own record 
 
 ## When the older way is better
 
-Keep [tests before `main`](landing.md) when a few changes a day come in, when the whole suite takes a minute or two, or when everybody who pulls `main` needs it to work at any moment. The two ways use the same command, so you can change your mind.
+Choose [tests before `main`](landing.md#tests-behind-main-or-before-it) when a few changes a day come in, when the whole suite takes a minute or two, or when everybody who pulls `main` needs it to work at any moment. The two ways use the same command, so you can change your mind.
 
-## Switch it on for one project
+## Switch it on
 
-One computer is enough. We walked these steps twice from an empty home, with a small Python project; type them in the project's folder.
+A project that you add now has it from its first change, on one computer too:
 
-**You need** the Fleet release that this page came with, or a newer one, running ([install guide](install.md); with 0.1.8 and older, step 3 stops at once), a Git repository whose `main` is pushed to `origin`, and two commands: one that runs all tests, and a quick one that says whether the code holds together at all.
+```
+fleet projects add "$PWD" --name demo --apply
+```
 
-1. **Tell Fleet both commands.** Put your own project's two commands behind `--test` and `--quick`, and its name behind `--name`; here `pkg` and `tests` are the folders of our example. Fleet tries each command once in a clean copy.
+Nothing else is to be started. One that was here before, or that you had put back, takes it with `--tests behind` in the same line. The repository's `main` must be pushed to `origin`.
 
-   ```
-   fleet projects add "$PWD" --name demo --test "python3 -m unittest discover" --quick "python3 -m compileall -q pkg tests" --apply
-   ```
+**Try it with a change that breaks a test.** Make a branch with `git switch -c try-red`, change a line that one of your tests checks, then `git commit -am "break one test"` and `fleet land enter`. After that, do nothing: it goes out by itself, in our walk after a little over half a minute. `fleet land heads` then says that nobody has judged the take-out; nothing waits for that. In our last walk the test was seen red after 5 seconds and the change was out again after 35; the good changes that came before it stayed. Half a minute of that is on purpose: with one computer, the engine lets so much time pass between two failures of the same test before it blames a change, so that a short hiccup of the machine takes nobody out. Up to version 0.1.10 it was two minutes. For a longer pause, write `"engine":{"out":{"apart_ms":120000}}` into the engine's file, `_global/land/NAME.json` under the fleet home. When we blocked a network port that a test needs, no change went out.
 
-2. **Let this computer run tests:** `fab init-local`
-
-3. **Start the engine** in a terminal of its own; it stays there: `fleet-land run demo`
-
-   An agent has no second terminal, and what it runs in the background may be stopped with it. It types this instead, and reads `~/fleet-land.log`:
-
-   ```
-   nohup fleet-land run demo > "$HOME/fleet-land.log" 2>&1 < /dev/null &
-   ```
-
-   After about a second the engine writes a line with `stands for demo`, prints the numbers it runs with, and a line with `!!!!` that says changes do not come here yet. The next step ends that.
-
-4. **Send your changes to it:** `fleet settings set land.next.on --add demo --because "tests behind main"`
-
-   The answer may also list `land-toy`, a name that comes with Fleet.
-
-From now on `fleet land enter` in a branch with a commit puts the change on `main` after the quick check, and the tests run behind it. If the quick check fails, the change stays out and you see why.
-
-**Try it with a change that breaks a test.** Make a branch with `git switch -c try-red`, change a line that one of your tests checks, then `git commit -am "break one test"` and `fleet land enter`. After that, do nothing: it goes out by itself, in our walks after a little over two minutes. `fleet land heads` then says that nobody has judged the take-out; nothing waits for that. In our two walks the test was seen red after 7 seconds and the change was out again after 137 and 138; the good changes that came after it stayed. Two of those minutes are on purpose: with one computer, the engine lets two minutes pass between two failures of the same test before it blames a change, so that a short hiccup of the machine takes nobody out. When we blocked a network port that a test needs, no change went out.
-
-**A reader who never saw Fleet did it too.** An agent of another maker, with a running Fleet, this page and a small Python project, followed the steps twice from an empty home, each time as a new session that knew nothing of the last. The second time it had the words you read here. Both times the bad change went out by itself, 132 and 142 seconds after it was sent in or had reached `main`, and within four minutes of the agent's start. Nobody helped. The first time it had made up its own branch and its own edit, because this page did not say what to type.
+**A reader who never saw Fleet did it too.** An agent of another maker, with a running Fleet, this page and a small Python project, followed the steps twice from an empty home, each time as a new session that knew nothing of the last. The second time it had the words you read here. Both times the bad change went out by itself, 132 and 142 seconds after it was sent in or had reached `main` (the pause was still two minutes), and within four minutes of the agent's start. Nobody helped. The first time it had made up its own branch and its own edit, because this page did not say what to type.
 
 **Where you see it:**
 
 - `fleet chat read --room demo` tells what turned red, what went out and how to bring it back: commit the cure on the same branch and enter it again.
 - `fleet land heads` shows what is red now and who is suspected.
-- `fleet land heads demo --at SHA` says for one exact commit, as JSON, whether every test has an answer there and none is red: what a release may stand on. It ends with 0 for that alone. `--at newest` names the newest commit that stands so.
+- `fleet land heads demo --at SHA` says for one exact commit, as JSON, whether every test has an answer there and none is red: what a release may stand on. It ends with 0 for that alone. `--at newest` looks through the 100 landed commits that were listed last, the newest first, for one that stands so. It may find none there.
 - `fleet land undo NAME WHY` takes a change out by hand.
-- `fleet-land stop demo` ends the engine, and `fleet-land run demo` goes on where it was.
-- To go back to tests first: `fleet settings set land.next.on --drop demo --because "tests first again"`, then stop the engine.
+- `fleetd` starts the engine and starts it again when it ends. What the engine says is in `~/.fleet/_global/land/demo.engine.log`.
+- To go back to tests first: `fleet projects add "$PWD" --name demo --tests before --apply`
 
-**With a second computer** the second failure must come from the other one, and the two must still be two minutes apart. While that computer is away, a bad change stays on `main` until it is back or somebody takes it out.
+**With a second computer** the second failure must come from the other one, and the two must still be half a minute apart. While that computer is away, a bad change stays on `main` until it is back or somebody takes it out.
 
-**Not walked yet:** a remote on another computer or at GitHub with exactly these steps, and the engine as a service that starts by itself. Without a list of your tests, Fleet treats your whole test command as one test, so it names the change but not the single test.
+**Not walked yet:** a remote on another computer or at GitHub. Without a list of your tests, Fleet treats your whole test command as one test, so it names the change but not the single test.

@@ -21,7 +21,7 @@ const TRUNK_LOG_MAX: usize = 20_000;
 
 const USAGE: &str = "usage: fleet stale sweep [--dry-run] [--apply] [--quiet] [--json] [--ensure-timer]
        fleet stale doctor
-  One housekeeping pass over the open task rows: every row untouched past stale.untouched_after_s is named in ONE
+  One housekeeping pass over the open task rows: every row untouched past 3 days (259200s) is named in ONE
   digest per owner, posted to the alerts room, each line proposing a disposition (CONCUR keeps the row, OVERRULE
   says why). The pass writes no ledger row: it proposes and never cancels, closes or claims. --dry-run decides and
   writes nothing; --apply is the default; --quiet records the pass without posting. --ensure-timer reports the
@@ -558,9 +558,36 @@ fn wait_persons<R: std::borrow::Borrow<Map<String, Value>>>(
     (out, recorded)
 }
 
+fn rev_list_ancestors(repo: &Path, git: &Git, live: &str, ask: &[String]) -> Result<BTreeSet<String>, String> {
+    let not_live = format!("^{live}");
+    let args: Vec<&str> = ["rev-list"].into_iter().chain(ask.iter().map(String::as_str)).chain([not_live.as_str(), "--"]).collect();
+    let ran = git.run(repo, &args);
+    ran.ok().then(|| ran.out.lines().map(str::to_owned).collect::<BTreeSet<_>>()).ok_or(ran.err)
+}
+
+/// The commits git itself cannot resolve. One `git cat-file` over the whole list, asked only when a read has already
+/// failed: `git rev-list` fails outright on ONE unresolvable token, so this is what tells a token git cannot resolve
+/// from a read that did not happen at all.
+fn unresolvable(repo: &Path, git: &Git, ask: &[String]) -> Result<BTreeSet<String>, String> {
+    let stdin = ask.iter().map(|s| format!("{s}\n")).collect::<String>().into_bytes();
+    let how = How { stdin: Some(&stdin), ..How::default() };
+    let ran = git.call(repo, &["cat-file", "--batch-check=%(objectname) %(objecttype)"], how);
+    if !ran.ok() {
+        return Err(ran.err);
+    }
+    let known = ran
+        .out
+        .lines()
+        .filter_map(|l| l.split_once(' ').map(|(name, kind)| (name.trim().to_owned(), kind.trim())))
+        .filter(|(_, kind)| matches!(*kind, "commit" | "tree" | "blob" | "tag"))
+        .map(|(name, _)| name)
+        .collect::<BTreeSet<_>>();
+    Ok(ask.iter().filter(|sha| !known.contains(*sha)).cloned().collect())
+}
+
 fn live_commits(root: &Path, repo: &Path, git: &Git, tokens: &[String]) -> Result<Vec<String>, String> {
     let Some(live) = fleetd_seats::duty::live_release_commit(root) else {
-        return Ok(Vec::new());
+        return Err(format!("{} names no live release commit to read against", root.display()));
     };
     // Only a full 40-hex OID is asked of git: a card id, a meld id or a truncated token git cannot resolve, and a
     // release git will not answer for, are never called live.
@@ -574,21 +601,31 @@ fn live_commits(root: &Path, repo: &Path, git: &Git, tokens: &[String]) -> Resul
     if full.is_empty() {
         return Ok(Vec::new());
     }
-    let lacked = std::cell::OnceCell::new();
     let mut on_live = Vec::new();
-    for sha in &full {
-        let held = fleetd_infra::revlist_cache::is_ancestor(repo, sha, &live, || {
-            lacked.get_or_init(|| {
-                let not_live = format!("^{live}");
-                let args: Vec<&str> = ["rev-list"].into_iter().chain(full.iter().map(String::as_str)).chain([not_live.as_str(), "--"]).collect();
-                let ran = git.run(repo, &args);
-                ran.ok().then(|| ran.out.lines().map(str::to_owned).collect::<BTreeSet<_>>()).ok_or(ran.err)
-            }).as_ref().map(|lacked| !lacked.contains(sha)).map_err(Clone::clone)
-        });
-        // A commit git cannot read, or a release it will not answer for, is never called live.
-        if held.unwrap_or(false) {
-            on_live.push(sha.clone());
+    let mut ask = full;
+    let mut read: Option<Result<BTreeSet<String>, String>> = None;
+    'read: while !ask.is_empty() {
+        let asked = ask.clone();
+        for sha in &ask {
+            let held = fleetd_infra::revlist_cache::is_ancestor(repo, sha, &live, || {
+                read.get_or_insert_with(|| rev_list_ancestors(repo, git, &live, &asked)).clone().map(|lacked| !lacked.contains(sha))
+            });
+            match held {
+                Ok(true) => on_live.push(sha.clone()),
+                // git answered: this commit is in the repo and is NOT an ancestor of the live release.
+                Ok(false) => {}
+                Err(e) => {
+                    let bad = unresolvable(repo, git, &asked).map_err(|why| format!("{e}; the checkout did not answer for any of the tokens either ({why})"))?;
+                    if bad.is_empty() {
+                        return Err(e);
+                    }
+                    ask.retain(|sha| !bad.contains(sha));
+                    read = None;
+                    continue 'read;
+                }
+            }
         }
+        break;
     }
     Ok(on_live)
 }
@@ -1118,7 +1155,7 @@ fn doctor(root: &Path, st: &Settings) -> CliAnswer {
     let unknown = |line: String| CliAnswer::out(1, vec![line]);
     let doc: Value = match read_latch(&path) {
         Ok(None) => {
-            return unknown(format!("UNKNOWN  fleet stale doctor: no sweep has recorded a pass at {}; the door's fleet-stale-bot.timer runs one every stale.every", path.display()))
+            return unknown(format!("UNKNOWN  fleet stale doctor: no sweep has recorded a pass at {}; the door's fleet-stale-bot.timer runs one every 30min", path.display()))
         }
         Err(e) => return unknown(format!("UNKNOWN  fleet stale doctor: {} does not read ({e})", path.display())),
         Ok(Some(doc)) => doc,
@@ -1144,12 +1181,20 @@ pub fn end_asks(root: &Path, tasks: &Tasks, dry: bool) -> Result<Vec<(String, St
     let settings = fleetd_chat::settings::Settings::new(root);
     fleetd_chat::pending::Pending { store: &store, settings: &settings }.end_asks(
         |ids| {
-            let rows = tasks.rows_where(|row| row.get("id").and_then(Value::as_str).is_some_and(|id| ids.contains(id)) && record::closed(row))?;
+            let rows = tasks.rows_where(|row| row.get("id").and_then(Value::as_str).is_some_and(|id| ids.contains(id)))?;
             Ok(rows
                 .iter()
                 .filter_map(|row| {
-                    let at = stamp(row.get("closed").and_then(|c| c.get("at"))).or_else(|| stamp(row.get("closed_at")))?;
-                    Some((row.get("id")?.as_str()?.to_owned(), at))
+                    let obj = row.as_object()?;
+                    let id = obj.get("id")?.as_str()?.to_owned();
+                    let end = if record::closed(obj) {
+                        stamp(obj.get("closed").and_then(|c| c.get("at"))).or_else(|| stamp(obj.get("closed_at"))).unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
+                    let owner = record::owner_of(obj).to_lowercase();
+                    let recheck = crate::verbs::recheck_at(obj);
+                    Some((id, (end, owner, recheck)))
                 })
                 .collect())
         },
@@ -1634,5 +1679,295 @@ mod hardening_w3_tests {
         for not_passed in [&ahead_id, &person_id, &notlive_id, &open_named_id, &no_end_id] {
             assert!(!named.contains(not_passed), "the sweep wrongly named NOT-PASSED row {not_passed}: {named:?}");
         }
+
+        let live_hold_id = "task/100d".to_owned();
+        let two = std::env::temp_dir().join(format!("t16704-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&two);
+        std::fs::create_dir_all(two.join("repo")).unwrap();
+        std::fs::create_dir_all(two.join("estate").join("releases")).unwrap();
+        let repo2 = two.join("repo");
+        let setup2: [&[&str]; 3] = [
+            &["init", "-q"],
+            &["config", "user.email", "replay@test"],
+            &["config", "user.name", "replay"],
+        ];
+        for args in setup2 {
+            let ran = git.run(&repo2, args);
+            assert!(ran.ok(), "git {} failed: {}", args.join(" "), ran.err);
+        }
+        let head = |git: &Git, repo: &Path| -> String {
+            let ran = git.run(repo, &["rev-parse", "HEAD"]);
+            assert!(ran.ok(), "git rev-parse failed: {}", ran.err);
+            ran.out.trim().to_owned()
+        };
+        let ancestor = git.run(&repo2, &["commit", "--allow-empty", "-q", "-m", "ancestor"]);
+        assert!(ancestor.ok(), "git commit failed: {}", ancestor.err);
+        let ancestor_sha = head(&git, &repo2);
+        let descendant = git.run(&repo2, &["commit", "--allow-empty", "-q", "-m", "descendant"]);
+        assert!(descendant.ok(), "git commit failed: {}", descendant.err);
+        let live2 = head(&git, &repo2);
+        std::fs::create_dir_all(two.join("estate").join("releases").join(&live2)).unwrap();
+        std::os::unix::fs::symlink(two.join("estate").join("releases").join(&live2), two.join("estate").join("live")).unwrap();
+        let mut two_settings = Map::new();
+        two_settings.insert(
+            fleetd_seats::seathooks::ESTATE_ROOT_KEY.to_owned(),
+            Value::String(two.join("estate").display().to_string()),
+        );
+        std::fs::write(two.join("settings.json"), Value::Object(two_settings).to_string()).unwrap();
+        let mut two_st = Settings::from_values(&Map::new()).unwrap();
+        two_st.measured_repo = repo2.display().to_string();
+        // One row whose hold names an ANCESTOR of live2 and whose end is AHEAD: live_commits is the only arm that
+        // can name it, so what it says is exactly what the arm says.
+        let mut one: BTreeMap<String, Map<String, Value>> = BTreeMap::new();
+        one.insert(live_hold_id.clone(), row(&live_hold_id, "seat-n", &format!("waits for {ancestor_sha}"), json!(null), json!(now + 3_600.0), "open"));
+
+        // CONTROL, where the thing would be: a readable checkout and a readable `live` name the hold.
+        let (named_ok, why) = holds_freed(&two, &two_st, &one, now, &git);
+        assert!(why.is_empty(), "a readable read said the live release was not read: {why:?}");
+        assert!(named_ok.iter().any(|h| h.id == live_hold_id), "the control hold was not named on a readable read: {named_ok:?}");
+
+        // (a) A CHECKOUT THAT IS NO REPOSITORY: the read fails and says why, and names no hold.
+        let no_repo = two.join("no-repo");
+        std::fs::create_dir_all(&no_repo).unwrap();
+        let mut no_repo_st = Settings::from_values(&Map::new()).unwrap();
+        no_repo_st.measured_repo = no_repo.display().to_string();
+        let (holds, why) = holds_freed(&two, &no_repo_st, &one, now, &git);
+        assert!(holds.is_empty(), "a checkout that is no repository named a hold: {holds:?}");
+        assert_eq!(why.len(), 1, "a checkout that is no repository said neither read nor unread: {why:?}");
+        assert!(why[0].contains("not a git repository"), "the reason does not name the checkout that did not read: {:?}", why[0]);
+
+        // (b) A LIVE RELEASE THAT DOES NOT READ: the estate's `live` names nothing, so the read fails and says why.
+        std::fs::remove_dir_all(two.join("estate").join("live")).unwrap();
+        let (holds, why) = holds_freed(&two, &two_st, &one, now, &git);
+        assert!(holds.is_empty(), "a live release that does not read named a hold: {holds:?}");
+        assert_eq!(why.len(), 1, "a live release that does not read said neither read nor unread: {why:?}");
+        assert!(why[0].contains("no live release"), "the reason does not say the live release was not read: {:?}", why[0]);
+        let _ = std::fs::remove_dir_all(&two);
+    }
+}
+
+#[cfg(test)]
+mod end_asks_machine_tests {
+    use super::*;
+    use crate::record::{Expect, Record};
+    use crate::settings::Settings as TaskSettings;
+    use serde_json::json;
+
+    /// A bare estate: `root` holds the task record and the chat store beside it, as `resolve_chat_store(root, None)` reads
+    /// them with no front dir. seat-a owns the row; seat-b is the seat a hand-off names.
+    fn estate(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("g5-end-asks-machine-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        std::fs::write(dir.join("chat/.roster.json"), json!({"seat-a": {}, "seat-b": {}}).to_string()).unwrap();
+        dir
+    }
+
+    fn row(id: &str, owner: &str, at: f64) -> Value {
+        json!({"id": id, "kind": "task", "state": "open", "title": id, "owner": owner, "refs": [],
+            "next": "do it", "due": at + 86_400.0, "created": at - 60.0, "rev": 1, "ev": "add", "by": owner, "at": at - 30.0})
+    }
+
+    fn write_rows(dir: &std::path::Path, rows: &[Value]) {
+        let body: String = rows.iter().map(|r| format!("{}\n", r)).collect();
+        std::fs::write(dir.join("follow.jsonl"), body).unwrap();
+    }
+
+    /// Close `id` through the record's own door: `state` becomes `done` and `closed.at` is stamped now, the shape
+    /// [`record::closed`] and the [`end_asks`] closure read.
+    fn close(dir: &std::path::Path, id: &str) {
+        let st = TaskSettings::load(dir).unwrap();
+        let mut rec = Record::open(dir, st).unwrap();
+        rec.locked(|r| {
+            let prev = r.full(id)?.unwrap_or_else(|| row(id, "seat-a", crate::clock::now()).as_object().unwrap().clone());
+            let mut new = prev.clone();
+            new.insert("state".into(), json!("done"));
+            new.insert("closed".into(), json!({"at": crate::clock::now(), "by": "seat-a", "why": "done"}));
+            r.publish(new, Expect::Row(&prev))
+        }).unwrap();
+    }
+
+    /// A machine row of `sender` into `seat`'s DM lane, posted the way the real hand-off / recheck post it (`machine_row_next`
+    /// under the subsystem, text addressed with `@seat`), and answered with its row id.
+    fn machine_dm(dir: &std::path::Path, seat: &str, sender: &str, text: &str) -> String {
+        let store = fleetd_chat::store::resolve_chat_store(dir, None);
+        store.ensure_dirs().unwrap();
+        let lane = fleetd_chat::store::dm_room(seat);
+        let addressed = fleetd_chat::store::address_dm_text(seat, text);
+        let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
+        fleetd_chat::post::machine_row_next(&store, &lane, sender, &addressed, seed.as_ref(), None, None)
+            .expect("the machine row posts")
+            .id
+            .expect("the machine row carries an id")
+    }
+
+    /// A `bones` row into `seat`'s DM lane, posted the way the real standdown-watch posts it: `machine_row` under the
+    /// subsystem with the RAW text, which begins `[ACT] @seat ...` and is NOT addressed with a leading `@seat` (the bones
+    /// tell posts the text as built, standdownwatch.rs:159). Answered with its row id.
+    fn bones_dm(dir: &std::path::Path, seat: &str, text: &str) -> String {
+        let store = fleetd_chat::store::resolve_chat_store(dir, None);
+        store.ensure_dirs().unwrap();
+        let lane = fleetd_chat::store::dm_room(seat);
+        let seed = fleetd_chat::agreement::load_machine_seed(&store).ok().flatten();
+        fleetd_chat::post::machine_row_next(&store, &lane, "bones", text, seed.as_ref(), None, None)
+            .expect("the bones row posts")
+            .id
+            .expect("the bones row carries an id")
+    }
+
+    /// The ids of the rows `seat` still owes, as `fleet chat pending` reads them.
+    fn owed_ids(dir: &std::path::Path, seat: &str) -> Vec<String> {
+        let store = fleetd_chat::store::resolve_chat_store(dir, None);
+        let settings = fleetd_chat::settings::Settings::new(dir);
+        let view = fleetd_chat::pending::Pending { store: &store, settings: &settings };
+        let (_, rows, _) = view.comms_owed_rows(seat).unwrap();
+        let mut ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+        ids.sort();
+        ids
+    }
+
+    /// The replay the row's `test` names: a hand-off to a seat, then a close, then `stale::end_asks`; that seat's pending
+    /// names nothing. With the task still open it still names it; task/12 closed leaves the ask of task/123.
+    #[test]
+    fn end_asks_withdraws_the_machine_ask_of_a_task_that_ended_and_no_other() {
+        let now = crate::clock::now();
+        let handoff = |dir: &std::path::Path, seat: &str, rid: &str| {
+            machine_dm(dir, seat, "goal-steps", &format!("[ACT] {rid} is yours now: seat-a handed it to you."))
+        };
+
+        // Phase one: task/12 handed to seat-b (the goal-steps "is yours now" row), task/123 handed too, then task/12
+        // closed. `end_asks` withdraws the ask of task/12 and leaves the ask of task/123: the id is matched whole.
+        // The task rows are owned by seat-b, the reader the notice is addressed to (the real hand-off posts the notice
+        // to the task's owner, handoff.rs:1216).
+        let dir = estate("closed");
+        write_rows(&dir, &[row("task/12", "seat-b", now), row("task/123", "seat-b", now)]);
+        let twelve = handoff(&dir, "seat-b", "task/12");
+        let hundred_twenty_three = handoff(&dir, "seat-b", "task/123");
+        close(&dir, "task/12");
+        let ended = end_asks(&dir, &Tasks::open(&dir), false).unwrap();
+        let owes = owed_ids(&dir, "seat-b");
+        assert!(!owes.contains(&twelve), "the ended task's ask is withdrawn and seat-b owes nothing of it: {owes:?}");
+        assert!(owes.contains(&hundred_twenty_three), "task/12 closed leaves the ask of task/123: {owes:?}");
+        assert!(ended.iter().any(|(_, _, ids)| ids.contains(&"task/12".to_string())), "the ended task is named: {ended:?}");
+
+        // Phase two: the same hand-off with the task STILL OPEN ends nothing, and seat-b still owes it. The task is owned
+        // by seat-b, the reader the notice is addressed to.
+        let open = estate("open");
+        write_rows(&open, &[row("task/12", "seat-b", now)]);
+        let twelve = handoff(&open, "seat-b", "task/12");
+        let ended = end_asks(&open, &Tasks::open(&open), false).unwrap();
+        let owes = owed_ids(&open, "seat-b");
+        assert!(ended.is_empty(), "an open task's ask is not withdrawn: {ended:?}");
+        assert!(owes.contains(&twelve), "seat-b still owes the open task's ask: {owes:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&open);
+    }
+
+    /// The `bones` half of the criterion: "the time you set to look again" once the task ends. A recheck row is posted
+    /// the way the standdown-watch posts it (raw text, `[ACT] @seat ...`, no leading `@seat`), the task closes, then
+    /// `stale::end_asks`: that seat owes nothing. With the task still open it still names it.
+    // danger: reached-people: a stale owed recheck notice reaches the seat as an unfinished ask forever
+    #[test]
+    fn end_asks_withdraws_the_bones_recheck_row_of_a_task_that_ended_and_no_other() {
+        let now = crate::clock::now();
+
+        let dir = estate("bones-closed");
+        write_rows(&dir, &[row("task/12", "seat-b", now)]);
+        let recheck = bones_dm(&dir, "seat-b", "[ACT] @seat-b task/12: the time you set to look again has come: do it");
+        close(&dir, "task/12");
+        let ended = end_asks(&dir, &Tasks::open(&dir), false).unwrap();
+        let owes = owed_ids(&dir, "seat-b");
+        assert!(!owes.contains(&recheck), "the ended task's recheck row is withdrawn and seat-b owes nothing of it: {owes:?}");
+        assert!(ended.iter().any(|(_, _, ids)| ids.contains(&"task/12".to_string())), "the ended task is named: {ended:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let open = estate("bones-open");
+        write_rows(&open, &[row("task/12", "seat-b", now)]);
+        let recheck = bones_dm(&open, "seat-b", "[ACT] @seat-b task/12: the time you set to look again has come: do it");
+        let ended = end_asks(&open, &Tasks::open(&open), false).unwrap();
+        let owes = owed_ids(&open, "seat-b");
+        assert!(ended.is_empty(), "an open task's recheck row is not withdrawn: {ended:?}");
+        assert!(owes.contains(&recheck), "seat-b still owes the open task's recheck row: {owes:?}");
+        let _ = std::fs::remove_dir_all(&open);
+    }
+
+    /// The exact-opener guard: a `[ACT]` row of either sender that is NOT one of the two notices stays owed even when a
+    /// task it mentions ends. A bones "fleet land, ... not landed" refusal, a bones "your rows are live at" page, a
+    /// goal-steps `[ACT]` row whose id is not the first token, a goal-steps comment-ask, and the batched "are yours now"
+    /// notice all survive task/12's close; the seat still owes them.
+    // danger: reached-people: a needed look is withdrawn from the seat because a task it merely mentions ended
+    #[test]
+    fn end_asks_leaves_another_act_row_of_either_sender_owed_when_its_task_ends() {
+        let now = crate::clock::now();
+        let dir = estate("other-act");
+        write_rows(&dir, &[row("task/12", "seat-b", now)]);
+        let not_landed = bones_dm(&dir, "seat-b", "[ACT] @seat-b fleet land, demo: not landed: lane/helper-fleet-demotc-qwen-2-task-17390 (11111111): the type check is red when merged onto main; next: merge main into the branch, commit, and enter again");
+        let live = bones_dm(&dir, "seat-b", "[ACT] @seat-b your rows are live at 2026-12-26T13:00Z (release 0123456789):\n- task/12 (t) sha a1b2c3d4e5: x");
+        let wrong_first = machine_dm(&dir, "seat-b", "goal-steps", "[ACT] the type check is red for task/12: merge main and enter again");
+        let comment_ask = machine_dm(&dir, "seat-b", "goal-steps", "[ACT] task/12: seat-a asked you in a comment: \"@seat-b is the count complete\" — answer with: fab task comment task/12 '<your answer>'");
+        let batched = machine_dm(&dir, "seat-b", "goal-steps", "[ACT] task/12, task/13 are yours now: seat-a handed them to you");
+        close(&dir, "task/12");
+        let ended = end_asks(&dir, &Tasks::open(&dir), false).unwrap();
+        let owes = owed_ids(&dir, "seat-b");
+        assert!(owes.contains(&not_landed), "a bones not-landed refusal stays owed: {owes:?}");
+        assert!(owes.contains(&live), "a bones rows-live page stays owed: {owes:?}");
+        assert!(owes.contains(&wrong_first), "a goal-steps row whose first token is not an id stays owed: {owes:?}");
+        assert!(owes.contains(&comment_ask), "a goal-steps comment-ask stays owed: {owes:?}");
+        assert!(owes.contains(&batched), "a batched 'are yours now' notice stays owed: {owes:?}");
+        assert!(ended.is_empty(), "no task is withdrawn by a row that is not one of the two notices: {ended:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The two kept-open endings the criterion names: a task handed on (its owner is no longer the reader) ends its
+    /// "is yours now" row, and — for the recheck opening — a moved look (the recheck time lies ahead again) ends it.
+    /// A task still owned by the reader, or with no recheck time, keeps its row.
+    // danger: reached-people: a stale owed notice reaches the seat as an unfinished ask forever
+    #[test]
+    fn end_asks_withdraws_a_handed_on_and_a_moved_look_and_leaves_the_rest() {
+        let now = crate::clock::now();
+
+        // Handed on: task/12 was handed to seat-b (the notice is addressed to seat-b), then the owner changed to seat-c.
+        let dir = estate("handed-on");
+        write_rows(&dir, &[json!({"id": "task/12", "kind": "task", "state": "open", "title": "task/12", "owner": "seat-c", "refs": [],
+            "next": "do it", "due": now + 86_400.0, "created": now - 60.0, "rev": 1, "ev": "add", "by": "seat-a", "at": now - 30.0})]);
+        let notice = machine_dm(&dir, "seat-b", "goal-steps", "[ACT] task/12 is yours now: seat-a handed it to you.");
+        let ended = end_asks(&dir, &Tasks::open(&dir), false).unwrap();
+        let owes = owed_ids(&dir, "seat-b");
+        assert!(!owes.contains(&notice), "a handed-on task's notice is withdrawn: {owes:?}");
+        assert!(ended.iter().any(|(_, _, ids)| ids.contains(&"task/12".to_string())), "the handed-on task is named: {ended:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Still the reader's: task/13 is still owned by seat-b, so its notice stays owed.
+        let dir = estate("still-own");
+        write_rows(&dir, &[row("task/13", "seat-b", now)]);
+        let notice = machine_dm(&dir, "seat-b", "goal-steps", "[ACT] task/13 is yours now: seat-a handed it to you.");
+        let ended = end_asks(&dir, &Tasks::open(&dir), false).unwrap();
+        let owes = owed_ids(&dir, "seat-b");
+        assert!(ended.is_empty(), "a task still owned by the reader is not withdrawn: {ended:?}");
+        assert!(owes.contains(&notice), "a task still owned by the reader keeps its notice: {owes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Look moved: task/14 has a recheck time ahead of now, so its recheck notice ends.
+        let dir = estate("look-moved");
+        write_rows(&dir, &[json!({"id": "task/14", "kind": "task", "state": "open", "title": "task/14", "owner": "seat-b", "refs": [],
+            "next": "do it", "created": now - 60.0, "rev": 1, "ev": "add", "by": "seat-a", "at": now - 30.0,
+            "touched": now, "recheck_s": 3600.0})]);
+        let recheck = bones_dm(&dir, "seat-b", "[ACT] @seat-b task/14: the time you set to look again has come: do it");
+        let ended = end_asks(&dir, &Tasks::open(&dir), false).unwrap();
+        let owes = owed_ids(&dir, "seat-b");
+        assert!(!owes.contains(&recheck), "a moved look's recheck row is withdrawn: {owes:?}");
+        assert!(ended.iter().any(|(_, _, ids)| ids.contains(&"task/14".to_string())), "the moved-look task is named: {ended:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // No recheck time: task/15 has no recheck_s, so its recheck notice stays owed (the look did not move).
+        let dir = estate("no-recheck");
+        write_rows(&dir, &[row("task/15", "seat-b", now)]);
+        let recheck = bones_dm(&dir, "seat-b", "[ACT] @seat-b task/15: the time you set to look again has come: do it");
+        let ended = end_asks(&dir, &Tasks::open(&dir), false).unwrap();
+        let owes = owed_ids(&dir, "seat-b");
+        assert!(ended.is_empty(), "a task with no recheck time is not withdrawn: {ended:?}");
+        assert!(owes.contains(&recheck), "a task with no recheck time keeps its recheck row: {owes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

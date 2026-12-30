@@ -89,7 +89,7 @@ pub fn record_word(doc: &LandDoc, tip: &str, project: Option<&str>) -> RecordWor
         return RecordWord::Unlanded;
     }
     match doc.rows.get(tip) {
-        // A row of another project does not answer this checkout (fleet-demoxb-codex's counterexample): UNKNOWN, never git.
+        // A row of another project does not answer this checkout (fleet-demobc-codex's counterexample): UNKNOWN, never git.
         Some(row) if project.is_some_and(|want| *row.project != *want) => RecordWord::Unknown,
         Some(row) if project.is_none() && !row.project.is_empty() => RecordWord::Unknown,
         Some(_) if doc.out.contains(tip) => RecordWord::Unlanded,
@@ -124,12 +124,8 @@ fn write_shadow_line(path: &Path, lane: &str, tip: &str, git_state: &str, record
     }
 }
 
-pub(crate) fn full_sha(s: &str) -> bool {
-    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
 fn sha_like(s: &str) -> bool {
-    (7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    fleetd_infra::crypto::is_lower_hex_range(s, 7, 64)
 }
 
 pub fn trunk_ref_full(short: &str) -> Option<String> {
@@ -219,7 +215,7 @@ fn parse_trunk_messages(out: &str) -> Option<MessageMaps> {
             continue;
         }
         let parts: Vec<&str> = record.splitn(3, '\0').collect();
-        if parts.len() != 3 || parts[0].len() != 40 || !full_sha(parts[0]) {
+        if parts.len() != 3 || parts[0].len() != 40 || !oid(parts[0]) {
             return None;
         }
         let sha = parts[0].to_owned();
@@ -234,7 +230,7 @@ fn parse_trunk_messages(out: &str) -> Option<MessageMaps> {
         while let Some(at) = rest.find("This reverts commit ") {
             rest = &rest[at + "This reverts commit ".len()..];
             let cand: String = rest.chars().take(40).collect();
-            if cand.len() == 40 && full_sha(&cand) && seen.insert(cand.clone()) {
+            if cand.len() == 40 && oid(&cand) && seen.insert(cand.clone()) {
                 reverts.entry(cand).or_default().push(sha.clone());
             }
         }
@@ -436,14 +432,14 @@ impl<'a> Repo<'a> {
         let tracking = if remote == "." { format!("refs/heads/{branch}") } else { format!("refs/remotes/{remote}/{branch}") };
         if !crate::git::has_git_bin_override() {
             if let Some(sha) = fleetd_infra::revlist_cache::resolve_ref_sha_no_spawn(&self.root, &tracking) {
-                if sha.len() == 40 && full_sha(&sha) {
+                if sha.len() == 40 && oid(&sha) {
                     return Ok((Some(sha), Some(tracking), None));
                 }
             }
         }
         let root = self.root.clone();
         let got = self.read(&root, &["rev-parse", "--verify", "-q", &tracking], How { unset: &SELECTION_ENV, ..How::default() });
-        if !got.ok() || !(got.out.len() == 40 && full_sha(&got.out)) {
+        if !got.ok() || !(got.out.len() == 40 && oid(&got.out)) {
             let first = got.err.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("").to_owned();
             return Ok((None, Some(tracking.clone()), Some(format!("{tracking} does not read ({first})"))));
         }
@@ -583,7 +579,7 @@ impl<'a> Repo<'a> {
             return counts;
         }
         let base_sha = self.text(&["rev-parse", "--verify", "--end-of-options", &format!("{base}^{{commit}}")]);
-        if !base_sha.ok() || !full_sha(&base_sha.out.to_lowercase()) {
+        if !base_sha.ok() || !oid(&base_sha.out.to_lowercase()) {
             return counts;
         }
         let tip_refs = |tip: &str| [format!("refs/{tip}"), format!("refs/tags/{tip}"), format!("refs/heads/{tip}"), format!("refs/remotes/{tip}"), format!("refs/remotes/{tip}/HEAD")];
@@ -635,7 +631,7 @@ impl<'a> Repo<'a> {
     fn fork_point(&mut self, one: &str, other: &str) -> Option<String> {
         let got = self.text(&["merge-base", "--all", "--end-of-options", one, other]);
         let found: Vec<&str> = if got.ok() { got.out.split_whitespace().collect() } else { Vec::new() };
-        (found.len() == 1 && full_sha(found[0])).then(|| found[0].to_owned())
+        (found.len() == 1 && oid(found[0])).then(|| found[0].to_owned())
     }
 
     fn landed_state(&mut self, tip: &str, reference: &str) -> &'static str {
@@ -797,7 +793,7 @@ impl<'a> Repo<'a> {
             }
         }
         let listed: Vec<String> = listed.into_iter().collect();
-        if !listed.iter().all(|c| full_sha(c)) {
+        if !listed.iter().all(|c| oid(c)) {
             return Err("the trunk window could not be listed".into());
         }
         if listed.len() > self.caps.twin_window {
@@ -810,12 +806,12 @@ impl<'a> Repo<'a> {
     }
 
     fn lane_accounting(&mut self, tip: &str, trunk: &str) -> Accounting {
-        if !full_sha(tip) || !full_sha(trunk) {
+        if !oid(tip) || !oid(trunk) {
             return Accounting::Unknown;
         }
         let listed = self.text(&["rev-list", "--reverse", "--topo-order", "--parents", &format!("{trunk}..{tip}")]);
         let rows: Option<Vec<Vec<String>>> = listed.ok().then(|| listed.out.lines().map(|l| l.split_whitespace().map(str::to_owned).collect()).collect());
-        let Some(rows) = rows.filter(|r: &Vec<Vec<String>>| r.iter().all(|row| row.iter().all(|s| full_sha(s)))) else { return Accounting::Unknown };
+        let Some(rows) = rows.filter(|r: &Vec<Vec<String>>| r.iter().all(|row| row.iter().all(|s| oid(s)))) else { return Accounting::Unknown };
         if rows.is_empty() {
             return Accounting::Unknown;
         }
@@ -837,7 +833,7 @@ impl<'a> Repo<'a> {
             let merged = self.text(&["merge-tree", "--write-tree", &r[1], &r[2]]);
             let clean = if merged.code == 0 || merged.code == 1 { merged.out.split('\n').next().unwrap_or("").trim().to_owned() } else { String::new() };
             let tree = self.text(&["rev-parse", "--verify", &format!("{}^{{tree}}", r[0])]);
-            if !full_sha(&clean) || !tree.ok() || !full_sha(tree.out.trim()) {
+            if !oid(&clean) || !tree.ok() || !oid(tree.out.trim()) {
                 return Accounting::Unknown;
             }
             if merged.code != 0 || clean != tree.out.trim() {
@@ -949,11 +945,11 @@ impl<'a> Repo<'a> {
     }
 
     fn messages(&mut self, trunk: &str, verified_commit: bool) -> Option<String> {
-        let trunk_sha = if verified_commit && trunk.len() == 40 && full_sha(trunk) {
+        let trunk_sha = if verified_commit && trunk.len() == 40 && oid(trunk) {
             trunk.to_owned()
         } else {
             let resolved = self.text(&["rev-parse", "--verify", "-q", "--end-of-options", &format!("{trunk}^{{commit}}")]);
-            if !resolved.ok() || resolved.out.len() != 40 || !full_sha(&resolved.out) {
+            if !resolved.ok() || resolved.out.len() != 40 || !oid(&resolved.out) {
                 return None;
             }
             resolved.out
@@ -1048,12 +1044,12 @@ impl<'a> Repo<'a> {
     }
 
     fn landed_by_commit(&mut self, reference: &str, trunk: &str, tip_commit: bool, trunk_commit: bool) -> bool {
-        let tip = if tip_commit && reference.len() == 40 && full_sha(reference) {
+        let tip = if tip_commit && reference.len() == 40 && oid(reference) {
             reference.to_owned()
         } else {
             let got = self.text(&["rev-parse", "--verify", "-q", "--end-of-options", &format!("{reference}^{{commit}}")]);
             let tip = got.out.trim().to_owned();
-            if !got.ok() || tip.len() != 40 || !full_sha(&tip) {
+            if !got.ok() || tip.len() != 40 || !oid(&tip) {
                 return false;
             }
             tip
@@ -1186,7 +1182,7 @@ impl<'a> Repo<'a> {
             let found = if edge.len() > 1 {
                 let words: Vec<&str> = ["merge-base", "--independent", "--end-of-options"].into_iter().chain(edge.iter().map(String::as_str)).collect();
                 let newest = self.text(&words);
-                newest.out.lines().next().filter(|l| newest.ok() && full_sha(l)).map(str::to_owned)
+                newest.out.lines().next().filter(|l| newest.ok() && oid(l)).map(str::to_owned)
             } else {
                 edge.into_iter().next()
             };
@@ -1203,7 +1199,7 @@ impl<'a> Repo<'a> {
 
     fn landed_by_row(&mut self, rows: &[(String, String)], tip: &str, trunk_sha: &str) -> bool {
         for (row_tip, sha) in rows.iter().rev() {
-            if row_tip == tip && sha.len() == 40 && full_sha(sha) && self.ancestry(sha, trunk_sha) == ANCESTOR {
+            if row_tip == tip && sha.len() == 40 && oid(sha) && self.ancestry(sha, trunk_sha) == ANCESTOR {
                 return true;
             }
         }
@@ -1350,7 +1346,7 @@ impl<'a> Repo<'a> {
         let full = trunk_ref_full(&trunk).unwrap_or_else(|| trunk.clone());
         let trunk_commit_sha = {
             let got = self.text(&["rev-parse", "--verify", "-q", &format!("{full}^{{commit}}")]);
-            (got.ok() && got.out.len() == 40 && full_sha(&got.out)).then_some(got.out)
+            (got.ok() && got.out.len() == 40 && oid(&got.out)).then_some(got.out)
         };
         let mut ref_patterns: Vec<String> = vec![full.clone()];
         ref_patterns.extend(lanes.iter().map(|l| format!("refs/heads/lane/{l}")));
@@ -1490,14 +1486,14 @@ fn repo_deps(cache: &mut Option<Vec<Dep>>, common: &Path, limit: usize) -> Vec<D
 
 /// Whether `tok` is a pure commit-SHA revision token (no symbolic/ref names): `<40hex>`, `^<40hex>`, or `<40hex>..<40hex>`.
 fn is_sha_rev_token(tok: &str) -> bool {
-    if full_sha(tok) {
+    if oid(tok) {
         return true;
     }
     if let Some(rest) = tok.strip_prefix('^') {
-        return full_sha(rest);
+        return oid(rest);
     }
     if let Some((a, b)) = tok.split_once("..") {
-        return full_sha(a) && full_sha(b);
+        return oid(a) && oid(b);
     }
     false
 }
@@ -1516,18 +1512,18 @@ fn is_immutable_sha_query(args: &[&str]) -> bool {
         "cat-file" => matches!(
             tail,
             ["-e", spec]
-                if full_sha(spec)
-                    || spec.strip_suffix("^{commit}").is_some_and(full_sha)
-                    || spec.strip_suffix("^{tree}").is_some_and(full_sha)
-                    || spec.strip_suffix("^{blob}").is_some_and(full_sha)
+                if oid(spec)
+                    || spec.strip_suffix("^{commit}").is_some_and(oid)
+                    || spec.strip_suffix("^{tree}").is_some_and(oid)
+                    || spec.strip_suffix("^{blob}").is_some_and(oid)
         ),
         "rev-parse" => {
             let mut revs = tail.iter().copied().filter(|a| !a.starts_with('-'));
             let Some(spec) = revs.next() else { return false };
             revs.next().is_none()
-                && (spec.strip_suffix("^{commit}").is_some_and(full_sha)
-                    || spec.strip_suffix("^{tree}").is_some_and(full_sha)
-                    || spec.split_once(':').is_some_and(|(h, p)| full_sha(h) && !p.is_empty()))
+                && (spec.strip_suffix("^{commit}").is_some_and(oid)
+                    || spec.strip_suffix("^{tree}").is_some_and(oid)
+                    || spec.split_once(':').is_some_and(|(h, p)| oid(h) && !p.is_empty()))
         }
         "merge-base" | "diff" | "cherry" | "rev-list" | "log" | "diff-tree" | "merge-tree" => {
             let mut saw_rev = false;
@@ -1610,7 +1606,7 @@ fn land_subject(subject: &str) -> Option<String> {
     let after = rest.get(40..)?.strip_prefix(" composed onto trunk ")?;
     let trunk: String = after.chars().take_while(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()).collect();
     let boundary = after[trunk.len()..].chars().next().is_none_or(|c| !(c.is_alphanumeric() || c == '_'));
-    (tip.len() == 40 && full_sha(&tip) && !trunk.is_empty() && boundary).then_some(tip)
+    (tip.len() == 40 && oid(&tip) && !trunk.is_empty() && boundary).then_some(tip)
 }
 
 fn proof_word(state: &str) -> &'static str {
@@ -1639,32 +1635,10 @@ pub fn shlex_join(words: &[&str]) -> String {
 }
 
 /// A checkout's gitdir from its `.git` (a directory, or a file naming one), with no git process.
-pub fn gitdir_of(top: &Path) -> Option<PathBuf> {
-    let dot = top.join(".git");
-    let meta = std::fs::symlink_metadata(&dot).ok()?;
-    if meta.is_dir() {
-        return std::fs::canonicalize(&dot).ok();
-    }
-    if !meta.is_file() {
-        return None;
-    }
-    let (bytes, _) = fleetd_infra::fs::read_no_follow(&dot, 64 * 1024, false).ok()?;
-    let text = String::from_utf8(bytes).ok()?;
-    let named = text.lines().next()?.strip_prefix("gitdir: ")?.trim();
-    std::fs::canonicalize(top.join(named)).ok()
-}
+pub use crate::gitread::{gitdir_of, oid};
 
 pub fn common_of(top: &Path) -> Option<(PathBuf, PathBuf)> {
-    let gitdir = gitdir_of(top)?;
-    match fleetd_infra::fs::read_no_follow(&gitdir.join("commondir"), 64 * 1024, false) {
-        Ok((bytes, _)) => {
-            let rel = String::from_utf8(bytes).ok()?;
-            let common = std::fs::canonicalize(gitdir.join(rel.trim())).ok()?;
-            Some((gitdir, common))
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some((gitdir.clone(), gitdir)),
-        Err(_) => None,
-    }
+    crate::gitread::git_dirs(top)
 }
 
 #[cfg(test)]
@@ -1938,7 +1912,7 @@ mod hardening_w2_tests {
         let ids = repo.render_patch_ids(&refs, "--stable").expect("render_patch_ids");
         let delta = rchar().saturating_sub(before);
         assert_eq!(ids.len(), 8, "all 8 non-empty commits must get patch-ids: {ids:?}");
-        assert!(ids.values().all(|id| full_sha(id)), "every patch-id must be a 40-hex hash: {ids:?}");
+        assert!(ids.values().all(|id| oid(id)), "every patch-id must be a 40-hex hash: {ids:?}");
         assert!(delta < 256 * 1024, "render_patch_ids read {delta} B into fleetd thread rchar (expected < 256 KiB kernel-piped)");
     }
 

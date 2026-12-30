@@ -17,10 +17,10 @@ export const descriptor: RungDescriptor = {
   phase: "judge",
   cost: "cheap",
   facts: [
-    "seat.of", "setting:stack.hold_seats", "setting:stack.hold_reads_board",
+    "seat.of", "setting:stack.hold_seats",
     "setting:stack.hold_spawns", "stack.board", "stack.current", "stack.phrase", "stack.layer_index", "stack.named_layers",
     "payload:tool_input", "capacity.read", "capacity.line",
-    "setting:lane_ledger.spawn_note", "lane.spawn_lines",
+    "lane.spawn_lines",
   ],
 };
 
@@ -175,7 +175,7 @@ function layerAnswer(host: Host, text: string, broken: Json): string | null {
 
 /** What the stack read answers, as `got`: the lowest broken layer, or none to hold on. */
 function lowestBroken(host: Host): Map | null {
-  const board = truthy(setting(host, "stack.hold_reads_board", true)) ? host.fact("stack.board") : null;
+  const board = host.fact("stack.board");
   if (board !== null && "raised" in board) return null;
   let got: StackRead | null = board;
   if (got === null) {
@@ -223,6 +223,23 @@ function stackCheck(host: Host, seat: string | null): [Verdict | null, string | 
   return [{ kind: "missing", lines: [line], also: [], switches: ["stack.hold_spawns", "stack.hold_seats"], name: "stack-hold" }, null];
 }
 
+function sayTheLine(reading: Map): boolean {
+  const running = dict(reading["running"]);
+  const count = running !== null ? running["count"] : null;
+  const limit = reading["limit"];
+  const limitWhy = reading["limit_why"];
+  const wall = reading["wall"];
+  // Reading UNKNOWN: count did not read, or the limit is UNKNOWN (limit_why set).
+  if (count === null || count === undefined) return true;
+  if (limitWhy !== null && limitWhy !== undefined) return true;
+  // Pool at its wall.
+  if (truthy(wall)) return true;
+  // No limit (Uncapped): no cap to take the last place of or pass; healthy.
+  if (limit === null || limit === undefined) return false;
+  // Spawn takes the last place or passes the limit.
+  return (count as number) + 1 >= (limit as number);
+}
+
 export function judge(_facts: Facts, host: Host): Verdict {
   const of = host.fact("seat.of");
   if ("not_moved" in of) return { kind: "cannot_decide", why: "not_moved:" + of.not_moved };
@@ -232,10 +249,18 @@ export function judge(_facts: Facts, host: Host): Verdict {
   if (!seat) return note ? { kind: "note", text: note } : ABSTAIN;
   const reading = dict(host.fact("capacity.read", seat));
   if (reading === null) throw new TypeError("the capacity reading is not a dict");
-  const text = host.fact("capacity.line", reading);
-  const lanes = truthy(setting(host, "lane_ledger.spawn_note", true)) ? host.fact("lane.spawn_lines", seat) : [];
-  return {
-    kind: "note",
-    text: text + (note ? "\n" + note : "") + lanes.map((x) => "\n" + x).join(""),
-  };
+  const lanes = host.fact("lane.spawn_lines", seat);
+  if (sayTheLine(reading)) {
+    const text = host.fact("capacity.line", reading);
+    return {
+      kind: "note",
+      text: text + (note ? "\n" + note : "") + lanes.map((x) => "\n" + x).join(""),
+    };
+  }
+  // Capacity line not said: still carry the stack hint and lane spawn lines when present.
+  const parts: string[] = [];
+  if (note) parts.push(note);
+  parts.push(...lanes);
+  if (parts.length === 0) return ABSTAIN;
+  return { kind: "note", text: parts.join("\n") };
 }

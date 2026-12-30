@@ -235,7 +235,8 @@ fn unit_seat(unit: Option<&str>, units: &[String]) -> Option<String> {
 pub fn found(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path) -> Result<Vec<(String, Option<String>)>, ProxyError> {
     let seat = text(record, "seat").ok_or("record names no seat")?;
     let config = realpath(&config_path(record).ok_or_else(|| format!("{seat} has no directory on its record, so no config.yaml names its proxy"))?);
-    let (units, names) = (words(setting, "proxyaddr.units"), words(setting, "proxyaddr.processes"));
+    let units = words(setting, "proxyaddr.units");
+    let names: Vec<String> = ["cli-proxy-api", "cli-proxy-api-devin"].into_iter().map(str::to_owned).collect();
     let entries = std::fs::read_dir(proc_root).map_err(|_| format!("the process table will not read: {}", proc_root.display()))?;
     let mut pids: Vec<(u64, String)> = entries.flatten().filter_map(|e| e.file_name().into_string().ok()).filter_map(|n| n.parse::<u64>().ok().map(|p| (p, n))).collect();
     pids.sort();
@@ -415,8 +416,13 @@ fn check_proxy_build(exe: &str, config: &str, setting: Setting<'_>) -> Result<()
     if !Path::new(exe).is_absolute() { return Err(format!("{PIN} requires an absolute proxy executable path")); }
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("-h").env_clear().current_dir("/");
-    let help = fleetd_infra::child::capped(&mut cmd, None, CALL_TIMEOUT, 8192)
-        .map_err(|e| format!("{PIN}: could not check {exe}: {e}"))?;
+    let help = fleetd_infra::child::capped(&mut cmd, None, CALL_TIMEOUT, 8192).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!("{PIN}: proxy binary {exe} is not installed")
+        } else {
+            format!("{PIN}: could not check {exe}: {e}")
+        }
+    })?;
     let banner = help.out_text();
     let actual = banner.lines().next().filter(|_| help.ok())
         .and_then(|s| s.strip_prefix("CLIProxyAPI Version: "))
@@ -450,6 +456,23 @@ fn restart_lines() -> Vec<String> {
         // The first start counts against the limit too (3 retries + 1 initial start).
         "StartLimitBurst=4".to_owned(),
     ]
+}
+
+/// Resolve a configured proxy executable: expand `~/`, prefer the configured path when present on disk,
+/// otherwise fall back to finding its basename on `path_env` (so `cli-proxy-api` installed on `PATH` works
+/// without editing `seats.proxy_exe`). When absent everywhere, returns the expanded configured path so
+/// downstream missing-binary checks name it clearly.
+fn resolve_proxy_exe_with_path(configured: &str, path_env: Option<&std::ffi::OsStr>) -> String {
+    let expanded = expanduser(configured);
+    if Path::new(&expanded).is_file() {
+        return expanded;
+    }
+    if let Some(base) = Path::new(&expanded).file_name().and_then(|n| n.to_str()) {
+        if let Some(found) = fleetd_infra::cv::which_on(path_env, base) {
+            return found.to_string_lossy().into_owned();
+        }
+    }
+    expanded
 }
 
 /// `proxy.start(...)`: start the seat's own proxy unless one runs, and confirm it is up -> what was done, in words.
@@ -492,11 +515,11 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
         confirm(record, unit, setting, units)?;
         return Ok(format!("started {unit}"));
     }
-    let exe = text(record, "proxy_exe").filter(|e| !e.is_empty())
+    let configured = text(record, "proxy_exe").filter(|e| !e.is_empty())
         .or_else(|| family_exe(record, setting))
         .or_else(|| setting("seats.proxy_exe").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty()))
-        .map(|e| expanduser(&e))
         .ok_or_else(|| format!("{seat} names no proxy exe: record, seats.proxy_exe_families and seats.proxy_exe are all empty"))?;
+    let exe = resolve_proxy_exe_with_path(&configured, std::env::var_os("PATH").as_deref());
     let unit = transient_unit(record);
     let live = LIVE.contains(&active(&unit, units).as_str());
     if live && proxy_port(record).is_some_and(|port| units.answers(port, 1.0)) {
@@ -507,10 +530,10 @@ pub fn start(record: &Map<String, Value>, setting: Setting<'_>, proc_root: &Path
         // A transient unit that holds the name and serves nothing.
         units.run(&argv(&["stop", "--", &unit]));
     }
-    let slice = setting("servicetier.slice").and_then(|v| v.as_str().map(str::to_owned)).filter(|s| !s.is_empty())
-        .ok_or("servicetier.slice has no answer: the transient proxy unit names no slice")?;
+    const SERVICE_TIER_SLICE: &str = "fleet.slice";
+    let slice = SERVICE_TIER_SLICE;
     let bare = unit.strip_suffix(".service").unwrap_or(&unit);
-    let (code, said) = units.run_transient(bare, &exe, &config, &slice, &restart_lines());
+    let (code, said) = units.run_transient(bare, &exe, &config, slice, &restart_lines());
     if code != 0 { return Err(format!("the user manager would not run {exe} for {seat}: {said}")); }
     confirm(record, &unit, setting, units)?;
     Ok(format!("started {bare} ({exe} -config {config})"))
@@ -697,6 +720,14 @@ impl Runner for SystemUnits {
 
 impl Transient for SystemUnits {
     fn run_transient(&self, unit: &str, exe: &str, config: &str, slice: &str, lines: &[String]) -> (i32, String) {
+        let present = if exe.contains('/') {
+            Path::new(exe).is_file()
+        } else {
+            fleetd_infra::cv::which(exe).is_some()
+        };
+        if !present {
+            return (1, format!("proxy binary {exe} is not installed (not found at {exe} or on PATH)"));
+        }
         let mut cmd = std::process::Command::new("systemd-run");
         cmd.args(["--user", "--collect", "--quiet", &format!("--slice={slice}")]);
         for line in lines { cmd.args(["-p", line]); }
@@ -753,5 +784,43 @@ mod hardening_tests {
         let got: Vec<String> = models_in_config(text).into_iter().collect();
         assert_eq!(got, ["claude-opus-5", "gpt-6.3-astra", "morph-ds41f", "morph-dsv41flash-1017", "plain", "up-two"]);
         assert!(models_in_config("host: x\nport: 1\n").is_empty());
+    }
+
+    #[test]
+    fn proxy_exe_falls_back_to_path_and_names_missing_binary() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("proxy-exe-16565-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let bin_dir = root.join("bin");
+        let seat_dir = root.join("seat");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&seat_dir).unwrap();
+        let fake_proxy = bin_dir.join("cli-proxy-api-test-16565");
+        std::fs::write(&fake_proxy, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_proxy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // When configured path is absent, fall back to finding the binary by basename on PATH.
+        let resolved = resolve_proxy_exe_with_path(
+            &root.join("missing-dir/cli-proxy-api-test-16565").to_string_lossy(),
+            Some(bin_dir.as_os_str()),
+        );
+        assert_eq!(resolved, fake_proxy.to_string_lossy(), "must fall back to PATH binary");
+
+        // SystemUnits::run_transient must clearly name a missing proxy binary rather than failing opaquely.
+        let units = SystemUnits::default();
+        let missing = root.join("no-such-cli-proxy-api");
+        let (code, msg) = units.run_transient(
+            "fleet-proxy-test",
+            &missing.to_string_lossy(),
+            &seat_dir.join("config.yaml").to_string_lossy(),
+            "fleet.slice",
+            &[],
+        );
+        assert_ne!(code, 0);
+        assert!(
+            msg.contains("is not installed"),
+            "missing proxy binary must name missing binary, got: {msg}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

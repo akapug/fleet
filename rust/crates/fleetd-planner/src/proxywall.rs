@@ -789,8 +789,7 @@ mod wave3_hardening_tests {
         let dir = std::env::temp_dir().join(format!("g5-pw-w3-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut doc = serde_json::Map::new();
-        doc.insert(ENABLED_KEY.into(), json!(true));
+        let doc = serde_json::Map::new();
         let s = Settings::from_doc(doc);
         let now = 1_800_000_000.0;
         let mut fold = ApiState::new(1800.0);
@@ -802,6 +801,8 @@ mod wave3_hardening_tests {
                 size: None,
                 session: None,
                 held: false,
+                usage_limit: true,
+                account: None,
             })
             .collect();
         fold.seats.insert("seat-a".to_owned(), rows);

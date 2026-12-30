@@ -136,10 +136,12 @@ const DOOR_REFUSAL_PHRASES: [&str; 5] = [
     "that shows the tree;",
 ];
 const SAME_WITHOUT_CHANGE_PHRASE: &str = "would have been the same";
+const CANNOT_BE_SEEN_PHRASE: &str = "cannot be seen";
 pub(crate) const BARE_SEEN_LACK: &str = "missing: the command and its answer. say what you did and what came back, in its own words";
 pub(crate) const DOOR_QUOTE_LACK: &str = "that quotes the closing door's own words, which are no look; leave them out and say what you ran on the live thing and what came back";
 pub(crate) const TREE_TEST_LACK: &str = "that shows the tree; what did you type on the live version, and what came back? (missing: a command that reads the live version; your command and its answer are there)";
 pub(crate) const SAME_OUTPUT_LACK: &str = "a SEEN that says its output would have been the same without the change is no look; exercise the change itself and say what came back";
+pub(crate) const CANNOT_BE_SEEN_LACK: &str = "a SEEN that says the thing cannot be seen is no look; leave out SEEN: to note it, or start with NOT SEEN: <why> to open the row again";
 pub(crate) const GIT_ONLY_LACK: &str = "missing: a command that reads the live version. no live command found: git shows that it is on main, not that it ran. Run it and say what came back; where the criterion is its tests: fab job log JOB and its result line";
 pub(crate) const NO_ANSWER_LACK: &str = "missing: its answer. no quoted answer found: write what came back in double quotes";
 pub(crate) const NO_COMMAND_LACK: &str = "missing: the command. no command found: say what you typed, as you typed it";
@@ -425,9 +427,22 @@ fn has_inspected_record(text: &str, low: &str, allow_test: bool) -> bool {
     has_quoted_span(text) && has_word_run(low, &["record", "transcript", "logfile", "jsonl"])
 }
 
+/// Whether `text` contains `phrase` (ASCII lowercase) outside matched double-quoted spans (`"..."`), so quoting
+/// command output that happens to contain those words is never mistaken for the author's own disclaimer.
+fn unquoted_contains(text: &str, phrase: &str) -> bool {
+    let parts: Vec<&str> = text.split('"').collect();
+    parts.iter().enumerate().any(|(i, part)| {
+        let outside = i % 2 == 0 || i + 1 == parts.len();
+        outside && part.to_ascii_lowercase().contains(phrase)
+    })
+}
+
 fn seen_with_proof_for(text: &str, allow_test: bool, allow_fab_test: bool) -> bool {
     let low = text.to_lowercase();
-    if has_phrase(&low, &DOOR_REFUSAL_PHRASES) || low.contains(SAME_WITHOUT_CHANGE_PHRASE) {
+    if has_phrase(&low, &DOOR_REFUSAL_PHRASES)
+        || low.contains(SAME_WITHOUT_CHANGE_PHRASE)
+        || unquoted_contains(text, CANNOT_BE_SEEN_PHRASE)
+    {
         return false;
     }
     if matches!(answer_of(text), Some(Answer::NotSeen(_))) {
@@ -500,6 +515,21 @@ fn has_answer(text: &str, low: &str) -> bool {
     has_quoted_span(text) || has_arrow_output(text) || has_phrase(low, &ANSWER_MARKERS)
 }
 
+fn bare_token(w: &str) -> &str {
+    w.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+}
+
+fn gone_from_main(words: &[&str]) -> bool {
+    let aux = |w: &str| matches!(bare_token(w), "is" | "are" | "were");
+    words.iter().enumerate().any(|(i, w)| {
+        bare_token(w) == "gone"
+            && ((i >= 1 && aux(words[i - 1]))
+                || (i >= 2 && aux(words[i - 2])))
+            && ((words.get(i + 1).is_some_and(|t| bare_token(t) == "from") && words.get(i + 2).is_some_and(|t| bare_token(t) == "main"))
+                || (words.get(i + 2).is_some_and(|t| bare_token(t) == "from") && words.get(i + 3).is_some_and(|t| bare_token(t) == "main")))
+    })
+}
+
 fn criterion_names_tree(row: &Map<String, Value>) -> bool {
     let entries = match row.get("criteria") {
         Some(Value::Array(entries)) => entries.as_slice(),
@@ -515,7 +545,10 @@ fn criterion_names_tree(row: &Map<String, Value>) -> bool {
     criteria.peek().is_some() && criteria.all(|entry| {
         let Some(text) = entry.as_str() else { return false };
         let low = text.trim().trim_end_matches('.').to_ascii_lowercase();
-        let words: Vec<_> = low.split_whitespace().map(|w| w.trim_matches('`')).collect();
+        let words: Vec<&str> = low.split_whitespace().map(|w| w.trim_matches('`')).collect();
+        if gone_from_main(&words) {
+            return true;
+        }
         match words.as_slice() {
             [_, "stands", "in", path] | [_, "is", "gone", "from", path]
             | [path, "holds" | "contains", "no", _] | [path, "contains", _] => source(path),
@@ -549,6 +582,9 @@ pub(crate) fn seen_lack(row: &Map<String, Value>, text: &str) -> Option<&'static
     }
     if text.to_lowercase().contains(SAME_WITHOUT_CHANGE_PHRASE) {
         return Some(SAME_OUTPUT_LACK);
+    }
+    if unquoted_contains(text, CANNOT_BE_SEEN_PHRASE) {
+        return Some(CANNOT_BE_SEEN_LACK);
     }
     // A blank this program printed, run unfilled: what the door leaves for the closer to say is no look.
     if text.contains("it said \"...\"") || text.contains("it said \"<what came back>\"") {
@@ -595,6 +631,14 @@ pub(crate) fn is_proved_seen_comment(row: &Map<String, Value>, text: &str) -> bo
     proved_answer(row, text) == Some(Answer::Seen)
 }
 
+pub(crate) fn is_proved_look(row: &Map<String, Value>, text: &str, test_counts: bool) -> bool {
+    const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
+    let stripped = text.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+    stripped.starts_with("SEEN:")
+        && answer_of(text) == Some(Answer::Seen)
+        && seen_lack(row, text).is_none_or(|lack| test_counts && lack == TREE_TEST_LACK)
+}
+
 /// Whether the latest proved answer on `row` after `since` is a `NOT SEEN` / `NOT MET` / `SEEN IN PART`.
 pub(crate) fn has_not_seen_since(row: &Map<String, Value>, since: f64) -> bool {
     let Some(comments) = row.get("comments").and_then(Value::as_array) else { return false };
@@ -607,19 +651,49 @@ pub(crate) fn has_not_seen_since(row: &Map<String, Value>, since: f64) -> bool {
         })
 }
 
-/// Extract the awaited event from a comment starting with `"NOT SEEN because: <event>"` (leading whitespace/markup
-/// aside, case-insensitive, non-empty), rejecting any comment that also carries a failure verdict on a later line.
+/// Words that begin an awaited-event look.
+const NOT_SEEN_BECAUSE: &str = "not seen because";
+
+/// Whether the delimiter after `because` stands (a colon or a space), and not a word of its own.
+fn after_because(tail: &str) -> bool {
+    tail.starts_with(|c: char| c == ':' || c.is_whitespace())
+}
+
+/// Whether `reason` is the reason of a `"NOT SEEN because..."` look rather than a wrong end.
+pub(crate) fn is_because_reason(reason: &str) -> bool {
+    const BECAUSE: &str = "because";
+    const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
+    let mut rest = reason;
+    for prefix in NOT_ANSWER_PREFIXES {
+        if rest.get(..prefix.len()).is_some_and(|head| head.eq_ignore_ascii_case(prefix)) {
+            rest = &rest[prefix.len()..];
+            break;
+        }
+    }
+    let low = rest.to_ascii_lowercase();
+    let rest = low.trim_start_matches(|c: char| c.is_whitespace() || ":,;.-".contains(c) || MARKUP.contains(&c));
+    rest.starts_with(BECAUSE) && after_because(&rest[BECAUSE.len()..])
+}
+
+/// Extract the awaited event from a comment starting with `"NOT SEEN because: <event>"` or `"NOT SEEN because
+/// <event>"` (leading whitespace/markup aside, case-insensitive, non-empty), rejecting any comment that also carries
+/// a failure verdict on a later line.
 pub(crate) fn not_seen_because_event(text: &str) -> Option<String> {
     const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
-    const NEEDLE: &str = "not seen because:";
     let stripped = text.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
-    if !stripped.to_ascii_lowercase().starts_with(NEEDLE) {
+    if !stripped.to_ascii_lowercase().starts_with(NOT_SEEN_BECAUSE) {
+        return None;
+    }
+    let tail = &stripped[NOT_SEEN_BECAUSE.len()..];
+    if !after_because(tail) {
         return None;
     }
     if stripped.lines().skip(1).any(|line| wrong_end_reason(line).is_some()) {
         return None;
     }
-    let line = stripped[NEEDLE.len()..].lines().next().unwrap_or("");
+    // The delimiter is ONE char, and `is_whitespace` admits multi-byte ones (NBSP, U+3000): step over it by char,
+    // never by byte, or the slice lands inside a char and panics.
+    let line = tail.char_indices().nth(1).map_or("", |(at, _)| &tail[at..]).lines().next().unwrap_or("");
     let cleaned = line.trim_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
     (!cleaned.is_empty()).then(|| cleaned.chars().take(200).collect())
 }
@@ -643,7 +717,7 @@ pub(crate) fn not_seen_event_since(row: &Map<String, Value>, since: f64) -> Opti
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))?;
     let text = latest.get("text").and_then(Value::as_str)?;
-    if wrong_end_reason(text).is_some_and(|r| !r.to_ascii_lowercase().starts_with("because:")) {
+    if wrong_end_reason(text).is_some_and(|r| !is_because_reason(&r)) {
         return None;
     }
     let event = not_seen_because_event(text)?;
@@ -654,6 +728,17 @@ pub(crate) fn not_seen_event_since(row: &Map<String, Value>, since: f64) -> Opti
 
 pub(crate) fn wrong_end_reason(text: &str) -> Option<String> {
     if let Some(Answer::NotSeen(reason)) = answer_of(text) {
+        let stripped = text.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+        for prefix in NOT_ANSWER_PREFIXES {
+            if let Some(rest) = stripped.strip_prefix(prefix) {
+                let after = rest.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+                let first = after.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
+                if !(after.is_empty() || after.starts_with([':', '-', ',', '.']) || first.eq_ignore_ascii_case("because")) {
+                    return None;
+                }
+                return Some(stripped.lines().next().unwrap_or("").trim().to_owned());
+            }
+        }
         let trimmed = reason.trim();
         return Some(if trimmed.is_empty() { text.trim().to_owned() } else { trimmed.to_owned() });
     }
@@ -692,6 +777,23 @@ pub(crate) fn wrong_end_reason(text: &str) -> Option<String> {
         }
     }
     None
+}
+
+pub(crate) fn not_prefix_note(text: &str) -> bool {
+    const MARKUP: [char; 5] = ['*', '_', '`', '#', '>'];
+    let stripped = text.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+    NOT_ANSWER_PREFIXES.iter().any(|&prefix| {
+        stripped.strip_prefix(prefix).is_some_and(|rest| {
+            !rest.starts_with(char::is_alphanumeric) && {
+                let after = rest.trim_start_matches(|c: char| c.is_whitespace() || MARKUP.contains(&c));
+                after.starts_with(char::is_alphanumeric)
+                    && !after
+                        .split(|c: char| !c.is_ascii_alphanumeric())
+                        .next()
+                        .is_some_and(|word| word.eq_ignore_ascii_case("because"))
+            }
+        })
+    })
 }
 
 /// Specific refusal for the row's latest SEEN/NOT SEEN comment after `since` (tree-only test run or a SEEN that
@@ -1004,6 +1106,9 @@ pub fn live_rows(
         })
         .unwrap_or(false);
         if !is_live {
+            continue;
+        }
+        if crate::fabd_follows(global, Path::new(repo), sha).is_some() {
             continue;
         }
         let title = row.get("title").and_then(Value::as_str).unwrap_or("").trim().to_owned();
@@ -1424,11 +1529,11 @@ mod tests {
         assert_eq!(k.horizon_s, HORIZON_H_DEFAULT * 3600.0);
     }
 
-    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demoqd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demoqd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
-    const NOT_MET: &str = "NOT MET: helper of fleet-demobd-expert, one restart of test agent demoqd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demoqd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demobd-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
+    const PART_SEEN: &str = "SEEN IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:01:18, agent did not arm (my stop order said \"do nothing else\"; my fault), armed 7:03:47 on my ask. Plant 2 (order without that): stopped 7:06:54; through 7:17:17 the keeper typed nothing, no sign in seat-dots.json, watch dead. At 7:11:59 the census wrote beacons/demovd-1225.stopped.json \"beacon reached its own declared cap and exited (cap expiry) inside the re-arm grace\": wrong, it was ended by TaskStop. INFERRED, not proven: the keeper's one line per spell was used by plant 1 (rearm_verify_s 1800). Told: room seats got \"DEAF SEAT demovd-1225 — unreachable for 4m\" (header 7:01 PM) and a mend \"FYI, nothing to do ... no longer PROVEN unreachable (WAKING)\" at 7:11 PM. NOT MET.";
+    const NOT_MET: &str = "NOT MET: helper of fleet-demogd-expert, one restart of test agent demovd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch demovd-1225 --why test\" on it idle, reading where, state and the default Agents page about every 3 s. where/state: \"Listening\" 8:11:32-8:12:37 (exit dialog confirmed 8:12:08); \"Restarting - it is restarting since 2026-12-26T04:11:37Z, asked by fleet-demogd-expert\" 8:12:40-8:12:43; \"Restarting - it is restarting since 2026-12-26T04:12:42Z, asked by seat-wake\" 8:12:46 (the since and asker change); \"Unknown (unresolved: program) - could not resolve program - no process runs under its name, but it was seen in chat 101 s ago (chat.roster_quiet_s 900), so it is not called dead\" 8:12:49-8:12:58, while the new process was already up (first turn 8:12:49, first answer 8:12:51); \"Working\" from 8:13:01, Listening from 8:13:16. Page: no row 8:11:32-8:12:01 (idle, before the exit), then \"Listening\" at every read 8:12:04-8:14:01, never \"Restarting\", also while where and state said Restarting. Never Crashed or Asleep. Not tried: a restart that does not come back.";
 
     const PART_SEEN_LINE: &str = "IN PART on a test agent, server live 3cd00404b322 (the agent's process started under 9b7cac6d9cf7). Plant 1: watch stopped 7:00:34 PM PT 12-25, keeper typed 7:0";
-    const NOT_MET_LINE: &str = "helper of fleet-demobd-expert, one restart of test agent demoqd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
+    const NOT_MET_LINE: &str = "helper of fleet-demogd-expert, one restart of test agent demovd-1225, asked 8:11:32 PM PT 12-25, live 737f9e4f16e3, I ran \"fleet seat relaunch restart";
 
     #[test]
     fn a_partial_look_and_a_seen_before_the_commit_are_no_answer() {
@@ -1505,6 +1610,27 @@ mod tests {
         assert!(!awaits_look(&cured(json!({"created": now - HORIZON_H_DEFAULT * 3600.0 - 1.0, "touched": now})), now), "a touch must not restart the horizon of a cured `next` written past it");
         // The same row with the stamp the door writes when it changes `next`: fresh words still await their look.
         assert!(awaits_look(&cured(json!({"created": now - HORIZON_H_DEFAULT * 3600.0 - 1.0, "touched": now, "next_at": now - 60.0})), now), "cured `next` written inside the horizon awaits its look");
+    }
+
+    #[test]
+    fn a_not_seen_note_on_an_ended_row_is_no_wrong_end() {
+        assert_eq!(wrong_end_reason("NOT SEEN live (no SEEN recorded)"), None);
+        assert_eq!(wrong_end_reason("NOT SEEN: the button is gone"), Some("NOT SEEN: the button is gone".to_owned()));
+        // Kept: the awaited event, the bare prefix, and every punctuation verdict still read as a wrong end.
+        let because = wrong_end_reason("NOT SEEN because the deploy is live").unwrap();
+        assert!(is_because_reason(&because), "{because}");
+        assert_eq!(because, "NOT SEEN because the deploy is live");
+        for text in ["NOT SEEN", "NOT SEEN ", "NOT MET", "NOT SEEN, the button is gone", "NOT SEEN - the button is gone", "NOT SEEN. the button is gone"] {
+            assert!(wrong_end_reason(text).is_some(), "must stay a wrong end: {text}");
+        }
+        // The close door's reader is unchanged: the note still reads as a NOT SEEN answer on an open row.
+        assert!(matches!(answer_of("NOT SEEN live (no SEEN recorded)"), Some(Answer::NotSeen(_))));
+        // The note answer names only the plain-word form.
+        assert!(not_prefix_note("NOT SEEN live (no SEEN recorded)"));
+        assert!(not_prefix_note("NOT MET the page never loaded"));
+        for text in ["NOT SEEN: the button is gone", "NOT SEEN because the deploy is live", "NOT SEEN", "SEEN: I ran it, it said \"ok\"", "a plain comment"] {
+            assert!(!not_prefix_note(text), "must not read as a note: {text}");
+        }
     }
 
     /// danger: false-green: without this a bare SEEN closes work nobody tried.
@@ -1637,6 +1763,27 @@ mod tests {
             json!({"criterion": "git ls-tree origin/main lists queue.rs"}),
         ] {
             assert_eq!(seen_lack(row.as_object().unwrap(), git), None, "{row}");
+        }
+    }
+
+    #[test]
+    fn a_gone_from_main_criterion_counts_a_look_that_read_main() {
+        let cut = json!({"criterion": "the listed 150 files (4934 lines) of piece-03.txt are gone from main and nothing else is deleted, landed with its checks green"});
+        let cut = cut.as_object().unwrap();
+        let seen = r#"SEEN: I ran git ls-tree -r --name-only origin/main | grep -c -F -x -f piece-03.txt, it said "0""#;
+        assert_eq!(seen_lack(cut, seen), None, "{seen}");
+        let live = json!({"criterion": "fleet q shows no such row"});
+        let live = live.as_object().unwrap();
+        assert_eq!(seen_lack(live, seen), Some(GIT_ONLY_LACK), "{seen}");
+        // fleet-democc-devin's read on the first cut: a token carrying punctuation ("main,"), an adverb between the
+        // words ("are now gone from main") and "were" for the aux all missed a bare-token match.
+        for cut in [
+            "the listed files are gone from main, and nothing else is deleted",
+            "the listed files are now gone from main",
+            "the listed files were gone from main",
+        ] {
+            let row = json!({"criterion": cut});
+            assert_eq!(seen_lack(row.as_object().unwrap(), seen), None, "{cut}");
         }
     }
 

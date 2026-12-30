@@ -115,6 +115,7 @@ func (l *LeakSettings) compile(path string) error {
 		if p.re.NumSubexp() > 1 || p.Class == "" {
 			return fmt.Errorf("%s: leak pattern %q needs a class and at most one group (the token)", path, p.Name)
 		}
+		p.lits = requiredLiterals(p.Regex)
 	}
 	if len(l.Patterns) == 0 || l.NamesFileEnv == "" || l.AllowFile == "" || l.IDLen < 8 {
 		return fmt.Errorf("%s: leak needs patterns, names_file_env, allow_file and an id_len of at least 8", path)

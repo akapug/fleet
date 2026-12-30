@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/akapug/fleet/client/internal/jobroot"
 )
 
 func TestCurrentKeptJobRootHonorsSharedIndex(t *testing.T) {
@@ -31,7 +33,7 @@ func TestCurrentKeptJobRootHonorsSharedIndex(t *testing.T) {
 	if err := os.Mkdir(path+".lock", 0700); err != nil {
 		t.Fatal(err)
 	}
-	writeCachedJobRoot(home, "job_new", "/box", nil)
+	_ = jobroot.Write(path, "job_new", "/box", nil)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
@@ -46,7 +48,7 @@ func TestCurrentKeptJobRootHonorsSharedIndex(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	writeCachedJobRoot(home, "job_new", "/box", nil)
+	_ = jobroot.Write(path, "job_new", "/box", nil)
 	data, err = os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)

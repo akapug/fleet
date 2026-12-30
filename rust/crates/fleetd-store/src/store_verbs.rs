@@ -8,8 +8,8 @@ use crate::store_act;
 use crate::store_jit;
 use crate::store_model::{
     act_route, cells, expired, gate_ids, host_generic_words, load_all_rows, lock_dir, parse_entry,
-    publish_entry, read_host_generic_words, routes, scoped_roots, scoped_walk, slug, split_gate,
-    unfuse_keywords, valid_type, write_entry_cas, Fence, Generic, StoreEntry, WriteError,
+    publish_entry, routes, scoped_roots, scoped_walk, slug, split_gate, write_entry_cas,
+    Fence, Generic, StoreEntry, WriteError,
     STATUS_DELETE_ELIGIBLE, STATUS_LIVE, STATUS_PROVISIONAL,
 };
 use crate::store_resolve::{self, Census, Lane};
@@ -24,24 +24,6 @@ use std::time::{Duration, Instant};
 fn read_regular_utf8(path: &Path) -> io::Result<String> {
     String::from_utf8(fleetd_infra::fs::read_regular(path)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-/// Request to add a new store entry.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct AddRequest {
-    pub entry_type: String,
-    pub id: String,
-    pub statement: String,
-    pub keywords: String,
-    pub gloss: String,
-    pub gates: String,
-    pub load_class: String,
-    pub status: String,
-    pub confidence: f64,
-    pub pin: bool,
-    pub project: Option<String>,
-    pub valid_until: String,
-    pub body: String,
 }
 
 /// A live store rule whose `seen_on` foreign-program version differs from the version observed now.
@@ -110,27 +92,17 @@ pub struct DoctorReport {
     /// Entry files the roots hold; `files_scanned + unscanned`.
     pub files_total: usize,
     pub files_scanned: usize,
-    /// Files left unread when `store.doctor_deadline_ms` ran out: no verdict covers them.
+    /// Files left unread when the scan deadline ran out: no verdict covers them.
     pub unscanned: usize,
-    /// The deadline this scan ran under (`store.doctor_deadline_ms`).
+    /// The deadline this scan ran under (ms).
     pub deadline_ms: u64,
     pub unreadable_files: Vec<String>,
     pub unparseable_files: Vec<String>,
     pub ok: bool,
 }
 
-/// `store.doctor_deadline_ms`'s shipped default (settings/shipped_fleet.json; parity-pinned by
-/// `doctor_deadline_default_matches_the_shipped_catalog`). A raw `<state>/settings.json` override wins.
+/// How long one `store doctor` may scan before it answers with what it found (ms).
 pub const DEFAULT_DOCTOR_DEADLINE_MS: u64 = 10_000;
-
-/// How long one `store doctor` may scan before it answers with what it found: `store.doctor_deadline_ms`, else
-/// [`DEFAULT_DOCTOR_DEADLINE_MS`]. Read per call.
-pub fn doctor_deadline_ms(state_root: &Path) -> u64 {
-    crate::settings::products::host_setting(state_root, "store.doctor_deadline_ms")
-        .and_then(|v| v.as_u64())
-        .filter(|&ms| ms > 0)
-        .unwrap_or(DEFAULT_DOCTOR_DEADLINE_MS)
-}
 
 /// Verb error type.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -280,8 +252,8 @@ fn capture_replay(
             generic,
             lane,
             Census::load(state_root),
-            store_resolve::rank_multi(state_root),
-            store_resolve::reply_max_chars(state_root),
+            store_resolve::RANK_MULTI,
+            store_resolve::REPLY_MAX_CHARS,
         )
     });
     for (raw, want, case) in parsed {
@@ -312,163 +284,32 @@ fn capture_replay(
     Ok(CaptureReceipt { fires: capture.fires.len(), quiet: capture.quiet.len() })
 }
 
-/// `store add` with capture replay, write-time supersession links, and explicit `force_new` opt-out
-/// for the versioned-sibling conflict guard (`<base>-vN` while `<base>`/`<base>-vM` is live).
-pub fn add_captured_with_options(
+/// Replay and persist the exact CLI row, including provenance and evidence. The command has
+/// already resolved supersession and put the validated target directory in entry.path.
+pub(crate) fn add_prepared(
     state_root: &Path,
-    req: AddRequest,
+    mut entry: StoreEntry,
+    project: Option<&str>,
     capture: &Capture,
-    supersedes: &[String],
-    force_new: bool,
+    resolved_targets: &[StoreEntry],
     now: f64,
 ) -> Result<(StoreEntry, String, CaptureReceipt), VerbError> {
-    let mut etype = req.entry_type.trim().to_ascii_lowercase();
-    if etype == "premise" {
-        etype = "prior".to_string();
-    }
-    if !valid_type(&etype) {
-        return Err(VerbError::InvalidArg(format!("unknown entry type: {}", req.entry_type)));
-    }
-    let id_slug = slug(&req.id);
-    if id_slug.is_empty() {
+    if entry.slug.is_empty() {
         return Err(VerbError::InvalidArg("id must not be empty".into()));
     }
-    if req.statement.trim().is_empty() {
-        return Err(VerbError::InvalidArg("statement must not be empty".into()));
-    }
-    if !req.valid_until.trim().is_empty() && time::iso_epoch(&req.valid_until).is_none() {
-        return Err(VerbError::InvalidArg(format!("invalid valid_until: {}", req.valid_until)));
-    }
-    let status = if req.status.trim().is_empty() {
-        STATUS_PROVISIONAL.to_string()
-    } else {
-        req.status.trim().to_ascii_lowercase()
-    };
-    let load_class = if matches!(req.load_class.as_str(), "always" | "jit" | "dormant") {
-        req.load_class
-    } else {
-        "jit".to_string()
-    };
-    let dir = match req.project.as_deref().filter(|p| !p.trim().is_empty()) {
-        Some(proj) => {
-            if !crate::store_scope::valid_project(proj) {
-                return Err(VerbError::InvalidArg(format!("invalid project name {proj:?}")));
-            }
-            state_root
-                .parent()
-                .ok_or_else(|| VerbError::InvalidArg("state_root has no parent fleet_home".into()))?
-                .join(proj)
-        }
-        None => state_root.to_path_buf(),
-    };
-    let mut resolved_targets: Vec<StoreEntry> = Vec::new();
-    let mut seen_targets: HashSet<(String, String)> = HashSet::new();
-    for raw in supersedes {
-        for tok in raw.split(',') {
-            let trimmed = tok.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some(found) = crate::store_cmd_read::find_typed(
-                state_root,
-                trimmed,
-                req.project.as_deref(),
-                None,
-                now,
-            ) else {
-                return Err(VerbError::NotFound(format!("supersedes target '{trimmed}' not found")));
-            };
-            if found.entry_type == etype && found.slug == id_slug {
-                return Err(VerbError::InvalidArg(format!(
-                    "entry '{}' cannot supersede itself",
-                    req.id.trim()
-                )));
-            }
-            if seen_targets.insert((found.entry_type.clone(), found.slug.clone())) {
-                resolved_targets.push(found);
-            }
-        }
-    }
-    let supersedes_csv = resolved_targets
-        .iter()
-        .map(|e| e.id.as_str())
-        .collect::<Vec<_>>()
-        .join(", ");
-    if !force_new
-        && matches!(status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL)
-        && matches!(etype.as_str(), "prior" | "heuristic" | "reference")
-    {
-        let rows = load_all_rows(state_root, req.project.as_deref(), now);
-        if let Some(old) = store_resolve::find_versioned_conflict(
-            &rows,
-            &etype,
-            &id_slug,
-            &seen_targets,
-            req.project.as_deref(),
-            now,
-        ) {
-            return Err(VerbError::Refused(format!(
-                "'{}' conflicts with active versioned sibling '{}' [{} {}] — pass supersedes or force_new=true",
-                req.id.trim(),
-                old.id,
-                etype,
-                old.source_root
-            )));
-        }
-    }
-    let ts = time::iso_utc(now).unwrap_or_default();
-    let scope = req.project.as_deref().filter(|p| !p.is_empty()).map_or_else(|| "global".to_string(), |p| format!("project:{p}"));
-    let statement = req.statement.trim().to_string();
-    let moves = if etype == "heuristic" { statement.clone() } else { String::new() };
-    let host_words = read_host_generic_words(state_root)?;
-    let keywords = unfuse_keywords(&req.keywords, Generic::new(&host_words).of(etype == "heuristic"))
-        .unwrap_or_else(|| req.keywords.trim().to_string());
-    let mut entry = StoreEntry {
-        entry_type: etype,
-        id: req.id.trim().to_string(),
-        slug: id_slug,
-        legacy: false,
-        term_scope: scope.clone(),
-        status,
-        statement,
-        moves,
-        gloss: req.gloss.trim().to_string(),
-        keywords,
-        alias_triggers: String::new(),
-        canonical: String::new(),
-        gates: req.gates.trim().to_string(),
-        gate_probes: String::new(),
-        confidence: req.confidence.clamp(0.0, 1.0),
-        load_class,
-        pin: req.pin,
-        project: req.project.clone().unwrap_or_default(),
-        scope,
-        source_root: if req.project.is_some() { "project" } else { "fleet-global" }.to_string(),
-        path: dir.clone(),
-        valid_until: req.valid_until.trim().to_string(),
-        stated_ts: ts.clone(),
-        last_updated: ts,
-        evidence: Vec::new(),
-        superseded_by: String::new(),
-        retracted_reason: String::new(),
-        owner_said: String::new(),
-        body: req.body,
-        display: Default::default(),
-    };
-    entry.display.supersedes = supersedes_csv;
-    let receipt = capture_replay(state_root, &entry, req.project.as_deref(), capture, now)?;
+    let receipt = capture_replay(state_root, &entry, project, capture, now)?;
     // Empty expected_sha256 enforces create-only CAS (fails if file already exists).
-    let (path, digest) = write_entry_cas(&dir, &entry, Some(""))?;
+    let (path, digest) = write_entry_cas(&entry.path, &entry, Some(""))?;
     entry.path = path;
     if matches!(entry.status.as_str(), STATUS_LIVE | STATUS_PROVISIONAL) {
-        for old in &resolved_targets {
+        for old in resolved_targets {
             if !store_resolve::should_tombstone_target(&entry, old) {
                 continue;
             }
             // The tombstone writes through the same fence-and-one-read the add itself uses: the row
             // that is edited and the hash the CAS judges are the same bytes, and no fenced writer can
             // land between that read and this write.
-            let root = scoped_roots(state_root, &BTreeMap::new(), req.project.as_deref())
+            let root = scoped_roots(state_root, &BTreeMap::new(), project)
                 .into_iter()
                 .find(|r| r.name == old.source_root)
                 .ok_or_else(|| {
@@ -509,8 +350,7 @@ pub fn add_captured_with_options(
 pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue> {
     let rows = load_all_rows(state_root, project, now);
     let generic = Generic::new(&host_generic_words(state_root));
-    let sup_statuses = crate::store_settings::superseded_statuses(state_root);
-    let routing_cap = crate::store_settings::routing_confidence_cap(state_root);
+    let routing_cap = crate::store_settings::ROUTING_CONFIDENCE_CAP;
     let known_slugs: HashSet<String> = rows.iter().map(|e| e.slug.clone()).collect();
     let superseded = store_resolve::superseded_row_indices(&rows, project, now);
     let superseded_global = project
@@ -599,7 +439,7 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
             }
         }
         let status_low = e.status.trim().to_ascii_lowercase();
-        if sup_statuses.iter().any(|s| s == &status_low) {
+        if crate::store_settings::SUPERSEDED_STATUSES.contains(&status_low.as_str()) {
             let succ = if !e.display.replaced_by.trim().is_empty() {
                 e.display.replaced_by.trim()
             } else {
@@ -637,7 +477,7 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
         }
         if is_active
             && e.entry_type == "prior"
-            && crate::store_settings::is_routing_prior(state_root, &e.statement, &e.keywords)
+            && crate::store_settings::is_routing_prior(&e.statement, &e.keywords)
         {
             if e.confidence > routing_cap + 1e-9 {
                 push(
@@ -668,10 +508,14 @@ pub fn lint(state_root: &Path, project: Option<&str>, now: f64) -> Vec<LintIssue
     issues
 }
 
-/// `store doctor`: inspect roots for unreadable/unparseable files, within `store.doctor_deadline_ms`. Writers fence a
+/// `store doctor`: inspect roots for unreadable/unparseable files, within [`DEFAULT_DOCTOR_DEADLINE_MS`]. Writers fence a
 /// directory inode through fleetd-infra, so there is no lock file to go stale and nothing for `--fix` to remove.
 pub fn doctor(state_root: &Path, project: Option<&str>, _fix: bool) -> DoctorReport {
-    let ms = doctor_deadline_ms(state_root);
+    doctor_with_deadline(state_root, project, DEFAULT_DOCTOR_DEADLINE_MS)
+}
+
+/// [`doctor`] with an explicit deadline in milliseconds.
+pub(crate) fn doctor_with_deadline(state_root: &Path, project: Option<&str>, ms: u64) -> DoctorReport {
     let deadline = Instant::now() + Duration::from_millis(ms);
     doctor_until(state_root, project, deadline, ms)
 }
@@ -723,20 +567,7 @@ mod fail_closed_read_tests {
     use std::fs;
     use std::os::unix::fs::symlink;
 
-    /// The deadline the doctor falls back to is the shipped catalog's, so the constant can never drift from
-    /// `settings/shipped_fleet.json` unnoticed.
-    #[test]
-    fn doctor_deadline_default_matches_the_shipped_catalog() {
-        let cat = crate::settings::catalog::Catalog::shipped_fleet();
-        let default = cat
-            .entry("store.doctor_deadline_ms")
-            .and_then(|v| v.get("default"))
-            .and_then(crate::settings::val::as_i64)
-            .expect("store.doctor_deadline_ms default");
-        assert_eq!(default as u64, DEFAULT_DOCTOR_DEADLINE_MS);
-    }
-
-    /// A scan the deadline cuts names what it read and what it left, and is never ok; the deadline is the setting read at the call.
+    /// A scan the deadline cuts names what it read and what it left, and is never ok.
     #[test]
     fn a_doctor_cut_by_its_deadline_is_partial_never_ok() {
         let dir = std::env::temp_dir().join(format!("g5-verbs-doctor-cut-{}", std::process::id()));
@@ -755,8 +586,7 @@ mod fail_closed_read_tests {
         assert_eq!((cut.files_total, cut.files_scanned, cut.unscanned, cut.deadline_ms), (5, 0, 5, 7));
         assert!(!cut.ok, "a partial scan must never read ok: {cut:?}");
 
-        fs::write(dir.join("settings.json"), r#"{"store.doctor_deadline_ms": 250}"#).unwrap();
-        let set = doctor(&dir, None, false);
+        let set = doctor_with_deadline(&dir, None, 250);
         assert_eq!((set.files_total, set.unscanned, set.deadline_ms), (5, 0, 250), "{set:?}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -787,42 +617,22 @@ mod fail_closed_read_tests {
         let dir = std::env::temp_dir().join(format!("g5-verbs-reply-replay-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("premises")).unwrap();
-        let req = AddRequest {
-            entry_type: "prior".into(),
-            id: "no-handback-replay-test".into(),
-            statement: "check owner words before handing back".into(),
-            keywords: "route:arrival.reply, answer:asked, your call".into(),
-            gloss: String::new(),
-            gates: String::new(),
-            load_class: String::new(),
-            status: "live".into(),
-            confidence: 0.9,
-            pin: false,
-            project: None,
-            valid_until: String::new(),
-            body: String::new(),
+        let add = |id: &str, cases: &[&str]| {
+            let row = format!("{id} | check owner words before handing back | 0.9 | route:arrival.reply, answer:asked, your call");
+            let mut args = vec!["prior", row.as_str()];
+            args.extend_from_slice(cases);
+            crate::store_cmd_write::cmd_add(&dir, &args, None, "tester", 1_800_000_000.0)
         };
-        let ok_cap = Capture {
-            fires: vec!["Summary line.\nYour call on this.".into()],
-            quiet: vec![
-                "Summary line.\nASKED: checked owner-words.\nYour call on this.".into(),
-                "Your call on this.".into(),
-            ],
-        };
-        let (_, _, receipt) = add_captured_with_options(&dir, req.clone(), &ok_cap, &[], false, 1_800_000_000.0)
-            .expect("multi-line without ASKED fires; ASKED and single-line stay quiet");
-        assert_eq!((receipt.fires, receipt.quiet), (1, 2));
-        let bad_cap = Capture { fires: vec!["Your call on this.".into()], quiet: vec![] };
-        let err = add_captured_with_options(
-            &dir,
-            AddRequest { id: "no-handback-replay-test-2".into(), ..req },
-            &bad_cap,
-            &[],
-            false,
-            1_800_000_000.0,
-        )
-        .expect_err("single-line --fires must fail when answer:asked requires is_report");
-        assert!(format!("{err:?}").contains("--fires case did not reach"), "{err:?}");
+        let (out, err, rc) = add("no-handback-replay-test", &[
+            "--fires", "Summary line.\nYour call on this.",
+            "--quiet", "Summary line.\nASKED: checked owner-words.\nYour call on this.",
+            "--quiet", "Your call on this.",
+        ]);
+        assert_eq!(rc, 0, "{err}");
+        assert!(out.contains("1/1 fires reached it, 2/2 quiet stayed silent"), "{out}");
+        let (_, err, rc) = add("no-handback-replay-test-2", &["--fires", "Your call on this."]);
+        assert_ne!(rc, 0, "single-line --fires must fail when answer:asked requires is_report");
+        assert!(err.contains("--fires case did not reach"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

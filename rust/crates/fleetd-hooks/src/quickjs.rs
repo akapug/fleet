@@ -43,13 +43,8 @@ pub enum Intrinsics {
     Full,
 }
 
+/// The setting the CPU wall bound is read from (`fleetd-rulehost/src/host.rs:31-37`).
 pub const WALL_BUDGET_KEY: &str = "hooks.rulehost.wall_budget_us";
-pub const STEP_BUDGET_KEY: &str = "hooks.rulehost.max_steps";
-/// The patterns a world keeps compiled (prelude.js `compiledOnce`): a rule's `new RegExp(text, flags)` compiles once per
-/// world, not once per call. 0 turns the cache off: the world keeps the built-in RegExp, unwrapped (the rollback).
-pub const REGEXP_CACHE_KEY: &str = "hooks.rulehost.regexp_cache_max";
-/// Milliseconds of CPU one rule file may take to load when the server starts ([`QuickJsLimits::start_load_us`]).
-pub const START_LOAD_KEY: &str = "hooks.rulehost.start_load_cpu_ms";
 /// How the error of a load its CPU limit stopped begins: the host tries such a load once more, and no other failed load.
 pub const LOAD_PAST_WALL: &str = "the load was stopped: past its wall budget";
 pub const SETTLE_WALL_US: u64 = 1_000_000;
@@ -68,8 +63,8 @@ pub struct QuickJsLimits {
     pub compile_wall_multiplier: u64,
     /// Floor (in microseconds) for rule compilation wall time.
     pub compile_min_wall_us: u64,
-    /// CPU microseconds one rule file may take to load at the server's start ([`START_LOAD_KEY`]), on the clock of the
-    /// thread that loads it; never less than a load at any other time gets.
+    /// CPU microseconds one rule file may take to load at the server's start (15 s default), on the clock of the thread
+    /// that loads it; never less than a load at any other time gets.
     pub start_load_us: u64,
     /// Maximum serialized JSON byte length of a single fact answer.
     pub max_fact_json_bytes: usize,
@@ -82,7 +77,7 @@ pub struct QuickJsLimits {
     pub grace_us: u64,
     /// Maximum still-running abandoned threads before refusing new threads (`host.rs:61`).
     pub max_abandoned: u64,
-    /// Patterns built from text one world keeps compiled ([`REGEXP_CACHE_KEY`]); the cache empties when full. 0 leaves the
+    /// Patterns built from text one world keeps compiled (64 default); the cache empties when full. 0 leaves the
     /// world's RegExp the engine's own, the path before the cache.
     pub regexp_cache_max: usize,
     /// Milliseconds past a call's cap ([`crate::apart::call_cap`]) a lane keeps the rule thread it stopped waiting for
@@ -141,14 +136,6 @@ impl QuickJsLimits {
         };
         Self {
             wall_us: read(WALL_BUDGET_KEY, self.wall_us),
-            steps: read(STEP_BUDGET_KEY, self.steps),
-            start_load_us: read(START_LOAD_KEY, self.start_load_us / 1000).saturating_mul(1000),
-            // 0 is a value here, not a missing one: it is the rollback, the built-in RegExp with no cache (prelude.js).
-            regexp_cache_max: match lookup(REGEXP_CACHE_KEY).and_then(|value| value.as_u64()) {
-                Some(value) => usize::try_from(value).unwrap_or(usize::MAX),
-                None => self.regexp_cache_max,
-            },
-            cap_settle_ms: self.cap_settle_ms,
             ..self
         }
     }
@@ -2054,7 +2041,7 @@ impl Engine for QuickJsEngine {
     fn compile_at_start(&self, file: &str, source: &str) -> Result<Compiled, String> {
         let wall_us = self.config.limits.start_load_us.max(compile_wall_us(&self.config.limits));
         self.compile_within(file, source, wall_us).map_err(|why| match why.strip_prefix(LOAD_PAST_WALL) {
-            Some(_) => format!("{LOAD_PAST_WALL} of {} ms of CPU ({START_LOAD_KEY})", wall_us / 1000),
+            Some(_) => format!("{LOAD_PAST_WALL} of {} ms of CPU", wall_us / 1000),
             None => why,
         })
     }

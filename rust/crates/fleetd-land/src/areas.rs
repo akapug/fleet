@@ -121,6 +121,13 @@ impl Areas {
         self.all.values().filter(|a| !a.unread.is_empty()).max_by_key(|a| a.owed_ms(now_ms))
     }
 
+    /// Every area that holds changes, the owed by the most first.
+    fn owed_by_the_most(&self, now_ms: u64) -> Vec<&Area> {
+        let mut all: Vec<&Area> = self.all.values().filter(|a| !a.unread.is_empty()).collect();
+        all.sort_by_key(|a| std::cmp::Reverse(a.owed_ms(now_ms)));
+        all
+    }
+
     /// The line of `fleet land heads`.
     pub fn line(&self, now_ms: u64) -> Option<String> {
         let waiting = self.all.values().filter(|a| !a.unread.is_empty()).count();
@@ -156,24 +163,36 @@ impl Areas {
     pub fn due(&self, last: Option<&Ask>, now_ms: u64, every_ms: u64, deadline_ms: u64, pick: &mut dyn FnMut(&Area, &[String]) -> Option<String>) -> Option<Ask> {
         let answered = |a: &Ask, area: &Area| area.read.as_ref().is_some_and(|(_, at)| *at >= a.at_ms);
         let open = last.and_then(|a| Some((a, self.all.get(&a.area).filter(|area| !answered(a, area))?)));
-        let (area, mut passed) = match open {
+        let (first, mut passed) = match open {
             Some((a, _)) if now_ms < a.at_ms.saturating_add(deadline_ms) => return None,
             Some((a, area)) => (area, a.passed.iter().chain([&a.seat]).cloned().collect()),
             None if last.is_some_and(|a| now_ms < a.at_ms.saturating_add(every_ms)) => return None,
             None => (self.owed(now_ms)?, Vec::new()),
         };
-        let mut seat = pick(area, &passed);
-        if seat.is_none() {
-            passed = passed.pop().into_iter().collect();
-            seat = pick(area, &passed);
+        // One reader of one area, past those given: one reader alone is asked again, and then the round goes on.
+        // The round is the old body of `due`, unchanged: past every reader it resets `passed` to the last one asked and
+        // asks again, and with a single reader left it asks that reader alone.
+        let mut asked = |area: &Area, passed: &mut Vec<String>| -> Option<String> {
+            let mut seat = pick(area, passed);
+            if seat.is_none() {
+                *passed = passed.pop().into_iter().collect();
+                seat = pick(area, passed);
+            }
+            // One reader alone is asked again.
+            if seat.is_none() {
+                passed.clear();
+                seat = pick(area, passed);
+            }
+            seat
+        };
+        if let Some(seat) = asked(first, &mut passed) {
+            return Some(Ask { area: first.folder.clone(), seat, at_ms: now_ms, passed });
         }
-        // One reader alone is asked again.
-        if seat.is_none() {
-            passed.clear();
-            seat = pick(area, &passed);
-        }
-        let seat = seat?;
-        Some(Ask { area: area.folder.clone(), seat, at_ms: now_ms, passed })
+        // The one owed the most has nobody who may answer now: go on to the next that holds changes, owed by the most too.
+        let others: Vec<&Area> = self.owed_by_the_most(now_ms).into_iter().filter(|a| a.folder != first.folder).collect();
+        let mut passed = Vec::new();
+        let found = others.into_iter().find_map(|area| asked(area, &mut passed).map(|seat| (area, seat)));
+        found.map(|(area, seat)| Ask { area: area.folder.clone(), seat, at_ms: now_ms, passed })
     }
 
     /// The words of the question.

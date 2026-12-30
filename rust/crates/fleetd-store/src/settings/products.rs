@@ -33,47 +33,16 @@ pub fn running_release_root() -> Option<PathBuf> {
 }
 
 pub fn resolve_culture_dir(global: &Path, name: &str, release_root: Option<&Path>) -> Option<PathBuf> {
-    resolve_culture_dir_with_doc(global, name, release_root, None)
-}
-
-fn resolve_culture_dir_with_doc(
-    global: &Path,
-    name: &str,
-    release_root: Option<&Path>,
-    known_own_doc: Option<Option<&Value>>,
-) -> Option<PathBuf> {
     if !catalog::is_valid_culture_name(name) { return None; }
     let rel = release_root.map(Path::to_path_buf).or_else(running_release_root);
     if let Some(p) = rel.as_ref().map(|r| r.join("culture").join(name)).filter(|p| p.is_dir()) { return Some(p); }
-    let loaded;
-    let doc = match known_own_doc {
-        Some(opt) => opt,
-        None => {
-            loaded = read_file_shared(&global.join(CONFIG)).0;
-            loaded.as_deref()
-        }
-    };
-    let installed = doc
-        .and_then(|d| d.get("culture.installed_dir").and_then(Value::as_str).map(str::trim)
-            .filter(|s| !s.is_empty() && !matches!(*s, "." | "..") && !s.contains(['/', '\\'])).map(str::to_owned))
-        .unwrap_or_else(|| "cultures".to_string());
-    let p = global.join(installed).join(name);
+    let p = global.join("cultures").join(name);
     if p.is_dir() { return Some(p); }
     (name != "plain").then(|| rel.as_ref().map(|r| r.join("contrib/cultures").join(name))).flatten().filter(|p| p.is_dir())
 }
 
 pub fn resolve_culture_part(global: &Path, name: &str, kind: &str, release_root: Option<&Path>) -> Option<PathBuf> {
-    resolve_culture_part_with_doc(global, name, kind, release_root, None)
-}
-
-fn resolve_culture_part_with_doc(
-    global: &Path,
-    name: &str,
-    kind: &str,
-    release_root: Option<&Path>,
-    known_own_doc: Option<Option<&Value>>,
-) -> Option<PathBuf> {
-    let dir = resolve_culture_dir_with_doc(global, name, release_root, known_own_doc)?;
+    let dir = resolve_culture_dir(global, name, release_root)?;
     let rel = match read_file_shared(&dir.join("culture.json")) {
         (Some(doc), None) => doc.get("carries")?.get(kind)?.as_str().map(str::trim).filter(|s| !s.is_empty())
             .map(Path::new).filter(|p| p.components().all(|c| matches!(c, std::path::Component::Normal(_))))?.to_path_buf(),
@@ -87,9 +56,9 @@ fn read_culture_settings_with_doc(
     global: &Path,
     name: &str,
     release_root: Option<&Path>,
-    own_doc: Option<&Value>,
+    _own_doc: Option<&Value>,
 ) -> Option<Arc<Value>> {
-    read_file_shared(&resolve_culture_part_with_doc(global, name, "settings", release_root, Some(own_doc))?).0
+    read_file_shared(&resolve_culture_part(global, name, "settings", release_root)?).0
 }
 
 pub const FLEET_USAGE: &str = "settings get [KEY] [--json] | (alone, or with --json: the choices a person makes, by group) | explain [KEY [--seat S]] | search WORDS... | diff | history [KEY] [--last N] [--json] | stale [--days N] | set KEY VALUE --because TEXT [--empty] [--replace] [--until TIME] [--pin] | set KEY [--add WORD]... [--drop WORD]... --because TEXT [--until TIME] [--pin] (a words key: only these words change, and the list keeps its end; a VALUE that takes out words another writer put there needs --replace; subagent_cap.by_family --drop NAME takes out NAME's word) | revert KEY --because TEXT [--default] (KEY: the value set before; --default: the shipped one); a write leaving a key's duty adds --held-by HOLDER or --accept-loss WHY";
@@ -139,30 +108,62 @@ impl std::fmt::Display for ResolveError {
 impl std::error::Error for ResolveError {}
 
 pub fn until_of(source: &str) -> Option<String> {
-    if source.ends_with(" expired)") {
-        return None;
-    }
-    source.split_once(" until ").map(|(_, rest)| rest.to_owned())
+    // An ended local write can reveal a sibling override with its own live deadline.
+    let (_, rest) = source.split_once(" until ")?;
+    Some(rest.split_once(timed::ENDED).map_or(rest, |(end, _)| end).to_owned())
 }
 
 impl Resolved {
-    /// From the lookup's own `(value, source)`: the layer the source names, and the instant it ends at when the
-    /// source carries one that is not a lapsed dose's expired note.
+    /// From the lookup's own `(value, source)`: the layer the source names, and the instant it ends at.
     pub(super) fn of(key: &str, value: Value, source: String) -> Self {
-        let ended = source.ends_with(" expired)");
-        let base = match source.split_once(" until ") {
-            Some((base, _)) if !ended => base.to_owned(),
-            _ => source.trim_end_matches(" expired)").to_owned(),
-        };
-        let until = until_of(&source);
+        let base = source.split_once(" until ").map_or(source.as_str(), |(base, _)| base);
+        let (layer, until) = (Product::layer_of(base), until_of(&source));
         Self {
             key: key.to_owned(),
             value: val::to_serde(&value),
-            layer: Product::layer_of(&base),
+            layer,
             source,
             until,
         }
     }
+}
+
+/// One key present in `settings.json` (host or per-project override) that this release's catalog no longer knows:
+/// the key name, optional project scope, the user's stored value (`val::repr_py`), and what now stands in its place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnreadEntry {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    pub had: String,
+    pub now: String,
+}
+
+impl UnreadEntry {
+    /// Display name: `KEY` for host overrides, `KEY (project NAME)` for per-project overrides.
+    pub fn label(&self) -> String {
+        match self.project.as_deref() {
+            Some(p) => format!("{} (project {p})", self.key),
+            None => self.key.clone(),
+        }
+    }
+
+    /// Concise per-key description: `NAME (you had VALUE, it is now VALUE2)`.
+    pub fn summary(&self) -> String {
+        format!("{} (you had {}, it is now {})", self.label(), self.had, self.now)
+    }
+}
+
+/// Format one clear notice line naming every dropped/retired set key with its old and new value, or `None` when empty.
+pub fn format_unread_notice(entries: &[UnreadEntry]) -> Option<String> {
+    if entries.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = entries.iter().map(UnreadEntry::summary).collect();
+    Some(format!(
+        "These settings of yours no longer exist in this version: {}",
+        items.join("; ")
+    ))
 }
 
 /// One product (`fleet` or `fab`) with its catalog, override path, sibling path, and state root.
@@ -220,13 +221,14 @@ impl Product {
     }
 
     /// Why `key` is no key of this product: read in another place or retired here, or the sibling product's own key
-    /// with the command that sets it there, or none. A key in the wrong product's file has no reader.
-    pub fn not_a_key(&self, key: &str) -> String {
-        self.known_elsewhere(key).unwrap_or_else(|| format!("{} settings explain lists them", self.name))
+    /// with the command that does what was asked there, or none. A key in the wrong product's file has no reader. `sub`
+    /// is the verb asked of this product: who reads is told how to read it there, who changes it, how to change it.
+    pub fn not_a_key(&self, key: &str, sub: &str) -> String {
+        self.known_elsewhere(key, sub).unwrap_or_else(|| format!("{} settings explain lists them", self.name))
     }
 
     /// [`Self::not_a_key`] where the catalogs know the key, else None.
-    pub(super) fn known_elsewhere(&self, key: &str) -> Option<String> {
+    pub(super) fn known_elsewhere(&self, key: &str, sub: &str) -> Option<String> {
         if let Some(why) = self.cat.absent_why(key) {
             return Some(why);
         }
@@ -235,7 +237,11 @@ impl Product {
             _ => ("fleet", Catalog::cached_fleet()),
         };
         let canon = sibling.1.resolve_key(key)?;
-        Some(format!("it is {0}'s: nothing reads it from {1}'s file; `{0} settings set {canon} VALUE --because TEXT`", sibling.0, self.name))
+        let head = format!("it is {0}'s: nothing reads it from {1}'s file; ", sibling.0, self.name);
+        Some(match sub {
+            "get" | "explain" | "history" => format!("{head}`{0} settings {sub} {canon}`", sibling.0),
+            _ => format!("{head}`{0} settings set {canon} VALUE --because TEXT`", sibling.0),
+        })
     }
 
     pub fn project_override_path(&self, project: &str) -> Option<PathBuf> {
@@ -275,6 +281,7 @@ impl Product {
             .map_err(|e| format!("corrupt {}: {e}", p.display()))
     }
 
+    // writes: fleet's own
     pub fn bump_version(&self) -> Result<i64, String> {
         let next = self.version()? + 1;
         let p = self.state_root.join(VERSION_FILE);
@@ -449,7 +456,8 @@ impl Product {
             if let Some(hit) = pick_valid(doc, format!("project {proj} override"), true) { return Some(hit); }
         }
 
-        let ended = own_doc.and_then(|doc| timed::expired_note(doc, canon, now)).unwrap_or_default();
+        // A timed write the clock ended reads as what answers without it, named with its end on every layer's source below.
+        let ended = own_doc.and_then(|doc| timed::ended_note(doc, canon, now)).unwrap_or_default();
         let named = |(v, src): (Value, String)| (v, format!("{src}{ended}"));
         if let Some(doc) = own_doc {
             if let Some((raw, until)) = self.pick_from_doc(doc, canon, entry, now) {
@@ -657,23 +665,16 @@ impl Product {
     /// `src` as a person is shown it: a live end (`... until T`) says what the key reads after it, the value the dose
     /// replaced or the default.
     pub fn source_said(&self, key: &str, project: Option<&str>, src: &str) -> String {
-        let after = src.split_once(" until ")
-            .and_then(|(_, end)| fleetd_infra::settings_until::parse_until_str(end))
+        let after = until_of(src).as_deref()
+            .and_then(fleetd_infra::settings_until::parse_until_str)
             .and_then(|at| self.lookup_at(key, project, at + 1.0));
         match after {
             Some((v, from)) => {
                 let default = if from.starts_with("default") { "the default " } else { "" };
                 format!("{src}, then {default}{}", val::repr_py(&v))
             }
-            None => self.source_plain(src),
+            None => src.to_string(),
         }
-    }
-
-    fn source_plain(&self, src: &str) -> String {
-        if self.name == "fab" && src == "default" {
-            return "this release's shipped default; fabd also reads fabd.json (its policy file), which this answer does not read".to_owned();
-        }
-        src.to_string()
     }
 
     /// All catalog keys with `(key, value, source)` sorted by key.
@@ -682,10 +683,10 @@ impl Product {
         self.cat.keys.keys().filter_map(|k| self.lookup_with_layers(k, project, Some(&layers), now).map(|(v, s)| (k.clone(), v, s))).collect()
     }
 
-    /// The layer a lookup's own source names, read back from the sentence the engine says. A lapsed timed write's
-    /// " (until <instant> expired)" suffix names the layer beneath it, not a layer of its own.
+    /// The layer a lookup's own source names, read back from the sentence the engine says. The note of
+    /// an ended timed write stands behind the layer beneath it, and is no layer of its own.
     pub fn layer_of(source: &str) -> Layer {
-        let head = source.split(" (until ").next().unwrap_or(source);
+        let head = source.split(timed::ENDED).next().unwrap_or(source);
         if head.starts_with("project ") {
             Layer::Project
         } else if head.starts_with("culture ") {
@@ -757,6 +758,14 @@ impl Product {
         Some(got)
     }
 
+    pub fn owner_zone(&self, project: Option<&str>) -> fleetd_infra::time::Zone {
+        fleetd_infra::settings_until::owner_zone(&|key| {
+            self.lookup(key, project)
+                .and_then(|(v, _)| v.as_str().map(str::to_owned))
+                .or_else(|| self.host_override(key).and_then(|v| v.as_str().map(str::to_owned)))
+        })
+    }
+
     /// A project name that escapes its root is refused, never read as none.
     fn checked_project(project: Option<&str>) -> Result<Option<&str>, ResolveError> {
         let Some(p) = project.filter(|p| !p.trim().is_empty()) else {
@@ -813,12 +822,20 @@ impl Product {
         if val == *default {
             if let Some(because) = entry.get("off_because").and_then(Value::as_str).filter(|s| !s.is_empty()) {
                 let class = entry.get("off_class").and_then(Value::as_str).unwrap_or("record");
-                let until = entry.get("until").and_then(Value::as_str).map(|u| format!(" (until {u})")).unwrap_or_default();
+                let until = entry
+                    .get("until")
+                    .and_then(Value::as_str)
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| format!(" (until {u})"))
+                    .unwrap_or_default();
                 lines.push(format!("  off by {class}: {because}{until}"));
             }
         }
         lines.push(match self.cat.fabd_reads(canon) {
             Some(_) => "  fabd alone reads it, from its own settings; a value in this host's override does nothing".to_string(),
+            None if self.cat.fabd_policy_reads(canon).is_some() => {
+                "  fabd reads it from its policy file (fabd.json), overlaid by this host's fab settings".to_string()
+            }
             None => format!("  this host reads {} ({})", val::repr_py(&val), self.source_said(canon, None, &src)),
         });
         if self.cat.fabd_reads(canon).is_none() && kind == "words" && entry.get("keyed") != Some(&Value::Bool(true)) {
@@ -863,7 +880,6 @@ impl Product {
         if let Some(stray) = self.stranded(canon) {
             lines.push(stray);
         }
-        lines.push("  source readers: UNKNOWN; 0 production, 0 test, 0 uncertain".to_string());
         Some(lines)
     }
 
@@ -875,18 +891,172 @@ impl Product {
         })
     }
 
-    /// The keys of the own override the catalog does not know (retired, or no key of this release): they change nothing.
-    pub fn unread_keys(&self) -> Vec<String> {
-        let (doc, _) = read_file(&self.own_path);
-        let Some(pairs) = doc.as_ref().and_then(val::as_map) else { return Vec::new() };
-        pairs.iter().map(|(k, _)| k.clone()).filter(|k| *k != timed::RECORDS && self.cat.resolve_key(k).is_none()).collect()
+    /// Concise current status / replacement for an unread key (`self.cat.resolve_key(key).is_none()`).
+    pub(super) fn unread_now(&self, key: &str) -> String {
+        if let Some(place) = self.cat.read_elsewhere.get(key) {
+            let trimmed = place.split_whitespace().collect::<Vec<_>>().join(" ");
+            if !trimmed.is_empty() {
+                return format!("read elsewhere: {trimmed}");
+            }
+        }
+        if let Some(why) = self.cat.retired_why(key) {
+            let trimmed = why.split_whitespace().collect::<Vec<_>>().join(" ");
+            return if trimmed.is_empty() {
+                "retired / removed".to_string()
+            } else {
+                trimmed
+            };
+        }
+        let (sib_name, sib_cat) = match self.name {
+            "fleet" => ("fab", Catalog::cached_fab()),
+            _ => ("fleet", Catalog::cached_fleet()),
+        };
+        if let Some(canon) = sib_cat.resolve_key(key) {
+            let def = sib_cat
+                .default_of(canon)
+                .map(|d| format!(", default {}", val::repr_py(d)))
+                .unwrap_or_default();
+            return format!(
+                "{sib_name}'s setting ({canon}{def}); not read from {}'s file",
+                self.name
+            );
+        }
+        "removed / default stands".to_string()
+    }
+
+    /// Whether `dir` looks like an agent credential/config home (e.g. `CLAUDE_CONFIG_DIR` credhome) rather than a
+    /// Fleet project override directory. Used as defense-in-depth when no `registry.json` is present.
+    fn is_agent_credhome_dir(name: &str, dir: &Path) -> bool {
+        if name.ends_with("-home")
+            || name.ends_with("_home")
+            || matches!(name, "agy-homes" | "claude-homes")
+        {
+            return true;
+        }
+        [".credentials.json", ".claude.json", "history.jsonl", "hooks.json"]
+            .iter()
+            .any(|marker| dir.join(marker).exists())
+    }
+
+    /// Append every readable project notice in name order, even after a failed read.
+    /// Only doctor requires a complete scan; startup and diff keep partial results.
+    fn collect_project_unread(&self, out: &mut Vec<UnreadEntry>) -> Result<(), String> {
+        use crate::registry_read::{Projection, ProjectionFailure};
+        let Some(root) = &self.projects_root else { return Ok(()) };
+        let own_dir = self.own_path.parent();
+        let implicit_non_global = own_dir.is_some_and(|d| {
+            d.parent() == Some(root.as_path()) && d.file_name() != Some(std::ffi::OsStr::new("_global"))
+        });
+        if implicit_non_global {
+            return Ok(());
+        }
+        let mut registered = None;
+        for dir in [own_dir, self.other_path.as_deref().and_then(Path::parent)].into_iter().flatten() {
+            match Projection::read(dir) {
+                Ok(projection) => {
+                    registered = Some(projection.keys());
+                    break;
+                }
+                // Projection also classifies some stat failures as absent. Only a confirmed
+                // missing registry permits trying the sibling or scanning directories.
+                Err(e) if e.kind == ProjectionFailure::Absent && matches!(
+                    fs::symlink_metadata(dir.join("registry.json")),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
+                ) => continue,
+                Err(_) => return Err("project scan incomplete: cannot read registry.json".into()),
+            }
+        }
+        let projects = match registered {
+            Some(names) => names,
+            None => {
+                // No registry.json (isolated unit tests or fresh install before first project): scan non-credhome dirs.
+                // fail-open-allow: absent or unreadable projects_root yields no project overrides and never blocks startup
+                let Ok(entries) = fs::read_dir(root) else { return Ok(()) };
+                let mut found: Vec<String> = entries
+                    .filter_map(Result::ok)
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .filter(|p| {
+                        p != "_global"
+                            && !p.starts_with('.')
+                            && !Self::is_agent_credhome_dir(p, &root.join(p))
+                            && root.join(p).join(CONFIG).is_file()
+                    })
+                    .collect();
+                found.sort_unstable();
+                found
+            }
+        };
+        let mut status = Ok(());
+        for project in projects {
+            let Some(path) = self.project_override_path(&project) else {
+                status = Err("project scan incomplete: invalid project name in registry.json".into());
+                continue;
+            };
+            if path == self.own_path {
+                continue;
+            }
+            let (doc, why) = read_file_shared(&path);
+            if let Some(doc) = doc.as_deref() {
+                self.collect_unread_from_doc(doc, Some(&project), out);
+            } else if let Some(why) = why {
+                status = Err(format!("for project {project:?} {why}"));
+            }
+        }
+        status
+    }
+
+    fn collect_unread_from_doc(&self, doc: &Value, project: Option<&str>, out: &mut Vec<UnreadEntry>) {
+        let Some(pairs) = val::as_map(doc) else { return };
+        let mut keys: Vec<(&str, &Value)> = pairs
+            .iter()
+            .filter(|(k, _)| {
+                !k.starts_with('_')
+                    && self.cat.resolve_key(k).is_none()
+                    && !self.cat.read_elsewhere.contains_key(k)
+            })
+            .map(|(k, v)| (k.as_str(), v))
+            .collect();
+        keys.sort_unstable_by_key(|(k, _)| *k);
+        for (k, v) in keys {
+            out.push(UnreadEntry {
+                key: k.to_string(),
+                project: project.map(str::to_owned),
+                had: val::repr_py(v),
+                now: self.unread_now(k),
+            });
+        }
+    }
+
+    fn collect_unread(&self) -> (Vec<UnreadEntry>, Result<(), String>) {
+        let (doc, why) = read_file_shared(&self.own_path);
+        let mut out = Vec::new();
+        if let Some(doc) = doc.as_deref() {
+            self.collect_unread_from_doc(doc, None, &mut out);
+        }
+        let status = self.collect_project_unread(&mut out);
+        (out, why.map_or(status, Err))
+    }
+
+    /// Doctor must not report a clean host when any registered override could not be checked.
+    pub fn unread_entries_checked(&self) -> Result<Vec<UnreadEntry>, String> {
+        let (entries, status) = self.collect_unread();
+        status.map(|()| entries)
+    }
+
+    /// Startup announces unknown or retired keys from every readable file, even on a partial scan.
+    pub fn unread_entries(&self) -> Vec<UnreadEntry> {
+        self.collect_unread().0
     }
 
     /// Whether `key` sits in the override `project` names (the host's own when None) while this catalog cannot resolve
-    /// it: a dead override — set in the file, read by nothing. `revert` ends it, and a refusal of it names that verb.
-    /// `_`-prefixed rows are the file's own machinery, never a dead key.
+    /// it and does not list it in `read_elsewhere`: a dead override — set in the file, read by nothing. `revert` ends
+    /// it, and a refusal of it names that verb. `_`-prefixed rows are the file's own machinery, never a dead key;
+    /// `read_elsewhere` keys are still live and read by another module.
     pub fn holds_dead_key(&self, key: &str, project: Option<&str>) -> bool {
-        if key.starts_with('_') || self.cat.resolve_key(key).is_some() {
+        if key.starts_with('_')
+            || self.cat.resolve_key(key).is_some()
+            || self.cat.read_elsewhere.contains_key(key)
+        {
             return false;
         }
         let target = project
@@ -920,82 +1090,111 @@ impl Product {
     /// `settings diff`: list keys in own override that differ from default, plus retired/unknown/refused.
     pub fn diff_lines(&self) -> Vec<String> {
         let (doc, why) = read_file(&self.own_path);
-        if let Some(w) = why {
-            return vec![format!(
-                "{}'s host override ({CONFIG}) {w}",
-                self.name
-            )];
-        }
-        let Some(doc) = doc else {
-            return vec![format!(
-                "{} settings diff: no overrides in {}'s host override",
-                self.name, self.name
-            )];
-        };
-        let Some(pairs) = val::as_map(&doc) else {
-            return vec![];
-        };
-        let now = Self::now_secs();
         let mut lines = Vec::new();
-        let mut keys: Vec<&str> = pairs
-            .iter()
-            .map(|(k, _)| k.as_str())
-            .filter(|k| *k != timed::RECORDS)
-            .collect();
-        keys.sort_unstable();
-        for k in keys {
-            if let Some(entry) = self.cat.entry(k) {
-                let tv = timed::view(&doc, k, now);
-                if let Some(ended) = tv.ended.as_deref() {
-                    // The clock ended a timed write: what reads now, named with its end, never left out of the diff.
-                    let def = entry.get("default").unwrap_or(&Value::Null);
-                    let (v, src) = self.lookup_at(k, None, now).unwrap_or_else(|| (def.clone(), "default".to_string()));
-                    let src = if src.ends_with(" expired)") { src } else { format!("{src} (until {ended} expired)") };
-                    lines.push(format!("{k} = {} ({src}; default {})", val::repr_py(&v), val::repr_py(def)));
-                    continue;
-                }
-                if let Some(raw) = tv.value {
-                    let (v, is_delta) = if catalog::delta_parts(&raw).is_some() {
-                        let base = self.beneath_override(k, entry, Some(&doc), None, now).map(|(b, _)| b);
-                        match base.as_ref().and_then(|b| catalog::resolve_words_override(entry, b, &raw)) {
-                            Some((merged, _)) => (merged, true),
-                            None => (raw, false),
+        if let Some(w) = why {
+            lines.push(format!("{}'s host override ({CONFIG}) {w}", self.name));
+        }
+        let now = Self::now_secs();
+        if let Some(doc) = doc {
+            if let Some(pairs) = val::as_map(&doc) {
+                let mut keys: Vec<&str> = pairs
+                    .iter()
+                    .map(|(k, _)| k.as_str())
+                    .filter(|k| !k.starts_with('_'))
+                    .collect();
+                keys.sort_unstable();
+                for k in keys {
+                    if let Some(entry) = self.cat.entry(k) {
+                        let tv = timed::view(&doc, k, now);
+                        if let Some(ended) = tv.ended.as_deref() {
+                            // The clock ended a timed write: what reads now, named with its end, never left out of the diff.
+                            let def = entry.get("default").unwrap_or(&Value::Null);
+                            let (v, src) = self.lookup_at(k, None, now).unwrap_or_else(|| (def.clone(), "default".to_string()));
+                            let src = if src.contains(timed::ENDED) { src } else { src + &timed::ended_words(ended) };
+                            lines.push(format!("{k} = {} ({src}; default {})", val::repr_py(&v), val::repr_py(def)));
+                            continue;
                         }
+                        if let Some(raw) = tv.value {
+                            let (v, is_delta) = if catalog::delta_parts(&raw).is_some() {
+                                let base = self.beneath_override(k, entry, Some(&doc), None, now).map(|(b, _)| b);
+                                match base.as_ref().and_then(|b| catalog::resolve_words_override(entry, b, &raw)) {
+                                    Some((merged, _)) => (merged, true),
+                                    None => (raw, false),
+                                }
+                            } else {
+                                (raw, false)
+                            };
+                            if let Some(err) = catalog::value_error(k, &v, entry, Some(&self.state_root)) {
+                                lines.push(format!("{k}: REFUSED ({err}); the default stands"));
+                            } else {
+                                let def = entry.get("default").unwrap_or(&Value::Null);
+                                let base_tag = if is_delta { "override by delta" } else { "override" };
+                                let tag = match tv.until {
+                                    _ if self.cat.fabd_reads(k).is_some() => "DEAD override: fabd alone reads this key, from its own settings".to_string(),
+                                    Some(u) => self.source_said(k, None, &format!("{base_tag} until {u}")),
+                                    None => base_tag.to_string(),
+                                };
+                                lines.push(format!(
+                                    "{k} = {} ({tag}; default {})",
+                                    val::repr_py(&v),
+                                    val::repr_py(def)
+                                ));
+                            }
+                        }
+                    } else if let Some(place) = self.cat.read_elsewhere.get(k) {
+                        let had = doc.get(k).map(val::repr_py).unwrap_or_else(|| "None".to_string());
+                        lines.push(format!("{k} = {had} (still live, read elsewhere: {place})"));
+                    } else if let Some(why) = self.cat.retired_why(k) {
+                        let had = doc.get(k).map(val::repr_py).unwrap_or_else(|| "None".to_string());
+                        let now_s = self.unread_now(k);
+                        lines.push(format!("{k}: IGNORED (retired: {why}) (you had {had}, it is now {now_s})"));
                     } else {
-                        (raw, false)
-                    };
-                    if let Some(err) = catalog::value_error(k, &v, entry, Some(&self.state_root)) {
-                        lines.push(format!("{k}: REFUSED ({err}); the default stands"));
-                    } else {
-                        let def = entry.get("default").unwrap_or(&Value::Null);
-                        let base_tag = if is_delta { "override by delta" } else { "override" };
-                        let tag = match tv.until {
-                            _ if self.cat.fabd_reads(k).is_some() => "DEAD override: fabd alone reads this key, from its own settings".to_string(),
-                            Some(u) => self.source_said(k, None, &format!("{base_tag} until {u}")),
-                            None => base_tag.to_string(),
+                        // The file holds a key this catalog cannot resolve, so nothing reads the override and no shipped default stands
+                        // under it. DEAD when no catalog of either product knows the key; REFUSED when the sibling's does — its value is
+                        // stranded in the wrong file, not gone. Either way the line names the verb that ends it here.
+                        let sibling = match self.name {
+                            "fleet" => Catalog::cached_fab(),
+                            _ => Catalog::cached_fleet(),
                         };
+                        let tag = if sibling.resolve_key(k).is_some() { "REFUSED" } else { "DEAD" };
+                        let had = doc.get(k).map(val::repr_py).unwrap_or_else(|| "None".to_string());
+                        let now_s = self.unread_now(k);
                         lines.push(format!(
-                            "{k} = {} ({tag}; default {})",
-                            val::repr_py(&v),
-                            val::repr_py(def)
+                            "{k}: {tag} ({}) (you had {had}, it is now {now_s}); `{} settings revert {k} --because TEXT` ends it (needs settings.revert)",
+                            self.not_a_key(k, "set"),
+                            self.name
                         ));
                     }
                 }
-            } else if let Some(why) = self.cat.retired_why(k) {
-                lines.push(format!("{k}: IGNORED (retired: {why})"));
+            }
+        }
+        let mut proj_unread = Vec::new();
+        let _ = self.collect_project_unread(&mut proj_unread);
+        for entry in proj_unread {
+            let proj = entry.project.as_deref().unwrap_or("");
+            if let Some(why) = self.cat.retired_why(&entry.key) {
+                lines.push(format!(
+                    "{}: IGNORED (retired: {why}) (you had {}, it is now {}); `{} settings revert {} --project {proj} --because TEXT` ends it (needs settings.revert)",
+                    entry.label(),
+                    entry.had,
+                    entry.now,
+                    self.name,
+                    entry.key
+                ));
             } else {
-                // The file holds a key this catalog cannot resolve, so nothing reads the override and no shipped default stands
-                // under it. DEAD when no catalog of either product knows the key; REFUSED when the sibling's does — its value is
-                // stranded in the wrong file, not gone. Either way the line names the verb that ends it here.
                 let sibling = match self.name {
                     "fleet" => Catalog::cached_fab(),
                     _ => Catalog::cached_fleet(),
                 };
-                let tag = if sibling.resolve_key(k).is_some() { "REFUSED" } else { "DEAD" };
+                let tag = if sibling.resolve_key(&entry.key).is_some() { "REFUSED" } else { "DEAD" };
                 lines.push(format!(
-                    "{k}: {tag} ({}); `{} settings revert {k} --because TEXT` ends it (needs settings.revert)",
-                    self.not_a_key(k),
-                    self.name
+                    "{}: {tag} ({}) (you had {}, it is now {}); `{} settings revert {} --project {proj} --because TEXT` ends it (needs settings.revert)",
+                    entry.label(),
+                    self.not_a_key(&entry.key, "set"),
+                    entry.had,
+                    entry.now,
+                    self.name,
+                    entry.key
                 ));
             }
         }
@@ -1193,6 +1392,7 @@ impl Product {
         out
     }
 
+    // writes: fleet's own
     fn record_refusal_once(&self, key: &str, value: &Value, why: &str) {
         let seen = REFUSAL_SEEN.get_or_init(Default::default);
         let token = (self.state_root.clone(), key.to_string(), why.to_string());
@@ -1306,13 +1506,11 @@ struct MemoCache {
     per_dir: HashMap<PathBuf, (u64, u64, u64)>,
 }
 
-/// Each settings file read, parsed, until its stat moves; bounded LRU capped at [`SETTINGS_MEMO_MAX`], and by the
-/// document's own [`READ_ONCE_BUDGET_KEY`] in bytes: a body over its budget is read again, never kept.
+/// Each settings file read, parsed, until its stat moves; bounded LRU capped at [`SETTINGS_MEMO_MAX`], and by
+/// [`READ_ONCE_BUDGET_DEFAULT`] in bytes: a body over the budget is read again, never kept.
 static MEMO: OnceLock<Mutex<MemoCache>> = OnceLock::new();
 
-/// The settings key bounding one cached settings document's bytes, read from the document itself; `0` caches nothing.
-pub const READ_ONCE_BUDGET_KEY: &str = "settings.read_once_budget_bytes";
-/// The budget an undeclared `settings.read_once_budget_bytes` reads as.
+/// The fixed byte budget (1 MiB) one cached settings document may hold.
 pub const READ_ONCE_BUDGET_DEFAULT: usize = 1024 * 1024;
 
 static DOC_READS: AtomicU64 = AtomicU64::new(0);
@@ -1416,17 +1614,6 @@ pub(crate) fn resolve_in_map(
         .then(|| wrapper.get("value").cloned().unwrap_or(serde_json::Value::Null))
 }
 
-/// The byte budget one settings document's cache holds, from its own [`READ_ONCE_BUDGET_KEY`], resolved the way
-/// every other key resolves: a lapsed `--until` dose is gone, so the shipped budget applies again.
-fn doc_budget(doc: &Value) -> u64 {
-    let owned = val::to_serde(doc);
-    owned
-        .as_object()
-        .and_then(|map| resolve_in_map(map, READ_ONCE_BUDGET_KEY, Product::now_secs()))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(READ_ONCE_BUDGET_DEFAULT as u64)
-}
-
 pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
     let memo = MEMO.get_or_init(Default::default);
     let sig = match stat_sig(path) {
@@ -1455,9 +1642,11 @@ pub fn read_file_shared(path: &Path) -> (Option<Arc<Value>>, Option<String>) {
     }
     let (doc, why, len) = read_measured(path);
     let got = (doc.map(Arc::new), why);
-    // A body over its own declared byte budget is read again, never kept: the cache holds what a resident can afford.
-    let keep =
-        got.0.is_some() && got.1.is_none() && stat_sig(path).ok() == Some(sig) && got.0.as_ref().is_none_or(|d| len <= doc_budget(d));
+    // A body over the fixed byte budget is read again, never kept: the cache holds what a resident can afford.
+    let keep = got.0.is_some()
+        && got.1.is_none()
+        && stat_sig(path).ok() == Some(sig)
+        && len <= READ_ONCE_BUDGET_DEFAULT as u64;
     let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
     if keep {
         let tick = guard.clock.wrapping_add(1);
@@ -1485,7 +1674,7 @@ pub(crate) fn seed_own_write(path: &Path, doc: Value, len: u64) {
     let memo = MEMO.get_or_init(Default::default);
     let keep = stat_sig(path)
         .ok()
-        .filter(|sig| sig.2 == len && len <= doc_budget(&doc));
+        .filter(|sig| sig.2 == len && len <= READ_ONCE_BUDGET_DEFAULT as u64);
     let mut guard = memo.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(sig) = keep {
         let tick = guard.clock.wrapping_add(1);

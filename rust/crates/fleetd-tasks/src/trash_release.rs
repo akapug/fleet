@@ -36,8 +36,9 @@
 
 use crate::git::{Git, How};
 use crate::retire;
+use crate::gitread::oid;
 use crate::settings::Settings;
-use fleetd_infra::crypto::sha256_hex;
+use fleetd_infra::crypto::{is_lower_hex, sha256_hex};
 use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -122,7 +123,7 @@ impl Proof {
         if v["schema"].as_u64() != Some(SCHEMA) {
             return None;
         }
-        let whole = |s: &str| retire::oid(s, 40) || retire::oid(s, 64);
+        let whole = |s: &str| oid(s);
         let set = |k: &str| v[k].as_array()?.iter().map(|x| x.as_str().filter(|s| whole(s)).map(str::to_owned)).collect::<Option<BTreeSet<_>>>();
         let ids = v["ids"].as_array()?.iter().map(|p| Some((p[0].as_u64()?, p[1].as_u64()?))).collect::<Option<Vec<_>>>()?;
         let digests = v["digests"].as_object()?.iter().map(|(k, d)| Some((k.clone(), d.as_str()?.to_owned()))).collect::<Option<BTreeMap<_, _>>>()?;
@@ -247,7 +248,7 @@ fn lease_ended(settings: &Settings, global: &Path, admin: &Path, room: &str, com
     };
     let text = String::from_utf8_lossy(&raw);
     let text = text.strip_suffix('\n').unwrap_or(&text);
-    let id = text.strip_prefix("lease:").filter(|id| retire::oid(id, 8)).ok_or_else(|| format!("it is locked, not by a lease: {text}"))?;
+    let id = text.strip_prefix("lease:").filter(|id| is_lower_hex(id, 8)).ok_or_else(|| format!("it is locked, not by a lease: {text}"))?;
     let live = |why: &str| Err(format!("its lease counts as live, {why}: {id}"));
     let book = crate::custody::Book::open(global, settings);
     if !std::fs::symlink_metadata(book.path()).is_ok_and(|md| md.is_file()) {
@@ -355,20 +356,20 @@ fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128) -> 
     let mut roots = BTreeSet::new();
     let mut last = None;
     for line in log.lines() {
-        let (old, new) = retire::reflog_line(line, len).ok_or("its HEAD reflog has a line that does not read")?;
-        for o in [old, new.clone()] {
+        let (_, old, new) = crate::gitread::reflog_header(line.split('\t').next().unwrap_or(line)).ok_or("its HEAD reflog has a line that does not read")?;
+        for o in [old, new] {
             if o.bytes().any(|b| b != b'0') {
-                roots.insert(o);
+                roots.insert(o.to_owned());
             }
         }
-        last = Some(new);
+        last = Some(new.to_owned());
     }
     if roots.len() as u64 > caps.record_cap {
         return Err("its root inventory passes work.proposal_record_cap".into());
     }
     let head = if head_raw.starts_with("ref: ") {
         last.clone().ok_or("its HEAD names a branch and its reflog names no commit")?
-    } else if retire::oid(&head_raw, len) {
+    } else if oid(&head_raw) {
         head_raw.clone()
     } else {
         return Err("its HEAD does not read".into());
@@ -382,7 +383,7 @@ fn prove(settings: &Settings, global: &Path, entry: &Path, read_at_ns: i128) -> 
             None => Ok(None),
             Some(b) => {
                 let t = String::from_utf8_lossy(&b).trim().to_owned();
-                if retire::oid(&t, len) { Ok(Some(t)) } else { Err(format!("its {f} does not read")) }
+                if oid(&t) { Ok(Some(t)) } else { Err(format!("its {f} does not read")) }
             }
         }
     };
@@ -791,46 +792,28 @@ pub(crate) fn outputs_by_job(outputs: &BTreeMap<String, String>) -> Value {
     jobs.into_iter().map(|((job, copy), (files, bytes))| json!({"job": job, "files": files, "bytes": bytes, "copy": copy})).collect()
 }
 
-/// The pins under the entry's prefix now, `{ref: oid}`.
-fn pins_now(timeout: Duration, p: &Proof) -> Result<BTreeMap<String, String>, String> {
-    let env = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_DIR", p.common.as_str())];
-    let ran = Git { timeout }.call(Path::new(&p.common), &["for-each-ref", "--format=%(refname) %(objectname) %(symref)", &p.prefix()],
-                                    How { raw: true, read: true, unset: &crate::vcs::SELECTION_ENV, env: &env, ..How::default() });
-    if !ran.ok() || !ran.err.is_empty() {
-        return Err(format!("its pins do not read ({})", ran.err));
-    }
-    let mut out = BTreeMap::new();
-    for line in ran.out.lines() {
-        let f: Vec<&str> = line.split(' ').collect();
-        if f.len() != 3 || !f[2].is_empty() {
-            return Err(format!("a pin under {} is symbolic or does not read", p.prefix()));
-        }
-        out.insert(f[0].to_owned(), f[1].to_owned());
-    }
-    Ok(out)
+/// The variables that point git at a trashed room's own store. Once the checkout is gone its `refs/` read from nowhere
+/// else, so the common dir is named and the caller's config is hidden.
+fn store_env(p: &Proof) -> [(&str, &str); 3] {
+    [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_DIR", p.common.as_str())]
 }
 
-/// One create-or-verify transaction for every pin; a collision never overwrites.
-fn pin(timeout: Duration, p: &Proof) -> Result<(), String> {
-    let existing = pins_now(timeout, p)?;
-    let mut lines = vec!["start".to_owned()];
-    for (name, oid) in p.pins() {
-        let verb = match existing.get(&name) {
-            Some(at) if *at != oid => return Err(format!("a pin collides: {name}")),
-            Some(_) => "verify",
-            None => "create",
-        };
-        lines.extend(["option no-deref".to_owned(), format!("{verb} {name} {oid}")]);
+/// The pins under the entry's prefix now, `{ref: oid}`: the one rescue inventory [`retire::rescue_pin`] reads with, so a
+/// room the reap looks at is read by the same rules as a room being retired. A symbolic pin does not hold an object, and
+/// says so here, where the transaction itself would take it as a pin already in place.
+fn pins_now(timeout: Duration, p: &Proof) -> Result<BTreeMap<String, String>, String> {
+    // No setting is at hand at the reap, so the reading carries no byte bound.
+    let (git, env, common) = (Git { timeout }, store_env(p), Path::new(&p.common));
+    let read = retire::inventory(&retire::Look { git: &git, common, dir: common, env: &env, bound: None }, &p.prefix())
+        .map_err(|k| k.why().to_owned())?;
+    let mut out = BTreeMap::new();
+    for (name, (oid, sym)) in read {
+        if !sym.is_empty() {
+            return Err(format!("a pin under {} is symbolic or does not read", p.prefix()));
+        }
+        out.insert(name, oid);
     }
-    lines.extend(["prepare".to_owned(), "commit".to_owned()]);
-    let payload = lines.join("\n") + "\n";
-    let env = [("GIT_CONFIG_NOSYSTEM", "1"), ("GIT_CONFIG_GLOBAL", "/dev/null"), ("GIT_DIR", p.common.as_str())];
-    let ran = Git { timeout }.call(Path::new(&p.common), &["update-ref", "--stdin"],
-                                    How { stdin: Some(payload.as_bytes()), unset: &crate::vcs::SELECTION_ENV, env: &env, ..How::default() });
-    if !ran.ok() {
-        return Err(format!("the pin transaction did not commit ({})", ran.err));
-    }
-    Ok(())
+    Ok(out)
 }
 
 /// Whether every pin a proof names resolves to its object, and nothing else sits under its prefix.
@@ -866,8 +849,10 @@ pub fn release(settings: &Settings, global: &Path, entry: &Path) -> Result<Proof
         // The move changed the room, so it is proved from a new reading of the clock.
         return release(settings, global, entry).map(|p| Proof { shelved, ..p });
     }
-    let timeout = settings.retire.git_timeout;
-    pin(timeout, &p)?;
+    let (timeout, pins) = (settings.retire.git_timeout, p.pins());
+    let (git, env, common) = (Git { timeout }, store_env(&p), Path::new(&p.common));
+    let look = retire::Look { git: &git, common, dir: common, env: &env, bound: None };
+    retire::rescue_pin(&look, &p.prefix(), &pins).map_err(|k| k.why().to_owned())?;
     pinned(timeout, &p)?;
     let (again, ignored_again) = prove(settings, global, entry, read_at_ns)?;
     let held = (outputs, loose);

@@ -158,12 +158,6 @@ pub enum ParsedReleaseCommand {
     DoorRestartResidents { units: Vec<String>, live_jobs: Option<usize>, batch_size: Option<usize> },
     DoorHandRollback { channel: Channel, target_sha: String, actor: String, reason: String, proof: String },
     DoorRollbackHold { channel: Channel, target_sha: Option<String>, reason: Option<String>, expires_at: Option<u64>, clear: bool },
-    DoorForkWatch { channel: Channel, forks_per_sec: Option<String> },
-    DoorSettingCanaryOpen {
-        key: String, old_value_json: String, new_value_json: String, actor: String, reason: String, incarnation: String, release_sha: Option<String>,
-    },
-    DoorSettingCanaryTick { settings_file: Option<String> },
-    DoorSettingCanaryStatus,
     DoorInstallUnits { channel: Channel, sha: String, scope: Option<String>, unit_dir: Option<String> },
     DoorGateUnits { channel: Channel, sha: String, scope: Option<String>, unit_dir: Option<String>, bed: bool },
     DoorBoxWeight { apply: bool, settings_file: Option<String>, unit_dir: Option<String> },
@@ -198,8 +192,6 @@ impl ParsedReleaseCommand {
                 | Self::DoorPromotion
                 | Self::DoorReadOnly { .. }
                 | Self::DoorGc { dry_run: true, .. }
-                | Self::DoorForkWatch { .. }
-                | Self::DoorSettingCanaryStatus
                 | Self::DoorSeatPin { dry_run: true, .. }
                 | Self::DoorSeatUnpin { dry_run: true, .. }
                 | Self::DoorBoxWeight { apply: false, .. }
@@ -524,31 +516,6 @@ fn parse_door(args: &[String], channel: &str) -> Result<ParsedReleaseCommand, Re
             expires_at: parse_opt_flag::<u64>(&parsed, "--until")?,
             clear: has_flag(&parsed, "--clear"),
         }),
-        "fork-watch" if rest.is_empty() => {
-            let forks_per_sec = match flag_value(&parsed, "--forks-per-sec") {
-                Some(raw) => match raw.parse::<f64>() {
-                    Ok(v) if v.is_finite() && v >= 0.0 => Some(raw),
-                    _ => return Err(ReleaseError::Usage(format!("invalid --forks-per-sec value: {raw}"))),
-                },
-                None => None,
-            };
-            Ok(ParsedReleaseCommand::DoorForkWatch { channel, forks_per_sec })
-        }
-        "setting-canary-open" if rest.is_empty() => {
-            let req_flag = |f| flag_value(&parsed, f).ok_or_else(|| ReleaseError::Usage(format!("setting-canary-open requires {f}")));
-            let (key, old_value_json, new_value_json) = (req_flag("--key")?, req_flag("--old-value")?, req_flag("--new-value")?);
-            let _: serde_json::Value = serde_json::from_str(&old_value_json).map_err(|e| ReleaseError::Usage(format!("invalid --old-value JSON: {e}")))?;
-            let _: serde_json::Value = serde_json::from_str(&new_value_json).map_err(|e| ReleaseError::Usage(format!("invalid --new-value JSON: {e}")))?;
-            Ok(ParsedReleaseCommand::DoorSettingCanaryOpen {
-                key, old_value_json, new_value_json,
-                actor: flag_value(&parsed, "--actor").unwrap_or_default(),
-                reason: flag_value(&parsed, "--reason").unwrap_or_default(),
-                incarnation: flag_value(&parsed, "--incarnation").unwrap_or_default(),
-                release_sha: flag_value(&parsed, "--release"),
-            })
-        }
-        "setting-canary-tick" if rest.is_empty() => Ok(ParsedReleaseCommand::DoorSettingCanaryTick { settings_file: flag_value(&parsed, "--settings-file") }),
-        "setting-canary-status" if rest.is_empty() => Ok(ParsedReleaseCommand::DoorSettingCanaryStatus),
         "install-units" => {
             let [sha] = rest else {
                 return Err(ReleaseError::Usage("usage: fab release door install-units [--channel prod|staging] [--scope SLUG] [--unit-dir DIR] <sha>".to_owned()));

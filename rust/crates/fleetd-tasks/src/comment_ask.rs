@@ -312,7 +312,13 @@ impl<F: FnMut(&str) -> bool> Scanner<'_, F> {
                 .filter(|w| !w.is_empty())
                 .take(6)
                 .any(|w| matches!(w, "verdict" | "decision" | "ruling" | "disposition" | "approval"));
-            if wait_before || for_seat_to || verdict_after {
+            let negated_owed = ["not owed", "n't owed", "never owed", "not owe", "n't owe", "never owe", "no longer", "nothing is"]
+                .iter()
+                .any(|w| before_low.contains(w));
+            let owed_near = !negated_owed
+                && (before_words.contains(&"owed") || before_words.contains(&"owes")
+                    || ["owed", "owes"].iter().any(|w| next_word.eq_ignore_ascii_case(w)));
+            if wait_before || for_seat_to || verdict_after || owed_near {
                 self.push(tok, true);
             }
         }
@@ -356,6 +362,47 @@ pub fn targets<F: FnMut(&str) -> bool>(
     scan.out
 }
 
+const OWED_TO_YOU_RUNS: [&[&str]; 5] = [&["owed", "to", "you"], &["owed", "you"], &["waits", "for", "you"], &["waiting", "for", "you"], &["waiting", "on", "you"]];
+
+pub fn owed_to_you(text: &str) -> bool {
+    strip_non_prose(text)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.to_ascii_lowercase().starts_with("seen:"))
+        .filter(|l| {
+            // A sentence saying the work is NOT owed to the reader says nothing.
+            !["not owed", "n't owed", "never owed", "no longer", "nothing is", "nobody"]
+                .iter()
+                .any(|w| l.to_ascii_lowercase().contains(w))
+        })
+        // Whole word runs: `showed you`, `sent the sha to you`, `up to you` and `depends on you` owe nothing.
+        .any(|l| {
+            let words: Vec<&str> = l.split(|c: char| !is_word_char(c)).filter(|w| !w.is_empty()).collect();
+            OWED_TO_YOU_RUNS.iter().any(|run| words.windows(run.len()).any(|w| w.iter().enumerate().all(|(i, x)| x.eq_ignore_ascii_case(run[i]))))
+        })
+}
+
+pub fn owed_seats<F: FnMut(&str) -> bool>(
+    text: &str,
+    author: &str,
+    aliases: &BTreeMap<String, String>,
+    owner: Option<&str>,
+    mut is_known: F,
+) -> Vec<String> {
+    // The roster check is made before `targets` takes `is_known` with it.
+    let owner = owner.map(str::trim).filter(|o| !o.is_empty());
+    let owner_known = owner.is_some_and(|o| is_known(o));
+    let mut asked = targets(text, author, aliases, is_known);
+    let Some(owner) = owner else { return asked };
+    if owed_to_you(text) && owner_known && !fleetd_bones::seat_passes::lifecycle::same_seat(owner, author, aliases) {
+        let low = owner.to_ascii_lowercase();
+        if !asked.iter().any(|a| a == &low) {
+            asked.push(low);
+        }
+    }
+    asked
+}
+
 fn snippet_of(note: &str) -> String {
     let flat = note
         .split_whitespace()
@@ -375,22 +422,33 @@ pub(crate) fn notify_comment(
     machine: bool,
 ) -> Vec<String> {
     let aliases = fleetd_seats::record::current_names(t.root());
-    let asked = targets(note, by, &aliases, |cand| roster.known(cand) == Some(true));
+    let asked = owed_seats(note, by, &aliases, row.get("owner").and_then(serde_json::Value::as_str), |cand| roster.known(cand) == Some(true));
     let snippet = snippet_of(note);
     let mut lines: Vec<String> = if asked.is_empty() {
         Vec::new()
     } else {
-        let next_cmd = format!("fab task comment {id} '<your answer>'");
         asked
             .iter()
             .map(|target| {
+                let is_guest = fleetd_seats::duty::is_guest(t.root(), target);
+                let next_cmd = if is_guest {
+                    format!("fleet task comment {id}")
+                } else {
+                    format!("fab task comment {id} '<your answer>'")
+                };
                 let digest = fleetd_infra::crypto::sha256_hex(
                     format!("{id}\0{}\0{}\0{}", by.to_ascii_lowercase(), target, note.trim()).as_bytes(),
                 );
                 let key = format!("task-comment-ask:{id}:{target}:{}", &digest[..16]);
-                let body = format!(
-                    "[ACT] {id}: {by} asked you in a comment: \"{snippet}\" \u{2014} answer with: {next_cmd}"
-                );
+                let body = if is_guest {
+                    format!(
+                        "[ACT] {id}: {by} asked you in a comment: \"{snippet}\" \u{2014} answer with: {next_cmd} (text on stdin)"
+                    )
+                } else {
+                    format!(
+                        "[ACT] {id}: {by} asked you in a comment: \"{snippet}\" \u{2014} answer with: {next_cmd}"
+                    )
+                };
                 crate::handoff::post_keyed_next(t, target, &body, &key, Some(&next_cmd))
             })
             .collect()
@@ -539,11 +597,15 @@ fn tell_workers_of_comment(
         }
     }
 
-    let next_cmd = format!("fab task show {id}");
-    let body = format!("[FYI] {id}: {by} commented: \"{snippet}\" \u{2014} read with: {next_cmd}");
     recipients
         .into_iter()
         .map(|(target, is_owner)| {
+            let next_cmd = if fleetd_seats::duty::is_guest(t.root(), &target) {
+                format!("fleet task show {id}")
+            } else {
+                format!("fab task show {id}")
+            };
+            let body = format!("[FYI] {id}: {by} commented: \"{snippet}\" \u{2014} read with: {next_cmd}");
             let raw_room = fleetd_chat::store::dm_room(&target);
             let room = store.resolve_dm_target(&raw_room).unwrap_or(raw_room);
             let off = owner_read_off(&store, &room, &target);
@@ -611,6 +673,45 @@ mod tests {
         let aliases = BTreeMap::from([("old-lead".to_owned(), "lead-claude-next".to_owned())]);
         assert!(targets("STOPPING AND ASKING lead-claude-next", "old-lead", &aliases, known(&roster)).is_empty());
         assert!(targets("Asking whether it works. Note: is this done?", "seat-qwen", &none, |_| true).is_empty());
+    }
+
+    #[test]
+    fn an_owed_comment_reaches_the_seat_it_names() {
+        let roster = ["fleet-demolc", "seat-expert", "seat-neon"];
+        let none = BTreeMap::new();
+        // The comment names the seat as the one owed: it wakes.
+        assert_eq!(
+            owed_seats("task/27041 is owed to @fleet-demolc to close it.", "seat-neon", &none, Some("seat-expert"), known(&roster)),
+            ["fleet-demolc".to_owned()]
+        );
+        // It says the debt is the reader's without naming them: the row's own owner carries it.
+        assert_eq!(
+            owed_seats("Read clean at 11:53 PM PT; it is owed to you.", "seat-expert", &none, Some("fleet-demolc"), known(&roster)),
+            ["fleet-demolc".to_owned()]
+        );
+        // A `SEEN:` line reports what was read and owes nothing; an unknown owner is not invented; the author
+        // never owes themselves.
+        assert!(owed_seats("SEEN: it is owed to you.", "seat-expert", &none, Some("fleet-demolc"), known(&roster)).is_empty());
+        assert!(owed_seats("it is owed to you.", "seat-expert", &none, Some("seat-nobody"), known(&roster)).is_empty());
+        assert!(owed_seats("it is owed to you.", "fleet-demolc", &none, Some("fleet-demolc"), known(&roster)).is_empty());
+        assert!(targets("Read by @seat-expert.", "seat-neon", &none, known(&roster)).is_empty());
+        // A comment saying the work is NOT owed to the seat wakes nobody, and a word that merely holds "owed"
+        // (`followed`, `showed`, `allowed`, `borrowed`) names nothing that is owed.
+        for text in [
+            "The fix is not owed to @seat-expert.",
+            "Read by seat-a, followed by @seat-codex.",
+            "@seat-expert showed the log and nothing is owed.",
+        ] {
+            assert!(targets(text, "seat-neon", &none, known(&roster)).is_empty(), "({text:?})");
+        }
+        // A sentence saying the debt is not the reader's says nothing.
+        assert!(!owed_to_you("it is not owed to you."));
+        assert!(!owed_to_you("I showed you the log."));
+        assert!(!owed_to_you("I sent the sha to you."));
+        assert!(!owed_to_you("it is up to you."));
+        assert!(!owed_to_you("it depends on you."));
+        assert!(owed_to_you("it is owed to you."));
+        assert!(owed_to_you("this waits for you."));
     }
 
     #[test]

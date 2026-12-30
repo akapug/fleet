@@ -55,7 +55,7 @@ impl World {
         let global = root.join("_global");
         let state = global.join("front");
         std::fs::create_dir_all(state.join("seats")).unwrap();
-        std::fs::write(global.join("settings.json"), r#"{"seats.submit_settle_s": 0.8, "switchrule.fallback_order": ["seat-x@example.com"]}"#).unwrap();
+        std::fs::write(global.join("settings.json"), r#"{"switchrule.fallback_order": ["seat-x@example.com"]}"#).unwrap();
         let mut duty = SeatsDuty::new(&global, &state, None);
         let screen = Arc::new(Mutex::new(screen));
         let (host, at) = (FakeHost(Arc::clone(&screen)), global);
@@ -172,7 +172,7 @@ fn enter_on_the_copy_goes_only_between_accounts_the_owner_named() {
         };
         { let mut screen = world.screen.lock().unwrap(); screen.page = Some(match case { "drifted" => drifted, "continue" | "continue-unnamed" | "back-unnamed" => again, _ => footer }); screen.blind = case == "blind"; }
         let set = |more: Value| std::fs::write(world.root.join("_global/settings.json"), {
-            let mut all = json!({"seats.submit_settle_s": 0.8, "switchrule.fallback_order": ["seat-x@example.com"]});
+            let mut all = json!({"switchrule.fallback_order": ["seat-x@example.com"]});
             all.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
             all.to_string()
         }).unwrap();
@@ -220,7 +220,7 @@ fn enter_refuses_a_drifted_account_page_even_when_blocking_prompts_returns_no_ro
     let world = World::new(Screen { page: Some(drifted_choose), ..Screen::default() });
     std::fs::write(
         world.root.join("_global/settings.json"),
-        json!({"seats.submit_settle_s": 0.8, "switchrule.fallback_order": [], "seats.blocking_prompts": []}).to_string(),
+        json!({"switchrule.fallback_order": [], "seats.blocking_prompts": []}).to_string(),
     ).unwrap();
     let (rc, said) = world.key("enter");
     assert_eq!((rc, world.pressed()), (1, Vec::<String>::new()), "drifted choose with empty blocking_prompts must fail closed: {said}");
@@ -440,7 +440,7 @@ fn agy_limit_page_refuses_typing_and_every_key_with_zero_keys_pressed() {
         if empty_table {
             std::fs::write(
                 world.root.join("_global/settings.json"),
-                json!({"seats.submit_settle_s": 0.8, "seats.blocking_prompts": []}).to_string(),
+                json!({"seats.blocking_prompts": []}).to_string(),
             ).unwrap();
         }
         // Typing into the pane via the guarded host (Typing::send) is refused with zero keys sent.

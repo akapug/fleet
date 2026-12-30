@@ -11,8 +11,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/akapug/fleet/client/internal/envhome"
+	"github.com/akapug/fleet/client/internal/ownkey"
 )
 
 // `fleetc statusline --dir DIR` is the statusLine command fleet writes into a Claude home (alive.statusline). Claude
@@ -24,7 +28,7 @@ import (
 // (`pool-helpers.json` under --memos), the week and where the pool forecast beside it (even-pace.json) lands that account,
 // the 5-hour window; then how full the context is, the cache hit, for a Claude model the session's cost at list prices,
 // and the agent's own open tasks and what of its work entered main today. Grey, with a number that needs somebody in yellow or red. A local model's window (a loopback
-// ANTHROPIC_BASE_URL, no plan windows) is one plain line that also has the speed its own gate measured
+// ANTHROPIC_BASE_URL, no plan windows) has its work on a second line and its first plain, with the speed its own gate measured
 // (`/engine?for=speed`, answered from memory); no other model has a speed, as Claude Code's JSON gives none. A part that
 // does not read, or is too old, is left out: never a kept or estimated number.
 
@@ -36,6 +40,7 @@ const (
 	statusPaceLeast    = 300.0    // and needs this much
 	statusInputMax     = 1 << 20
 	statusPoolFresh    = 300.0 // seconds past which the pools' helpers are not shown
+	statusOneMeter     = 300.0 // seconds apart two weekly resets may be and still be one account's
 	statusGateWait     = 300 * time.Millisecond
 )
 
@@ -63,6 +68,36 @@ type statusReading struct {
 	Misses   json.RawMessage `json:"cache_misses,omitempty"`
 	LastMiss json.RawMessage `json:"cache_last_miss,omitempty"`
 	Logged   float64         `json:"logged,omitempty"`
+	Weeks    []statusCounted `json:"weeks,omitempty"`
+}
+
+// statusCounted is what this seat's answers cost at list prices against one account's weekly limit (named by its reset),
+// counted since the percent used was From and last added to at To. The console's Capacity page reads it (plan_value.rs).
+type statusCounted struct {
+	ResetAt float64 `json:"reset_at"`
+	USD     float64 `json:"usd"`
+	From    float64 `json:"from_pct"`
+	To      float64 `json:"to_pct"`
+}
+
+// statusWeeks carries the weeks still running and adds what the session's cost rose by since the kept reading. The first
+// rise against a week only marks where its count starts: an idle pane redraws an old percent, an answer brings a new one.
+func statusWeeks(was, read statusReading, now float64) []statusCounted {
+	weeks := slices.DeleteFunc(was.Weeks, func(w statusCounted) bool { return w.ResetAt <= now })
+	var before, after *float64
+	week := read.SevenDay
+	if read.Proxied || !strings.HasPrefix(read.Model, "claude-") || week == nil || week.ResetAt <= now || was.Session != read.Session ||
+		json.Unmarshal(was.CostUSD, &before) != nil || json.Unmarshal(read.CostUSD, &after) != nil || before == nil || after == nil || *after <= *before {
+		return weeks
+	}
+	for i := range weeks {
+		if math.Abs(weeks[i].ResetAt-week.ResetAt) <= statusOneMeter {
+			weeks[i].USD += *after - *before
+			weeks[i].To = max(weeks[i].To, week.Used)
+			return weeks
+		}
+	}
+	return append(weeks, statusCounted{ResetAt: week.ResetAt, From: week.Used, To: week.Used})
 }
 
 type statusInput struct {
@@ -158,6 +193,27 @@ func runStatusline(args []string) {
 	}
 }
 
+func statusSeat(memos string, env func(string) string) string {
+	raw := env("FLEET_CHAT_NAME")
+	if raw == "" {
+		return ""
+	}
+	if fh := env("FLEET_HOME"); fh != "" {
+		if resolved := ownkey.CurrentName(filepath.Join(fh, envhome.Global), raw); resolved != raw {
+			return resolved
+		}
+	}
+	if memos != "" && filepath.Base(filepath.Clean(memos)) == ".state" {
+		if resolved := ownkey.CurrentName(filepath.Dir(filepath.Clean(memos)), raw); resolved != raw {
+			return resolved
+		}
+	}
+	if global, err := envhome.GlobalDir(); err == nil && global != "" {
+		return ownkey.CurrentName(global, raw)
+	}
+	return raw
+}
+
 // statusLine keeps the reading `in` carries under `dir` and returns the pane's line. A file that cannot be written costs
 // the record, never the line.
 func statusLine(dir, memos string, in []byte, env func(string) string, now float64) string {
@@ -169,7 +225,8 @@ func statusLine(dir, memos string, in []byte, env func(string) string, now float
 	if model == "" {
 		model = got.Model.DisplayName
 	}
-	read := statusReading{V: 1, At: now, Seat: env("FLEET_CHAT_NAME"), Session: got.SessionID, Home: env("CLAUDE_CONFIG_DIR"),
+	seat := statusSeat(memos, env)
+	read := statusReading{V: 1, At: now, Seat: seat, Session: got.SessionID, Home: env("CLAUDE_CONFIG_DIR"),
 		Proxied: env("ANTHROPIC_BASE_URL") != "", Model: model, CostUSD: got.Cost.USD, APIMs: got.Cost.APIMs,
 		Context: got.ContextWindow.Used, CacheHit: got.PromptCache.Hit, Misses: got.PromptCache.Misses,
 		LastMiss: got.PromptCache.LastMiss.Causes}
@@ -194,6 +251,7 @@ func statusLine(dir, memos string, in []byte, env func(string) string, now float
 				read.At = was.At
 			}
 		}
+		read.Weeks = statusWeeks(was, read, now)
 		history = statusTail(log)
 		due := now-read.Logged >= statusHistoryEvery
 		if due {
@@ -207,7 +265,6 @@ func statusLine(dir, memos string, in []byte, env func(string) string, now float
 		}
 	}
 	name := statusName(model)
-	seat := env("FLEET_CHAT_NAME")
 	kept := statusFleet(memos, seat, now)
 	helpers := kept.helpers(seat)
 	var used *float64
@@ -217,7 +274,11 @@ func statusLine(dir, memos string, in []byte, env func(string) string, now float
 	}
 	if base := statusLoopback(env("ANTHROPIC_BASE_URL")); base != "" && len(got.RateLimits) == 0 {
 		if speed := statusGate(base); speed.V == 1 || name != "Codex" {
-			return statusJoin(append(append([]string{name}, statusGateSpeed(speed)...), helpers, context))
+			line := statusJoin(append(append([]string{name}, statusGateSpeed(speed)...), helpers, context))
+			if work := statusJoin(kept.work(seat)); work != "" {
+				line += "\n" + statusGrey + work + statusPlain
+			}
+			return line
 		}
 	}
 	if used != nil && *used > 85 {
@@ -298,10 +359,13 @@ func statusFleet(memos, seat string, now float64) (kept statusKeptFleet) {
 func (kept statusKeptFleet) helpers(seat string) string {
 	name := kept.Seats[seat]
 	pool, ok := kept.Pools[name]
-	if !ok {
+	if !ok || (pool.Of != nil && *pool.Of == 0) {
 		return ""
 	}
 	family, _, _ := strings.Cut(name, "@")
+	if family == "zai" {
+		family = "glm" // the pool is named for who sells it; the agents are known by the model
+	}
 	of := ""
 	if pool.Of != nil {
 		of = fmt.Sprintf(" of %d", *pool.Of)
@@ -312,6 +376,9 @@ func (kept statusKeptFleet) helpers(seat string) string {
 // work is the seat's open tasks and what of its work entered main today; taken out above 5 in 100 of 20 or more is yellow.
 func (kept statusKeptFleet) work(seat string) (parts []string) {
 	own := kept.Work[seat]
+	if nothing := func(n *int) bool { return n == nil || *n == 0 }; nothing(own.Open) && nothing(own.Landed) && nothing(own.Out) {
+		return nil
+	}
 	if own.Open != nil {
 		parts = append(parts, fmt.Sprintf("%d open tasks", *own.Open))
 	}
@@ -334,6 +401,9 @@ func statusName(model string) string {
 	name, claude := strings.CutPrefix(model, "claude-")
 	if strings.HasPrefix(name, "gpt-") {
 		return "Codex"
+	}
+	if version, glm := strings.CutPrefix(name, "glm-"); glm {
+		return "GLM " + version
 	}
 	version := ""
 	if claude {

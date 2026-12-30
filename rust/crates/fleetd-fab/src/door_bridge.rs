@@ -147,10 +147,8 @@ fn resolve_default_bridge_argv(explicit: Option<&str>, patience: Duration) -> Re
 pub(crate) const MAX_STARTUPS: &str = "gateway.max_startups";
 /// Twice it is the largest number sshd reads.
 const MAX_STARTUPS_CEILING: u64 = i32::MAX as u64 / 2;
-/// gateway.log_level: sshd names a login it drops at INFO and below, never at ERROR.
-pub(crate) const LOG_LEVEL: &str = "gateway.log_level";
+/// sshd LogLevel for the fab gateway; formerly `gateway.log_level`.
 const DEFAULT_LOG_LEVEL: &str = "INFO";
-const LOG_LEVELS: [&str; 9] = ["QUIET", "FATAL", "ERROR", "INFO", "VERBOSE", "DEBUG", "DEBUG1", "DEBUG2", "DEBUG3"];
 /// A door that starts with a longer sshd.log begins a new one and keeps that one as sshd.log.1.
 const LOG_MAX_BYTES: u64 = 64 << 20;
 
@@ -160,8 +158,6 @@ pub(crate) fn validate(key: &str, v: &Value) -> Option<Result<(), String>> {
     match key {
         MAX_STARTUPS => Some(v.as_u64().filter(|n| (1..=MAX_STARTUPS_CEILING).contains(n)).map(drop)
             .ok_or_else(|| format!("policy.{key} must be a whole number from 1 to {MAX_STARTUPS_CEILING}: the logins under way at which sshd begins to drop new ones"))),
-        LOG_LEVEL => Some(v.as_str().filter(|s| LOG_LEVELS.contains(s)).map(drop)
-            .ok_or_else(|| format!("policy.{key} must be one of sshd's levels: {}", LOG_LEVELS.join(", ")))),
         _ => None,
     }
 }
@@ -175,7 +171,6 @@ pub struct GatewayConfig {
     pub strict_modes: bool,
     pub sshd_bin: String,
     pub bridge_argv: Vec<String>,
-    pub log_level: String,
     pub login_grace_s: u64,
     pub max_sessions: u64,
     pub max_startups: u64,
@@ -224,10 +219,6 @@ impl GatewayConfig {
         let u64_pol = |k: &str, d: u64| -> u64 {
             cfg.extra.get(k).and_then(Value::as_u64).unwrap_or(d)
         };
-        let log_level = str_pol(LOG_LEVEL, DEFAULT_LOG_LEVEL);
-        if !is_safe_directive_word(&log_level) {
-            return Err(FabError::bad_request(format!("'{log_level}' cannot appear in sshd_config LogLevel")));
-        }
         let ipqos = str_pol("gateway.ipqos", "none");
         let qos_words: Vec<&str> = ipqos.split_whitespace().collect();
         if ipqos.contains(['\n', '\r'])
@@ -244,7 +235,6 @@ impl GatewayConfig {
             strict_modes,
             sshd_bin,
             bridge_argv,
-            log_level,
             login_grace_s: u64_pol("gateway.login_grace_s", 20),
             max_sessions: u64_pol("gateway.max_sessions", 64),
             max_startups: u64_pol(MAX_STARTUPS, 64),
@@ -446,7 +436,7 @@ impl GatewayDaemon {
             self.keys_file.to_string_lossy(),
             self.pid_file.to_string_lossy(),
         );
-        for word in [self.cfg.bind.as_str(), hk.as_ref(), kf.as_ref(), pf.as_ref(), user.as_str(), self.cfg.log_level.as_str()] {
+        for word in [self.cfg.bind.as_str(), hk.as_ref(), kf.as_ref(), pf.as_ref(), user.as_str()] {
             if !is_safe_directive_word(word) {
                 return Err(FabError::bad_request(format!("'{word}' cannot appear in sshd_config")));
             }
@@ -469,7 +459,7 @@ impl GatewayDaemon {
             pf = pf,
             user = user,
             strict = if self.cfg.strict_modes { "yes" } else { "no" },
-            log_level = self.cfg.log_level,
+            log_level = DEFAULT_LOG_LEVEL,
             grace = self.cfg.login_grace_s,
             max_sess = self.cfg.max_sessions,
             max_start = self.cfg.max_startups,

@@ -8,14 +8,14 @@
 //! Each sentence is a fact with its commit or its age. A red is never called somebody else's: of a test main holds and no
 //! record judged, the line says that it is not known. A project whose main nobody judges gets no line.
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use fleetd_infra::shell;
-use fleetd_infra::time::ago_words;
+use fleetd_infra::time::{ago_words, instant_now};
 use serde_json::{Map, Value};
 
 use super::{heard, red};
@@ -126,7 +126,9 @@ pub(super) fn owner(config: &crate::chains::ChainConfig, caller: &BTreeMap<Strin
     let at = read.commands.iter().rev().find_map(|c| c.cwd.as_deref()).or(cwd).unwrap_or("/");
     let record = job_record(config, Path::new(at), job, until)?;
     let tip = tip_of(&record);
-    let seat = record["serves"]["seat"].as_str().is_some_and(|s| caller.get("FLEET_CHAT_NAME").is_some_and(|c| c == s));
+    let seat = record["serves"]["seat"].as_str().is_some_and(|s| {
+        caller.get("FLEET_CHAT_NAME").is_some_and(|c| fleetd_seats::record::same_seat_name(&config.global_dir, &config.state_root, c, s))
+    });
     let here = || tip.as_ref().is_some_and(|t| Git { at: at.to_owned(), until }.commit(t).as_ref() == Some(t));
     (seat || here()).then_some(Own { seat, tip })
 }
@@ -151,10 +153,10 @@ pub(super) fn line(
     if known.is_empty() {
         return None;
     }
-    let git = Git { at: String::new(), until: Instant::now() + BUDGET };
+    let git = Git { at: String::new(), until: instant_now() + BUDGET };
     let tree = Tree::of_call(config, caller, payload, &records, git, no_job, job, tip)?;
-    let me = caller.get("FLEET_CHAT_NAME").map(String::as_str).filter(|n| !n.is_empty());
-    let facts = read(&records, &tree, &known, local_failures, me, now);
+    let me = crate::facts::seat::chat_name(caller, &config.global_dir, &config.state_root);
+    let facts = read(config, &records, &tree, &known, local_failures, me.as_deref(), now);
     let cured = facts.iter().any(|(fact, names)| matches!(fact, Fact::CuredOnMain(_)) && names.iter().any(|n| n == leaf(told)));
     let mut line = render(&facts, tests.len())?;
     // Which tree all of this was judged on, where it is not the one the caller stands in.
@@ -269,30 +271,25 @@ impl Records {
 
     /// Main's recorded first failure words for `test` from `job`'s attempt log on this host, if kept and readable.
     fn main_failure_line(&self, job: &str, test: &str, until: Instant) -> Option<String> {
-        let by = until.min(Instant::now() + MAIN_LOG_BUDGET);
-        if Instant::now() >= by {
+        let by = until.min(instant_now() + MAIN_LOG_BUDGET);
+        if instant_now() >= by {
             return None;
         }
         let dir = self.results.join(job);
         // fail-open-allow: advice; an absent or unreadable main job log falls back to "its words are not known: look"
-        let logs = std::fs::read_dir(&dir).ok()?.filter_map(|e| {
-            let e = e.ok()?;
-            let name = e.file_name();
-            let named = name.to_str().is_some_and(|n| n.starts_with("att_") && n.ends_with(".log"));
-            let meta = e.metadata().ok().filter(|m| named && m.is_file())?;
-            Some((meta.modified().ok()?, meta.len(), e.path()))
-        });
-        let (_, len, path) = logs.max()?;
+        let (_, path) = fleetd_infra::joblog::newest_attempt(&dir)?;
+        let mut log = fleetd_infra::joblog::open(&path).ok()??; // fail-open-allow: advice; unreadable main log falls back to unknown words
+        let len = log.len();
         fn strip_prefix(l: &str) -> &str {
             l.strip_prefix("| ").unwrap_or(l)
         }
         let excerpt = if len <= SMALL_MAIN_LOG_BYTES {
-            let raw = std::fs::read(&path).ok()?; // fail-open-allow: advice; unreadable main log falls back to unknown words
+            let mut raw = Vec::new();
+            log.read_to_end(&mut raw).ok()?; // fail-open-allow: advice; unreadable main log falls back to unknown words
             let clean = red::plain(&String::from_utf8_lossy(&raw));
             clean.lines().map(strip_prefix).collect::<Vec<_>>().join("\n")
         } else {
-            let file = std::fs::File::open(&path).ok()?; // fail-open-allow: advice; unreadable main log falls back to unknown words
-            let mut reader = BufReader::with_capacity(64 * 1024, file);
+            let mut reader = BufReader::with_capacity(64 * 1024, log);
             let needle = leaf(test);
             let mut before: VecDeque<String> = VecDeque::with_capacity(MAIN_LOG_BEFORE_LINES);
             let mut out = String::new();
@@ -302,7 +299,7 @@ impl Records {
             let mut buf = Vec::new();
             loop {
                 lines_seen += 1;
-                if lines_seen.is_multiple_of(4096) && Instant::now() >= by {
+                if lines_seen.is_multiple_of(4096) && instant_now() >= by {
                     break;
                 }
                 buf.clear();
@@ -359,6 +356,21 @@ impl Records {
         at
     }
 
+    /// Whom the engine named guilty of a red of `test`; `file` as in `heard`.
+    fn named(&self, test: &str, file: Option<&String>) -> Vec<heard::Named> {
+        let package = go_package(test);
+        let bare = package.map(|p| &test[p.len() + 2..]);
+        let ours = |part: &str| file.is_none_or(|f| part_matches_file(part, f, package.is_some()));
+        let mut named = Vec::new();
+        for log in &self.engine {
+            heard::with(log, |index| {
+                let of = std::iter::once(test).chain(bare).flat_map(|key| index.named(key));
+                named.extend(of.filter(|(part, _)| ours(part)).map(|(_, n)| n.clone()));
+            });
+        }
+        named
+    }
+
     /// What landed: the commit, the author, the task.
     fn lands(&self) -> Vec<(String, String, u32)> {
         let mut lands = Vec::new();
@@ -378,7 +390,7 @@ struct Git {
 
 impl Git {
     fn run(&self, args: &[&str]) -> Option<String> {
-        let left = self.until.saturating_duration_since(Instant::now());
+        let left = self.until.saturating_duration_since(instant_now());
         match (left > Duration::ZERO).then(|| run_git_bounded_ex(&self.at, args, left.as_secs_f64()))? {
             GitRun::Exited(0, out) => Some(out),
             _ => None,
@@ -394,7 +406,7 @@ impl Git {
 
     /// Which of `names` no Rust or Go source of `rev` holds as a word. Only git's own whole answer counts: None when it is cut short.
     fn lacks<'a>(&self, rev: &str, names: &[&'a str]) -> Option<Vec<&'a str>> {
-        let left = self.until.saturating_duration_since(Instant::now());
+        let left = self.until.saturating_duration_since(instant_now());
         if names.is_empty() || left == Duration::ZERO {
             return None;
         }
@@ -513,7 +525,7 @@ fn environ(config: &crate::chains::ChainConfig, key: &str) -> Option<String> {
 /// fab's record of `job`, asked from `dir`. A fab that is slow, away or refuses is no answer. It answers for a job of any
 /// project.
 fn job_record(config: &crate::chains::ChainConfig, dir: &Path, job: &str, until: Instant) -> Option<Value> {
-    let left = until.saturating_duration_since(Instant::now()).min(JOB_BUDGET);
+    let left = until.saturating_duration_since(instant_now()).min(JOB_BUDGET);
     let mut fab = Command::new("fab");
     // A directory the command names may not be on this host.
     fab.args(["job", "get", job]).current_dir(if dir.is_dir() { dir } else { Path::new("/") }).envs(["PATH", "HOME"].into_iter().filter_map(|k| Some((k, environ(config, k)?))));
@@ -568,7 +580,7 @@ enum Fact {
     NotKnown(String),
 }
 
-fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap<String, String>, me: Option<&str>, now: f64) -> BTreeMap<Fact, Vec<String>> {
+fn read(config: &crate::chains::ChainConfig, records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap<String, String>, me: Option<&str>, now: f64) -> BTreeMap<Fact, Vec<String>> {
     let git = &tree.git;
     let base = tree.base.as_deref();
     // A smaller place is a newer commit. What the tree has of main is what its base holds.
@@ -586,6 +598,7 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap
     let files: Vec<&str> = sources.values().map(String::as_str).collect();
     let lacked = tree.holds.first().map_or_else(Vec::new, |_| commits(git, MAIN, &tree.holds, tests, &files));
 
+    let seats = fleetd_seats::record::SameSeats::new(&config.global_dir, &config.state_root);
     let mut facts: BTreeMap<Fact, Vec<String>> = BTreeMap::new();
     for test in tests {
         let file = sources.get(*test);
@@ -617,10 +630,28 @@ fn read(records: &Records, tree: &Tree, tests: &[&str], local_failures: &HashMap
                     let lands = records.lands().into_iter();
                     lands.filter_map(|(s, who, task)| Some((*mainline.get(&s)?, s, who, task))).filter(|l| l.0 >= first_red && l.0 < green).collect()
                 });
-                let mine = since.iter().filter(|(_, _, who, _)| me.is_some_and(|me| fleetd_land::desk::seat_of(who).split('@').next() == Some(me))).min_by_key(|l| l.0);
+                let mine = since.iter().filter(|(_, _, who, _)| {
+                    me.is_some_and(|me| {
+                        fleetd_land::desk::seat_of(who)
+                            .split('@')
+                            .next()
+                            .is_some_and(|w| seats.same(w, me))
+                    })
+                }).min_by_key(|l| l.0);
                 if let Some((_, landed, _, task)) = mine {
                     let task = if *task == 0 { String::new() } else { format!(" (task/{task})") };
-                    return Some(Fact::RedOnMain(format!("red on main since after YOUR landing {}{task}: prove or rule it out", short(landed))));
+                    // A name counts for this red alone: found on a commit the tree holds, or taken out by one it lacks.
+                    let this = |n: &heard::Named| match (n.out, held.contains_key(n.at.as_str())) {
+                        (false, true) => green.zip(mainline.get(n.at.as_str())).is_some_and(|(green, at)| *at < green),
+                        (out, holds) => out && !holds,
+                    };
+                    let named = records.named(test, file).into_iter().find(this).map_or_else(String::new, |n| format!(", engine names {}", n.change.0));
+                    // One suspect of several is no verdict: 5 of 6 such lines named the reader for another's red.
+                    let whose = match since.len() {
+                        1 => format!(" since YOUR landing {}{task}", short(landed)),
+                        n => format!(", {n} landings suspect, one YOURS: {}{task}", short(landed)),
+                    };
+                    return Some(Fact::RedOnMain(format!("red on main{whose}{named}: fleet q main TEST")));
                 }
                 let line = match (local, main) {
                     (Some(local), Some(main)) if local == main => {
@@ -839,7 +870,7 @@ fn sources<'a>(git: &Git, tests: &[&'a str], tree: Option<&str>) -> BTreeMap<&'a
     if paths.is_empty() {
         return found;
     }
-    let left = git.until.saturating_duration_since(Instant::now());
+    let left = git.until.saturating_duration_since(instant_now());
     if left == Duration::ZERO {
         return found;
     }

@@ -519,17 +519,7 @@ fn field(map: &Map<String, Value>, key: &str) -> Value {
 pub fn read_checkin(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = args.as_str().ok_or("mood.checkin takes the seat, a string")?;
     let dir = ctx.global_dir.join(".state");
-    let front = ctx.global_dir.join(fleetd_chat::store::FRONT_STATE_DIR);
-    let is_test = [front.as_path(), ctx.global_dir.as_path()]
-        .into_iter()
-        .filter(|root| root.is_dir())
-        .any(|root| {
-            fleetd_seats::record::record_read(root, seat)
-                .ok()
-                .flatten()
-                .is_some_and(|rec| fleetd_seats::record::is_test_seat(&rec))
-        });
-    if is_test {
+    if is_test_seat(ctx, seat) {
         return Ok(json!({ "now": ctx.now_epoch, "state_dir": dir.to_str(), "own": { "word": "steady", "at": ctx.now_epoch }, "last": Value::Null }));
     }
     let (mut own, mut last) = (Value::Null, Value::Null);
@@ -560,17 +550,204 @@ pub fn read_checkin(ctx: &LiveFactContext, args: &Value) -> Result<Value, String
     Ok(json!({ "now": ctx.now_epoch, "state_dir": dir.to_str(), "own": own, "last": last }))
 }
 
+fn is_test_seat(ctx: &LiveFactContext, seat: &str) -> bool {
+    let front = ctx.global_dir.join(fleetd_chat::store::FRONT_STATE_DIR);
+    let found = [front.as_path(), ctx.global_dir.as_path()]
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .any(|root| {
+            fleetd_seats::record::record_read(root, seat)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| fleetd_seats::record::is_test_seat(&rec))
+        });
+    found
+}
+
+/// Minimum age of a project's `fleet projects say` sentence before its lead is nudged.
+const LEAD_SENTENCE_OLD_S: f64 = 3.0 * 3600.0;
+const LEAD_SENTENCE_REASK_S: f64 = 1800.0;
+const LEAD_SENTENCE_REASK_MAX_UNANSWERED: usize = 2;
+const LEAD_SENTENCE_COOLDOWN_S: f64 = 12.0 * 3600.0;
+
+fn lead_sentence_dir(state_dir: &Path) -> PathBuf {
+    state_dir.join("lead-sentence")
+}
+
+fn lead_sentence_path(state_dir: &Path, seat: &str) -> Option<PathBuf> {
+    seat_key(seat).map(|key| lead_sentence_dir(state_dir).join(format!("{key}.json")))
+}
+
+pub fn read_lead_sentence(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
+    let seat = args.as_str().ok_or("mood.lead_sentence takes the seat, a string")?;
+    if ctx.sidechain_agent().is_some()
+        || ctx.payload.get("fleet_helper_agent").is_some_and(truthy)
+        || ctx
+            .payload
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| p.contains("/subagents/"))
+        || is_test_seat(ctx, seat)
+    {
+        return Ok(Value::Null);
+    }
+    let Ok(policy) = fleetd_seats::team::Policy::of(|k| ctx.settings.get(k).cloned()) else {
+        return Ok(Value::Null);
+    };
+    let Ok(projects) = fleetd_seats::team::led_projects_said(&ctx.global_dir, seat, &policy) else {
+        return Ok(Value::Null);
+    };
+    let now = ctx.now_epoch;
+    let mut stale: Vec<(String, String, f64)> = projects
+        .into_iter()
+        .filter_map(|p| {
+            let text = p.said_text?;
+            let ts = p.said_ts?;
+            (now - ts >= LEAD_SENTENCE_OLD_S).then_some((p.project, text, ts))
+        })
+        .collect();
+    if stale.is_empty() {
+        return Ok(Value::Null);
+    }
+    // Oldest sentence first, then project name for determinism.
+    stale.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    let dir = ctx.global_dir.join(".state");
+    let marks = lead_sentence_path(&dir, seat)
+        .and_then(|path| seat_file(&path).ok().flatten())
+        .and_then(|doc| doc.get("projects").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+
+    let land_folder = ctx.global_dir.join(fleetd_land::lands::FOLDER);
+    for (project, said_text, said_ts) in stale {
+        if let Some(rec) = marks.get(&project).and_then(Value::as_object) {
+            let same_ts = rec.get("said_ts").and_then(Value::as_f64).is_some_and(|t| t == said_ts);
+            let same_text = rec.get("said_text").and_then(Value::as_str) == Some(said_text.as_str());
+            if same_ts && same_text {
+                let asks: Vec<f64> = rec
+                    .get("asks")
+                    .and_then(Value::as_array)
+                    .map(|arr| arr.iter().filter_map(Value::as_f64).filter(|t| t.is_finite()).collect())
+                    .unwrap_or_default();
+                let last_at = rec
+                    .get("at")
+                    .and_then(Value::as_f64)
+                    .filter(|t| t.is_finite())
+                    .or_else(|| asks.last().copied());
+                if let Some(at) = last_at {
+                    let unanswered = if asks.is_empty() { 1 } else { asks.len() };
+                    let cooldown = if unanswered <= LEAD_SENTENCE_REASK_MAX_UNANSWERED {
+                        LEAD_SENTENCE_REASK_S.min(LEAD_SENTENCE_COOLDOWN_S)
+                    } else {
+                        LEAD_SENTENCE_COOLDOWN_S
+                    };
+                    if now - at < cooldown {
+                        continue;
+                    }
+                }
+            }
+        }
+        let since_ms = (said_ts.max(0.0) * 1000.0) as u64;
+        let shared = ctx.lands.get_or_init(|| fleetd_land::lands::SharedEvery::open(&land_folder));
+        let landings = shared.landed_since(&land_folder, &project, since_ms);
+        if landings == 0 {
+            continue;
+        }
+        let hours = ((now - said_ts).max(0.0) / 3600.0).floor() as u64;
+        return Ok(json!({
+            "state_dir": dir.to_str(),
+            "project": project,
+            "hours": hours,
+            "landings": landings,
+            "said_ts": said_ts,
+            "said_text": said_text,
+            "now": now,
+        }));
+    }
+    Ok(Value::Null)
+}
+
+pub(crate) fn mark_lead_sentence_asked(
+    state_dir: &Path,
+    seat: &str,
+    project: &str,
+    said_ts: &Value,
+    said_text: &str,
+    now: &Value,
+) -> Result<(), String> {
+    let path = lead_sentence_path(state_dir, seat)
+        .ok_or_else(|| format!("lead_sentence_mark: {seat:?} is no seat token"))?;
+    if !now.is_number() || !said_ts.is_number() {
+        return Err("lead_sentence_mark: now and said_ts must be numbers".into());
+    }
+    let mut projects = seat_file(&path)
+        .ok()
+        .flatten()
+        .and_then(|d| d.get("projects").and_then(Value::as_object).cloned())
+        .unwrap_or_default();
+    let said_ts_f = said_ts.as_f64();
+    let mut asks: Vec<Value> = projects
+        .get(project)
+        .and_then(Value::as_object)
+        .filter(|prev| {
+            prev.get("said_ts").and_then(Value::as_f64) == said_ts_f
+                && prev.get("said_text").and_then(Value::as_str) == Some(said_text)
+        })
+        .map(|prev| {
+            let mut list: Vec<Value> = prev
+                .get("asks")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter(|v| v.is_number()).cloned().collect())
+                .unwrap_or_default();
+            if list.is_empty() {
+                if let Some(at) = prev.get("at").filter(|v| v.is_number()) {
+                    list.push(at.clone());
+                }
+            }
+            list
+        })
+        .unwrap_or_default();
+    asks.push(now.clone());
+    let over = asks.len().saturating_sub(KEEP_ASKS);
+    asks.drain(..over);
+    projects.insert(
+        project.to_owned(),
+        json!({
+            "at": now,
+            "asks": asks,
+            "said_ts": said_ts,
+            "said_text": said_text,
+        }),
+    );
+    let doc = json!({
+        "seat": seat,
+        "projects": Value::Object(projects),
+    });
+    let text = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())? + "\n";
+    std::fs::create_dir_all(lead_sentence_dir(state_dir)).map_err(|e| e.to_string())?;
+    replace_atomic(&path, text.as_bytes(), ReplaceOptions { mode: 0o644 }).map_err(|e| e.to_string())
+}
+
 fn asked_path(state_dir: &Path, seat: &str) -> Option<PathBuf> {
     seat_key(seat).map(|key| mood_dir(state_dir).join(format!("{key}.asked")))
 }
 
-/// `mood.asked`: `{at}`, the ask mark's time or null.
+/// `mood.asked`: `{at}` (or `{at, asks}` when the `.asked` file carries an ask history), the ask mark's time or null.
 pub fn read_asked(ctx: &LiveFactContext, args: &Value) -> Result<Value, String> {
     let seat = args.as_str().ok_or("mood.asked takes the seat, a string")?;
-    let at = asked_path(&ctx.global_dir.join(".state"), seat)
-        .and_then(|path| seat_file(&path).ok().flatten())
-        .and_then(|doc| doc.get("at").filter(|v| v.is_number()).cloned());
-    Ok(json!({ "at": at }))
+    let doc = asked_path(&ctx.global_dir.join(".state"), seat)
+        .and_then(|path| seat_file(&path).ok().flatten());
+    let at = doc
+        .as_ref()
+        .and_then(|d| d.get("at").filter(|v| v.is_number()).cloned());
+    let asks: Option<Vec<Value>> = doc
+        .as_ref()
+        .and_then(|d| d.get("asks").and_then(Value::as_array))
+        .map(|arr| arr.iter().filter(|v| v.is_number()).cloned().collect());
+    match asks {
+        Some(list) if !list.is_empty() => Ok(json!({ "at": at, "asks": list })),
+        _ => Ok(json!({ "at": at })),
+    }
 }
 
 /// `mood_ask.mark_asked(state_dir, seat, now)`: the seat's ask mark, its earlier asks kept (the last `KEEP_ASKS`) and

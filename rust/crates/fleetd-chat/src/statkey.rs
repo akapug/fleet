@@ -8,6 +8,7 @@ use std::sync::Mutex;
 /// `(dev, ino, size, mtime_ns, ctime_ns)` of one file.
 pub type Stamp = (u64, u64, u64, i64, i64);
 
+/// The racy window: a stat whose mtime or ctime is younger than this proves nothing (2 s).
 const RACY_NS: i64 = 2_000_000_000;
 const CACHE_CAP: usize = 4096;
 

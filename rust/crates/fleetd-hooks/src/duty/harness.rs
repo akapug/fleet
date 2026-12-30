@@ -570,11 +570,11 @@ impl Duty for HooksDuty {
     }
 
     fn ops(&self) -> &[&'static str] {
-        &HOOKS_OPS
+        HOOKS_OPS
     }
 
     fn verbs(&self) -> &[&'static str] {
-        &crate::verbs::VERBS
+        crate::verbs::VERBS
     }
 
     /// `fleet friction record` reads the ONE caller-env name that can name an agent inside the caller's session: `FLEET_HELPER_AGENT`, the mark a headless helper's own start carries (fleetd-seats launch_headless_helper; the hooks duty already promotes it to `agent_id` on hook calls).

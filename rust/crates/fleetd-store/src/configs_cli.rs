@@ -140,7 +140,8 @@ fn read_orig(backup: &Path) -> Option<String> {
     orig.starts_with('/').then(|| orig.to_string())
 }
 
-fn config_kind(path: &Path) -> Option<&'static str> {
+/// The config families Configs opens, by extension. The console's page asks this too.
+pub fn config_kind(path: &Path) -> Option<&'static str> {
     match path
         .extension()
         .and_then(|e| e.to_str())

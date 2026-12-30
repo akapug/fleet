@@ -6,6 +6,9 @@ license.workspace = true
 description = "Duty 12: console."
 autotests = false
 
+[lints]
+workspace = true
+
 [features]
 # The browser the tests press with (console_follow::hands), for fleetd-front's tests; never on in a release.
 test-support = []
@@ -16,6 +19,7 @@ fleetd-bones = { path = "../fleetd-bones" }
 fleetd-chat = { path = "../fleetd-chat" }
 fleetd-infra = { path = "../fleetd-infra" }
 fleetd-land = { path = "../fleetd-land" }
+fleetd-room = { path = "../fleetd-room" }
 # A seat's rest record is the seat domain's ONE record (lifecycle::rest_path, wake::rest::mark/end); the console reads
 # and writes it there, never a store of its own.
 # What landed (Landed, the seat share), by the landing's own reader of its logs.
@@ -24,13 +28,20 @@ fleetd-seats = { path = "../fleetd-seats" }
 fleetd-store = { path = "../fleetd-store" }
 # The burndown's day file has one reader (`fleetd_tasks::burndown::rows`); fleetd-tasks never depends on this crate.
 fleetd-tasks = { path = "../fleetd-tasks" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "=1.0.154"
-rustls = { version = "=0.23.41", default-features = false, features = ["std", "ring"] }
+# Pages and scripts go to a browser packed (HttpResponse::pack). Pure Rust, and all of it is this and adler2.
+miniz_oxide = { version = "=0.8.9", default-features = false, features = ["with-alloc"] }
+serde.workspace = true
+serde_json.workspace = true
+rustls.workspace = true
 rustls-pki-types = { version = "=1.14.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+fleetd-seats = { path = "../fleetd-seats", features = ["test-support"] }
+# Self dev-dep keeps fleetd-console's test-build feature set unified with `--workspace` for warm-slot reuse.
+fleetd-console = { path = ".", features = ["test-support"] }
 # The one test that asks the public-push rule what a press on the Guards page did.
 fleetd-hooks = { path = "../fleetd-hooks" }
-rusqlite = { version = "0.32", features = ["bundled", "backup", "limits", "hooks"] }
+# What he types on his page reaches an agent over the line to ourselves; the test goes the whole way.
+fleetd-line = { path = "../fleetd-line" }
+rusqlite.workspace = true
 fleetd-infra = { path = "../fleetd-infra", features = ["test-support"] }

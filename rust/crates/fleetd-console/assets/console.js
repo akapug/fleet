@@ -10,12 +10,7 @@ function settle(){
     if(+d)t.title=d,t.textContent=d.toLocaleString([],{...!w.startsWith(d.toDateString())&&{month:"short",day:n},...!w.includes(d.getFullYear())&&{year:n},hour:n,minute:n});
   }
 }
-function bottom(){
-  const r=all("#rows")[0];
-  if(!r)return;
-  r.scrollTop=r.scrollHeight;
-  if(getComputedStyle(r).overflowY=="visible")r.lastElementChild?.scrollIntoView();
-}
+// Opening a room's rows at their newest row is console_chat.js's own (bottom): #rows is an element of that page only.
 // What he typed is found again by its card and its field, never by the field's name alone.
 const cid=x=>x.closest("[data-id]")?.dataset.id,
   K=f=>""+[cid(f),f.form?.dataset.write,f.form?.dataset.seat,f.name],
@@ -55,5 +50,5 @@ function swap(p){
   scrollTo(0,y);
   doc.dispatchEvent(new Event("swapped"));
 }
-settle();bottom();
+settle();
 doc.onvisibilitychange=()=>doc.hidden||refresh();

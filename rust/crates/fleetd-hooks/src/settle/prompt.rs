@@ -1,14 +1,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
+#[cfg(test)]
 use std::io::Write as _;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use fleetd_infra::filecache::{AppendProbe, FileStamp, StatCache};
-use fleetd_infra::fs::{open_no_follow, replace_unsynced, LockGuard, ReplaceOptions};
+use fleetd_infra::fs::{replace_unsynced, LockGuard, ReplaceOptions};
 use fleetd_infra::pyjson;
 use fleetd_infra::time::UtcTimestamp;
 use serde_json::{json, Map, Value};
@@ -19,7 +19,7 @@ use crate::effects::ValidatedEffect;
 
 pub const WHISPER_AFTER: &str = "whisper_after";
 /// The effect a helper/subagent `SessionStart` carries its delivered pinned-rule digest in so settlement stamps
-/// `<inject.seen_dir>/<slug>.json` after `sessionstart_boundary` (preventing duplicate delivery on later wakes).
+/// `<global>/.state/inject-seen/<slug>.json` after `sessionstart_boundary` (preventing duplicate delivery on later wakes).
 pub const SESSION_PINNED_AFTER: &str = "session_pinned";
 
 pub const HARNESS_WORDS: &[&str] = &[
@@ -634,6 +634,7 @@ struct SeenState {
     /// Of the turns since `pinned_turn`, how many were machine notices.
     pinned_notices: i64,
     pinned_lines: Vec<String>,
+    reflex: Vec<String>,
     nudges: Map<String, Value>,
     lines: BTreeMap<String, (i64, i64)>,
     epoch: Option<(String, String)>,
@@ -665,6 +666,7 @@ impl SeenState {
             pinned_step: None,
             pinned_notices: 0,
             pinned_lines: Vec::new(),
+            reflex: Vec::new(),
             nudges: Map::new(),
             lines: BTreeMap::new(),
             epoch: None,
@@ -797,6 +799,7 @@ fn seen_load(seen_dir: &Path, session: &str) -> SeenState {
         pinned_step: d.get("pinned_step").and_then(Value::as_i64).filter(|t| *t >= 0),
         pinned_notices: pinned_notices(&d),
         pinned_lines: strings(d.get("pinned_lines")),
+        reflex: strings(d.get("reflex")),
         nudges: str_entries(d.get("nudges")),
         lines,
         epoch: None,
@@ -970,7 +973,7 @@ pub(crate) fn devin_helper_seen_key(session: &str, agent_id: &str) -> String {
     format!("devin-helper.{agent_id}.{session}")
 }
 
-/// The pinned advice state this session's context last heard, read from `<inject.seen_dir>/<slug>.json`.
+/// The pinned advice state this session's context last heard, read from `<global>/.state/inject-seen/<slug>.json`.
 pub(crate) struct HeardPinned {
     digest: String,
     turn: i64,
@@ -1114,7 +1117,7 @@ pub(crate) fn heard_pinned(seen_dir: &Path, session: &str) -> Result<Option<Hear
 }
 
 /// The posture memo's `ending` pair this session's context last heard, for the prompt chain's posture lane: one small
-/// file under `inject.seen_dir`, read without its lock and without any ledger, so a call costs one open and one parse.
+/// file under `<global>/.state/inject-seen`, read without its lock and without any ledger, so a call costs one open and one parse.
 /// Ok(None): no seen file (a fresh context; the SessionStart boundary drops it) or no pair in it yet. Err: a seen file
 /// that is there but does not read, which the lane answers by saying its line (never by staying silent).
 pub(crate) fn heard_ending(seen_dir: &Path, session: &str) -> Result<Option<Value>, String> {
@@ -1235,6 +1238,22 @@ pub(crate) fn seen_jit(seen_dir: &Path, session: &str) -> BTreeMap<String, (f64,
     out
 }
 
+pub(crate) fn seen_reflex(seen_dir: &Path, session: &str) -> BTreeSet<String> {
+    if session.is_empty() {
+        return BTreeSet::new();
+    }
+    let path = seen_dir.join(format!("{}.json", fleetd_infra::text::pk_slug(session, 60)));
+    if crate::sessionstart::reset_pending(&path) {
+        return BTreeSet::new();
+    }
+    let Some(Value::Object(d)) = read_doc(&path) else {
+        return BTreeSet::new();
+    };
+    let mut out = BTreeSet::new();
+    out.extend(strings(d.get("reflex")));
+    out
+}
+
 fn seen_save(seen_dir: &Path, session: &str, seen: &SeenState, ts: &str) {
     seen_save_with_reset(seen_dir, session, seen, ts, false);
 }
@@ -1254,6 +1273,7 @@ fn seen_save_with_reset(seen_dir: &Path, session: &str, seen: &SeenState, ts: &s
         "turn": seen.turn,
         "pinned": seen.pinned,
         "pinned_lines": seen.pinned_lines,
+        "reflex": seen.reflex,
         "nudges": seen.nudges,
         "fired": seen.fired,
         "fps": seen.fps,
@@ -1487,10 +1507,11 @@ pub struct Rendered {
     /// The digest of the open owner directives this answer says, written into the seen file once the answer has left.
     pub(crate) directives: Option<String>,
     pub(crate) state_owes: Option<String>,
-    /// Characters the passive-ending posture line ran past `hooktext.posture_line_chars`, if any (never truncates).
+    /// Characters the passive-ending posture line ran past the 200-char budget, if any (never truncates).
     pub posture_over_budget: Option<usize>,
     /// The owner's unread words this prompt says, and the moves that mark them shown.
     pub his: Option<(String, Vec<Value>)>,
+    pub room_bundle: Option<(String, Vec<Value>)>,
     /// Delivered JIT entries `(typed_id, score, content_fp)` recorded into `seen.fired` / `seen.fps` after the answer leaves.
     pub(crate) jit_delivered: Vec<(String, f64, String)>,
     /// Staged ghost-tip pilot log/trace/follow-up payload settled once the answer has left (`ghosttip::settle_after`).
@@ -1606,6 +1627,7 @@ impl Rendered {
             posture_ending: r.get("posture_ending").filter(|v| ending_pair(v)).cloned(),
             posture_over_budget: None,
             his: None,
+            room_bundle: None,
             ending: None,
             ending_short: None,
             posture_notice: text(r.get("posture_notice")),
@@ -1648,33 +1670,8 @@ fn delivered_bytes(action: &str) -> usize {
 
 // ---------- the appends ----------
 
-/// One line appended under the ledger's writer lock, rotating to `.1` first when it would pass `max`.
-// writes: fleet's own
 fn append_rotating(path: &Path, data: &[u8], max: u64, lock_path: Option<&Path>) {
-    let Some(parent) = path.parent() else {
-        return;
-    };
-    if fs::create_dir_all(parent).is_err() {
-        return;
-    }
-    let _held = match lock_path {
-        Some(lp) => match lock(lp) {
-            Some(held) => Some(held),
-            None => return,
-        },
-        None => None,
-    };
-    if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len().saturating_add(data.len() as u64) > max) {
-        let _ = fs::rename(path, format!("{}.1", path.display()));
-    }
-    let mut options = OpenOptions::new();
-    options.append(true).create(true).mode(0o600);
-    let Ok(mut f) = open_no_follow(path, &mut options, true) else {
-        return;
-    };
-    if f.metadata().is_ok_and(|m| m.is_file()) {
-        let _ = f.write_all(data);
-    }
+    let _ = super::append_log(path, data, Some(super::Roll::Before(max)), lock_path);
 }
 
 // ---------- the prompt census ----------
@@ -2016,6 +2013,11 @@ pub fn record(env: &Env<'_>, s: &Settlement) {
                 seen.fps.insert(id.clone(), Value::String(fp.clone()));
             }
         }
+        for id in &rendered.fired_reflex {
+            if !seen.reflex.iter().any(|x| x == id) {
+                seen.reflex.push(id.clone());
+            }
+        }
         if let Some(pair) = rendered.posture_ending.clone() {
             seen.posture.get_or_insert_with(Map::new).insert("ending".into(), pair);
         }
@@ -2110,7 +2112,7 @@ pub(crate) fn session_pinned_effect(session: &str, digest: &str) -> Option<Valid
     .ok()
 }
 
-/// Persist the pinned-rule digest delivered at a helper/subagent `SessionStart` into `<inject.seen_dir>/<slug>.json`
+/// Persist the pinned-rule digest delivered at a helper/subagent `SessionStart` into `<global>/.state/inject-seen/<slug>.json`
 /// after `sessionstart_boundary` has already cleared any pre-start state, so subsequent `agy:PreInvocation` wakes or
 /// routed prompts in the same context do not repeat the unchanged rules.
 pub(crate) fn record_session_pinned(env: &Env<'_>, effect: &ValidatedEffect) {
@@ -2130,102 +2132,62 @@ pub(crate) fn record_session_pinned(env: &Env<'_>, effect: &ValidatedEffect) {
     seen_save_with_reset(&seen_dir, session, &seen, &now_iso(), false);
 }
 
-pub(crate) fn record_agy_wake(
-    rec: &AgyWakeRecord<'_>,
-    digest: &str,
-    checkpoint: Option<crate::adapters::AgyTranscriptCheckpoint>,
-    reset_seen: bool,
-) {
-    let (text, admitted, candidates, project) = rec.wake;
+fn wake_row(rec: &AgyWakeRecord<'_>, text: &str, fired: &[String], in_context: Option<usize>, withheld: Option<&[String]>) {
+    let (_, admitted, candidates, project) = rec.wake;
     let text_bytes = text.len();
-    let ts = now_iso();
-    let deliv: Vec<Value> = admitted.lines.iter().zip(&admitted.ids).map(|(l, id)| json!([id, l.len()])).collect();
-    let row = json!({
-        "v": 2, "ts": ts, "project": project.as_deref(), "session": rec.session,
+    let deliv: Vec<Value> = admitted.lines.iter().zip(fired).map(|(l, id)| json!([id, l.len()])).collect();
+    let mut row = json!({
+        "v": 2, "ts": now_iso(), "project": project.as_deref(), "session": rec.session,
         "elapsed_ms": (rec.began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
         "sample": { "encoding": "utf-8", "rendered_bytes": text_bytes, "lane_bytes": {"whisper": 0, "pinned": text_bytes, "jit": 0, "reflex": 0} },
         "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
-        "fired": {"pinned": admitted.ids, "jit": [], "reflex": []}, "delivered": {"pinned": deliv, "jit": [], "reflex": []},
+        "fired": {"pinned": fired, "jit": [], "reflex": []}, "delivered": {"pinned": deliv, "jit": [], "reflex": []},
         "pinned_over_budget": admitted.dropped_ids, "pinned_over_why": "budget", "candidates": candidates,
         "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
     });
+    if let Some(n) = in_context { row["in_context"] = json!(n); }
+    if let Some(w) = withheld { row["withheld_static"] = json!(w); }
     let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
     append_rotating(&ledger, format!("{row}\n").as_bytes(), INJECT_LEDGER_MAX_BYTES, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+}
+
+/// Write one delivered `arrival: "agy-wake"` row and persist the delivered pinned digest to the seen file so
+/// subsequent wakes and routed prompts in the same conversation suppress unchanged pinned advice.
+pub(crate) fn record_agy_wake(rec: &AgyWakeRecord<'_>, digest: &str, checkpoint: Option<crate::adapters::AgyTranscriptCheckpoint>, reset_seen: bool) {
+    let (text, admitted, _, _) = rec.wake;
+    wake_row(rec, text, &admitted.ids, None, None);
+    let ts = now_iso();
     if !rec.session.is_empty() && !digest.is_empty() {
         let seen_dir = super::inject_seen_dir(rec.global_dir, rec.settings, rec.home);
-        let mut seen = if reset_seen {
-            SeenState::fresh()
-        } else {
-            seen_load(&seen_dir, rec.session)
-        };
+        let mut seen = if reset_seen { SeenState::fresh() } else { seen_load(&seen_dir, rec.session) };
         seen.turn = seen.turn.saturating_add(1);
         seen.pinned = Some(digest.to_string());
         seen.pinned_turn = Some(seen.turn);
         seen.pinned_notices = 0;
-        if let Some(crate::adapters::AgyTranscriptCheckpoint::Read {
-            latest_checkpoint,
-            latest_step,
-            ..
-        }) = checkpoint
-        {
-            if let Some(cp) = latest_checkpoint.filter(|t| *t > 0) {
-                seen.pinned_checkpoint = Some(cp);
-            }
-            if let Some(step) = latest_step.filter(|t| *t >= 0) {
-                seen.pinned_step = Some(step);
-            }
+        if let Some(crate::adapters::AgyTranscriptCheckpoint::Read { latest_checkpoint, latest_step, .. }) = checkpoint {
+            if let Some(cp) = latest_checkpoint.filter(|t| *t > 0) { seen.pinned_checkpoint = Some(cp); }
+            if let Some(step) = latest_step.filter(|t| *t >= 0) { seen.pinned_step = Some(step); }
         }
         seen_save_with_reset(&seen_dir, rec.session, &seen, &ts, reset_seen);
     }
 }
 
-/// Record an opening `agy:PreInvocation` wake whose pinned notes all already stand in this seat's
-/// loaded static guide file before compaction: append a zero-byte `arrival: "agy-wake"` audit row
-/// with `in_context` and `withheld_static` to `<global>/.state/inject-ledger.jsonl`.
-pub(crate) fn record_agy_wake_static_quieted(
-    rec: &AgyWakeRecord<'_>,
-    static_quieted: &[String],
-) {
-    let (_, admitted, candidates, project) = rec.wake;
-    let ts = now_iso();
-    let row = json!({
-        "v": 2, "ts": ts, "project": project.as_deref(), "session": rec.session,
-        "elapsed_ms": (rec.began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
-        "sample": { "encoding": "utf-8", "rendered_bytes": 0, "lane_bytes": {"whisper": 0, "pinned": 0, "jit": 0, "reflex": 0} },
-        "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
-        "in_context": static_quieted.len(),
-        "withheld_static": static_quieted,
-        "fired": {"pinned": [], "jit": [], "reflex": []}, "delivered": {"pinned": [], "jit": [], "reflex": []},
-        "pinned_over_budget": admitted.dropped_ids, "pinned_over_why": "budget", "candidates": candidates,
-        "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
-    });
-    let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
-    append_rotating(&ledger, format!("{row}\n").as_bytes(), INJECT_LEDGER_MAX_BYTES, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+/// Record an opening `agy:PreInvocation` wake whose pinned notes all already stand in this seat's loaded static
+/// guide file before compaction: a zero-byte `agy-wake` row with `in_context` and `withheld_static`, and no seen write.
+pub(crate) fn record_agy_wake_static_quieted(rec: &AgyWakeRecord<'_>, static_quieted: &[String]) {
+    wake_row(rec, "", &[], Some(static_quieted.len()), Some(static_quieted));
 }
 
-/// Record a suppressed opening `agy:PreInvocation` wake: append a zero-byte `arrival: "agy-wake"` audit
-/// row with `in_context` to `<global>/.state/inject-ledger.jsonl`, and advance the per-context turn counter
-/// when `advance_turn` is true (`pinned_redeliver_every_turns > 0`).
+/// Record a suppressed opening `agy:PreInvocation` wake: a zero-byte `agy-wake` row with `in_context`, and the
+/// per-context turn advanced only when `advance_turn` (`pinned_redeliver_every_turns > 0`).
 pub(crate) fn record_agy_wake_suppressed(rec: &AgyWakeRecord<'_>, advance_turn: bool) {
-    let (_, admitted, candidates, project) = rec.wake;
-    let ts = now_iso();
-    let row = json!({
-        "v": 2, "ts": ts, "project": project.as_deref(), "session": rec.session,
-        "elapsed_ms": (rec.began.elapsed().as_secs_f64() * 10_000.0).round() / 10.0,
-        "sample": { "encoding": "utf-8", "rendered_bytes": 0, "lane_bytes": {"whisper": 0, "pinned": 0, "jit": 0, "reflex": 0} },
-        "arrival": "agy-wake", "moments": [], "timed_out": false, "fast_path": false,
-        "in_context": admitted.ids.len(),
-        "fired": {"pinned": [], "jit": [], "reflex": []}, "delivered": {"pinned": [], "jit": [], "reflex": []},
-        "pinned_over_budget": admitted.dropped_ids, "pinned_over_why": "budget", "candidates": candidates,
-        "writer": LEDGER_WRITER, "_fleet_inject_ledger": {"protocol": LEDGER_PROTOCOL, "attempt": attempt_hex()},
-    });
-    let ledger = rec.global_dir.join(".state/inject-ledger.jsonl");
-    append_rotating(&ledger, format!("{row}\n").as_bytes(), INJECT_LEDGER_MAX_BYTES, Some(&PathBuf::from(format!("{}.lock", ledger.display()))));
+    let (_, admitted, _, _) = rec.wake;
+    wake_row(rec, "", &[], Some(admitted.ids.len()), None);
     if advance_turn && !rec.session.is_empty() {
         let seen_dir = super::inject_seen_dir(rec.global_dir, rec.settings, rec.home);
         let mut seen = seen_load(&seen_dir, rec.session);
         seen.turn = seen.turn.saturating_add(1);
-        seen_save(&seen_dir, rec.session, &seen, &ts);
+        seen_save(&seen_dir, rec.session, &seen, &now_iso());
     }
 }
 
@@ -2312,7 +2274,7 @@ mod hardening_w4_tests {
     fn seen_save_and_record_saturate_extreme_turn_and_line_bounds() {
         let dir = std::env::temp_dir().join(format!("g5-prompt-w4-turn-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let seen_dir = dir.join("seen");
+        let seen_dir = dir.join(".state/inject-seen");
         fs::create_dir_all(&seen_dir).unwrap();
 
         let mut st = SeenState::fresh();
@@ -2324,8 +2286,7 @@ mod hardening_w4_tests {
         let doc = json!({ "v": 1, "turn": i64::MAX, "fired": {} });
         fs::write(&max_path, doc.to_string()).unwrap();
 
-        let mut settings = BTreeMap::new();
-        settings.insert("inject.seen_dir".into(), json!(seen_dir.to_string_lossy()));
+        let settings = BTreeMap::new();
         let env = Env { global_dir: &dir, state_root: &dir, settings: &settings, home: None };
         let mut payload = Map::new();
         payload.insert("session_id".into(), json!("max-turn-sess"));
@@ -2383,11 +2344,10 @@ mod hardening_w4_tests {
     fn record_agy_wake_clears_pending_reset_only_when_reset_seen_is_true_and_preserves_slow_writer_guard() {
         let dir = std::env::temp_dir().join(format!("g5-prompt-agy-reset-orphan-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let seen_dir = dir.join("seen");
+        let seen_dir = dir.join(".state/inject-seen");
         fs::create_dir_all(&seen_dir).unwrap();
 
-        let mut settings = BTreeMap::new();
-        settings.insert("inject.seen_dir".into(), json!(seen_dir.to_string_lossy()));
+        let settings = BTreeMap::new();
         let sid = "agy-reset-unit";
         let slug = fleetd_infra::text::pk_slug(sid, 60);
         let seen_path = seen_dir.join(format!("{slug}.json"));

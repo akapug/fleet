@@ -237,14 +237,11 @@ impl BookConf {
                 .filter(|v| v.is_finite())
                 .unwrap_or(fallback)
         };
-        let int = |key: &str, fallback: i64| {
-            crate::hubcost::setting(settings, key)
-                .and_then(|v| v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f as i64)))
-                .unwrap_or(fallback)
-        };
         const LIGHT_RUNS: f64 = 1.0;
         const MEMORY_RUNS: i64 = 20;
         const COST_MEMORY_RUNS: i64 = 4;
+        const LEDGER_MAX_BYTES: u64 = 4 << 20;
+        const SHAPE_WORDS: usize = 1;
         const BOOK_MAX_SHAPES: usize = 50_000;
         const TREE_BUCKET_DOUBLINGS: u32 = 1;
         const NAMED_PATHS_MAX: usize = 9;
@@ -265,10 +262,10 @@ impl BookConf {
             share: 0.5,
             fade: 1.0 - 1.0 / MEMORY_RUNS as f64,
             cost_fade: 1.0 - 1.0 / COST_MEMORY_RUNS as f64,
-            ledger_max_bytes: int("hub_cost.ledger_max_bytes", 4 << 20).max(0) as u64,
+            ledger_max_bytes: LEDGER_MAX_BYTES,
             book_max_shapes: BOOK_MAX_SHAPES,
             launchers,
-            shape_words: int("hub_cost.shape_words", 1).clamp(0, 4) as usize,
+            shape_words: SHAPE_WORDS,
             command_groups,
             named_paths_max: NAMED_PATHS_MAX,
             tree_bucket_doublings: TREE_BUCKET_DOUBLINGS,
