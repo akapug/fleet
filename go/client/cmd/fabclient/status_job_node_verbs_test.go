@@ -845,6 +845,7 @@ func TestWave2NodesHumanTableAndJSON(t *testing.T) {
 					"hold":                   map[string]any{"reason": "book: eval"},
 					"roles":                  []any{"build", "gpu"},
 					"browsers":               []any{"chromium-1234"},
+					"capabilities":           map[string]any{"sandbox": []any{"bwrap"}},
 					"volumes": []any{
 						map[string]any{"name": "models", "mode": "ro", "path": "/mnt/models", "state": "ok"},
 					},
@@ -859,7 +860,7 @@ func TestWave2NodesHumanTableAndJSON(t *testing.T) {
 					"memory_available_bytes": nil,
 					"mem_free_mb":            8192,
 				},
-				map[string]any{"node": "n003", "up": true, "memory_available_bytes": 0, "mem_free_mb": 8192},
+				map[string]any{"node": "n003", "up": true, "memory_available_bytes": 0, "mem_free_mb": 8192, "capabilities": map[string]any{"sandbox": []any{}}},
 				map[string]any{"node": "n004", "up": true, "mem_free_mb": 8192},
 			},
 		}, true
@@ -879,10 +880,14 @@ func TestWave2NodesHumanTableAndJSON(t *testing.T) {
 		"n001 browsers: chromium-1234",
 		"n001 volumes: models ro /mnt/models",
 		"n002", "LATE", "probe running; last observation age=45s",
+		"n003 lays no shared folder",
 	} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("plain nodes output lacks %q:\n%s", want, stdout)
 		}
+	}
+	if strings.Count(stdout, "lays no shared folder") != 1 {
+		t.Fatalf("only the node that read none says it:\n%s", stdout)
 	}
 	wantMem := map[string]string{"n001": "65", "n002": "-", "n003": "-", "n004": "8"}
 	for _, line := range strings.Split(stdout, "\n") {

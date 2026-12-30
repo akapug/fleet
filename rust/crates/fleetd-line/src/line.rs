@@ -4,11 +4,12 @@ use crate::rows::{self, Handed, Names, Seen};
 use crate::state::{shown, Disk, Holds, Item, Ours, Owed, State, Stood, AT_ONCE, LATE_S};
 use crate::wire::{self, Came, Curl, Home, Reader};
 use crate::far::Far;
-use crate::{Callers, Ground, Join, Refused, Ring, SELF};
+use crate::{Callers, Ground, Join, Refused, Ring, Watch, SELF};
 use fleetd_chat::address::strip_code_spans;
 use fleetd_chat::store::ChatStore;
 use fleetd_infra::roommark::{self, Known};
 use fleetd_infra::time::now_epoch;
+use fleetd_seats::working::{Signs, Why};
 use fleetd_room::wire::{AgentView, ProjectView, Shown};
 use fleetd_room::{call_word, Kind, WorkItem};
 use serde_json::Value;
@@ -34,6 +35,8 @@ const SILENCE: Duration = Duration::from_secs(45);
 const PLACE_EVERY_S: i64 = 10;
 /// How often an agent whose answer is out is rung for again; the ring itself says no more than once to one run of its program.
 const RING_EVERY_S: i64 = 20;
+/// A program that is being started again is away for some seconds, and that is no news to anybody.
+const NOT_RUNNING_S: i64 = 60;
 /// How often our roster is read: who joins or leaves the project is there, or gone, within a minute.
 const ROSTER_EVERY_S: i64 = 30;
 const LOOK: Duration = Duration::from_millis(300);
@@ -88,6 +91,7 @@ pub struct Line<'a, H: Home> {
     moved: bool,
     ring: Option<Ring>,
     refused: Option<Refused>,
+    watch: Option<Watch>,
     rung: i64,
     /// The rooms over there as the owner's own page reads them; it hears from here what changed.
     far: Option<Arc<Far>>,
@@ -106,7 +110,7 @@ impl<'a, H: Home> Line<'a, H> {
             // Its place and its debts belong to another address. The room says again what is open.
             state = State { home: join.url.clone(), gone: state.gone, ..State::default() };
         }
-        Line { join, home, store, disk, state, view: None, ours: Ours::default(), told: None, looked: 0, seen: BTreeMap::new(), unsent: 0, hold: 0, waiting: BTreeMap::new(), written: 0, moved: false, ring: None, refused: None, rung: 0, unblanked: (0, 0), far: None }
+        Line { join, home, store, disk, state, view: None, ours: Ours::default(), told: None, looked: 0, seen: BTreeMap::new(), unsent: 0, hold: 0, waiting: BTreeMap::new(), written: 0, moved: false, ring: None, refused: None, watch: None, rung: 0, unblanked: (0, 0), far: None }
     }
 
     pub fn ringing(self, ring: Ring) -> Line<'a, H> {
@@ -115,6 +119,10 @@ impl<'a, H: Home> Line<'a, H> {
 
     pub fn hearing(self, refused: Refused) -> Line<'a, H> {
         Line { refused: Some(refused), ..self }
+    }
+
+    pub fn watching(self, watch: Watch) -> Line<'a, H> {
+        Line { watch: Some(watch), ..self }
     }
 
     pub(crate) fn shown(self, far: Option<Arc<Far>>) -> Line<'a, H> {
@@ -270,11 +278,12 @@ impl<'a, H: Home> Line<'a, H> {
         self.send(now)?;
         self.hand(now)?;
         self.answers(now)?;
-        self.send(now)?;
         if now - self.rung >= RING_EVERY_S {
             self.rung = now;
             self.state.items.iter().for_each(|item| self.ring(item, false));
+            self.tell_quiet(now)?;
         }
+        self.send(now)?;
         if self.moved && now - self.written >= PLACE_EVERY_S {
             self.save(now)?;
         }
@@ -320,7 +329,7 @@ impl<'a, H: Home> Line<'a, H> {
             } else if refused {
                 eprintln!("fleetd room line {}: the home refused post {:?} ({status})", self.join.name, owed.post.request_id);
                 // The room or the piece of work is gone (404, 409). Anything else is about the words of an answer.
-                if !matches!(status, 404 | 409) && owed.post.said.kind == Kind::Message {
+                if !matches!(status, 404 | 409) && owed.post.said.kind == Kind::Message && owed.post.said.work_id.is_some() {
                     let post = wire::closed(&owed.work, "the agent has answered, but this room did not take the answer");
                     self.state.owe(Owed { post, from: None, ..owed });
                 }
@@ -538,15 +547,53 @@ impl<'a, H: Home> Line<'a, H> {
         }
         for item in self.state.items.clone().iter().filter(|i| i.row.is_some()) {
             let why = match item.read {
-                read if read > 0 && now - read >= WORDS_FOLLOW_S => "read, and nothing to say to it",
-                _ if now - item.at >= ANSWER_END_S => "no answer came within a week",
+                read if read > 0 && now - read >= WORDS_FOLLOW_S => format!("{} has read this and has nothing to add.", name_of(self.view.as_ref(), &item.agent)),
+                _ if now - item.at >= ANSWER_END_S => "no answer came within a week".to_owned(),
                 _ => continue,
             };
-            self.state.owe(item.says(wire::closed(&item.work, why)));
+            self.state.owe(item.says(wire::closed(&item.work, &why)));
             self.state.over(&item.work);
             moved = true;
         }
         if moved { self.save(now) } else { Ok(()) }
+    }
+
+    /// Whoever asked hears once, under the question, that it is not answered where its agent has shown no work for
+    /// `chat.answer_silent_s`, or its program is known not to run, and why as far as that is known. The work stays open, and an answer goes as ever.
+    fn tell_quiet(&mut self, now: i64) -> Result<(), String> {
+        let limit = self.store.settings().int("chat.answer_silent_s");
+        let Some(watch) = self.watch.clone().filter(|_| limit > 0) else { return Ok(()) };
+        // What may be left without a word is nobody's wait.
+        let gone_after = limit.min(NOT_RUNNING_S);
+        let due = |i: &&Item| i.row.is_some() && i.read == 0 && !i.quiet && !i.unnamed && !i.back && now - i.at >= gone_after;
+        let due: Vec<Item> = self.state.items.iter().filter(due).cloned().collect();
+        let mut signs: BTreeMap<&str, Option<Signs>> = BTreeMap::new();
+        let mut said = false;
+        for item in &due {
+            // None: nothing of its work shows from here, and nobody guesses.
+            let Some(seen) = *signs.entry(&item.seat).or_insert_with(|| watch(&item.seat)) else { continue };
+            // No program runs: nothing it did before says that it is at it.
+            let gone = seen.why == Some(Why::NotRunning);
+            let since = seen.worked.filter(|_| !gone).map_or(item.at, |at| item.at.max(at as i64));
+            if seen.busy || now - since < if gone { gone_after } else { limit } {
+                continue;
+            }
+            // Fixed words only: whoever asked may be a guest, and an error names servers and paths.
+            let older = !gone && seen.why_at.is_some_and(|at| (at as i64) < item.at);
+            let why = match seen.why.filter(|_| !older) {
+                Some(Why::NotRunning) => "its program is not running now, and the question waits for it".to_owned(),
+                Some(Why::ModelUnreachable) => "its model cannot be reached".to_owned(),
+                Some(Why::ModelFails) => "its model gives no answer".to_owned(),
+                None => format!("it has shown no work for {} min", (now - since) / 60),
+            };
+            let words = format!("Fleet: {} has not answered yet: {why}. An answer that comes later still arrives here.", name_of(self.view.as_ref(), &item.agent));
+            self.state.owe(item.says(wire::meanwhile(&item.work, &item.agent, &item.event, &words)));
+            if let Some(held) = self.state.items.iter_mut().find(|i| i.work == item.work) {
+                held.quiet = true;
+            }
+            said = true;
+        }
+        if said { self.save(now) } else { Ok(()) }
     }
 
     /// The agents over there that run on other computers.
@@ -658,7 +705,7 @@ fn name_of(view: Option<&ProjectView>, agent: &str) -> String {
 
 /// What the room hears where [`Callers::may_call`] said no: neither whose agent it is nor who may.
 fn not_known(view: Option<&ProjectView>, item: &Item) -> String {
-    format!("{} takes questions here only from people its computer knows.", name_of(view, &item.agent))
+    format!("{} takes questions here only from people its computer knows. Its owner can let you in.", name_of(view, &item.agent))
 }
 
 impl Line<'_, Curl> {
@@ -776,7 +823,7 @@ pub(crate) fn keep_open(join: &Join, ground: &Ground, far: Option<&Arc<Far>>, st
                 home.map(|(url, key)| {
                     let home = Curl { url, key: key.trim().to_owned() };
                     if let Some(far) = far { far.open(home.clone()); }
-                    Line::over(disk, join, home, store()).ringing(ground.ring.clone()).hearing(ground.refused.clone()).shown(far.cloned())
+                    Line::over(disk, join, home, store()).ringing(ground.ring.clone()).hearing(ground.refused.clone()).watching(ground.watch.clone()).shown(far.cloned())
                 })
             }
             // The one before us, of the version that is going, still holds it.

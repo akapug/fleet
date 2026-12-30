@@ -607,6 +607,9 @@ func renderNodes(nodes []any) string {
 			}
 			fmt.Fprintf(&b, "  %s browsers: %s\n", nodeName, said)
 		}
+		if said := fabd.NoLayerLine(row); up && said != "" {
+			fmt.Fprintf(&b, "  %s %s\n", nodeName, said)
+		}
 		if volumes, ok := row["volumes"].([]any); up && ok && len(volumes) > 0 {
 			words := make([]string, 0, len(volumes))
 			for _, v := range volumes {

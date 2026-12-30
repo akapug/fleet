@@ -640,7 +640,7 @@ pub(crate) fn eval_skills(
             if let Some(hub_real) = snap.real.as_deref() {
                 if fs::canonicalize(&dir).ok().as_deref() == Some(hub_real) {
                     let n = snap.names.len();
-                    return badge("green", format!("{n} of the hub's {n} culture skill(s) in {source}/skills{suffix}"));
+                    return badge("green", format!("{n} of {n} shared culture skill(s) in {source}/skills{suffix}"));
                 }
             }
         }
@@ -656,7 +656,7 @@ pub(crate) fn eval_skills(
     if let Some(snap) = hub_snap {
         let have = names.intersection(&snap.names).count();
         let color = if have == snap.names.len() { "green" } else { "yellow" };
-        return badge(color, format!("{have} of the hub's {} culture skill(s) in {source}/skills{suffix}", snap.names.len()));
+        return badge(color, format!("{have} of {} shared culture skill(s) in {source}/skills{suffix}", snap.names.len()));
     }
     badge("green", format!("{} skill(s) by name in {source}/skills{suffix}", names.len()))
 }

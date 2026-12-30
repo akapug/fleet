@@ -1,8 +1,6 @@
 //! ```text
-//! fleet burn [--json] [--fleet]       the pools, the lane plan, every family's flag, its accounts, the paces and the seats
-//! fleet burn why <family> [--json]    one family's flag, its axes and why
+//! fleet burn [--json] [--fleet]       the pools (the capacity board's own lines), the colours the owner declared, the accounts, the freezes and the codex runway
 //! fleet burn runway [--json] [--window <hours>]   the codex pool line and the per-account codex pace
-//! fleet burn horizon                  the owner's Claude pool horizon
 //! fleet burn roster [--json] [--offer]            the capacity roster: which seats can take work, which are walled
 //! fleet burn certify <seat> --until <iso|duration> [evidence...] | --revoke [note...]
 //! ```
@@ -10,17 +8,15 @@
 //! A record past its bound, absent or malformed is UNKNOWN or NOT MEASURED with its reason, never a guess.
 
 mod accounts;
-mod flags;
 mod lines;
-mod read;
 mod roster;
 mod runway;
+#[cfg(test)]
+mod read;
 
 use accounts::*;
-use flags::*;
 pub(crate) use lines::declared_lines;
 use lines::*;
-use read::*;
 use runway::*;
 
 use crate::settings::Settings;
@@ -29,7 +25,7 @@ use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::ledger_resume::LedgerCursor;
 use fleetd_infra::pyjson::PyJson as Py;
 use fleetd_infra::text::repr as py_repr;
-use fleetd_infra::time::{age_dh, age_m_dh, span_hours, Zone};
+use fleetd_infra::time::{age_m_dh, Zone};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -38,33 +34,26 @@ use std::sync::Mutex;
 
 /// burnverbs.py `USAGE`. The first line is the usage alone, byte for byte, as other tests and scenarios read it; the
 /// sentences below say what the call does and show one that can be typed, each checked against [`serve_read`]: every
-/// form reads the pace records beneath the state root (even-pace.json, burn-flags.json and the rest, SOURCES above)
-/// and prints how fast each account's allowance is used and which agents still have room (account_blocks,
-/// roster_lines); every form is reading only, but `certify` writes its certification to burn-certifications.json
-/// (roster.rs). The page is the tail of the refusals ending in code 2 (unknown subcommand, `why` with the wrong
-/// word count); no flag, code or behaviour changes.
+/// form reads the records beneath the state root (SOURCES above) and prints how fast each account's allowance is used and
+/// which agents still have room; every form is reading only, but `certify` writes its certification to
+/// burn-certifications.json (roster.rs). The page is the tail of the refusals ending in code 2 (unknown subcommand); no
+/// flag, code or behaviour changes.
 const USAGE: &str = concat!(
-    "usage: fleet burn [--json] [--fleet] | burn why <family> [--json] | burn runway [--json] [--window <hours>] | burn horizon | burn roster [--json] [--offer] | burn certify <seat> --until <iso|duration> [evidence...] | burn certify <seat> --revoke [note...]\n",
-    "       spend, declare, reset-seen, certify-local, calibrate and horizon anthropic <instant>|--clear run on the old release\n",
-    "How fast each account's allowance is used, and which agents still have room. Reading only, but certify writes.\n",
-    "example: fleet burn why claude",
+    "usage: fleet burn [--json] [--fleet] | burn runway [--json] [--window <hours>] | burn roster [--json] [--offer] | burn certify <seat> --until <iso|duration> [evidence...] | burn certify <seat> --revoke [note...]\n",
+    "       spend, declare, reset-seen, certify-local, calibrate, why and horizon run on the old release\n",
+    "How fast each account's allowance is used, and which agents still have room: each pool's line is the capacity board's own. Reading only, but certify writes.\n",
+    "example: fleet burn runway",
 );
-const HORIZON_USAGE: &str = "fleet burn horizon [anthropic <utc-iso> [--max-rate PCT] [reason...] | anthropic --clear]";
 const SUBS: [&str; 11] = [
     "why", "declare", "runway", "certify-local", "calibrate", "horizon", "spend", "roster", "certify", "pace", "reset-seen",
 ];
 const PACE: &str = "the bare `fleet burn` prints every pool's line and its per-account table, this seat's pool among them";
-const RETIRED: [&str; 5] = ["spend", "declare", "reset-seen", "certify-local", "calibrate"];
+const RETIRED: [&str; 7] = ["spend", "declare", "reset-seen", "certify-local", "calibrate", "why", "horizon"];
 const RETIRED_SUCCESSOR: &str = "no known successor in this release; legacy behavior remains unavailable";
 const NATIVE_FAMILY: &str = "anthropic";
 const CODEX_FAMILY: &str = "codex";
-const ADAPTER_FAMILIES: [&str; 5] = ["anthropic", "codex", "devin", "kimi", "antigravity"];
-const RESET_WINDOWS: [&str; 5] = ["5h", "daily", "weekly", "monthly", "prepaid"];
 const CODEX_WINDOW_H: f64 = 6.0;
 const CALIBRATE_MIN_N: i64 = 8;
-const FOLD_VERSION: i64 = 1;
-const CACHE_VERSION: i64 = 5;
-const HOUR: f64 = 3600.0;
 
 /// The bound one read of a record is held to (setting `burn.record_max_bytes`), set from the settings at each call.
 static RECORD_MAX_BYTES: AtomicU64 = AtomicU64::new(16 << 20);
@@ -121,6 +110,30 @@ fn py_str(v: Option<&Py>) -> Option<String> {
     }
 }
 
+pub(super) fn py_eq(a: &Py, b: &Py) -> bool {
+    match (a, b) {
+        (Py::Null, Py::Null) => true,
+        (Py::Bool(x), Py::Bool(y)) => x == y,
+        (Py::Int(_), Py::Int(_))
+        | (Py::Float(_), Py::Float(_))
+        | (Py::Int(_), Py::Float(_))
+        | (Py::Float(_), Py::Int(_)) => py_num(Some(a)) == py_num(Some(b)),
+        (Py::Str(x), Py::Str(y)) => x == y,
+        (Py::Array(x), Py::Array(y)) => x.len() == y.len() && x.iter().zip(y.iter()).all(|(l, r)| py_eq(l, r)),
+        (Py::Object(x), Py::Object(y)) => {
+            if x.len() != y.len() {
+                return false;
+            }
+            x.iter().all(|(k, v)| {
+                y.iter()
+                    .find(|(yk, _)| yk == k)
+                    .is_some_and(|(_, yv)| py_eq(v, yv))
+            })
+        }
+        _ => false,
+    }
+}
+
 /// `d[name] = value` on an object's pairs: in place when the key is there, else at the end.
 fn set_field(pairs: &mut Vec<(String, Py)>, name: &str, value: Py) {
     let k = key(name);
@@ -130,6 +143,9 @@ fn set_field(pairs: &mut Vec<(String, Py)>, name: &str, value: Py) {
         pairs.push((k, value));
     }
 }
+
+// `pk.parse_ts_epoch`: a date, `YYYY-MM-DDTHH:MM[:SS]`, optional `Z`, ISO `T24:00`; anything else None.
+use fleetd_infra::time::parse_ts_epoch as parse_pk_ts_epoch;
 
 use fleetd_infra::pyjson::truthy_opt as truthy;
 
@@ -155,9 +171,6 @@ fn sorted(v: &Py) -> Py {
 fn dumps_sorted(v: &Py) -> String {
     fleetd_infra::pyjson::dumps_indented(&sorted(v), 1)
 }
-
-// `pk.parse_ts_epoch`: a date, `YYYY-MM-DDTHH:MM[:SS]`, optional `Z`, ISO `T24:00`; anything else None.
-use fleetd_infra::time::parse_ts_epoch as parse_pk_ts_epoch;
 
 /// A record's text, read no-follow under the record bound (stat-cached when settled); an absent file is `NotFound`.
 fn read_text(path: impl AsRef<Path>) -> std::io::Result<String> {
@@ -225,22 +238,13 @@ fn parse_span(text: &str) -> Option<f64> {
 
 struct BurnCfg {
     max_age_s: i64,
-    snapshot_name: String,
     freeze_record_dir: String,
     cgroup_root: String,
     overdue_grace_s: f64,
     bonus_tokens_per_credit: f64,
     clock_zone: Zone,
-    dry_window: String,
-    baseline_capacity_weight: f64,
     account_classes: Vec<String>,
     wall_min_hours: f64,
-    republish_lag_s: f64,
-    walled_until_max_s: f64,
-    change_dwell_s: f64,
-    elapsed_lead_pct: f64,
-    freeze_on_wall: bool,
-    codex_pacing_exemption_until: Option<String>,
     native_history: String,
     claude_homes: String,
 }
@@ -253,10 +257,6 @@ fn setting_f64(s: &Settings, name: &str) -> Option<f64> {
     s.get(name).as_f64().filter(|n| n.is_finite())
 }
 
-fn setting_bool(s: &Settings, name: &str) -> Option<bool> {
-    s.get(name).as_bool()
-}
-
 fn setting_strings(s: &Settings, name: &str) -> Option<Vec<String>> {
     match s.get(name) {
         Value::Array(items) => Some(items.iter().filter_map(Value::as_str).map(str::to_owned).collect()),
@@ -265,18 +265,12 @@ fn setting_strings(s: &Settings, name: &str) -> Option<Vec<String>> {
 }
 
 const OVERDUE_GRACE_S: f64 = 300.0;
-const WALLED_UNTIL_MAX_S: f64 = 21_600.0;
 
 impl BurnCfg {
     /// The settings this verb reads, or the first key that does not read as its type.
     fn load(settings: &Settings) -> Result<Self, String> {
-        Self::load_in(settings, None)
-    }
-
-    fn load_in(settings: &Settings, root: Option<&Path>) -> Result<Self, String> {
         let need = |v: Option<String>, k: &str| v.ok_or_else(|| format!("setting {k} does not read"));
         let num = |k: &str| setting_f64(settings, k).ok_or_else(|| format!("setting {k} does not read"));
-        let flag = |k: &str| setting_bool(settings, k).ok_or_else(|| format!("setting {k} does not read"));
         let pass_unit = "fleet-proxywatch";
         let cadence = setting_strings(settings, "timerhealth.cadence").unwrap_or_default();
         let interval_s = crate::settings::PROXYWATCH_INTERVAL_S as i64;
@@ -296,32 +290,19 @@ impl BurnCfg {
             }
         }
         let raw_bonus = num("codexpace.bonus_tokens_per_credit")?;
-        let republish_lag_s = (crate::publisher::REFRESH_SLACK_S + crate::publisher::PACELOOP_POLL_S).max(0.0);
         let zone_name = setting_str(settings, "clock.zone").unwrap_or_else(|| "UTC".to_owned());
         let zone_dir = setting_str(settings, "clock.zoneinfo_dir").unwrap_or_default();
         let clock_zone = Zone::load(Path::new(&zone_dir), &zone_name).unwrap_or_else(|_| Zone::utc());
         Ok(Self {
             max_age_s: period_s.saturating_mul(2).saturating_add(margin_s),
-            snapshot_name: crate::publisher::SNAPSHOT_NAME.to_owned(),
             freeze_record_dir: fleetd_seats::lifecycle::FREEZE_RECORD_DIR.to_owned(),
             cgroup_root: need(setting_str(settings, "seat_availability.cgroup_root"), "seat_availability.cgroup_root")?,
             overdue_grace_s: OVERDUE_GRACE_S,
             bonus_tokens_per_credit: if raw_bonus > 0.0 { raw_bonus } else { 0.0 },
             clock_zone,
-            dry_window: need(setting_str(settings, "poolfold.dry_window"), "poolfold.dry_window")?,
-            baseline_capacity_weight: root.map_or(
-                crate::settings::CLAUDE_BASELINE_CAPACITY_WEIGHT,
-                crate::settings::claude_baseline_capacity_weight,
-            ),
             account_classes: setting_strings(settings, "capacity_pool.account_classes")
                 .ok_or("setting capacity_pool.account_classes does not read")?,
             wall_min_hours: crate::publisher::WALL_MIN_HOURS as f64,
-            republish_lag_s,
-            walled_until_max_s: WALLED_UNTIL_MAX_S,
-            change_dwell_s: 1200.0,
-            elapsed_lead_pct: 25.0,
-            freeze_on_wall: flag("proxy.freeze_on_wall")?,
-            codex_pacing_exemption_until: Some("2026-10-31".to_owned()),
             native_history: need(setting_str(settings, "capacity.native_history"), "capacity.native_history")?,
             claude_homes: need(setting_str(settings, "quota.claude_homes"), "quota.claude_homes")?,
         })
@@ -362,27 +343,6 @@ fn split_epoch(epoch_s: i64) -> (i64, i64, u32, u32, u32, u32, u32) {
     let mm = (rem % 3600) / 60;
     let ss = rem % 60;
     (days, y, m, d, hh, mm, ss)
-}
-
-fn fmt_utc_ymd_hm(at: f64) -> String {
-    let (_, y, m, d, hh, mm, _) = split_epoch(at.floor() as i64);
-    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}Z")
-}
-
-fn fmt_utc_day(at: Option<f64>) -> String {
-    let Some(at) = at else {
-        return "?".to_string();
-    };
-    let (days, _, _, _, hh, mm, _) = split_epoch(at.floor() as i64);
-    format!("{} {hh:02}:{mm:02}Z", weekday_abbr(days))
-}
-
-fn fmt_utc_hm(at: Option<f64>) -> String {
-    let Some(at) = at else {
-        return "?".to_string();
-    };
-    let (_, _, _, _, hh, mm, _) = split_epoch(at.floor() as i64);
-    format!("{hh:02}:{mm:02}Z")
 }
 
 use fleetd_infra::time::epoch_ts_f64 as fmt_epoch_ts;
@@ -426,40 +386,6 @@ fn fmt_tokens(n: Option<f64>) -> String {
         Some(v) if v >= 1e6 => format!("{:.0}M", v / 1e6),
         Some(v) => format!("{:.0}k", v / 1e3),
     }
-}
-
-fn fmt_when(at: Option<f64>, now: f64) -> String {
-    let Some(at) = at.filter(|v| *v != 0.0) else {
-        return "unknown when".to_string();
-    };
-    let secs = at - now;
-    if secs <= 0.0 {
-        return "now".to_string();
-    }
-    if secs < 3600.0 {
-        return format!("in {}m", (secs / 60.0).floor() as i64);
-    }
-    if secs < 86400.0 {
-        return format!("in {:.1}h", secs / 3600.0);
-    }
-    let total = secs.floor() as i64;
-    format!("in {}d {:02}h", total / 86400, (total % 86400) / 3600)
-}
-
-fn fmt_ago(secs: Option<i64>) -> String {
-    let Some(secs) = secs else {
-        return "at an unknown time".to_string();
-    };
-    if secs < 90 {
-        return "just now".to_string();
-    }
-    if secs < 5400 {
-        return format!("{}m ago", secs / 60);
-    }
-    if secs < 2 * 86400 {
-        return format!("{}h ago", ((secs as f64) / 3600.0).round() as i64);
-    }
-    format!("{}d ago", secs / 86400)
 }
 
 
@@ -540,6 +466,40 @@ impl NativeFold {
     }
 }
 
+fn board_pool_lines(settings: &Settings, root: &Path, now: f64) -> Result<(Vec<String>, bool), String> {
+    let room = crate::reading::Room::load(root, &Ok(settings.clone()), now);
+    let pools = room.pools.as_deref().unwrap_or_default();
+    let shown: Vec<&crate::pools::Pool> = pools.iter().filter(|p| crate::board::shown(p)).collect();
+    match &room.pools {
+        Ok(_) => {
+            let aged = |p: &crate::pools::Pool| p.room.get("aged").is_some_and(|a| !a.is_null() && a != &Value::Bool(false));
+            let known = shown.iter().any(|p| !aged(p) && p.room.get("left_pct").and_then(Value::as_f64).is_some_and(|v| v.is_finite()));
+            Ok((crate::rooms::pool_lines(&shown, pools.len() - shown.len(), settings, now, |_| Vec::new()), known))
+        }
+        Err(why) => Err(why.clone()),
+    }
+}
+
+/// The board's own line for one family's shared pool (the record's canonical pool of that family), read as
+/// [`board_pool_lines`] reads the pools; `Err` when no pool read or the record names no shared pool of the family.
+fn family_pool_line(settings: &Settings, root: &Path, family: &str, now: f64) -> Result<String, String> {
+    let room = crate::reading::Room::load(root, &Ok(settings.clone()), now);
+    let pools = room.pools.as_deref().unwrap_or_default();
+    pools
+        .iter()
+        .find(|p| p.family == family && p.scope.as_deref() == Some("shared"))
+        .or_else(|| pools.iter().find(|p| p.family == family))
+        .map(|p| crate::rooms::pool_text(&p.room))
+        .ok_or_else(|| match &room.pools {
+            Err(why) => why.clone(),
+            Ok(ps) => format!("no shared {family} pool in the capacity record (it names {})", match ps.len() {
+                0 => "no pool".to_string(),
+                1 => "one pool".to_string(),
+                n => format!("{n} pools"),
+            }),
+        })
+}
+
 /// `fleet burn ...` for the duty: `words` are the verb's words after `burn`.
 pub fn serve(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> CliAnswer {
     serve_read(call, args, fold).into_cli()
@@ -560,16 +520,8 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
         if sub == "pace" {
             return refuse(&format!("fleet burn pace is folded into one spelling: {PACE}"));
         }
-        if sub == "horizon" && args.len() > 1 && (args[1] != NATIVE_FAMILY || args.len() < 3) {
-            return refuse(&format!(
-                "fleet burn horizon: only {NATIVE_FAMILY} has a pool horizon (codex paces to its next Pro reset: `fleet burn runway`)\nusage: {HORIZON_USAGE}"
-            ));
-        }
         if RETIRED.contains(&sub) {
             return Read::Retired(format!("fleet burn {sub}"));
-        }
-        if sub == "horizon" && args.len() > 1 {
-            return Read::Retired(format!("fleet burn horizon {NATIVE_FAMILY}"));
         }
     }
     let settings = match Settings::load(call.state_root) {
@@ -582,90 +534,47 @@ fn serve_read(call: &Verb, args: &[String], fold: &Mutex<NativeFold>) -> Read {
             .int(&fleetd_infra::settings_spec::planner::BURN_RECORD_MAX_BYTES) as u64,
         Ordering::Relaxed,
     );
-    let cfg = BurnCfg::load_in(&settings, Some(call.state_root));
     let state_dir = call.state_root.join(".state");
     if sub == Some("certify") {
         return roster::serve_certify(call, &args[1..], now);
     }
     if sub == Some("roster") {
-        return roster::serve_roster(call, &settings, &state_dir, cfg.as_ref().ok(), &args[1..], now);
+        return roster::serve_roster(call, &settings, &args[1..], now);
     }
-    let cfg = match cfg {
+    let cfg = match BurnCfg::load(&settings) {
         Ok(c) => c,
         Err(why) => return Read::Answer(Answer { lines: Vec::new(), notes: vec![format!("fleet burn: UNKNOWN: {why}")], rc: 1 }),
     };
-    if sub == Some("horizon") {
-        return serve_horizon(&state_dir, now);
-    }
     if sub == Some("runway") {
-        return serve_runway(call.state_root, &state_dir, &cfg, &args[1..], now);
+        return serve_runway(call.state_root, &state_dir, &cfg, &settings, &args[1..], now);
     }
-    let notes = Vec::new();
+    // The bare verb: `--json` and `--fleet` (the caller's own pool among the lines, as every pool is) are its only flags.
     let as_json = args.iter().any(|a| a == "--json");
-    let rest: Vec<&String> = args.iter().filter(|a| *a != "--json" && *a != "--fleet").collect();
-    // Each producer may replace its file mid-call; use one generation of each record per answer.
-    let raw_flags = read_state_json(&state_dir, "burn-flags.json");
-    let pace_cache = std::cell::OnceCell::new();
-    let pace = || pace_cache.get_or_init(|| pools_doc(&state_dir, &cfg, now));
-    let (snap, age) = cached_flags_snap(raw_flags.as_ref(), &cfg, &pace, now);
-
-    if sub == Some("why") {
-        if rest.len() != 2 {
-            return refuse(USAGE);
-        }
-        let family = rest[1];
-        let known_fams = known_families(raw_flags.as_ref());
-        if !known_fams.iter().any(|k| k == family) {
-            return refuse(&format!("fleet burn why: unknown family {} (known: {})", py_repr(family), known_fams.join(", ")));
-        }
-        let flag = snap.as_ref().and_then(|s| s.get("families")).and_then(|f| f.get(family));
-        let rc = if flag.is_some() { 0 } else { 3 };
-        let lines = if as_json {
-            dumps_sorted(&flag.cloned().unwrap_or(Py::Null)).lines().map(String::from).collect()
-        } else {
-            render_why(&cfg, flag, now)
-        };
-        return Read::Answer(Answer { lines, notes, rc });
-    }
-
-    let resets = resets_doc(&state_dir, &cfg, now);
+    let pools = board_pool_lines(&settings, call.state_root, now);
     let declared = declared_lines(call.state_root, &settings, now);
-    let head = burn_head(pace(), now);
-    let rc = if snap.is_some() { 0 } else { 3 };
+    // Exit 0 only when something is known; 3 when no pool read or none shown has a reading (the answer's lines are the
+    // board's either way).
+    let (pool_lines, known) = pools.unwrap_or_else(|why| (vec![format!("  pools UNKNOWN: {why}")], false));
+    let rc = if known { 0 } else { 3 };
     if as_json {
-        let mut pairs = match snap {
-            Some(Py::Object(p)) => p,
-            _ => Vec::new(),
-        };
-        pairs.push((key("even_pace"), Py::Array(head.into_iter().map(|l| s(&l)).collect())));
+        let mut pairs = vec![(key("pool_lines"), Py::Array(pool_lines.iter().map(|l| s(l)).collect()))];
         if !declared.is_empty() {
             pairs.push((key("declared"), Py::Array(declared.iter().map(|l| s(l.trim_start())).collect())));
         }
-        if matches!(resets.get("families"), Some(Py::Object(f)) if !f.is_empty()) {
-            pairs.push((key("resets"), resets));
-        }
         let text = dumps_sorted(&Py::Object(pairs));
-        return Read::Answer(Answer { lines: text.lines().map(String::from).collect(), notes, rc });
+        return Read::Answer(Answer { lines: text.lines().map(String::from).collect(), notes: Vec::new(), rc });
     }
-
-    let mut lines = declared;
-    lines.extend(head);
-    let (blocks, names) = {
+    let mut lines = pool_lines;
+    lines.extend(declared);
+    let blocks = {
         let mut held = fold.lock().unwrap_or_else(|p| p.into_inner());
         let path = expand_tilde(&cfg.native_history);
         account_blocks(call.state_root, &state_dir, &cfg, held.read(&path), now)
     };
-    let unread_why = || snapshot_why(&state_dir, raw_flags.as_ref(), &cfg, now);
-    lines.extend(render_flags(unread_why, &cfg, snap.as_ref(), &blocks, &names, now));
-    lines.extend(reset_lines(&resets));
+    lines.extend(account_lines(&blocks));
     lines.extend(freeze_lines(&state_dir, &cfg, now));
-    if let (Some(_), Some(age_s)) = (&snap, age) {
-        lines.push(format!("  reading age {}s (bound {}s)", age_s as i64, cfg.max_age_s));
-    }
-    lines.push(codex_burn_line(call.state_root, &state_dir, &cfg, &settings, pace(), now));
-    lines.extend(claude_lines(&state_dir, &cfg, pace(), now));
-    lines.extend(roster_lines(&state_dir, now));
-    Read::Answer(Answer { lines, notes, rc })
+    lines.push(codex_runway_line(call.state_root, &state_dir, &cfg, &settings, now));
+    Read::Answer(Answer { lines, notes: Vec::new(), rc })
 }
 
 fn refuse(text: &str) -> Read {
@@ -699,7 +608,7 @@ mod burn_help {
     #[test]
     fn help_of_burn_says_what_it_reads() {
         for (page, first, example) in [
-            (USAGE, "usage: fleet burn [--json] [--fleet] | burn why <family> [--json] | burn runway [--json] [--window <hours>] | burn horizon | burn roster [--json] [--offer] | burn certify <seat> --until <iso|duration> [evidence...] | burn certify <seat> --revoke [note...]", "example: fleet burn why "),
+            (USAGE, "usage: fleet burn [--json] [--fleet] | burn runway [--json] [--window <hours>] | burn roster [--json] [--offer] | burn certify <seat> --until <iso|duration> [evidence...] | burn certify <seat> --revoke [note...]", "example: fleet burn "),
         ] {
             assert_eq!(page.lines().next(), Some(first));
             assert!(page.lines().any(|l| l.trim_start().starts_with(example)), "no line {example:?} in: {page}");

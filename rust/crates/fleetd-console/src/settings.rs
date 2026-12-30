@@ -92,7 +92,7 @@ impl Default for PageBudgets {
             ]),
             script_bytes: btree(&[
                 ("*", 4_096), ("home", 12_288), ("chat", 16_384), ("on-you", 8_192), ("models", 9_216),
-                ("signing", 4_096), ("nodes", 6_144), ("experts", 6_144), ("actuators", 6_144),
+                ("signing", 4_096), ("nodes", 6_144), ("actuators", 6_144),
             ]),
             linked: btree(&[("*", 0)]),
             requests: btree(&[("*", 1), ("signing", 2)]),
@@ -119,6 +119,7 @@ settings_struct! {
     /// Complete settings for the console surface (`fleetd/defaults.d/console.json`).
     pub struct ConsoleSettings {
         enabled: bool = true,
+        village: bool = false,
         bind_host: String = "127.0.0.1".into(),
         host_name: String = default_host_name(),
         lan_name: String = String::new(),
@@ -493,6 +494,7 @@ impl ConsoleSettings {
         ov_u64_between(map, WINDOW_TTL, 0, 2_592_000, &mut self.window_ttl_s);
         ov_u64_between(map, "console.window_request_s", 1, 600, &mut self.window_request_s);
         ov_words(map, "console.call_program", &mut self.call_program);
+        ov_bool(map, "console.village", &mut self.village);
     }
 }
 

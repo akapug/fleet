@@ -124,23 +124,25 @@ pub(crate) fn target_ram(doc: Option<&Value>) -> Result<Option<bool>, FabError> 
 }
 
 /// `ci.shared_base`: a project's Rust jobs on a node read one shared warm folder and write in a layer of their own.
-/// `{"nodes": true | [names], "origin": URL}`; none or false: off. The origin is where the project's main is read
+/// `{"nodes": true | [names], "origin": URL, "fill": "SHELL LINE"}`; none or false: off. The origin is where the project's main is read
 /// (`fab mirror ensure --repo`): what fills the folder is never taken from a job's word. A node that cannot do it gives warm
-/// slots as before.
+/// slots as before. What the folder holds is what the jobs of the last day built, read from their cargo words; a project whose jobs
+/// build through a script of its own names in `fill` the line that builds the same, run in main's tree in the words' place.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SharedBase { nodes: Option<Vec<String>>, pub origin: String }
+pub(crate) struct SharedBase { nodes: Option<Vec<String>>, pub origin: String, pub fill: Option<String> }
 
 impl SharedBase {
     pub(crate) fn on(&self, host: &str) -> bool { self.nodes.as_ref().is_none_or(|n| n.iter().any(|n| n == host)) }
 
     pub(crate) fn of(doc: Option<&Value>) -> Result<Option<Self>, FabError> { Self::under(doc, "shared_base") }
 
-    /// The setting `ci.<key>` in this form: `shared_base` (Cargo), `shared_packages` (JavaScript, crate::pkg_base).
+    /// The setting `ci.<key>` in this form: `shared_base` (Cargo), `shared_packages` (JavaScript, crate::pkg_base; its jobs with
+    /// docker read them too, so only for a project none of whose containers mounts the checkout: it would find no packages there).
     pub(crate) fn under(doc: Option<&Value>, key: &str) -> Result<Option<Self>, FabError> {
-        let bad = || FabError::bad_request(format!(r#"ci.{key} must be false or {{"nodes": true or a list of node names, "origin": the git address main is read from}}"#));
+        let bad = || FabError::bad_request(format!(r#"ci.{key} must be false or {{"nodes": true or a list of node names, "origin": the git address main is read from}}{}"#, if key == "shared_base" { r#", and "fill": a shell line, where a script of the project builds"# } else { ". Only where no container of a job mounts the checkout: it finds node_modules empty" }));
         let map = match doc.and_then(|d| d.get("ci")).and_then(|ci| ci.get(key)) {
             None | Some(Value::Null | Value::Bool(false)) => return Ok(None),
-            Some(Value::Object(map)) if map.keys().all(|k| k == "nodes" || k == "origin") => map,
+            Some(Value::Object(map)) if map.keys().all(|k| k == "nodes" || k == "origin" || k == "fill" && key == "shared_base") => map,
             Some(_) => return Err(bad()),
         };
         let nodes = match map.get("nodes") {
@@ -149,7 +151,8 @@ impl SharedBase {
             _ => return Err(bad()),
         };
         let origin = map.get("origin").and_then(Value::as_str).filter(|o| !o.is_empty() && !o.starts_with('-') && !o.contains(|c: char| c.is_whitespace() || c.is_control())).ok_or_else(bad)?;
-        Ok(Some(Self { nodes, origin: origin.to_owned() }))
+        let fill = map.get("fill").map(|f| f.as_str().filter(|f| !f.trim().is_empty() && !f.contains(char::is_control)).map(str::to_owned).ok_or_else(bad)).transpose()?;
+        Ok(Some(Self { nodes, origin: origin.to_owned(), fill }))
     }
 }
 

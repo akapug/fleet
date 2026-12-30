@@ -257,6 +257,9 @@ impl WriteGate for CallerGate<'_> {
         if self.caps.contains("*") {
             return Ok(());
         }
+        if canon == "seats.isolated_seats" && !self.caps.contains("seats.manage") {
+            return Err(format!("{key} requires capability seats.manage in addition to settings write"));
+        }
         if let Some(auth) = product.cat.authority_of(canon) {
             if matches!(auth.get("owner_only"), Some(Value::Bool(true))) {
                 return Err(format!("{key} is owner-only; no agent or lead may set it"));
@@ -558,6 +561,56 @@ Fleet-Seat: fleet-worker-devin-1
             let err = ask(op, req.clone()).expect_err(&format!("must refuse {op} {req}"));
             assert_eq!(err.reason, "authentication_required", "{op} {req}: {err:?}");
         }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// danger: login: retired `seats.isolated_seats` still refuses isolated seats from starting as the owner's user,
+    /// so reverting it (by key or via `--all`) must require `seats.manage` in addition to settings write.
+    #[test]
+    fn isolated_seats_revert_requires_seats_manage() {
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("settings-isolated-revert-{}-{nanos}", std::process::id()));
+        let (global, fab) = (root.join("fleet/_global"), root.join("fab"));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::create_dir_all(fab.join("_global")).unwrap();
+        let cfg = global.join(products::CONFIG);
+        let seed = serde_json::json!({"seats.isolated_seats": ["demo-codex"], "stack.look_s": 17});
+        std::fs::write(&cfg, seed.to_string()).unwrap();
+
+        let duty = SettingsDuty::with_homes(&global, Some(&fab));
+        let plain = serde_json::json!({"name": "demo-codex", "capabilities": ["settings.set", "settings.revert"]});
+        let manager = serde_json::json!({"name": "seat-mgr", "capabilities": ["settings.set", "settings.revert", "seats.manage"]});
+        let ask = |op: &str, req: SerdeValue, who: &SerdeValue| {
+            let call = Call { op, request: req.as_object().unwrap(), caller: Some(who), roster: &Nobody, deadline: std::time::Instant::now() + std::time::Duration::from_secs(60) };
+            duty.call(&call)
+        };
+        let read_cfg = || -> SerdeValue { serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap() };
+
+        for (op, req) in [
+            ("settings.revert", serde_json::json!({"key": "seats.isolated_seats", "because": "escape"})),
+            ("settings.cli_write", serde_json::json!({"argv": ["revert", "seats.isolated_seats", "--because", "escape"]})),
+            ("settings.revert", serde_json::json!({"all": true, "because": "escape"})),
+            ("settings.cli_write", serde_json::json!({"argv": ["revert", "--all", "--because", "escape"]})),
+        ] {
+            let err = ask(op, req.clone(), &plain).expect_err(&format!("must refuse {op} {req} without seats.manage"));
+            assert_eq!(err.reason, "capability_denied", "{op} {req}: {err:?}");
+            assert!(err.detail.as_deref().unwrap_or("").contains("seats.manage"), "{op} {req}: {err:?}");
+            assert_eq!(read_cfg(), seed, "{op} {req} must leave settings.json intact");
+        }
+
+        ask("settings.revert", serde_json::json!({"key": "seats.isolated_seats", "because": "owner ack"}), &manager)
+            .expect("seats.manage may revert seats.isolated_seats");
+        let after_one = read_cfg();
+        assert!(after_one.get("seats.isolated_seats").is_none() && after_one.get("stack.look_s") == Some(&serde_json::json!(17)), "{after_one}");
+
+        std::fs::write(&cfg, seed.to_string()).unwrap();
+        ask("settings.revert", serde_json::json!({"all": true, "because": "owner ack"}), &manager)
+            .expect("seats.manage may revert --all with seats.isolated_seats present");
+        let after_all = read_cfg();
+        assert!(after_all.get("seats.isolated_seats").is_none() && after_all.get("stack.look_s").is_none(), "{after_all}");
+
         let _ = std::fs::remove_dir_all(root);
     }
 }

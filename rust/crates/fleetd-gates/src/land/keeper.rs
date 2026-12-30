@@ -58,13 +58,33 @@ pub fn stands(home: &Path, name: &str) -> bool {
     LockGuard::try_existing(&desk::log_of(home, name)).is_err_and(|e| e.kind() == WouldBlock)
 }
 
+/// Its last line, without the full stop, and how many of its newest lines are the same.
+fn last_words(said: &str) -> Option<(String, usize)> {
+    let mut lines = said.lines().rev().map(str::trim).filter(|l| !l.is_empty()).peekable();
+    let last = *lines.peek()?;
+    Some((last.chars().take(400).collect::<String>().trim_end_matches('.').to_owned(), lines.take_while(|l| *l == last).count()))
+}
+
+/// What is said of an engine that ended with the same words twice in a row or more: one more start does not cure that.
+pub fn broken(home: &Path, name: &str) -> Option<String> {
+    let at = words_at(home, name);
+    // Words of long ago are of a start that was cured since: an engine that stands well may write nothing.
+    let fresh = at.metadata().and_then(|m| m.modified()).ok()?.elapsed().ok()? < 2 * LONGEST; // fail-open-allow: only words
+    let (last, times) = last_words(&std::fs::read_to_string(&at).ok()?)?; // fail-open-allow: only its last words
+    (fresh && times >= 2 && keeps(home, name)).then(|| {
+        format!("landing of {name} does not start: it ended {times} times in a row with the same words: {last}. Next: cure what they name, or give them to whoever looks after this Fleet; what was handed in stays and is taken up once it starts. All its words: {}", at.display())
+    })
+}
+
 /// What is said while no engine of this project stands. None: fleetd does not keep it, so nothing is known of it here.
 pub fn comes_back(home: &Path, name: &str) -> Option<String> {
     keeps(home, name).then(|| {
-        let at = words_at(home, name);
-        let said = std::fs::read_to_string(&at).unwrap_or_default(); // fail-open-allow: only its last words
-        let last = said.lines().rev().find(|l| !l.trim().is_empty()).map_or_else(String::new, |l| format!(" It last said: {}.", l.trim().chars().take(400).collect::<String>().trim_end_matches('.')));
-        format!("no landing engine stands for {name} at this moment, and fleetd starts it again by itself, after five minutes at most.{last} All its words: {}", at.display())
+        broken(home, name).unwrap_or_else(|| {
+            let at = words_at(home, name);
+            let said = std::fs::read_to_string(&at).unwrap_or_default(); // fail-open-allow: only its last words
+            let last = last_words(&said).map_or_else(String::new, |(l, _)| format!(" It last said: {l}."));
+            format!("no landing engine stands for {name} at this moment, and fleetd starts it again by itself, after five minutes at most: nothing is to be done.{last} All its words: {}", at.display())
+        })
     })
 }
 
@@ -213,6 +233,27 @@ mod tests {
         let (mut child, _) = engines.remove("shop").unwrap().child.unwrap();
         child.kill().unwrap();
         child.wait().unwrap();
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn an_engine_that_ends_twice_the_same_way_is_said_to_be_broken() {
+        let home = std::env::temp_dir().join(format!("fleet-keeper-same-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join(desk::DIR)).unwrap();
+        std::fs::write(home.join(desk::DIR).join("shop.added"), r#"{"engine":"fleetd"}"#).unwrap();
+        let says = |words: &str| {
+            std::fs::write(words_at(&home, "shop"), words).unwrap();
+            comes_back(&home, "shop").unwrap()
+        };
+        for fine in ["", "fleet-land: abc is not in the store\n", "one\nother\n"] {
+            assert!(says(fine).contains("nothing is to be done"), "{fine:?}");
+        }
+        let said = says("other\nabc is not in the store\n\nabc is not in the store\n");
+        assert!(said.contains("ended 2 times in a row with the same words: abc is not in the store.") && said.contains("Next: ") && !said.contains("nothing is to be done"), "{said}");
+        let long_ago = std::time::SystemTime::now() - 3 * LONGEST;
+        std::fs::File::options().append(true).open(words_at(&home, "shop")).unwrap().set_modified(long_ago).unwrap();
+        assert!(comes_back(&home, "shop").unwrap().contains("nothing is to be done"), "words of a start long ago");
         std::fs::remove_dir_all(&home).unwrap();
     }
 

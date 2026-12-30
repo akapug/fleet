@@ -11,6 +11,7 @@ mod testwait;
 mod vitals_fold_17472_tests;
 
 pub mod backing;
+pub(crate) mod byte_cache;
 pub mod cache;
 pub mod chat;
 pub(crate) mod chat_image;
@@ -76,6 +77,7 @@ pub(crate) mod projects;
 pub use projects::newest_land_by_repo;
 pub(crate) mod rainbow_compact;
 pub mod registry;
+pub mod village;
 pub mod render;
 pub mod seat_card;
 pub(crate) mod seat_carry;

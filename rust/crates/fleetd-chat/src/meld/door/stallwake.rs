@@ -97,22 +97,6 @@ fn is_meeting_room(room: &str) -> bool {
     !standing::is_standing_room(room) && (is_minted(room) || is_pair(room))
 }
 
-/// `meld._team_norms` / `_seed_norms` over duty 9's settings (the door's own reads, for a caller with no seat).
-fn team_norms(settings: &Settings) -> meeting::Norms {
-    meeting::Norms {
-        style: Some(settings.text(meeting::STYLE)),
-        stall_m: Some(settings.int(meeting::STALL)),
-        abandon_h: Some(meeting::ABANDON_AFTER_H),
-        quote: Some(meeting::QUOTE_RULE),
-        ..meeting::Norms::default()
-    }
-}
-
-fn seed_norms(seed: &str, settings: &Settings) -> meeting::Norms {
-    let fallback = if meeting::norms_search(seed).is_some() { meeting::Norms::default() } else { team_norms(settings) };
-    meeting::read_norms(seed, &fallback)
-}
-
 fn live_seat(store: &ChatStore, name: &str, now: i64, memo: &mut BTreeMap<String, String>) -> String {
     if let Some(hit) = memo.get(name) {
         return hit.clone();
@@ -169,16 +153,19 @@ fn life_of(
     (meeting::lifecycle(&spoken, &parties, now, &n, None), n, last, meeting::yielded(&spoken))
 }
 
-/// `meld.reach`: (Ok, "") when a wake can reach `seat`, else Err(why): resting (or an unreadable rest record, which
-/// holds as resting), or no live beacon — the same two reads the ask door makes, through the post door's Poster.
-fn reach(poster: &Poster, seat: &str, now: f64) -> Result<(), String> {
+/// `meld.reach`: Ok(true) when a wake reaches `seat` mid-turn (BUSY — it hears the row at its next hook), Ok(false)
+/// for any other path a wake can take, else Err(why): resting (or an unreadable rest record, which holds as
+/// resting), no live beacon, or a seat that has not begun — the same reads the invite's wake lines and the ask
+/// door make, through the post door's Poster. The invite asks it too (door.rs), so the question has one answer.
+pub(super) fn reach(poster: &Poster, seat: &str, now: f64) -> Result<bool, String> {
     if poster.rests_whole(seat, now) {
         return Err(format!("{seat} is resting"));
     }
     match poster.wake_verdict(seat, now) {
         Some((verdict, _)) if verdict == crate::beacons::DEAF => Err(format!("{seat} has no live beacon")),
         Some((verdict, _)) if verdict == crate::beacons::NOT_BEGUN => Err(format!("{seat} has not begun")),
-        _ => Ok(()),
+        Some((verdict, _)) => Ok(verdict == crate::beacons::BUSY),
+        None => Ok(false),
     }
 }
 
@@ -198,7 +185,7 @@ fn ask_text(of: &str, wants: &str, body: &str, id: Option<&str>) -> String {
 /// `_first`: the first wake's words and seats — the seats whose move it is, or the other side when none of them can be
 /// reached.
 fn first(c: &[(&str, String)], owed: &[String], parties: &[String], poster: &Poster, now: f64) -> (String, Vec<String>) {
-    let got: Vec<(&String, Result<(), String>)> = owed.iter().map(|s| (s, reach(poster, s, now))).collect();
+    let got: Vec<(&String, Result<bool, String>)> = owed.iter().map(|s| (s, reach(poster, s, now))).collect();
     let to: Vec<String> = got.iter().filter(|(_, r)| r.is_ok()).map(|(s, _)| (*s).clone()).collect();
     let skipped: Vec<String> = got.iter().filter_map(|(_, r)| r.as_ref().err().cloned()).collect();
     if !to.is_empty() {
@@ -207,7 +194,7 @@ fn first(c: &[(&str, String)], owed: &[String], parties: &[String], poster: &Pos
         kw.push(kv("skipped", skip));
         return (t("stall_wake", &kw), to);
     }
-    let others: Vec<(&String, Result<(), String>)> = parties.iter().filter(|s| !owed.iter().any(|o| o == *s)).map(|s| (s, reach(poster, s, now))).collect();
+    let others: Vec<(&String, Result<bool, String>)> = parties.iter().filter(|s| !owed.iter().any(|o| o == *s)).map(|s| (s, reach(poster, s, now))).collect();
     let to: Vec<String> = others.iter().filter(|(_, r)| r.is_ok()).map(|(s, _)| (*s).clone()).collect();
     if !to.is_empty() {
         let who = if skipped.is_empty() { "nobody owes the move".to_string() } else { skipped.join("; ") };

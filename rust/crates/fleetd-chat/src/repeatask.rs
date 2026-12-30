@@ -1,7 +1,7 @@
 //! WHAT COUNTS. A row is a candidate when its sender is a program — not a roster seat (rename aliases included), not an
 //! owner name (`needs_act::owner_names`), not a `REPEAT_ASK_SKIP` word (`voice-front`, the owner-voice
 //! relay phase 1 excluded) — and it names nobody: no ack/react/ambient mark, no `[ACT]`/`[ASK]` tag in its first 400
-//! characters, no `dm`/`rfrom`/`addressees` stamp or `@mention` resolving to a seat (`needs_act::mentions_any`), no
+//! characters, no `dm`/`rfrom`/`addressees` stamp or `@mention` resolving to a seat (`address::mentions_any`), no
 //! bare seat name with word edges (`bare_names` — program rows name their seats without an `@`), and it
 //! does not come from a DM lane (a DM is addressed by construction). Its FIRST line is then classed. A known
 //! program's row is judged by its own template first ([`program_news`]): the row kind and the subject it is about —
@@ -606,7 +606,7 @@ fn save_latch(path: &Path, state: &State) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Whether the row names a seat: its `dm` or `rfrom` field, its `addressees` stamp, or an `@mention` in its text that
-/// resolves to one (needs_act::mentions_any strips code spans and reads boundaries). Broadcast tokens name everyone,
+/// resolves to one (address::mentions reads boundaries, address::mentions_any any of the names). Broadcast tokens name everyone,
 /// not a seat, and do not count as naming somebody.
 fn names_a_seat(row: &Row, text: &str, seat_names: &[String]) -> bool {
     for key in ["dm", "rfrom"] {
@@ -628,7 +628,7 @@ fn names_a_seat(row: &Row, text: &str, seat_names: &[String]) -> bool {
             }
         }
     }
-    needs_act::mentions_any(text, seat_names) || bare_names(text, seat_names)
+    crate::address::mentions_any(text, seat_names) || bare_names(text, seat_names)
 }
 
 fn bare_names(text: &str, seat_names: &[String]) -> bool {

@@ -46,6 +46,7 @@ pub fn mount(bones: &fleetd_bones::Bones, global: &Path, state_root: &Path, chat
     let (vault_global, vault_root) = (global.to_path_buf(), state_root.to_path_buf());
     let (shared, own) = (chat.shared(), chat.shared());
     let lines_of = global.to_path_buf();
+    let (watched, watched_state) = (global.to_path_buf(), state_root.join("seats"));
     chat.bind_questions(Arc::new(move |room, seat| fleetd_line::open_questions(&lines_of, room, seat)));
     let (seats, seats_state) = (global.to_path_buf(), state_root.join("seats"));
     let ground = Ground {
@@ -55,6 +56,12 @@ pub fn mount(bones: &fleetd_bones::Bones, global: &Path, state_root: &Path, chat
         key: Arc::new(move |name| fleetd_actuators::secrets_cli::read_secret(&vault_global, &vault_root, name).map_err(str::to_owned)),
         own: Arc::new(move |project| Some((crate::startlog::console_url()?.trim_end_matches('/').to_owned(), own.as_ref()?.own_token(project)?))),
         ring: Arc::new(move |seat, room, row, asked, new| chat.ring(seat, room, row, asked as f64, new)),
+        watch: Arc::new(move |seat| {
+            let register = fleetd_seats::record::Register::new(watched_state.clone(), watched.join("seats")).with_global_dir(watched.clone());
+            // A record that does not read shows nothing either way.
+            let record = register.get_map(seat).ok()?.unwrap_or_default();
+            fleetd_seats::working::signs(&watched, Path::new("/proc"), seat, &record, fleetd_infra::time::now_epoch() as f64)
+        }),
         refused: Arc::new(move |seat| {
             let register = fleetd_seats::record::Register::new(seats_state.clone(), seats.join("seats")).with_global_dir(seats.clone());
             let end = fleetd_seats::opencodestore::seat_ended(&seats, seat, &register.get_map(seat).ok().flatten()?)?;

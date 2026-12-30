@@ -1149,8 +1149,13 @@ func cmdTestRouted(args []string, onboard func() string) int {
 			label = "standard input"
 		}
 		say(fmt.Sprintf("patch: %s (tree %s) is %s plus %s", tip, tree, from, label))
-		if n := leftOut(repoDir, tree); n > 0 {
-			say(fmt.Sprintf("patch: %d changed file(s) of this folder are not in this job: --patch sends %s plus the patch only", n, base))
+		if names := leftOut(repoDir, tree); len(names) > 0 {
+			shown := names
+			if len(shown) > 3 {
+				shown = shown[:3]
+			}
+			say(fmt.Sprintf("patch: %d file(s) of this folder differ from what this job tests (%s): --patch sends %s plus the patch only",
+				len(names), strings.Join(shown, ", "), base))
 		}
 		if tip, err = fabd.ShallowSafe(repoDir, tip, tree, fabd.Held(b, project, repoID)); err != nil {
 			fmt.Fprintf(os.Stderr, "%v\n", err)
@@ -2436,9 +2441,7 @@ func cmdLogs(args []string) int {
 	return cmdTail(args)
 }
 
-// leftOut counts the folder's uncommitted tracked files that read differently in the tree being sent: with --patch the
-// job is a commit plus the patch, so an edit the patch does not carry stays behind.
-func leftOut(repo, tree string) int {
+func leftOut(repo, tree string) []string {
 	names := func(against string) []string {
 		out, err := exec.Command("git", "-C", repo, "diff", "--name-only", against, "--").Output()
 		if err != nil {
@@ -2446,13 +2449,14 @@ func leftOut(repo, tree string) int {
 		}
 		return strings.Fields(string(out))
 	}
-	differ, n := names(tree), 0
+	differ := names(tree)
+	var out []string
 	for _, f := range names("HEAD") {
 		if slices.Contains(differ, f) {
-			n++
+			out = append(out, f)
 		}
 	}
-	return n
+	return out
 }
 
 func buildsWords(tip, repoDir, inputPath string) string {

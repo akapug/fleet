@@ -875,11 +875,14 @@ func Quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// jobScript runs every start and fails the job on a red one, or on one that ran no test (a shell test prints no count).
-// The starts come first, as written: fabd sizes a job by its script's first program (kind_identity::family_of).
+// jobScript runs every start and fails the job on a red one, or on a word whose places together ran no test (a shell
+// test prints no count). The starts come first, as written: fabd sizes a job by its script's first program
+// (kind_identity::family_of).
 func jobScript(runs []testRun) string {
 	var starts, judged strings.Builder
 	starts.WriteString("set -o pipefail\nroot=$PWD o=/tmp/fab-test.$$\n")
+	groups := map[string][]int{}
+	var labels []string
 	for i, run := range runs {
 		fmt.Fprintf(&starts, "cd \"$root\"/%s\n", Quote(run.dir))
 		for j, a := range run.argv {
@@ -889,12 +892,29 @@ func jobScript(runs []testRun) string {
 			starts.WriteString(Quote(a))
 		}
 		fmt.Fprintf(&starts, " 2>&1 | tee $o.%d; s%d=$?\n", i, i)
-		fmt.Fprintf(&judged, "judge %s %d $s%d %s\n", run.count, i, i, Quote(run.label))
+		place := run.file
+		if place == "" {
+			place = run.label
+		}
+		fmt.Fprintf(&judged, "judge %s %d $s%d %s\n", run.count, i, i, Quote(place))
+		if _, ok := groups[run.label]; !ok {
+			labels = append(labels, run.label)
+		}
+		groups[run.label] = append(groups[run.label], i)
+	}
+	for _, label := range labels {
+		indexes := groups[label]
+		args := make([]string, len(indexes))
+		for j, i := range indexes {
+			args[j] = strconv.Itoa(i)
+		}
+		fmt.Fprintf(&judged, "group %s %s\n", Quote(label), strings.Join(args, " "))
 	}
 	return starts.String() + judge + judged.String() + "exit $rc\n"
 }
 
 const judge = `rc=0
+declare -A N F S
 judge() {
   local n f=$o.$2
   case $1 in
@@ -904,8 +924,25 @@ judge() {
     *) n=1 ;;
   esac
   rm -f $f
+  N[$2]=$n F[$2]=$4 S[$2]=$3
   if [ "$3" != 0 ]; then rc=$3
-  elif [ "$n" = 0 ]; then echo "fab test: FAILED: $4 ran 0 tests"; rc=3
+  fi
+}
+group() {
+  local label=$1 sum=0 i n red=0 zeros=""
+  shift
+  for i in "$@"; do
+    n=${N[$i]:-0}
+    sum=$((sum+n))
+    if [ "${S[$i]:-0}" != 0 ]; then red=1
+    elif [ "$n" = 0 ]; then zeros="$zeros $i"; fi
+  done
+  if [ "$red" != 0 ]; then return; fi
+  if [ "$sum" = 0 ]; then
+    echo "fab test: FAILED: $label ran 0 tests"
+    rc=3
+  else
+    for i in $zeros; do echo "fab test: $label ran 0 tests in ${F[$i]}, counted elsewhere"; done
   fi
 }
 `

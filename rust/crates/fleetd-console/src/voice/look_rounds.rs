@@ -7,7 +7,7 @@ use super::find;
 use super::front::FrontRuntime;
 use super::her_words::{claims_agent_asked, offers_to_ask, promises_later, promises_lookup_or_check, strip_false_retry_promises};
 use super::lookups::{lookup_key_of, run_lookups_parallel, told_plainly, LookResult};
-use super::parser::{AskCmd, Directive, LookCmd, LookKind, StreamEvent, TalkStreamParser};
+use super::parser::{AskCmd, Directive, LookCmd, LookKind, PassCmd, StreamEvent, TalkStreamParser};
 use super::projects::{means_what_waits, spoken_project_name};
 use super::prompt::{behind_the_talk, talk_stream_body, TALK_MAX_TOKENS};
 use super::room_watch::WATCH_STEP;
@@ -112,6 +112,7 @@ pub(super) fn reaches_him<'a>(store: &'a ChatStore, rt: &'a FrontRuntime, digest
 pub(super) struct RecoveredLookup {
     pub(super) looks: Vec<LookCmd>,
     pub(super) asks: Vec<AskCmd>,
+    pub(super) pass: Option<PassCmd>,
 }
 
 /// One more, short, ask of the model in the same turn, behind the talk so far; nothing when the line is busy.
@@ -142,7 +143,12 @@ pub(super) fn answers_herself(utterance: &str, system_prefix: &str, briefing_blo
          No @ line, no question back, no offer, and no word of asking an agent, passing on, checking or looking."
     );
     let said = ask_again(system_prefix, talk, prompt, cfg, rt, my_seq).into_iter().filter_map(|ev| if let StreamEvent::Sentence(s) = ev { Some(s) } else { None });
-    said.filter(|s| !s.trim_end().ends_with('?') && !claims_agent_asked(s) && !offers_to_ask(s) && !promises_lookup_or_check(s) && !promises_later(s)).take(2).collect::<Vec<_>>().join(" ")
+    said.filter(|s| says_it_herself(s)).take(2).collect::<Vec<_>>().join(" ")
+}
+
+/// A sentence that stands by itself: no question back, no offer, no word of asking, looking or coming back.
+pub(super) fn says_it_herself(s: &str) -> bool {
+    !s.trim_end().ends_with('?') && !claims_agent_asked(s) && !offers_to_ask(s) && !promises_lookup_or_check(s) && !promises_later(s)
 }
 
 /// Fault B: single bounded retry when the model promised to check/look/ask without emitting any `@` line.
@@ -162,8 +168,8 @@ pub(super) fn recover_missing_lookup(
     let prompt = format!(
         "{briefing_block}{sheet}\
          The owner said: \"{utterance}\"\n\
-         Your previous reply (\"{promised}\") omitted the required @look, @find or @ask directive line(s).\n\
-         Output ONLY the needed @look, @find or @ask line(s) right now — no prose, no apology, no @pass.\n\
+         Your previous reply (\"{promised}\") omitted the required @look, @find, @ask or @pass directive line(s).\n\
+         Output ONLY the needed line(s) right now — no prose, no apology. @pass only when that reply said something was handed on or reported.\n\
          Examples:\n\
          @look said voice line\n\
          @look tasks lander\n\
@@ -171,12 +177,14 @@ pub(super) fn recover_missing_lookup(
          @look computers\n\
          @find why does the next release wait?\n\
          @ask project-a when is the next release?\n\
-         @ask project-b when is the next release?"
+         @ask project-b when is the next release?\n\
+         @pass lead what he said is wrong"
     );
     for ev in ask_again(system_prefix, talk, prompt, cfg, rt, my_seq) {
         match ev {
             StreamEvent::Directive(Directive::Look(cmd)) if out.looks.len() < crate::voice::parser::MAX_LOOKS_PER_TURN => out.looks.push(cmd),
             StreamEvent::Directive(Directive::Ask(cmd)) if out.asks.len() < crate::voice::parser::MAX_ASKS_PER_TURN => out.asks.push(cmd),
+            StreamEvent::Directive(Directive::Pass(cmd)) if out.pass.is_none() => out.pass = Some(cmd),
             _ => {}
         }
     }

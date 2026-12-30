@@ -127,7 +127,7 @@ pub fn hold_row(settings: &Settings, m: &Row, room: &str, names: &[String]) -> b
     }
     if owner_message(m, settings)
         || crate::address::declared_act(body)
-        || needs_act::mentions_any(body, names)
+        || crate::address::mentions_any(body, names)
     {
         return false;
     }
@@ -185,7 +185,7 @@ pub fn pair_fyi(settings: &Settings, m: &Row, names: &[String]) -> bool {
     }
     if m.get("meld_marker").and_then(|v| v.as_str()) == Some("YIELD")
         || body.trim_end().ends_with("[YIELD]")
-        || needs_act::mentions_any(body, names)
+        || crate::address::mentions_any(body, names)
     {
         return false;
     }
@@ -267,7 +267,7 @@ pub fn deliverable(
         Some(needs_act::RING) => return true,
         _ => {}
     }
-    if needs_act::mentions_any(text, &names) {
+    if crate::address::mentions_any(text, &names) {
         return true;
     }
     let rfrom = py_str(m.get("rfrom").unwrap_or(&serde_json::Value::Null));
@@ -321,7 +321,7 @@ pub fn addressed(row: &Row, address: &str) -> bool {
     !["dm", "react", "ack", "ambient", "restored"]
         .iter()
         .any(|k| truthy(row.get(*k)))
-        && crate::address::mentions(&crate::address::strip_code_spans(text), address)
+        && crate::address::mentions(text, address)
 }
 
 /// `address.seat_scope`: the seat's beacon tuning and roster admission from one roster read at `now` (epoch secs).

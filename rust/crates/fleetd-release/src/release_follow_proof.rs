@@ -3,12 +3,6 @@
 //! go/staging/launch.sh live in a transient unit of its own, never waited on: one background fab job off the hub
 //! that runs the release's own files, with the timer sweep and the no-Python witness. At most
 //! release.follow.release_proof_per_day starts in 24 h; 0 turns it off.
-//!
-//! The unit appends one row to the record when the job ends: {release, at, exit, job, end}, end being "pass", "red" (the
-//! release's own run judged it) or "none" (nothing judged it: a refused launch, a lost job, a set-up fault, a red of the
-//! reference). The last STARTED release is judged whatever is live by then. A red is paged once. A run that left no
-//! verdict (no row and no unit, or "none") is started once more, then paged as "no result". A release the daily limit
-//! passes over gets one row, end "passed_over".
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -30,6 +24,7 @@ pub struct ReleaseProof {
     #[serde(default)] pub retried: bool,
     /// The release whose passed-over row is written.
     #[serde(default, skip_serializing_if = "String::is_empty")] pub passed_over: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")] pub paged_steps: Vec<String>,
 }
 
 pub const UNIT: &str = "fleet-release-proof";
@@ -42,14 +37,15 @@ const DAY_S: u64 = 86_400;
 /// The unit: the checkout's launch.sh on the release directory, its output kept beside the record, then the row.
 pub fn start_argv(s: &ReleaseFollowerSettings, live: &str, record: &Path) -> Vec<String> {
     let release = s.estate_root.join("releases").join(live);
-    // The last run's log goes first: a run that could not write its own must not be read off the old one.
     let run = r#"rm -f "$4" || { printf '{"release":"%s","at":%s,"exit":1,"job":"","end":"none"}\n' "$2" "$(date +%s)" >>"$3"; exit 1; }
 sh go/staging/launch.sh live "$1" >"$4" 2>&1; rc=$?; cat "$4"
 job=$(grep -o 'job_[0-9a-f]\{24\}' "$4" | head -n 1)
 end=none
 ! grep -qx 'proof: release red' "$4" || end=red
 [ "$rc" != 0 ] || ! grep -qx 'proof: release passed' "$4" || end=pass
-printf '{"release":"%s","at":%s,"exit":%s,"job":"%s","end":"%s"}\n' "$2" "$(date +%s)" "$rc" "$job" "$end" >>"$3"
+steps=$(grep '^  FAIL ' "$4" | sed -E 's/^  FAIL //; s/ rc=.*$//; s/  +/ /g; s/^ //; s/ $//; s/[\\"\t\r]/ /g' | sort -u | sed 's/^/"/; s/$/"/' | paste -sd, -)
+[ -n "$steps" ] && steps="[$steps]" || steps="[]"
+printf '{"release":"%s","at":%s,"exit":%s,"job":"%s","end":"%s","steps":%s}\n' "$2" "$(date +%s)" "$rc" "$job" "$end" "$steps" >>"$3"
 exit $rc"#;
     ["systemd-run", "--user", "--quiet", "--collect", &format!("--unit={UNIT}"),
         "-p", &format!("RuntimeMaxSec={TIMEOUT_S}"), &format!("--working-directory={}", s.repo.display()), "-E", "PATH",
@@ -65,6 +61,15 @@ fn run_row(record: &Path, release: &str, since: u64) -> Option<Value> {
     String::from_utf8_lossy(&body).lines().rev()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
         .find(|r| r["release"] == release && r["end"] != "passed_over" && r["end"] != "paged" && r["at"].as_u64().is_some_and(|at| at >= since))
+}
+
+fn row_steps(row: &Value) -> Option<Vec<String>> {
+    let list = row["steps"].as_array()?;
+    let mut steps: Vec<String> = list.iter().filter_map(|s| s.as_str()).map(str::to_owned).collect();
+    if steps.is_empty() { return None; }
+    steps.sort();
+    steps.dedup();
+    Some(steps)
 }
 
 /// The run of releases the record's tail passed over, and the row of the last proof that ran before them: the count of
@@ -172,12 +177,27 @@ fn step(s: &ReleaseFollowerSettings, host: &mut dyn Host, state: &mut ReleasePro
         let of = state.release.clone();
         if end == "pass" {
             state.settled = true;
+            state.paged_steps.clear();
         } else {
             let job = row.as_ref().and_then(|r| r["job"].as_str()).filter(|j| !j.is_empty()).unwrap_or("none named");
             let log = record.with_extension("log");
             if end == "red" {
                 state.settled = true;
-                *page = Some((of.clone(), format!("the staging proof of release {} went red (fab job {job}): {}{}", short(&of), log.display(), whose(&log))));
+                let steps = row.as_ref().and_then(row_steps);
+                if let Some(steps) = &steps {
+                    if !steps.iter().any(|s| !state.paged_steps.contains(s)) {
+                        return Ok(format!("{} is red, the same steps as the last page", short(&of)));
+                    }
+                }
+                let named = match &steps {
+                    Some(steps) => {
+                        let news: Vec<String> = steps.iter().filter(|s| !state.paged_steps.contains(s)).cloned().collect();
+                        if news.is_empty() { String::new() } else { format!(", new failing step(s): {}", news.join("; ")) }
+                    }
+                    None => String::new(),
+                };
+                state.paged_steps = steps.unwrap_or_default();
+                *page = Some((of.clone(), format!("the staging proof of release {} went red{} (fab job {job}): {}{}", short(&of), named, log.display(), whose(&log))));
                 return Ok(format!("{} is red", short(&of)));
             }
             if row.is_none() && running {

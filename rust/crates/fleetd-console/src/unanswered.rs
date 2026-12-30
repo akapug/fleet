@@ -4,11 +4,12 @@
 //! without rereading unchanged bytes.
 
 use crate::backing::open_read;
+use crate::byte_cache::ByteCache;
 use crate::render::clip;
 use fleetd_infra::fs::{fadvise_dontneed_range, COLD_FADVISE_BYTES};
 use fleetd_infra::filecache::FileStamp;
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -98,81 +99,33 @@ struct TailCacheEntry {
     cap: u64,
     skip_until_nl: bool,
     rows: TailRows,
-    last_used: u64,
-    approx_bytes: usize,
 }
 
 impl TailCacheEntry {
-    fn recompute_approx_bytes(&mut self, path: &Path) {
-        self.approx_bytes = path
+    fn approx_bytes(&self, path: &Path) -> usize {
+        path
             .as_os_str()
             .len()
             .saturating_add(std::mem::size_of::<Self>())
             .saturating_add(self.tail_probe.capacity())
-            .saturating_add(self.rows.approx_bytes());
+            .saturating_add(self.rows.approx_bytes())
     }
 }
 
-#[derive(Default)]
-struct UnansweredTailCache {
-    tick: u64,
-    bytes: usize,
-    entries: HashMap<PathBuf, TailCacheEntry>,
-}
-
-impl UnansweredTailCache {
-    fn remove_key(&mut self, key: &Path) {
-        if let Some(old) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-    }
-
-    fn evict_over_budget(&mut self, keep: Option<&Path>) {
-        while self.entries.len() > TAIL_CACHE_MAX_FILES || self.bytes > TAIL_CACHE_MAX_BYTES {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| keep.is_none_or(|kept| k.as_path() != kept))
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-                .or_else(|| {
-                    self.entries
-                        .iter()
-                        .min_by_key(|(_, e)| e.last_used)
-                        .map(|(k, _)| k.clone())
-                });
-            let Some(victim) = victim else { break };
-            self.remove_key(&victim);
-        }
-    }
-
-    fn insert_entry(&mut self, key: PathBuf, mut entry: TailCacheEntry) {
-        entry.recompute_approx_bytes(&key);
-        if entry.approx_bytes > TAIL_CACHE_MAX_BYTES {
-            self.remove_key(&key);
-            return;
-        }
-        self.remove_key(&key);
-        self.tick = self.tick.wrapping_add(1);
-        entry.last_used = self.tick;
-        self.bytes = self.bytes.saturating_add(entry.approx_bytes);
-        self.entries.insert(key.clone(), entry);
-        self.evict_over_budget(Some(&key));
-    }
-}
+type UnansweredTailCache = ByteCache<PathBuf, TailCacheEntry>;
 
 static UNANSWERED_TAIL_CACHE: OnceLock<Mutex<UnansweredTailCache>> = OnceLock::new();
 
 fn tail_cache() -> &'static Mutex<UnansweredTailCache> {
     UNANSWERED_TAIL_CACHE.get_or_init(|| {
-        Mutex::new(UnansweredTailCache::default())
+        Mutex::new(UnansweredTailCache::new(TAIL_CACHE_MAX_FILES, TAIL_CACHE_MAX_BYTES))
     })
 }
 
 fn evict_tail(path: &Path) {
     if let Some(lock) = UNANSWERED_TAIL_CACHE.get() {
         let mut guard = lock.lock().unwrap_or_else(|p| p.into_inner());
-        guard.remove_key(path);
+        guard.remove(path);
     }
 }
 
@@ -311,7 +264,7 @@ fn read_cached_tail<R>(
 
     let candidate = {
         let mut guard = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-        let is_hit = guard.entries.get(&key).is_some_and(|e| {
+        let is_hit = guard.peek(&key).is_some_and(|e| {
             e.dev == sstamp.dev
                 && e.ino == sstamp.ino
                 && e.file_len == sstamp.len
@@ -322,14 +275,11 @@ fn read_cached_tail<R>(
                 && e.cap == cap
         });
         if is_hit {
-            guard.tick = guard.tick.wrapping_add(1);
-            let tick = guard.tick;
-            if let Some(entry) = guard.entries.get_mut(&key) {
-                entry.last_used = tick;
+            if let Some(entry) = guard.get(&key) {
                 return Ok(visit(&entry.rows, entry.file_len));
             }
         }
-        guard.entries.get(&key).and_then(|e| {
+        guard.peek(&key).and_then(|e| {
             if e.dev == sstamp.dev
                 && e.ino == sstamp.ino
                 && e.cap == cap
@@ -395,15 +345,12 @@ fn read_cached_tail<R>(
                 let new_probe = probe_slice(&buf, read_start, chunk.next_offset);
 
                 let mut guard = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-                let same_entry = guard.entries.get(&key).is_some_and(|e| {
+                let same_entry = guard.peek(&key).is_some_and(|e| {
                     e.dev == fstamp.dev && e.ino == fstamp.ino && e.offset == cand.offset && e.cap == cap
                 });
                 if same_entry {
-                    guard.tick = guard.tick.wrapping_add(1);
-                    let tick = guard.tick;
-                    let (old_bytes, new_bytes, out) = {
-                        let entry = guard.entries.get_mut(&key).expect("entry checked above");
-                        let old_b = entry.approx_bytes;
+                    let mut out = None;
+                    guard.update_in_place(&key, |entry| {
                         entry.rows.append_from(chunk.rows);
                         entry.rows.trim_to_cap(fstamp.len, cap);
                         entry.offset = chunk.next_offset;
@@ -414,18 +361,10 @@ fn read_cached_tail<R>(
                         entry.mtime_nsec = fstamp.mtime_nsec;
                         entry.tail_probe = new_probe;
                         entry.skip_until_nl = chunk.skip_until_nl;
-                        entry.last_used = tick;
-                        entry.recompute_approx_bytes(path);
-                        let out = visit(&entry.rows, entry.file_len);
-                        (old_b, entry.approx_bytes, out)
-                    };
-                    guard.bytes = guard.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-                    if new_bytes > TAIL_CACHE_MAX_BYTES {
-                        guard.remove_key(&key);
-                    } else {
-                        guard.evict_over_budget(Some(&key));
-                    }
-                    return Ok(out);
+                        out = Some(visit(&entry.rows, entry.file_len));
+                        entry.approx_bytes(path)
+                    });
+                    return Ok(out.expect("entry checked above"));
                 }
             }
         }
@@ -463,11 +402,10 @@ fn read_cached_tail<R>(
             cap,
             skip_until_nl: chunk.skip_until_nl,
             rows: chunk.rows,
-            last_used: 0,
-            approx_bytes: 0,
         };
+        let bytes = entry.approx_bytes(&key);
         let mut guard = tail_cache().lock().unwrap_or_else(|p| p.into_inner());
-        guard.insert_entry(key, entry);
+        guard.insert(key, entry, bytes);
     } else {
         evict_tail(path);
     }

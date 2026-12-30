@@ -1768,12 +1768,23 @@ fn classify_wake_kind(settings: &crate::settings::Settings, room: &str, row: &Ma
 /// Unread row count at which a fresh `chat.wait` arm folds ambient wake-kind rows into a backlog digest.
 const BACKLOG_DIGEST_MIN_ROWS: usize = 6;
 
-/// Row kinds that wake a parked `chat.wait` (formerly `chat.wait.wake_kinds`).
+/// The shipped row kinds that wake a parked `chat.wait`, the default of `chat.wait.wake_kinds`.
 const WAKE_KINDS: [&str; 5] = ["owner", "act", "ask", "dm", "mention"];
+
+/// Which row kinds may wake a parked `chat.wait` (`chat.wait.wake_kinds`, read at every wait). Nothing stored: the
+/// shipped five. A stored list: those kinds, however few. `*` / `all`, or an empty list: the rollback, every row wakes.
+fn wake_kinds(settings: &crate::settings::Settings) -> Vec<String> {
+    let kinds = settings.words("chat.wait.wake_kinds");
+    if settings.foreign("chat.wait.wake_kinds").is_none() {
+        return WAKE_KINDS.iter().map(|k| (*k).to_owned()).collect();
+    }
+    if kinds.is_empty() || kinds.iter().any(|k| matches!(k.trim().to_ascii_lowercase().as_str(), "*" | "all")) { Vec::new() } else { kinds }
+}
 
 fn wake_kind_allowed(settings: &crate::settings::Settings, room: &str, row: &Map<String, Value>, names: &[String]) -> bool {
     let kind = classify_wake_kind(settings, room, row, names);
-    WAKE_KINDS.iter().any(|k| k.eq_ignore_ascii_case(kind))
+    let kinds = wake_kinds(settings);
+    kinds.is_empty() || kinds.iter().any(|k| k.trim().eq_ignore_ascii_case(kind))
 }
 
 fn format_backlog_digest(seat: &str, by: &BTreeMap<String, usize>, partial: bool) -> String {

@@ -499,7 +499,7 @@ fn act_apart(text: &str) -> (&str, &str) {
     text.strip_prefix("[ACT] ").map_or(("", text), |rest| ("[ACT] ", rest))
 }
 
-/// For each chat row id, the device its console message was sent from, by the name his network gave it, or "the hub itself".
+/// For each chat row id, the device its console message was sent from, by the name his network gave it, or "the computer fleet runs on".
 /// None: he did not send it in his console, or the record is older than the name. For his own page only.
 pub fn sent_from(settings: &Settings, ids: &[&str]) -> Vec<Option<String>> {
     let Ok(prompts) = owner_prompts(&record_file(settings)) else { return vec![None; ids.len()] };

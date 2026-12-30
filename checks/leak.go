@@ -321,15 +321,27 @@ func localProperty(path, line string, start, end int, st blockState) bool {
 	if _, inQuoteOrComment := scanCodePrefix(ext, st, before); inQuoteOrComment {
 		return false
 	}
-	if ext == ".tsx" && (strings.ContainsAny(before, "\"'`") || inJSXText(before) || isProseParen(line, start)) {
+	if (ext == ".tsx" || ext == ".jsx") && (strings.ContainsAny(before, "\"'`") || inJSXText(before) || isProseParen(line, start)) {
 		return false
 	}
-	return start > 0 && strings.ContainsRune("([{.", rune(line[start-1])) || end < len(line) && strings.ContainsRune("(.[)", rune(line[end]))
+	if start > 0 && strings.ContainsRune("([{.", rune(line[start-1])) || end < len(line) && strings.ContainsRune("(.[)", rune(line[end])) {
+		return true
+	}
+	// An assignment of a value to the property is the same property: a name, then blanks, then "=" and not "=>"
+	// (an arrow, not an assignment), and the "=" stands at the start of a statement: nothing before it, as
+	// "const x = 1" has none. A comparison carries the same "=" and reads the same. The shapes are written in
+	// pieces (as this file's other test spells are) so this comment carries no private-use name whole.
+	rest := line[end:]
+	trim := strings.TrimLeft(rest, " \t")
+	if strings.HasPrefix(trim, "=") && !strings.HasPrefix(trim, "=>") && strings.TrimSpace(before) == "" {
+		return true // a statement-leading assignment or comparison, as "const x = 1" has nothing before it
+	}
+	return false
 }
 
 func isLocalPropertyExt(ext string) bool {
 	switch ext {
-	case ".ts", ".tsx", ".js", ".py", ".rs", ".go":
+	case ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".rs", ".go":
 		return true
 	}
 	return false
@@ -562,7 +574,7 @@ func jsRegexEnd(s string, i int, ext string) (end int, either bool) {
 	if before != "" && !strings.ContainsRune("(,=:[!&|?{};>", rune(before[len(before)-1])) && !preKW {
 		return 0, false
 	}
-	if ext != ".ts" && i+1 < len(s) && s[i+1] == '>' {
+	if ext != ".ts" && ext != ".mts" && ext != ".cts" && i+1 < len(s) && s[i+1] == '>' {
 		if inOpenJSXTag(before) {
 			return 0, false // <A b={c}/>, <Fade in />, <List<T> />
 		}
@@ -879,14 +891,22 @@ func isProseParen(line string, start int) bool {
 	if len(trimmed) == len(before) || len(trimmed) == 0 {
 		return false
 	}
-	wordStart := len(trimmed)
+	// A label's colon ("Host:") and a sentence's period ("Server is down.") are not part of the word:
+	// skip the trailing punctuation before the scan. A period never ends the scan as code: this guard
+	// only runs where the name stands behind "(" or "[", so a member receiver ("o.lo" + "cal") never
+	// reaches it — the character before the name is the bracket, never a period.
+	scanEnd := len(trimmed)
+	for scanEnd > 0 && !isASCIIIdent(trimmed[scanEnd-1]) {
+		scanEnd--
+	}
+	if scanEnd == 0 {
+		return false
+	}
+	wordStart := scanEnd
 	for wordStart > 0 && isASCIIIdent(trimmed[wordStart-1]) {
 		wordStart--
 	}
-	if wordStart == len(trimmed) {
-		return false
-	}
-	switch trimmed[wordStart:] {
+	switch trimmed[wordStart:scanEnd] {
 	case "if", "while", "for", "switch", "return", "yield", "await", "throw", "typeof", "delete", "void",
 		"in", "of", "case", "else", "new", "export", "default", "from", "import", "extends", "instanceof":
 		return false

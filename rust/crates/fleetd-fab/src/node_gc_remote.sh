@@ -105,7 +105,7 @@ claim_dir() {
   MOUNT=$(stat -c '%d %m' -- "${D%/*}" 2>/dev/null) && ROOT_MOUNT=$(stat -c '%d %m' -- "$R" 2>/dev/null) || {
     LEFT="cannot read the candidate's mount"; return 1;
   }
-  if [ "$C" = hot ] && [ "$MOUNT" != "$ROOT_MOUNT" ]; then
+  if { [ "$C" = hot ] || [ "$C" = spill ]; } && [ "$MOUNT" != "$ROOT_MOUNT" ]; then
     # The jobs parent is where the login can remove entries, even on a read-only hot parent.
     # Its ordinary glob skips this hidden custody; the native dry inventory excludes it too.
     QN="${D%/*}/.gc-quarantine"
@@ -157,7 +157,7 @@ claimed_eligible() {
   MT=$(stat -c '%Y' -- "$Q" 2>/dev/null) || { LEFT="the claimed directory age did not read"; return 1; }
   if ! class_due "$C" "$Q" "$MT" || [ -e "$D" ] || [ -L "$D" ] || [ -e "$Q/.fab-keep" ] || [ -L "$Q/.fab-keep" ] ||
     { [ "$C" = out ] && { [ -e "$Q/.fab-gate-authority" ] || [ -L "$Q/.fab-gate-authority" ] || socket_retained "$B"; }; } ||
-    { [ "$C" = hot ] && { [ -e "$R/claims/$B" ] || [ -L "$R/claims/$B" ] || socket_retained "$B" "$Q"; }; } ||
+    { { [ "$C" = hot ] || [ "$C" = spill ]; } && { [ -e "$R/claims/$B" ] || [ -L "$R/claims/$B" ] || socket_retained "$B" "$Q" || att_live "$B"; }; } ||
     { [ -e "$L/$B.spec" ] && [ ! -e "$L/$B.exit" ]; }; then
     LEFT="the claimed directory is no longer eligible"; return 1
   fi
@@ -540,7 +540,8 @@ CUT=$((NOW - IDLE_S))
 SLOT_IDLE_S="${26:-$IDLE_S}"; case "$SLOT_IDLE_S" in ''|*[!0-9]*) SLOT_IDLE_S=$IDLE_S;; esac
 mark rooms
 [ "$SLOT_IDLE_S" -ge "$IDLE_S" ] || SLOT_IDLE_S=$IDLE_S
-SLOT_DISK_PCT=45
+# 60: just under what the fill line leaves them.
+SLOT_DISK_PCT=60
 RULES_WAIT=0; [ ! -e "$R/state/gc-rules-wait" ] || { RULES_WAIT=1; SLOT_DISK_PCT=0; }
 REAP_CUT=$((NOW - SLOT_IDLE_S))
 # _ct_lease appends only canonical positive integers. In particular, repo.0 and repo.01 are keys, not numbered slots.
@@ -836,6 +837,34 @@ if [ -n "$OV_T" ] && [ -d "$OV_T" ] && [ ! -L "$OV_T" ] && [ "$CAP_GB" -gt 0 ]; 
   echo "class overflow_target: freed $TGT_B bytes in $TGT_N tree(s)"
   [ -z "$ROWS" ] || rm -f -- "$ROWS" "$ROWS.order"
   T=${HOT_KEPT[0]} ROWS=${HOT_KEPT[1]} TOTAL=${HOT_KEPT[2]} FREED_ALL=${HOT_KEPT[3]} TGT_B=${HOT_KEPT[4]} TGT_N=${HOT_KEPT[5]}
+fi
+# Overflow job rooms (<work volume>/fab-spill/<attempt>, SPILL_ROOM_SH): ended rooms left behind when _fab_room_rm
+# failed (e.g. root-owned files from a container or an interrupted exit) stay on the overflow volume because hot/jobs
+# skips links. Reap them by the same age rule, quarantine, unlock and docker reclaim as hot/jobs, never touching a
+# running, claimed, kept or socket-retained room, and leaving FREED_ALL to the hot store alone.
+SP_DIR="${OV_WV:+${OV_WV#* }/fab-spill}"
+if [ -n "$SP_DIR" ] && [ -d "$SP_DIR" ] && [ ! -L "$SP_DIR" ]; then
+  SP_FREED0=$FREED_ALL; SP_N=0
+  for D in "$SP_DIR/"*; do
+    [ -d "$D" ] && [ ! -L "$D" ] || continue
+    [ -e "$D/.fab-keep" ] || [ -L "$D/.fab-keep" ] && continue
+    BASE=${D##*/}
+    [ -e "$R/claims/$BASE" ] || [ -L "$R/claims/$BASE" ] && continue
+    att_live "$BASE" && continue
+    socket_retained "$BASE" "$D" && continue
+    [ -e "$L/$BASE.spec" ] && [ ! -e "$L/$BASE.exit" ] && continue
+    ST=$(stat -c '%Y %d:%i' -- "$D" 2>/dev/null || echo "$NOW -"); MT=${ST%% *}
+    if [ "$MT" -lt "$CUTOFF" ] && reap_dir spill "$D" "${ST#* }"; then
+      SP_N=$((SP_N + 1))
+      if [ -L "$H/jobs/$BASE" ] && [ "$(readlink -- "$H/jobs/$BASE" 2>/dev/null)" = "$D" ]; then
+        rm_one "$H/jobs/$BASE"
+        took leftover 0 "hot/$BASE" "a link to an overflow room that is gone"
+      fi
+    fi
+  done
+  SP_B=$((FREED_ALL - SP_FREED0))
+  FREED_ALL=$SP_FREED0
+  [ "$SP_N" = 0 ] || echo "class overflow_rooms: freed $SP_B bytes in $SP_N tree(s)"
 fi
 # RAM-backed warm target slots (<hot>/target-ram, ci.target_ram): on a tmpfs of their own, so -xdev and df "$H"
 # never see them. Inspect and reap idle unleased slots here under their own leases, both against a cap derived from
@@ -1529,9 +1558,10 @@ if [ "$CACHE_CAP_GB" -gt 0 ] && [ -d "$C" ] && [ ! -L "$C" ]; then
     fi
   fi
 fi
-# Prepared JavaScript packages (crate::pkg_base): <hot>/base/<repo>/npm-<key>, its .lock beside, touched by each job that
-# reads it and held shared while it does. One read within GC_IDLE_DAY_S stays; over a tenth of the store's disk the
-# longest unread go first. A fill cut short leaves a .new- folder, which goes after a day.
+# Prepared JavaScript packages (crate::pkg_base): <hot>/base/<repo>/npm-<key>, its.lock beside, touched by each
+# job that reads it and held shared while it does. Over a tenth of the store's disk the longest unread go first,
+# down to those read within the hour: each branch's lock file has one of its own, and one that is missed is made
+# again. A fill cut short leaves a.new- folder, which goes after a day.
 base_cap(){ local B="$H/base" now cap tot=0 at b d f
   [ -d "$B" ] && [ ! -L "$B" ] || return 0
   printf -v now '%(%s)T' -1
@@ -1543,12 +1573,15 @@ base_cap(){ local B="$H/base" now cap tot=0 at b d f
   for d in "$B"/*/npm-*; do
     case "$d" in *.lock|*.new-*) continue;; esac
     [ -d "$d" ] && [ ! -L "$d" ] && [ -f "$d.lock" ] && [ ! -L "$d.lock" ] || continue
-    b=$(du -sxB1 -- "$d" 2>/dev/null); b=${b%%[!0-9]*}; SZ[$d]=${b:-0}; tot=$((tot + ${b:-0}))
+    b=; [ ! -f "$d/size" ] || read -r -n 20 b < "$d/size"  # as its maker measured it (_pkg_seal): a base is never written again
+    case "$b" in ''|*[!0-9]*) b=$(du -sxB1 -- "$d" 2>/dev/null); b=${b%%[!0-9]*};; esac
+    SZ[$d]=${b:-0}; tot=$((tot + ${b:-0}))
   done
   while IFS=' ' read -r at d; do
-    [ "$tot" -gt "$cap" ] && [ $((now - at)) -ge 86400 ] || break
-    ( exec {f}<"$d.lock" && flock -xn "$f" && rm_tree "$d" ) || continue
-    took bases "${SZ[$d]}" "$d" "bases over their cap, not read for a day"; tot=$((tot - ${SZ[$d]}))
+    [ "$tot" -gt "$cap" ] && [ $((now - at)) -ge 3600 ] || break
+    # A reader may have come and gone since the sort. Only reap the age we measured, under the lock.
+    ( exec {f}<"$d.lock" && flock -xn "$f" && [ "$(stat -c %Y -- "$d.lock")" = "$at" ] && rm_tree "$d" ) || continue
+    took bases "${SZ[$d]}" "$d" "bases over their cap, not read for an hour"; tot=$((tot - ${SZ[$d]}))
   done < <(for d in "${!SZ[@]}"; do printf '%s %s\n' "$(stat -c %Y -- "$d.lock")" "$d"; done | sort -n)
   echo "bases: $((tot >> 30))G of $((cap >> 30))G"
 }

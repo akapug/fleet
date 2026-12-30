@@ -1137,7 +1137,7 @@ impl SharedRooms {
     }
 
     fn ensure_local_agent_locked(&self, pid: &str, idx: &mut ProjectIndex, seat: &str) -> Result<()> {
-        let agent = Agent { id: seat.to_owned(), name: seat.to_owned(), fleet_id: LOCAL_FLEET_ID.into(), runs_on: Some(LOCAL_FLEET_ID.into()), paid_by: None };
+        let agent = Agent { id: seat.to_owned(), name: seat.to_owned(), fleet_id: LOCAL_FLEET_ID.into(), runs_on: Some(LOCAL_FLEET_ID.into()), paid_by: None, reads_answers: false };
         let own = OwnAgents { fleet_id: LOCAL_FLEET_ID.into(), list: vec![agent], more: true, strict: false, reason: format!("local seat {seat} posted") };
         let setup_req = Request { caller: fleets::owner(OWNER.into()), op: Op::Agents(own), now: now_ms(), fresh: fresh_hex(8) };
         let _ = self.decide_and_commit_locked(pid, idx, &setup_req, None)?;
@@ -1881,7 +1881,7 @@ mod tests {
             let (home, barrier) = (SharedRooms::open(&store).unwrap(), Arc::clone(&barrier));
             thread::spawn(move || {
                 barrier.wait();
-                let agent = Agent { id: format!("seat-{i}"), name: format!("far-{i}"), fleet_id: String::new(), runs_on: None, paid_by: None };
+                let agent = Agent { id: format!("seat-{i}"), name: format!("far-{i}"), fleet_id: String::new(), runs_on: None, paid_by: None, reads_answers: false };
                 // Half are Fleets that name theirs, half are seats of this one.
                 let (fleet_id, more) = if i % 2 == 0 { (LOCAL_FLEET_ID.into(), true) } else { (format!("F{i}"), false) };
                 let own = OwnAgents { fleet_id, list: vec![agent], more, strict: false, reason: "came".into() };
@@ -2035,7 +2035,7 @@ mod tests {
         // Fault 6: remote door row from an outside Fleet agent named "fleet-demomc" stores non-seat `from`!
         let add_partner = Request {
             caller: fleets::owner("owner".into()),
-            op: Op::Setup(NewSetup { agents: Some(Part { version: now_ms() + 10, list: vec![Agent { id: "fleet-demomc".into(), name: "Remote Neon".into(), fleet_id: "partner".into(), runs_on: Some("partner".into()), paid_by: None }] }), reason: Some("admit partner".into()), ..NewSetup::default() }),
+            op: Op::Setup(NewSetup { agents: Some(Part { version: now_ms() + 10, list: vec![Agent { id: "fleet-demomc".into(), name: "Remote Neon".into(), fleet_id: "partner".into(), runs_on: Some("partner".into()), paid_by: None, reads_answers: false }] }), reason: Some("admit partner".into()), ..NewSetup::default() }),
             now: now_ms(),
             fresh: fresh_hex(8),
         };

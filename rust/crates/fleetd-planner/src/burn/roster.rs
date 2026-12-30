@@ -208,59 +208,6 @@ fn read_owned_tasks(call: &Verb) -> Option<BTreeMap<String, Vec<String>>> {
     Some(out)
 }
 
-fn wall_of_flag(flag: Option<&Py>) -> Option<(&'static str, String)> {
-    let flag = flag?;
-    let Py::Object(_) = flag else { return None };
-    if py_str(flag.get("colour")).as_deref() != Some("RED") {
-        return None;
-    }
-    let axis = py_str(flag.get("axis")).unwrap_or_default();
-    if axis != "money" && axis != "reach" {
-        return None;
-    }
-    let cid = py_str(flag.get("cause_id")).unwrap_or_default();
-    let cls = match cid.as_str() {
-        "money:vendor-quota-wall"
-        | "reach:vendor-quota-wall"
-        | "money:window-wall"
-        | "money:capped"
-        | "reach:turn-quota-wall"
-        | "reach:rate-limit" => "quota",
-        "money:turn-wall" => "credit",
-        "reach:turn-wall" => "auth",
-        _ => "reach",
-    };
-    let cause = py_str(flag.get("cause"))
-        .filter(|c| !c.is_empty())
-        .or_else(|| (!cid.is_empty()).then_some(cid))
-        .unwrap_or_else(|| "a measured wall".to_string());
-    Some((cls, format!("{cls}: {cause}")))
-}
-
-fn reset_of_wall(cls: &str, flag: Option<&Py>, now: f64) -> (Option<f64>, String) {
-    let at = flag.and_then(|f| {
-        py_num(f.get("expires_at"))
-            .filter(|&v| v != 0.0)
-            .or_else(|| py_num(f.get("reach_expires_at")).filter(|&v| v != 0.0))
-    });
-    if let Some(at) = at {
-        if matches!(cls, "quota" | "cooldown" | "credit" | "reach") {
-            return (Some(at), format!("resets in {} ({})", age_m_dh(at - now), fmt_iso_hm(Some(at))));
-        }
-    }
-    let reason = match cls {
-        "quota" => "the vendor's quota refusal carried no reset instant",
-        "cooldown" => "fleet's proxy is cooling a credential the vendor refused, and that refusal carried no reset instant",
-        "auth" => "an auth wall lifts only with a working credential, not with time",
-        "credit" => "a credit wall lifts only when the balance is topped up",
-        "reach" => "the upstream state names no reset",
-        "proxy" => "fleet's own proxy refused; the fix is ours, not a reset",
-        "model" => "the vendor refused this model for this account; no reset is stated and time does not lift it",
-        _ => "nothing records when this lifts",
-    };
-    (None, format!("unknown, because {reason}"))
-}
-
 pub(super) fn serve_certify(call: &Verb, args: &[String], now: f64) -> Read {
     let Some((seat, tail)) = args.split_first().filter(|(s, _)| !s.starts_with('-')) else { return refuse(CERTIFY_USAGE); };
     const GRAMMAR: Grammar<'static> = Grammar {
@@ -470,7 +417,7 @@ fn verdict_state(word: &str) -> &'static str {
     }
 }
 
-pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, cfg: Option<&BurnCfg>, args: &[String], now: f64) -> Read {
+pub(super) fn serve_roster(call: &Verb, settings: &Settings, args: &[String], now: f64) -> Read {
     const GRAMMAR: Grammar<'static> = Grammar {
         flags: &[sw("--json"), sw("--offer"), sw("--apply")],
         positionals: Positionals::Reject, unknown: UnknownOption::Reject, terminator: Terminator::None,
@@ -497,17 +444,6 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
         Err(why) => return Read::Answer(Answer { lines: Vec::new(), notes: vec![format!("fleet burn roster: UNKNOWN: {why}")], rc: 1 }),
     };
     let (store, store_why) = read_certifications(call.state_root);
-    let (flags_map, _) = match cfg {
-        Some(c) => {
-            let raw = read_state_json(state_dir, "burn-flags.json");
-            let pace = std::cell::OnceCell::new();
-            cached_flags(raw.as_ref(), c, || pace.get_or_init(|| pools_doc(state_dir, c, now)), now)
-        }
-        None => (BTreeMap::new(), None),
-    };
-    let flags_why = flags_map
-        .is_empty()
-        .then(|| "the burn flags record is absent, another version, or past its bound".to_string());
     let claims = read_claims(call.state_root, now);
     let owned = read_owned_tasks(call);
     let names: Vec<String> = register.keys().cloned().collect();
@@ -550,13 +486,10 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
 
         let state_str;
         let mut sub_val: Option<&'static str> = None;
-        let mut why_str;
+        let why_str;
         let mut wall_val: Option<&'static str> = None;
-        let mut reset_at_val: Option<f64> = None;
         let mut reset_val: Option<String> = None;
-        let mut owner_resolvable = false;
         let mut dark_val: Option<&'static str> = None;
-        let flag = fam.and_then(|family| flags_map.get(family));
 
         if let Some(rw) = rest_why {
             state_str = "UNKNOWN";
@@ -576,17 +509,6 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
             wall_val = Some("park");
             why_str = verdict.as_ref().map(|v| v.1.clone()).unwrap_or_default();
             reset_val = Some("when the stored wall epoch wakes it, or the operator unparks this episode".to_string());
-        } else if let Some((cls, wwhy)) = wall_of_flag(flag) {
-            let (rat, rtext) = reset_of_wall(cls, flag, now);
-            state_str = "DRYDOCK";
-            wall_val = Some(cls);
-            why_str = wwhy;
-            if verdict.as_ref().is_some_and(|v| matches!(v.0, "Asleep" | "Saved only" | "Crashed" | "Gone")) {
-                why_str.push_str("; its pane is gone too");
-            }
-            reset_at_val = rat;
-            reset_val = Some(rtext);
-            owner_resolvable = matches!(cls, "auth" | "credit" | "model");
         } else {
             match &verdict {
                 Some((state, reason)) => {
@@ -658,9 +580,9 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
             ("sub", sub_val.map(s).unwrap_or(Py::Null)),
             ("why", s(&why_str)),
             ("wall", wall_val.map(s).unwrap_or(Py::Null)),
-            ("reset_at", reset_at_val.map(Py::Float).unwrap_or(Py::Null)),
+            ("reset_at", Py::Null),
             ("reset", reset_val.as_deref().map(s).unwrap_or(Py::Null)),
-            ("owner_resolvable", Py::Bool(owner_resolvable)),
+            ("owner_resolvable", Py::Bool(false)),
             ("cert", cert),
             ("owed", owed.map(py_int).unwrap_or(Py::Null)),
             ("leases", leases.map(|l| Py::Array(l.into_iter().map(|v| s(&v)).collect())).unwrap_or(Py::Null)),
@@ -682,7 +604,6 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
         let doc = py_dict(vec![
             ("ts", Py::Float(now)),
             ("seats", Py::Array(rows_out)),
-            ("flags_why", flags_why.as_deref().map(s).unwrap_or(Py::Null)),
             ("not_carried", Py::Array(not_carried)),
         ]);
         let text = dumps_sorted(&doc);
@@ -734,9 +655,6 @@ pub(super) fn serve_roster(call: &Verb, settings: &Settings, state_dir: &Path, c
             parts.push(format!("role: {rl}"));
         }
         lines.push(format!("  {seat:<10} {kind:<8} {state_col:<21} {}", parts.join(" · ")));
-    }
-    if let Some(fw) = flags_why {
-        lines.push(format!("  walls: UNKNOWN ({fw}), so no seat reads DRYDOCK on a wall"));
     }
     if has_offer {
         let ready: Vec<String> = rows_out
@@ -1037,8 +955,6 @@ mod hardening_tests {
         let run_roster = |v: &Verb, args: &[&str]| match serve_roster(
             v,
             &settings,
-            &state_dir,
-            None,
             &args.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>(),
             now,
         ) {

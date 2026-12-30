@@ -111,6 +111,16 @@ func OrDash(row map[string]any, name string) string {
 	return "-"
 }
 
+// NoLayerLine is what a node says that can mount no layer over a shared folder (`sandbox` in its capabilities,
+// read by the probe with an overlay of its own); "" where it can, or was not read.
+func NoLayerLine(row map[string]any) string {
+	able, _ := row["capabilities"].(map[string]any)
+	if said, read := able["sandbox"].([]any); !read || len(said) > 0 {
+		return ""
+	}
+	return "lays no shared folder, each job writes its whole build and packages there: it needs bubblewrap 0.10 or newer and the kernel's overlay module"
+}
+
 func VolumeWord(volume map[string]any) string {
 	word := PyStr(volume["name"]) + " " + PyStr(volume["mode"]) + " " + PyStr(volume["path"])
 	if Str(volume["mode"]) == "rw" {

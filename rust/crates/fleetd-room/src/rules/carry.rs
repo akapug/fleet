@@ -595,6 +595,8 @@ impl Rules<'_> {
                     agent_id,
                     fleet_id: agent.fleet_id.clone(),
                     accepted: false,
+                    // It waits here from now on.
+                    at: self.ask.now,
                     steps: 0,
                     back: vec![],
                 };

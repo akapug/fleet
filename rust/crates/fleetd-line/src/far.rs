@@ -302,7 +302,7 @@ impl Far {
         Ok(Home {
             id: view.id.clone(), team_id: view.team_id.clone(), name: view.name.clone(),
             rooms: view.rooms.iter().map(|r| Room { id: format!("{mark}{}", r.id), name: r.name.clone(), only: None, meld: r.meld.clone() }).collect(),
-            agents: view.agents.iter().map(|a| Agent { id: a.id.clone(), name: a.name.clone(), fleet_id: a.runs_on.clone().unwrap_or_default(), runs_on: a.runs_on.clone(), paid_by: a.paid_by.clone() }).collect(),
+            agents: view.agents.iter().map(|a| Agent { id: a.id.clone(), name: a.name.clone(), fleet_id: a.runs_on.clone().unwrap_or_default(), runs_on: a.runs_on.clone(), paid_by: a.paid_by.clone(), reads_answers: false }).collect(),
             calls: view.who_is_called(), cards: held.cards.clone(),
             head: held.moves, start: 0,
         })

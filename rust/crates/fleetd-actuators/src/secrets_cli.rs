@@ -6,6 +6,7 @@ use fleetd_infra::crypto::{hex_encode, random_bytes};
 use fleetd_infra::duty::CliAnswer;
 use fleetd_infra::fs::{HeldDirectory, LockGuard};
 use serde_json::{json, Map, Value};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fs;
 use std::io::{Read, Write};
@@ -20,6 +21,8 @@ const USE: &str = "tool_secrets.use";
 const SECRET_GRANT: &str = fleetd_seats::identity::SECRET_GRANT;
 const AGE_SUFFIX: &str = ".age";
 const IDENTITY_NAME: &str = "age-identity.txt";
+/// The largest identity file read, in bytes.
+const IDENTITY_MAX_BYTES: usize = 16_384;
 const AGE_OVERHEAD: usize = 65536;
 const ADMIN_KEY_FILE: &str = "admin-key.json";
 const OUTPUT_MODES: [&str; 2] = ["none", "redacted"];
@@ -51,7 +54,7 @@ pub const USAGE: &str = "usage: fleet secrets run REF [--env NAME] -- /ABS/TOOL 
        fleet secrets unbind REF /ABS/TOOL IDENTITY   (needs tool_secrets.grant)
        fleet secrets render-proxy <global>/seats/SEAT --provider P --model M --upstream-key-ref REF [--port N]   (renders that folder's proxy config.yaml with REF's value as the provider's outbound key: written into config.yaml's own inode so the running proxy's watch still fires, the seat register untouched; answers written or unchanged; needs tool_secrets.use and either your own seat or effective seats.manage)
        fleet secrets log      (the newest 200 audit rows: who, reference, tool, verdict; never a value)
-       fleet secrets id [--mint]   (this node's age public key; --mint generates one if missing/corrupt)
+       fleet secrets id [--mint]   (this node's age public key; --mint makes one where there is none, and never replaces a file)
        fleet secrets list      (references and the bindings that name them; never a value)";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -217,7 +220,9 @@ fn is_reference(text: &str) -> bool {
         && b[1..].iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-/// toolsecrets.py `AGE_RECIPIENT`: "age1" then 58 bech32 characters.
+/// toolsecrets.py `AGE_RECIPIENT`: "age1" then 58 bech32 characters, the classic kind. The post-quantum kind that
+/// `age-keygen` 1.4.0 makes when not told otherwise ("age1pq1", 1959 characters) is none: `age` refuses to encrypt one
+/// file to both kinds, and an older `age`, as Ubuntu ships, reads only this one.
 fn is_recipient(text: &str) -> bool {
     const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     text.len() == 62 && text.starts_with("age1") && text[4..].chars().all(|c| BECH32.contains(c))
@@ -241,10 +246,10 @@ fn is_env_name(text: &str) -> bool {
 
 /// A value that refuses: toolsecrets.py `Refusal(reason)`, optionally carrying a user-facing detail
 /// while keeping `code` as the sanitized machine verdict for audit logs and callers like `notify_cli`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Refuse {
     code: &'static str,
-    detail: Option<&'static str>,
+    detail: Option<Cow<'static, str>>,
 }
 
 impl Refuse {
@@ -252,7 +257,7 @@ impl Refuse {
         Self { code, detail: None }
     }
     const fn with_detail(code: &'static str, detail: &'static str) -> Self {
-        Self { code, detail: Some(detail) }
+        Self { code, detail: Some(Cow::Borrowed(detail)) }
     }
     fn text(self) -> String {
         match self.detail {
@@ -262,7 +267,15 @@ impl Refuse {
     }
 }
 
-const UNSAFE: Refuse = Refuse::new("secret_vault_unsafe");
+/// `secret_vault_unsafe` and why, in words for a person; there is no form of it without them. No word of a key or of a
+/// value belongs in `why`.
+fn unsafe_because(why: impl Into<Cow<'static, str>>) -> Refuse {
+    Refuse { code: "secret_vault_unsafe", detail: Some(why.into()) }
+}
+/// [`unsafe_because`] of what is at `path`.
+fn unsafe_at(path: &Path, why: impl std::fmt::Display) -> Refuse {
+    unsafe_because(format!("{}: {why}", path.display()))
+}
 const AGE_MISSING: Refuse = Refuse::with_detail(
     "secret_vault_unsafe",
     "age or age-keygen is not installed; install age or set tool_secrets.age_path",
@@ -327,8 +340,8 @@ fn resolve_age_exe() -> Option<(String, String)> {
     resolve_age_exe_on(std::env::var_os("PATH").as_deref(), &extra)
 }
 
-fn io_unsafe<T>(r: std::io::Result<T>) -> Result<T, Refuse> {
-    r.map_err(|_| UNSAFE)
+fn io_at<T>(path: &Path, r: std::io::Result<T>) -> Result<T, Refuse> {
+    r.map_err(|e| unsafe_at(path, e))
 }
 
 fn positive_int(v: &Value) -> Option<usize> {
@@ -440,46 +453,110 @@ fn euid() -> u32 {
 /// lstat before the open and the same inode after it.
 fn read_private(path: &Path, cap: usize) -> Result<Vec<u8>, Refuse> {
     let before = match fs::symlink_metadata(path) {
-        Ok(st) => st,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refuse::new("secret_missing")),
-        Err(_) => return Err(UNSAFE),
+        st => io_at(path, st)?,
     };
     if !before.file_type().is_file() {
-        return Err(UNSAFE);
+        return Err(unsafe_at(path, "it is a link or a folder, not a plain file"));
     }
-    let mut file = io_unsafe(fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true))?;
-    let st = io_unsafe(file.metadata())?;
-    if st.ino() != before.ino()
-        || st.dev() != before.dev()
-        || !st.file_type().is_file()
-        || st.uid() != euid()
-        || st.mode() & 0o077 != 0
-        || st.len() > cap as u64
-    {
-        return Err(UNSAFE);
+    let mut file = io_at(path, fleetd_infra::fs::open_no_follow(path, fs::OpenOptions::new().read(true), true))?;
+    let st = io_at(path, file.metadata())?;
+    if st.ino() != before.ino() || st.dev() != before.dev() || !st.file_type().is_file() {
+        return Err(unsafe_at(path, "it changed while it was opened; try again"));
+    }
+    if st.uid() != euid() {
+        return Err(unsafe_at(path, "it belongs to another user"));
+    }
+    if st.mode() & 0o077 != 0 {
+        return Err(unsafe_at(path, "other users may open it; chmod 600 it"));
     }
     let mut raw = Vec::new();
-    io_unsafe((&mut file).take(cap as u64 + 1).read_to_end(&mut raw))?;
+    io_at(path, (&mut file).take(cap as u64 + 1).read_to_end(&mut raw))?;
     if raw.len() > cap {
-        return Err(UNSAFE);
+        return Err(unsafe_at(path, format!("it is larger than {cap} bytes")));
     }
     Ok(raw)
+}
+
+/// The public key of the identity file `raw`, or why Fleet cannot use that file; the words hold nothing of it.
+fn identity_public(raw: &[u8]) -> Result<String, &'static str> {
+    let text = std::str::from_utf8(raw).unwrap_or_default();
+    let public = text.lines().find_map(|l| l.strip_prefix("# public key:")).unwrap_or_default().trim();
+    let holds = |key: &str| text.lines().any(|l| l.starts_with(key));
+    if is_recipient(public) && holds("AGE-SECRET-KEY-1") {
+        return Ok(public.to_string());
+    }
+    Err(if holds("AGE-SECRET-KEY-PQ-1") {
+        "it holds a post-quantum age key (age1pq1...), and Fleet uses the classic kind, which age-keygen -pq=false makes"
+    } else if holds("AGE-SECRET-KEY-1") {
+        "it holds an age key without its line '# public key: age1...'; age-keygen -y prints that key"
+    } else {
+        "it holds no age key that Fleet can read"
+    })
+}
+
+/// Whether `raw` is, line for line, what `age-keygen` 1.4.0 writes when not told otherwise. Fleet up to 0.1.12 put that
+/// into its vault at a first join, refused it, and left it there.
+fn is_post_quantum_keygen_output(raw: &[u8]) -> bool {
+    let lines: Vec<&str> = std::str::from_utf8(raw).unwrap_or_default().lines().collect();
+    matches!(lines[..], [created, public, secret] if created.starts_with("# created: ")
+        && public.starts_with("# public key: age1pq1")
+        && secret.starts_with("AGE-SECRET-KEY-PQ-1"))
+}
+
+/// An exclusive flock on the directory `dir` itself.
+fn lock_dir(dir: &Path) -> Result<LockGuard, Refuse> {
+    LockGuard::dir_until(dir, Instant::now() + VAULT_LOCK_WAIT, Duration::from_millis(10))
+        .map_err(|e| unsafe_at(dir, format!("the folder could not be locked ({e})")))
 }
 
 /// `_run_age`: `cmd` with `input` on its stdin, stdout kept, bounded at the age timeout (the shared bounded child,
 /// group-killed at the deadline); a helper that cannot start or outlives the bound is `secret_vault_unsafe`.
 fn run_age(cmd: &mut Command, input: Option<&[u8]>, timeout: Duration) -> Result<(bool, Vec<u8>), Refuse> {
+    let name = cmd.get_program().to_string_lossy().into_owned();
     let got = fleetd_infra::child::bounded(cmd, input, timeout).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AGE_MISSING
         } else {
-            UNSAFE
+            unsafe_because(format!("{name} could not be run: {e}"))
         }
     })?;
     if !got.finished() {
-        return Err(UNSAFE);
+        return Err(unsafe_because(format!("{name} did not end within {} s (tool_secrets.age_timeout_s)", timeout.as_secs_f64())));
     }
     Ok((got.ok(), got.out))
+}
+
+/// Refuse the folder `dir` unless it is this user's and closed to everybody else.
+fn private_dir(dir: &Path, st: &fs::Metadata) -> Result<(), Refuse> {
+    if !st.file_type().is_dir() {
+        return Err(unsafe_at(dir, "it is not a folder"));
+    }
+    if st.uid() != euid() {
+        return Err(unsafe_at(dir, "the folder belongs to another user"));
+    }
+    if st.mode() & 0o077 != 0 {
+        return Err(unsafe_at(dir, "other users may open the folder; chmod 700 it"));
+    }
+    Ok(())
+}
+
+/// `age-keygen` into the new file `tmp`, 0600 and synced: a key of the classic kind, asked for by name, and plainly where
+/// that `age-keygen` does not know the word (1.2.1). What it made is read before it counts.
+// writes: fleet's own
+fn keygen(conf: &AgeConf, tmp: &Path) -> Result<(), Refuse> {
+    for classic in [&["-pq=false"][..], &[]] {
+        let (ok, _) = run_age(Command::new(&conf.keygen).args(classic).arg("-o").arg(tmp), None, conf.timeout)?;
+        if ok {
+            io_at(tmp, fs::set_permissions(tmp, fs::Permissions::from_mode(0o600)))?;
+            if identity_public(&read_private(tmp, IDENTITY_MAX_BYTES)?).is_ok() {
+                // fail-open-allow: the open's error refuses the mint.
+                return io_at(tmp, fs::File::open(tmp).and_then(|file| file.sync_all()));
+            }
+        }
+        let _ = fs::remove_file(tmp);
+    }
+    Err(unsafe_because(format!("{} made no age key of the classic kind in {}", conf.keygen, tmp.parent().unwrap_or(tmp).display())))
 }
 
 struct Vault<'a> {
@@ -561,84 +638,98 @@ impl Vault<'_> {
     fn dir(&self, create: bool) -> Result<PathBuf, Refuse> {
         let root = match &self.conf.vault {
             Some(root) if root.starts_with('/') => PathBuf::from(root),
-            _ => return Err(UNSAFE),
+            _ => return Err(unsafe_because("tool_secrets.vault names no absolute path")),
         };
         if create {
-            io_unsafe(fs::DirBuilder::new().recursive(true).mode(0o700).create(&root))?;
+            io_at(&root, fs::DirBuilder::new().recursive(true).mode(0o700).create(&root))?;
         }
         let st = match fs::symlink_metadata(&root) {
-            Ok(st) => st,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(Refuse::new("secret_missing")),
-            Err(_) => return Err(UNSAFE),
+            st => io_at(&root, st)?,
         };
-        if !st.file_type().is_dir() || st.uid() != euid() || st.mode() & 0o077 != 0 {
-            return Err(UNSAFE);
-        }
+        private_dir(&root, &st)?;
         Ok(root)
     }
 
     /// `Vault.lock`: an exclusive flock on the vault directory itself, held across a change.
     fn lock(&self) -> Result<LockGuard, Refuse> {
-        let root = self.dir(true)?;
-        LockGuard::dir_until(&root, Instant::now() + VAULT_LOCK_WAIT, Duration::from_millis(10)).map_err(|_| UNSAFE)
+        lock_dir(&self.dir(true)?)
     }
 
     fn cap(&self) -> Result<usize, Refuse> {
         positive_int(&self.conf.max_bytes).ok_or(POLICY)
     }
 
-    /// `_mint`: age-keygen into a dotfile temp beside the identity, 0600, then renamed into place and the dir synced.
+    /// `_mint`: a new identity at `path`, made in a dotfile beside it. It never replaces what is there: only an empty file
+    /// gives way, and [`Vault::set_aside`]'s one case, which keeps the old file under another name. Judged and placed under
+    /// the lock of the folder, so of two first uses at once the second finds the key of the first.
     // writes: fleet's own
     fn mint(&self, conf: &AgeConf, path: &Path) -> Result<(), Refuse> {
-        let parent = path.parent().ok_or(UNSAFE)?.to_path_buf();
-        let vault_dir = self.dir(true)?;
-        let check = if parent == vault_dir { &vault_dir } else { &parent };
-        let st = io_unsafe(fs::symlink_metadata(check))?;
-        if !check.is_absolute() || !st.file_type().is_dir() || st.uid() != euid() || st.mode() & 0o077 != 0 {
-            return Err(UNSAFE);
+        self.dir(true)?;
+        let (Some(parent), Some(base)) = (path.parent(), path.file_name().map(|n| n.to_string_lossy())) else {
+            return Err(unsafe_at(path, "it is no file name"));
+        };
+        private_dir(parent, &io_at(parent, fs::symlink_metadata(parent))?)?;
+        let _held = lock_dir(parent)?;
+        let there = match read_private(path, IDENTITY_MAX_BYTES) {
+            Err(why) if why.code == "secret_missing" => None,
+            got => Some(got?),
+        };
+        let aside = there.as_ref().is_some_and(|raw| self.set_aside(conf, raw));
+        if !aside && there.as_ref().is_some_and(|raw| !raw.is_empty()) {
+            return Ok(());
         }
-        let base = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let tmp = parent.join(format!(".{base}.tmp-{}", random_hex(8)));
-        let (ok, _) = run_age(Command::new(&conf.keygen).arg("-o").arg(&tmp), None, conf.timeout)?;
-        if !ok {
-            let _ = fs::remove_file(&tmp);
-            return Err(UNSAFE);
-        }
-        io_unsafe(fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600)))?;
-        io_unsafe(fs::rename(&tmp, path))?;
-        io_unsafe(sync_dir(&parent))
+        let placed = keygen(conf, &tmp).and_then(|()| {
+            if aside {
+                io_at(path, fs::rename(path, parent.join(format!(".{base}.unused-{}", random_hex(4)))))?;
+            } else if there.is_some() {
+                io_at(path, fs::remove_file(path))?;
+            }
+            // A link, not a rename: it refuses where a file stands, also one that a person put there this moment.
+            io_at(path, fs::hard_link(&tmp, path))
+        });
+        let _ = fs::remove_file(&tmp);
+        placed?;
+        io_at(parent, sync_dir(parent))
+    }
+
+    /// Whether the identity file `raw` may be moved aside for a new one: Fleet made it itself (it stands in the vault, where
+    /// no setting names it, and is [`is_post_quantum_keygen_output`]) and nothing in the vault is encrypted.
+    fn set_aside(&self, conf: &AgeConf, raw: &[u8]) -> bool {
+        let nothing_encrypted = || {
+            let names = self.dir(false).ok().and_then(|root| fs::read_dir(root).ok())?;
+            let names = names.collect::<std::io::Result<Vec<_>>>().ok()?;
+            Some(!names.iter().any(|e| e.file_name().to_string_lossy().ends_with(AGE_SUFFIX)))
+        };
+        conf.identity_path.is_none() && is_post_quantum_keygen_output(raw) && nothing_encrypted() == Some(true)
     }
 
     /// `_identity(conf, mint)`: (this node's age public key, the identity's path), minting it on first use when `mint`;
-    /// without `mint` a missing or corrupt identity refuses and nothing is written.
+    /// without `mint` a missing identity refuses and nothing is written. A file that does not read as an identity refuses
+    /// either way and stays as it is.
     fn identity(&self, conf: &AgeConf, mint: bool) -> Result<(String, String), Refuse> {
         let path = match &conf.identity_path {
             Some(p) => PathBuf::from(p),
             None => self.dir(mint)?.join(IDENTITY_NAME),
         };
-        for attempt in 0..(if mint { 2 } else { 1 }) {
-            let text = match read_private(&path, 16384) {
-                Ok(raw) => String::from_utf8(raw).map_err(|_| UNSAFE)?,
-                Err(Refuse { code: "secret_missing", .. }) if mint => String::new(),
-                Err(e) => return Err(e),
-            };
-            let public = text
-                .lines()
-                .find(|l| l.starts_with("# public key:"))
-                .map(|l| l.split_once(':').map_or("", |(_, k)| k).trim().to_string())
-                .unwrap_or_default();
-            if is_recipient(&public) && text.contains("AGE-SECRET-KEY-") {
-                return Ok((public, path.to_string_lossy().into_owned()));
+        let read = || {
+            let raw = read_private(&path, IDENTITY_MAX_BYTES)?;
+            if raw.is_empty() {
+                return Err(Refuse::new("secret_missing"));
             }
-            if !mint {
-                return Err(if text.is_empty() { Refuse::new("secret_missing") } else { UNSAFE });
+            identity_public(&raw).map_err(|why| {
+                unsafe_at(&path, format!("{why}. The file was left as it is: move it away yourself, or name another in tool_secrets.age_identity_path"))
+            })
+        };
+        let public = match read() {
+            Err(why) if mint && (why.code == "secret_missing" || conf.identity_path.is_none()) => {
+                self.mint(conf, &path)?;
+                read()?
             }
-            if attempt == 1 {
-                break;
-            }
-            self.mint(conf, &path)?;
-        }
-        Err(UNSAFE)
+            got => got?,
+        };
+        Ok((public, path.to_string_lossy().into_owned()))
     }
 
     /// `node_public(mint)`: `fleet secrets id`'s key, under the age backend only.
@@ -718,7 +809,7 @@ impl Vault<'_> {
         }
         let (ok, out) = run_age(&mut cmd, Some(&raw), conf.timeout)?;
         if !ok || out.is_empty() {
-            return Err(UNSAFE);
+            return Err(unsafe_because(format!("{} could not encrypt to this computer's key and those in {RECIPIENTS_KEY}", conf.exe)));
         }
         if out.len() > self.cap()? + AGE_OVERHEAD {
             return Err(Refuse::new("secret_value_invalid"));
@@ -736,7 +827,7 @@ impl Vault<'_> {
             match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&tmp) {
                 Ok(f) => break (tmp, f),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(_) => return Err(UNSAFE),
+                Err(e) => return Err(unsafe_at(&root, format!("no file could be written there ({e})"))),
             }
         };
         let written = file
@@ -747,9 +838,8 @@ impl Vault<'_> {
             .and_then(|_| sync_dir(&root));
         if written.is_err() {
             let _ = fs::remove_file(&tmp);
-            return Err(UNSAFE);
         }
-        Ok(())
+        io_at(&root.join(name), written)
     }
 
     fn exists(&self, reference: &str) -> Result<bool, Refuse> {
@@ -777,10 +867,10 @@ impl Vault<'_> {
         let root = self.dir(false)?;
         for one in [self.name(reference)?, self.other_name(reference)?] {
             if lexists(&root.join(&one)) {
-                io_unsafe(fs::remove_file(root.join(&one)))?;
+                io_at(&root.join(&one), fs::remove_file(root.join(&one)))?;
             }
         }
-        io_unsafe(sync_dir(&root))
+        io_at(&root, sync_dir(&root))
     }
 
     fn read(&self, reference: &str) -> Result<String, Refuse> {
@@ -808,13 +898,12 @@ impl Vault<'_> {
             raw
         };
         if raw.len() > cap {
-            return Err(UNSAFE);
+            return Err(unsafe_because(format!("the stored value is larger than {cap} bytes (tool_secrets.max_bytes)")));
         }
-        let value = String::from_utf8(raw).map_err(|_| UNSAFE)?;
-        if value.is_empty() || value.contains('\0') {
-            return Err(UNSAFE);
+        match String::from_utf8(raw) {
+            Ok(value) if !value.is_empty() && !value.contains('\0') => Ok(value),
+            _ => Err(unsafe_because("the stored value is empty or no plain text")),
         }
-        Ok(value)
     }
 }
 
@@ -843,7 +932,7 @@ pub fn keep_project_key(global: &Path, state_root: &Path, caller: &Value, op: &s
                 done => done.map(|()| "removed"),
             },
         });
-    let verdict = kept.map_or_else(|why| why.code, |done| done);
+    let verdict = kept.as_ref().map_or_else(|why| why.code, |done| *done);
     if verdict == "none" { return Ok(false); }
     call.record(&[("op", json!(op)), ("reference", json!(reference)), ("verdict", json!(verdict))]);
     kept.map(|done| done == "rotated").map_err(Refuse::text)

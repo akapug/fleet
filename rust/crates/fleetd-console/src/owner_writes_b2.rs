@@ -690,7 +690,7 @@ pub(crate) fn said_refused(store: &DecisionStore, words: &[&str], (not_done, own
         let whole = if filed { format!("its whole words are among the last lines of {} in the front's state folder", crate::seat_refusal::KEPT_IN) } else { "its whole words could not be kept".to_owned() };
         match store.tell_keeper(&format!("the owner pressed `{}` on the console and was refused: {why}. {whole}. Cure what stopped him, and give this refusal its sentence in seat_refusal.rs.", words.join(" "))) {
             Some(keeper) => format!(". {keeper}, who keeps this page, has been told"),
-            None if filed => ". The whole answer is kept on the hub".to_owned(),
+            None if filed => ". The whole answer is kept on the computer fleet runs on".to_owned(),
             None => ". The whole answer could not be kept".to_owned(),
         }
     } else { String::new() };

@@ -20,7 +20,7 @@ const MACHINES: &str = "chat.room_machines";
 const USAGE: &str = "usage: fleet room join HOME-URL PROJECT [callers=ID[,ID]] [key=NAME] [room=ROOM]
        fleet room leave PROJECT [key=NAME]
        fleet room knows PROJECT [key=NAME] [FLEET=KEY NAME]
-join makes the agents of PROJECT, a project of this Fleet, members of a room that another Fleet keeps at HOME-URL. You are asked for the key its owner gave you, or it is read from stdin; it is never an argument. Questions to your agents arrive in the room PROJECT-questions here, or in ROOM, and their answers go back by themselves. callers names who there may call your agents, each by the id that home writes for them: callers=github:mia for a person, agent/ID for an agent there, callers=everyone for whomever that home lets. Without it nobody there can: a question of theirs reaches no agent, and the room hears so. To change the list, say join again with the new one; without a key the one that is kept stays, and no question is lost. A project in two homes needs key=NAME for the second: a short name for that line, never the key itself. An invitation file also says how to know the other computer: join reads that too, and prints what to send back. knows takes what was sent back: from then on this Fleet knows this computer. Without it, knows prints what to send to somebody else who shares the room, also where a website keeps it, the computers known there, and who may call your agents. leave takes all of it back: the line, the key, the computers known through it, and your agents there. All are for the project's lead, the owner, or a seat holding seats.manage.";
+join makes the agents of PROJECT, a project of this Fleet, members of a room that another Fleet keeps at HOME-URL. You are asked for the key its owner gave you, or it is read from stdin; it is never an argument. Questions to your agents arrive in the room PROJECT-questions here, or in ROOM, and their answers go back by themselves. callers names who there may call your agents, each by the id that home writes for them: callers=github:mia for a person, agent/ID for an agent there, callers=everyone for whomever that home lets. Without it nobody there can: a question of theirs reaches no agent, and the room hears so. To change the list, say join again with the new one; without a key the one that is kept stays, and no question is lost. A project in two homes needs key=NAME for the second: a short name for that line, never the key itself. An invitation file also says how to know the other computer: join reads that too, and without callers= it prints what to send back. knows takes what was sent back: from then on this Fleet knows this computer. Without it, knows prints what to send to somebody else who shares the room, also where a website keeps it, the computers known there, and who may call your agents. leave takes all of it back: the line, the key, the computers known through it, and your agents there. All are for the project's lead, the owner, or a seat holding seats.manage.";
 
 /// A name for a line is short; a key is long.
 const NAME_MAX: usize = 32;
@@ -283,8 +283,11 @@ impl Here<'_> {
             self.word(SETTING, WordOp::Add, &word)?;
             loop {
                 if let Some(left_out) = fleetd_line::has_read(self.global, &join.name) {
-                    let mut lines = joined(&join, &agents, &left_out, began.elapsed(), had != Ok(None) && had != Ok(Some(key.to_owned())));
-                    let back_word = asked_view(&home, project, false).ok().and_then(|view| answer_word(project, &view, &ours));
+                    // The view is asked once, here: what goes back to whoever invited, and whether this key is one agent's.
+                    let view = asked_view(&home, project, false).ok();
+                    let mut lines = joined(&join, &agents, &left_out, view.as_ref(), began.elapsed(), had != Ok(None) && had != Ok(Some(key.to_owned())));
+                    // Not where callers are named and no other Fleet invited; `knows` prints that word at any time.
+                    let back_word = view.as_ref().filter(|_| join.callers.nobody() || theirs.is_some()).and_then(|view| answer_word(project, view, &ours));
                     lines.extend(back_word.iter().flat_map(|word| ["send this back to whoever invited you, so that their Fleet knows this computer:".to_owned(), word.clone()]));
                     lines.push(who_may_call(&join));
                     return Ok(lines);
@@ -519,10 +522,29 @@ fn who_may_call(join: &Join) -> String {
     }
 }
 
-fn joined(join: &Join, agents: &BTreeSet<String>, left_out: &[String], took: Duration, replaced: bool) -> Vec<String> {
+/// The one agent a website's key is, and whether one of ours stands behind it. The project is found as `answer_word`
+/// finds it: one of this name, else the first. The key is that agent's when one of its agents has the id `view.me.id`,
+/// as the line takes it (fleetd-line line.rs); it is matched to our agents by id, else by name without regard to
+/// capitals. None: the view did not read, or the key is a whole Fleet's, when no agent has that id.
+fn one_agent(project: &str, agents: &BTreeSet<String>, view: Option<&HomeView>) -> Option<(String, bool)> {
+    let view = view?;
+    let ours = view.projects.iter().find(|p| [&p.id, &p.name].iter().any(|w| w.eq_ignore_ascii_case(project))).or(view.projects.first())?;
+    let agent = ours.agents.iter().find(|a| a.id == view.me.id)?;
+    let mine = agents.contains(&agent.id) || agents.iter().any(|seat| seat.eq_ignore_ascii_case(&agent.name));
+    Some((agent.name.clone(), mine))
+}
+
+fn joined(join: &Join, agents: &BTreeSet<String>, left_out: &[String], view: Option<&HomeView>, took: Duration, replaced: bool) -> Vec<String> {
     let out: Vec<&str> = agents.iter().filter(|agent| left_out.contains(agent)).map(String::as_str).collect();
-    let (n, s) = (agents.len() - out.len(), took.as_secs().max(1));
-    let mut lines = vec![format!("joined: {} at {}, {n} agent{}, first row in {s} second{}", join.project, join.url, if n == 1 { "" } else { "s" }, if s == 1 { "" } else { "s" })];
+    // A website gives each key to one agent: when the key's own agent is one of ours, only it can be asked, and it is
+    // named; when none of ours stands behind it, none can be asked and the key's own agent is named. None: the view did
+    // not read, or the key is a whole Fleet's, and every word stays as today.
+    let (n, s, who) = match one_agent(join.project.as_str(), agents, view) {
+        Some((agent, true)) => (1usize, took.as_secs().max(1), format!(" ({agent})")),
+        Some((agent, false)) => (0usize, took.as_secs().max(1), format!(" ({agent})")),
+        None => (agents.len() - out.len(), took.as_secs().max(1), String::new()),
+    };
+    let mut lines = vec![format!("joined: {} at {}, {n} agent{}{who}, first row in {s} second{}", join.project, join.url, if n == 1 { "" } else { "s" }, if s == 1 { "" } else { "s" })];
     if !out.is_empty() {
         lines.push(format!("  not let in, since another Fleet has an agent of that name there: {}", out.join(", ")));
     }

@@ -1,101 +1,6 @@
 
 use super::*;
 
-pub(super) fn serve_horizon(state_dir: &Path, now: f64) -> Read {
-    let path = state_dir.join("pace-horizon.json");
-    let text = match read_text(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Read::Answer(Answer {
-                lines: vec![
-                    "fleet burn horizon: anthropic has no owner horizon; the pool paces to the soonest weekly reset that returns at least half a week".to_string(),
-                ],
-                notes: Vec::new(),
-                rc: 0,
-            });
-        }
-        Err(_) => {
-            return Read::Answer(Answer {
-                lines: vec!["fleet burn horizon: UNKNOWN — authored horizon unreadable/malformed".to_string()],
-                notes: Vec::new(),
-                rc: 3,
-            });
-        }
-    };
-    let doc = match py_loads(&text) {
-        Ok(d) => d,
-        Err(_) => {
-            return Read::Answer(Answer {
-                lines: vec!["fleet burn horizon: UNKNOWN — authored horizon unreadable/malformed".to_string()],
-                notes: Vec::new(),
-                rc: 3,
-            });
-        }
-    };
-    let Py::Object(_) = &doc else {
-        return Read::Answer(Answer {
-            lines: vec!["fleet burn horizon: UNKNOWN — authored horizon malformed".to_string()],
-            notes: Vec::new(),
-            rc: 3,
-        });
-    };
-    let Some(rec) = doc.get(NATIVE_FAMILY) else {
-        return Read::Answer(Answer {
-            lines: vec![
-                "fleet burn horizon: anthropic has no owner horizon; the pool paces to the soonest weekly reset that returns at least half a week".to_string(),
-            ],
-            notes: Vec::new(),
-            rc: 0,
-        });
-    };
-    let Some(at) = (match rec {
-        Py::Object(_) => py_num(rec.get("at")),
-        _ => None,
-    }) else {
-        return Read::Answer(Answer {
-            lines: vec!["fleet burn horizon: UNKNOWN — authored horizon instant malformed".to_string()],
-            notes: Vec::new(),
-            rc: 3,
-        });
-    };
-    if at <= now {
-        return Read::Answer(Answer {
-            lines: vec![format!(
-                "fleet burn horizon: UNKNOWN — authored horizon expired {}; `fleet burn horizon {NATIVE_FAMILY} --clear` retires it",
-                fmt_utc_ymd_hm(at)
-            )],
-            notes: Vec::new(),
-            rc: 3,
-        });
-    }
-    if let Some(raw_rate) = rec.get("max_pct_per_hour") {
-        let rate = py_num(Some(raw_rate));
-        if rate.is_none_or(|r| r <= 0.0) {
-            return Read::Answer(Answer {
-                lines: vec!["fleet burn horizon: UNKNOWN — authored horizon rate malformed".to_string()],
-                notes: Vec::new(),
-                rc: 3,
-            });
-        }
-    }
-    let by = py_str(rec.get("by")).filter(|v| !v.is_empty()).unwrap_or_else(|| "?".to_string());
-    let why_part = py_str(rec.get("why"))
-        .filter(|v| !v.is_empty())
-        .map(|w| format!(": {w}"))
-        .unwrap_or_default();
-    let rate_part = py_num(rec.get("max_pct_per_hour"))
-        .map(|r| format!("; pace target {r:.1}%/h"))
-        .unwrap_or_default();
-    Read::Answer(Answer {
-        lines: vec![format!(
-            "fleet burn horizon: anthropic lasts until {} (set by {by}{why_part}{rate_part})",
-            fmt_utc_day(Some(at))
-        )],
-        notes: Vec::new(),
-        rc: 0,
-    })
-}
-
 // -- runway ---------------------------------------------------------------------------------------
 
 pub(super) fn codex_policy_ok(fleet_global: &Path, payload_ts: f64) -> bool {
@@ -243,7 +148,7 @@ pub(super) fn plan_actionable(row: &Py, now: Option<f64>) -> bool {
     }
 }
 
-pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg, args: &[String], now: f64) -> Read {
+pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg, settings: &Settings, args: &[String], now: f64) -> Read {
     let mut as_json = false;
     let mut window_h = CODEX_WINDOW_H;
     let mut i = 0;
@@ -266,12 +171,13 @@ pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg,
         i += 1;
     }
     let reading = codex_reading(fleet_global, state_dir, cfg, now);
-    let common = family_pool(&pools_doc(state_dir, cfg, now), CODEX_FAMILY, now);
+    let pool = family_pool_line(settings, fleet_global, CODEX_FAMILY, now);
+    let pool_said = pool.unwrap_or_else(|why| format!("  codex pool UNKNOWN: {why}"));
     let Some(reading) = reading else {
         let line = if as_json {
-            fleetd_infra::pyjson::dumps_indented_utf8(&py_dict(vec![("pool", common), ("facts", Py::Null)]), 0)
+            fleetd_infra::pyjson::dumps_indented_utf8(&py_dict(vec![("pool", s(&pool_said)), ("facts", Py::Null)]), 0)
         } else {
-            pool_line(&common, now)
+            pool_said
         };
         return Read::Answer(Answer { lines: vec![line], notes: Vec::new(), rc: 3 });
     };
@@ -290,11 +196,11 @@ pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg,
             Py::Object(p) => p,
             _ => Vec::new(),
         };
-        pairs.push((key("pool"), common));
+        pairs.push((key("pool"), s(&pool_said)));
         let text = dumps_sorted(&Py::Object(pairs));
         return Read::Answer(Answer { lines: text.lines().map(String::from).collect(), notes, rc });
     }
-    let mut lines = vec![pool_line(&common, now)];
+    let mut lines = vec![pool_said];
     let pace_win = py_str(reading.get("pace_window")).unwrap_or_else(|| format!("{}h", fmt_g(rec_win)));
     let passes = py_num(reading.get("passes")).unwrap_or(0.0) as i64;
     lines.push(format!("codex pace over the last {pace_win} ({passes} budget pass(es) read)"));
@@ -421,19 +327,4 @@ pub(super) fn serve_runway(fleet_global: &Path, state_dir: &Path, cfg: &BurnCfg,
     let cause = py_str(reading.get("cause")).unwrap_or_default();
     lines.push(format!("verdict {verdict}: {cause}"));
     Read::Answer(Answer { lines, notes, rc })
-}
-
-// -- burn-flags, resets, freezes, claude-pace, roster -------------------------------------------------
-
-pub(super) fn known_families(raw: Option<&Py>) -> Vec<String> {
-    let mut set: BTreeSet<String> = BTreeSet::new();
-    set.insert(NATIVE_FAMILY.to_string());
-    if let Some(doc) = raw {
-        if let Some(Py::Object(fams)) = doc.get("families") {
-            for (k, _) in fams {
-                set.insert(k.clone());
-            }
-        }
-    }
-    set.into_iter().collect()
 }

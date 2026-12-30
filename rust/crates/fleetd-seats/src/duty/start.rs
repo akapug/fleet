@@ -741,6 +741,48 @@ pub(super) fn homeless_claude(record: &Map<String, Value>) -> Option<&str> {
     (!record.get("config_home").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())).then_some(harness)
 }
 
+pub(super) const ISOLATED_SEATS_KEY: &str = "seats.isolated_seats";
+
+/// Refuse starting `seat` when stored `seats.isolated_seats` still names it (or is malformed/unreadable).
+pub(super) fn isolated_seat_refusal(duty: &SeatsDuty, seat: &str, verb: &str) -> Result<(), String> {
+    isolated_seat_no(duty, seat, verb)?.map_or(Ok(()), Err)
+}
+
+/// Ok(Some): stored `seats.isolated_seats` names `seat` (or holds an unreadable value); Err: `settings.json` did not read.
+fn isolated_seat_no(duty: &SeatsDuty, seat: &str, verb: &str) -> Result<Option<String>, String> {
+    let file = read_settings_cached(&duty.global_dir)
+        .map_err(|why| format!("{verb}: REFUSED - {why}; no session was started"))?;
+    let Some(raw) = file.get(ISOLATED_SEATS_KEY).filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let words = match raw {
+        Value::Array(items) => items
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .ok_or("must contain strings only"),
+        other => fleetd_infra::settings_keyed::resolve_delta(&[], other)
+            .ok_or("must be a list of seat names"),
+    };
+    let words = match words {
+        Ok(words) => words,
+        Err(why) => {
+            return Ok(Some(format!(
+                "{verb}: REFUSED - {ISOLATED_SEATS_KEY} holds an unreadable value ({why}), so {seat} will not start as the owner's user (per-OS-user isolation was removed in 0.1.12); `fleet settings revert {ISOLATED_SEATS_KEY} --because TEXT` ends it; no session was started"
+            )));
+        }
+    };
+    let listed = words
+        .iter()
+        .map(|w| w.trim())
+        .any(|w| !w.is_empty() && (w == "*" || w.eq_ignore_ascii_case(seat)));
+    Ok(listed.then(|| {
+        format!(
+            "{verb}: REFUSED - {seat} is still listed in {ISOLATED_SEATS_KEY} (per-OS-user isolation was removed in 0.1.12, so it will not start as the owner's user); `fleet settings revert {ISOLATED_SEATS_KEY} --because TEXT` ends it; no session was started"
+        )
+    }))
+}
+
 /// Enforce the paid-family money gate (`recipe::paid_refusal`) before any seat start side effects.
 /// Reads settings fail-closed over shipped defaults (`start_settings_map`, including `seats.native_family`),
 /// normalizing omitted or legacy `"claude"` harness to `CLAUDE_NATIVE` so native seats cannot skip the gate.
@@ -1273,6 +1315,7 @@ fn start_effort(
 pub(super) fn build_start(duty: &SeatsDuty, seat: &str, record: &Map<String, Value>, cwd: &Path, req: StartReq<'_>) -> Result<(crate::recipe::Start, bool), String> {
     let (flags, tail, mode, inherited) = (req.flags, req.tail, req.mode, req.inherited);
     if !req.dry {
+        isolated_seat_refusal(duty, seat, "fleet seat start")?;
         paid_start_refusal(duty, record, "fleet seat start")?;
         agy_3p_wall_refusal(duty, seat, record, flags.get("--model").copied(), "fleet seat start")?;
     }
@@ -2084,9 +2127,12 @@ fn launch_headless_helper_with_fab_for(
         (seat_wt, None)
     };
     // A rule that says no to this seat's starts is a decision, marked so; what did not read stays a failure.
-    let no = match paid_no(duty, &record, "fleet seat helper")? {
+    let no = match isolated_seat_no(duty, seat, "fleet seat helper")? {
         Some(why) => Some(why),
-        None => agy_3p_wall(duty, seat, &record, target.and_then(|t| t.model.as_deref()), "fleet seat helper")?,
+        None => match paid_no(duty, &record, "fleet seat helper")? {
+            Some(why) => Some(why),
+            None => agy_3p_wall(duty, seat, &record, target.and_then(|t| t.model.as_deref()), "fleet seat helper")?,
+        },
     };
     if let Some(why) = no {
         return Err(format!("{why}{SEAT_HELD_NOT_STARTING}"));
@@ -2944,6 +2990,7 @@ fn start_seat(duty: &SeatsDuty, call: &Call<'_>, full_words: &[String], spec: St
         more: if !tail.is_empty() { Some("a program argument after --") } else { flags.contains_key("--test").then_some("a test mark (--test)") },
     };
     if let Err(ans) = require_act(duty, call, label, verb, &seat, &record, &beyond) { return reply(ans); }
+    if let Err(why) = isolated_seat_refusal(duty, &seat, label) { return reply(CliAnswer::refuse(1, why)); }
     if let Err(why) = paid_start_refusal(duty, &record, label) { return reply(CliAnswer::refuse(1, why)); }
     let asker = match StartAsker::of(duty, call) { StartAsker::Fresh if restores => StartAsker::Restore, asker => asker };
     let account = match account_at_start(duty, &seat, &mut record, label, asker, dry) {

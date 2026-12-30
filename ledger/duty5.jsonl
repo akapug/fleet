@@ -89,13 +89,13 @@
 {"id":"timer:offpeak","kind":"systemd-timer","producer_duty":10,"unit":"fleet-offpeak-gate","schedule_setting":"offpeak.every","schedule_default":"\"1min\"","prior_source":"routes.json:2095","status":"mapped","class":"timer","duty":5}
 {"id":"timer:autoswitch","kind":"systemd-timer","producer_duty":10,"unit":"fleet-autoswitch","schedule_setting":"autoswitch.every","schedule_default":"\"300s\"","prior_source":"routes.json:2101","status":"tested","class":"timer","duty":5}
 {"id":"timer:scoreboard","kind":"systemd-timer","producer_duty":14,"unit":"fleet-scoreboard","schedule_setting":"scoreboard.every","schedule_default":"\"1h\"","prior_source":"routes.json:2111","status":"mapped","class":"timer","duty":5}
-{"id":"timer:release_follow","kind":"systemd-timer","producer_duty":7,"unit":"fleet-release-follow","schedule_setting":"releasefollow.every","schedule_default":"\"60s\"","prior_source":"routes.json:2119","status":"mapped","class":"timer","duty":5}
+{"id":"timer:release_follow","kind":"systemd-timer","producer_duty":7,"unit":"fleet-dev-release-follow","schedule_setting":"releasefollow.every","schedule_default":"\"60s\"","prior_source":"routes.json:2119","status":"mapped","class":"timer","duty":5}
 {"id":"timer:console_follow","kind":"systemd-timer","producer_duty":12,"unit":"fab-console-follow","schedule_setting":"consolefollow.every","schedule_default":"\"60s\"","prior_source":"routes.json:2126","status":"mapped","class":"timer","duty":5}
 {"id":"timer:ci_trunk","kind":"systemd-timer","producer_duty":4,"unit":"fab-ci-trunk","schedule_setting":"keeper_lag.every","schedule_default":"\"600s\"","prior_source":"routes.json:2133","status":"delete","class":"timer","duty":5}
 {"id":"timer:ci_trunk_incremental","kind":"systemd-timer","producer_duty":4,"unit":"fab-ci-trunk-incremental","schedule_setting":"keeper_lag.incremental_every","schedule_default":"\"600s\"","prior_source":"routes.json:2139","status":"delete","class":"timer","duty":5}
 {"id":"timer:ci_trunk_attribution","kind":"systemd-timer","producer_duty":4,"unit":"fab-ci-trunk-attribution","schedule_setting":"keeper_lag.attribute_every","schedule_default":"\"300s\"","prior_source":"routes.json:2145","clock":"look","status":"delete","class":"timer","duty":5}
 {"id":"timer:mirror_refresh","kind":"systemd-timer","producer_duty":3,"unit":"fab-mirror-refresh","schedule_setting":"mirror_refresh.every","schedule_default":"\"300s\"","prior_source":"routes.json:2151","status":"mapped","class":"timer","duty":5}
-{"id":"timer:export_follow","kind":"systemd-timer","producer_duty":7,"unit":"fab-export-follow","schedule_setting":"exportfollow.every","schedule_default":"\"300s\"","prior_source":"routes.json:2158","status":"mapped","class":"timer","duty":5}
+{"id":"timer:export_follow","kind":"systemd-timer","producer_duty":7,"unit":"fab-export-follow","schedule_setting":"exportfollow.every","schedule_default":"\"300s\"","prior_source":"routes.json:2158","status":"delete","class":"timer","duty":5}
 {"id":"timer:registry_publish","kind":"systemd-timer","producer_duty":11,"unit":"fleet-registry-publish","schedule_setting":"projects.publish_every","schedule_default":"\"1h\"","prior_source":"routes.json:2164","status":"mapped","class":"timer","duty":5}
 {"id":"timer:vitals_collect","kind":"systemd-timer","producer_duty":13,"unit":"fleet-vitals-collect","schedule_setting":"vitals.timer_every","schedule_default":"\"120s\"","prior_source":"routes.json:2170","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:tick:agent-cost","kind":"kernel-tick","producer_duty":10,"interval_setting":"agentcost.refresh_s","prior_source":"fleetd/agentcost.py:787","status":"mapped","class":"timer","duty":5}
@@ -104,8 +104,8 @@
 {"id":"timer:kernel:tick:ask-lanes","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.asks.look_s","prior_source":"fleetd/bones/asks.py:973","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:tick:bnw-rows","kind":"kernel-tick","producer_duty":4,"interval_setting":"none in current: the event clock re-reads the task union when its ledgers, route index or the native record move, and at the instant the next owed row reaches bones.bnw.live_max_min; prior bones.bnw.look_s retired (divergence bnw-look-s-retired)","prior_source":"fleetd/bones/bnw.py:191","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:tick:routes","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.pulse.routes_look_s","prior_source":"fleetd/bones/rollout.py:157","clock":"look","status":"tested","class":"timer","duty":5}
-{"id":"timer:kernel:tick:family-rest","kind":"kernel-tick","producer_duty":10,"interval_setting":"bones.family_rest.look_s","prior_source":"fleetd/bones/familylanes.py:256","status":"mapped","class":"timer","duty":5}
-{"id":"timer:kernel:tick:precompute","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.precompute.watch_s","prior_source":"fleetd/bones/flagsrefresh.py:707","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:family-rest","kind":"kernel-tick","producer_duty":10,"interval_setting":"bones.family_rest.look_s","prior_source":"fleetd/bones/familylanes.py:256","status":"delete","class":"timer","duty":5}
+{"id":"timer:kernel:tick:precompute","kind":"kernel-tick","producer_duty":5,"interval_setting":"bones.precompute.watch_s","prior_source":"fleetd/bones/flagsrefresh.py:707","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:tick:helper-pool","kind":"kernel-tick","producer_duty":8,"interval_setting":"every pass (bones.poll_s)","prior_source":"fleetd/bones/helperpool.py:546","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:tick:idle-seat","kind":"kernel-tick","producer_duty":8,"interval_setting":"bones.idleseat.look_s","prior_source":"fleetd/bones/idleseat.py:472","clock":"worker","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:tick:key-429","kind":"kernel-tick","producer_duty":10,"interval_setting":"bones.key429.sample_s","prior_source":"fleetd/bones/key429.py:297","status":"mapped","class":"timer","duty":5}
@@ -131,7 +131,7 @@
 {"id":"timer:kernel:tick:sensors","kind":"kernel-tick","producer_duty":5,"interval_setting":"stack.look_s","prior_source":"fleetd/bones/sensors.py:564","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:tick:stack-hub","kind":"kernel-tick","producer_duty":5,"interval_setting":"stack.look_s","prior_source":"fleetd/bones/stack.py:1739","clock":"look","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:tick:stack-fab","kind":"kernel-tick","producer_duty":5,"interval_setting":"stack.fab_look_s","prior_source":"fleetd/bones/stack.py:1740","clock":"look","status":"mapped","class":"timer","duty":5}
-{"id":"timer:kernel:tick:console-gauge","kind":"kernel-tick","producer_duty":12,"interval_setting":"console.gauge_every_s","prior_source":"fleetd/console.py:1180","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:tick:console-gauge","kind":"kernel-tick","producer_duty":12,"interval_setting":"console.gauge_every_s","prior_source":"fleetd/console.py:1180","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:tick:lane-plan-pass","kind":"kernel-tick","producer_duty":10,"interval_setting":"lane_plan.pass_s","prior_source":"fleetd/queue_pull.py:583","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:tick:plan-lead-tick","kind":"kernel-tick","producer_duty":10,"interval_setting":"runnext.tick_s","prior_source":"fleetd/queue_pull.py:659","clock":"worker","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:tick:custody-outbox","kind":"kernel-tick","producer_duty":10,"interval_setting":"LITERAL 60 (fleetd/queue_pull.py:1592; current: a setting)","prior_source":"fleetd/queue_pull.py:1592","status":"mapped","class":"timer","duty":5}
@@ -158,12 +158,12 @@
 {"id":"timer:kernel:deferred:heal","kind":"kernel-deferred","producer_duty":5,"prior_source":"fleetd/bones/heal.py:1536","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:deferred:lag","kind":"kernel-deferred","producer_duty":4,"prior_source":"fleetd/bones/lag.py:155","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:deferred:land","kind":"kernel-deferred","producer_duty":4,"prior_source":"fleetd/bones/land.py:1473","status":"mapped","class":"timer","duty":5}
-{"id":"timer:kernel:deferred:land-cost-bootstrap","kind":"kernel-deferred","producer_duty":5,"prior_source":"fleetd/bones/live.py:326","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:deferred:land-cost-bootstrap","kind":"kernel-deferred","producer_duty":5,"prior_source":"fleetd/bones/live.py:326","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:tail:settings-duty-<product>","kind":"kernel-filetail","producer_duty":11,"prior_source":"fleetd/bones/live.py:890","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:source:chat-asks","kind":"kernel-source","producer_duty":8,"prior_source":"fleetd/bones/asks.py:199","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:source:goal","kind":"kernel-source","producer_duty":8,"interval_setting":"bones.goal.every_s","prior_source":"fleetd/bones/goal.py:3654","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:source:latch","kind":"kernel-source","producer_duty":2,"prior_source":"fleetd/bones/latch.py:46","status":"gap","class":"timer","duty":5}
-{"id":"timer:kernel:sub:act-open-work","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/acts.py:326","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:act-open-work","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/acts.py:326","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:sub:ask-first-commit","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/asks.py:1005","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:ask-decline-handback","kind":"kernel-subscription","producer_duty":8,"prior_source":"fleetd/bones/asks.py:1048","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:bnw-live","kind":"kernel-subscription","producer_duty":4,"prior_source":"fleetd/bones/bnw.py:220","status":"tested","class":"timer","duty":5}
@@ -206,7 +206,7 @@
 {"id":"timer:kernel:sub:under-width","kind":"kernel-subscription","producer_duty":10,"prior_source":"fleetd/bones/width.py:306","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:lane-owing","kind":"kernel-subscription","producer_duty":10,"prior_source":"fleetd/bones/width.py:358","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:sub:landmeter-cap","kind":"kernel-subscription","producer_duty":4,"prior_source":"fleetd/landmeter.py:770","status":"delete","class":"timer","duty":5}
-{"id":"timer:kernel:sub:lane-end-refill","kind":"kernel-subscription","producer_duty":10,"prior_source":"fleetd/queue_pull.py:1384","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:sub:lane-end-refill","kind":"kernel-subscription","producer_duty":10,"prior_source":"fleetd/queue_pull.py:1384","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:sub:wall-custody-handoff","kind":"kernel-subscription","producer_duty":10,"prior_source":"fleetd/queue_pull.py:1610","status":"gap","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:ask-wake","kind":"kernel-remedy","producer_duty":8,"prior_source":"fleetd/bones/asks.py:1020","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:decline-handback","kind":"kernel-remedy","producer_duty":8,"prior_source":"fleetd/bones/asks.py:1059","status":"mapped","class":"timer","duty":5}
@@ -223,7 +223,7 @@
 {"id":"timer:kernel:remedy:lane-end-wake","kind":"kernel-remedy","producer_duty":8,"prior_source":"fleetd/bones/laneend.py:185","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:relaunch","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/latch.py:168","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:seat-health-page","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/seathealth.py:932","status":"mapped","class":"timer","duty":5}
-{"id":"timer:kernel:remedy:seat-health-reread","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/seathealth.py:945","status":"gap","class":"timer","duty":5}
+{"id":"timer:kernel:remedy:seat-health-reread","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/seathealth.py:945","status":"delete","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:sensor-page","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/sensors.py:626","status":"tested","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:stack-wake","kind":"kernel-remedy","producer_duty":5,"prior_source":"fleetd/bones/stack.py:1859","status":"mapped","class":"timer","duty":5}
 {"id":"timer:kernel:remedy:wall-wake","kind":"kernel-remedy","producer_duty":2,"prior_source":"fleetd/bones/wallpark.py:338","status":"delete","class":"timer","duty":5}
@@ -263,17 +263,17 @@
 {"id":"timer:pass:shared-ff","kind":"resident-pass","producer_duty":4,"interval_setting":"(sharedff)","prior_source":"fleetd/compose.py:1467","clock":"look","status":"mapped","class":"timer","duty":5}
 {"id":"timer:pass:landmeter","kind":"resident-pass","producer_duty":4,"interval_setting":"(landmeter)","prior_source":"fleetd/compose.py:1675","clock":"worker","status":"mapped","class":"timer","duty":5}
 {"id":"timer:pass:incidents","kind":"resident-pass","producer_duty":13,"interval_setting":"(incidents)","prior_source":"fleetd/compose.py:1791","clock":"worker","status":"gap","class":"timer","duty":5}
-{"id":"timer:pass:hub-cost","kind":"resident-pass","producer_duty":6,"interval_setting":"(hubcost)","prior_source":"fleetd/compose.py:1793","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:hub-cost","kind":"resident-pass","producer_duty":6,"interval_setting":"(hubcost)","prior_source":"fleetd/compose.py:1793","status":"delete","class":"timer","duty":5}
 {"id":"timer:pass:sidecar-fold","kind":"resident-pass","producer_duty":5,"interval_setting":"(sidecar fold pass)","prior_source":"fleetd/bones/sidecar.py:656","status":"drop","divergence":"drop-autofold","owner_ack":{"at":"2026-12-05","record":"drop-autofold"},"class":"timer","duty":5}
 {"id":"timer:pass:registry-names","kind":"resident-pass","producer_duty":11,"interval_setting":"(registrypublish)","prior_source":"fleetd/registrypublish.py:158","status":"mapped","class":"timer","duty":5}
-{"id":"timer:pass:native-route","kind":"resident-pass","producer_duty":1,"interval_setting":"(nativeroute)","prior_source":"fleetd/seats/nativeroute.py:278","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:native-route","kind":"resident-pass","producer_duty":1,"interval_setting":"(nativeroute)","prior_source":"fleetd/seats/nativeroute.py:278","status":"delete","class":"timer","duty":5}
 {"id":"timer:pass:file-watch","kind":"resident-pass","producer_duty":5,"interval_setting":"fleetd.watch_revalidate_s","prior_source":"fleetd/watched.py:158","status":"tested","class":"timer","duty":5}
 {"id":"timer:pass:agent-cost","kind":"resident-pass","producer_duty":10,"interval_setting":"agentcost.refresh_s","prior_source":"fleetd/agentcost.py:633","status":"mapped","class":"timer","duty":5}
 {"id":"timer:pass:planpace-refresh","kind":"resident-pass","producer_duty":10,"interval_setting":"planpace.refresh_s","prior_source":"fleetd/hooks/planpace.py:1065","status":"mapped","divergence":"planner-reader-jobs-served-elsewhere","class":"timer","duty":5}
-{"id":"timer:pass:owner-warm","kind":"resident-pass","producer_duty":8,"interval_setting":"(one-shot warm at start)","prior_source":"fleetd/ownerops.py:712","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:owner-warm","kind":"resident-pass","producer_duty":8,"interval_setting":"(one-shot warm at start)","prior_source":"fleetd/ownerops.py:712","status":"delete","class":"timer","duty":5}
 {"id":"timer:pass:follow-round","kind":"resident-pass","producer_duty":8,"interval_setting":"follow.recheck_min_s","prior_source":"fleetd/follow.py:2957","status":"mapped","class":"timer","duty":5}
 {"id":"timer:pass:capacity-board","kind":"resident-pass","producer_duty":10,"interval_setting":"capacity.board_budget_s","prior_source":"fleetd/capboard.py:1192","status":"mapped","divergence":"planner-reader-jobs-served-elsewhere","class":"timer","duty":5}
-{"id":"timer:pass:work-first-board","kind":"resident-pass","producer_duty":8,"interval_setting":"(first board after start)","prior_source":"fleetd/workread_live.py:484","status":"gap","class":"timer","duty":5}
+{"id":"timer:pass:work-first-board","kind":"resident-pass","producer_duty":8,"interval_setting":"(first board after start)","prior_source":"fleetd/workread_live.py:484","status":"delete","class":"timer","duty":5}
 {"id":"fact:stop.sensor","prior_source":"fleetd/hooks/rules/host.d.ts:332","status":"mapped","class":"fact","duty":5}
 {"id":"fact:door.sensor_admit","prior_source":"fleetd/hooks/rules/host.d.ts:417","status":"mapped","class":"fact","duty":5}
 {"id":"fact:stack.board","prior_source":"fleetd/hooks/rules/host.d.ts:441","status":"mapped","class":"fact","duty":5}

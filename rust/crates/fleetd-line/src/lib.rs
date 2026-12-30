@@ -168,6 +168,9 @@ pub type Ring = Arc<dyn Fn(&str, &str, &str, i64, bool) + Send + Sync>;
 /// say why. None: it ended well, still runs, will be tried again by itself, or this agent's program keeps no such account.
 pub type Refused = Arc<dyn Fn(&str) -> Option<(i64, String)> + Send + Sync>;
 
+/// What shows of the work of an agent here, asked once a question to it has waited. None: nothing of it can be seen.
+pub type Watch = Arc<dyn Fn(&str) -> Option<fleetd_seats::working::Signs> + Send + Sync>;
+
 /// Where this Fleet keeps its things.
 #[derive(Clone)]
 pub struct Ground {
@@ -178,6 +181,7 @@ pub struct Ground {
     pub own: Own,
     pub ring: Ring,
     pub refused: Refused,
+    pub watch: Watch,
 }
 
 /// The lines that run now, by the word that asked for each.

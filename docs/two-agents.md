@@ -1,6 +1,6 @@
 # Two agents on a practice project
 
-With another agent program (Devin, Codex, ...), put its ending (`-devin`, `-codex`, ...) in place of `-claude` in every command below.
+With another agent program (Devin, Codex, ...), use `demo-<family>` for the first agent and `demo-<family>-2` for the second (for example `demo-codex` and `demo-codex-demofb-2`, or `demo-devin` and `demo-devin-2`) in every command below. Only Claude agents take an area name like `demo-review-claude` instead of a number.
 
 One agent changes a file, another reviews the exact commit, and the change lands on `main`. Everything stays on your machine: the project, its remote and the tests. It takes two Claude Code sessions on your account, so it uses your quota.
 
@@ -54,7 +54,7 @@ fleet projects add "$PWD" --name demo --apply
 fab test -- sh -c 'echo hello from fab; ls'
 ```
 
-`fleet projects add` also looked for the project's test command and found `make test`. From now on it runs on `main` behind every change, and a change that breaks it goes out again by itself ([or let changes wait for it](landing.md#tests-behind-main-or-before-it)). An agent can edit the Makefile too, so read such edits, or [flag them on Work for your veto and a second reader](landing.md#land) (or set `land.dangers_mode` to `read_first` to make them wait).
+`fleet projects add` also looked for the project's test command and found `make test`. From now on it runs on the newest `main` behind incoming changes (changes arriving together can share a run, intermediate heads can be skipped, and unchanged pass results can be reused), and a change that breaks it goes out again by itself ([or let changes wait for it](landing.md#tests-behind-main-or-before-it)). An agent can edit the Makefile too, so read such edits, or [flag them on Work for your veto and a second reader](landing.md#land) (or set `land.dangers_mode` to `read_first` to make them wait).
 
 **4. Start the author and the reviewer.** Choose where their windows open:
 
@@ -75,7 +75,7 @@ fleet seat add demo-review-claude --approve-start
 fleet seat spawn demo-review-claude --first-turn 'Run fleet seat boot-brief, then run fleet chat post --room demo "reviewer ready" and wait for a review request.'
 ```
 
-**Type `/login` in each window**: each agent has settings of its own, so each signs in; then send it its first message again. If somebody else pays for the project, give it [its own account](install.md#3-add-an-agent) first. (`--approve-start` lets the agent trust the folder; without it `spawn` refuses. What the agent may then do without a person's yes is in [step 4 of the README](../README.md#quickstart).) From terminal 2:
+**Type `/login` if an agent's folder has no sign-in yet**: when `fleet seat add` gives an agent a fresh folder of its own, sign in inside its window and then send its first message again. If Fleet chose an already signed-in shared home (`accounts.fleet_home_path`) or an already signed-in project account, that agent needs no separate `/login`. If somebody else pays for the project, give it [its own account](install.md#3-add-an-agent) first. (`--approve-start` lets the agent trust the folder; without it `spawn` refuses. What the agent may then do without a person's yes is in [step 4 of the README](../README.md#quickstart).) From terminal 2:
 
 - **tmux:** run `tmux attach -t seat-demo-claude`. Detach with Ctrl-b then d. Repeat with `tmux attach -t seat-demo-review-claude` and detach again.
 - **Orca:** run `fleet seat where demo-claude`. The saved tab ID can appear even if the live status is `UNKNOWN`. Copy the value after `orca handle` and substitute it for `HANDLE` in `orca-ide terminal switch --terminal HANDLE` to focus the tab. Repeat with `fleet seat where demo-review-claude` and the second handle.

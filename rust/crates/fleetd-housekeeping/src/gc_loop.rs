@@ -1099,7 +1099,7 @@ const PASS_EVERY_S: i64 = 3600;
             "pack-index" => match crate::gc_work::repos(settings, &self.global, &self.fab_global) {
                 Err(e) => out.error = Some(e),
                 Ok(repos) => {
-                let got = crate::gc_packs::run(&repos.roots, &run_git, apply);
+                let got = crate::gc_packs::run(&repos.roots, &|repo, args| ctx.pack_look.git(repo, args), apply);
                 out.acts = got.acts.iter().map(|(a, b)| pair(a, b)).collect();
                 out.would = got.would.iter().map(|(a, b)| pair(a, b)).collect();
                 out.lines = got.lines;

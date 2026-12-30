@@ -411,6 +411,7 @@ impl<'a> Rules<'a> {
         match &self.ask.op {
             Op::Setup(new) => return self.set_up(new),
             Op::Agents(own) => return self.own_agents(own),
+            Op::EndOldWork => return self.end_old_work(),
             _ => {}
         }
         let room = match &self.ask.op {
@@ -495,7 +496,7 @@ impl<'a> Rules<'a> {
                 self.may_decide()?;
                 self.set_rule(role, request_id, rule, value, reason)
             }
-            Op::Begin(_) | Op::Setup(_) | Op::Agents(_) => unseen(),
+            Op::Begin(_) | Op::Setup(_) | Op::Agents(_) | Op::EndOldWork => unseen(),
         }
     }
 
@@ -960,6 +961,7 @@ impl<'a> Rules<'a> {
                         id.clone(),
                         Some(Work {
                             accepted: true,
+                            at: entry.at,
                             ..work.clone()
                         }),
                     );
@@ -1245,7 +1247,8 @@ impl<'a> Rules<'a> {
 
     /// What an agent asked for comes back to it, though the answer names nobody: a piece of work for the nearest that waits.
     /// An answer that asks somebody further is none yet, and theirs comes back the same way. It is no call, so the rules for
-    /// calls do not hold it up; each return takes one off `back` and adds none, so it ends by itself.
+    /// calls do not hold it up; each return takes one off `back` and adds none, so it ends by itself. An agent that reads its
+    /// answers itself is only told of it, and who waits for that agent gets it now: nothing of its own would bring it on.
     fn tell_back(&self, work: &Work, entry: &mut Entry) {
         // Where a call was refused, agents have come to rest until a person speaks.
         let on = |item: &WorkItem| matches!(item, WorkItem::Queued { .. } | WorkItem::Refused { .. });
@@ -1256,10 +1259,59 @@ impl<'a> Rules<'a> {
         while let Some(id) = back.pop() {
             let agent = self.project.setup.agents.list.iter().find(|a| a.id == id && id != work.agent_id);
             if let Some(agent) = agent.filter(|a| self.in_room(&work.room_id, &a.id)) {
+                if agent.reads_answers {
+                    entry.adds.work.push(WorkItem::Told { agent_id: agent.id.clone() });
+                    continue;
+                }
                 queue_work(&agent.id, &agent.fleet_id, &work.room_id, work.steps, back, entry);
                 return;
             }
         }
+    }
+
+    /// What nobody answered in the project's time is over, with a row in its room. It is no answer: nobody is called or
+    /// told by it, and what comes later is a message as any other.
+    fn end_old_work(&self) -> Got<Decision> {
+        let hours: u64 = self.project.rules.value(&CALL_ENDS_AFTER_HOURS).parse().unwrap_or(0);
+        if hours == 0 || self.project.moving.is_some() {
+            return say(Answer::Same);
+        }
+        self.may_decide()?;
+        let mut open: Vec<(&String, &Work)> = self.project.work.iter().collect();
+        open.sort_by_key(|(_, work)| work.n);
+        // The row says when, for work from before its time stood with it. The oldest first: when none of these is over, none is.
+        let unsaid = open.iter().filter(|(_, work)| work.at == 0).take(LIST_MAX);
+        let rows: Vec<Key> = unsaid.map(|(_, work)| Key::Number(work.n)).collect();
+        self.want(&rows)?;
+        let over = |work: &Work| {
+            let asked = match work.at {
+                0 if rows.contains(&Key::Number(work.n)) => self.found(&Key::Number(work.n)).map_or(0, |row| row.at),
+                0 => return false,
+                at => at,
+            };
+            asked.saturating_add(hours * HOUR_MS) <= self.ask.now
+        };
+        let old: Vec<(&String, &Work)> = open.into_iter().filter(|(_, work)| over(work)).collect();
+        let Some((_, first)) = old.first() else {
+            return say(Answer::Same);
+        };
+        let time = match hours {
+            1 => "an hour".to_owned(),
+            24 => "a day".to_owned(),
+            hours if hours % 24 == 0 => format!("{} days", hours / 24),
+            hours => format!("{hours} hours"),
+        };
+        let said = Said {
+            kind: Kind::Work,
+            state: Some("closed".to_owned()),
+            body: Some(format!("nobody answered within {time}")),
+            ..Said::default()
+        };
+        let mut entry = self.row(Some(&first.room_id), said);
+        for (id, work) in old.iter().filter(|(_, work)| work.room_id == first.room_id).take(LIST_MAX) {
+            end_work(id, work, &mut entry);
+        }
+        self.write(entry)
     }
 
     /// The agents of this room start fresh, and so does what they still owe here: the count along it goes on from nothing.
@@ -1707,6 +1759,7 @@ fn queue_work(agent_id: &str, fleet_id: &str, room: &str, steps: u32, back: Vec<
         agent_id: agent_id.to_owned(),
         fleet_id: fleet_id.to_owned(),
         accepted: false,
+        at: entry.at,
         steps,
         back,
     };

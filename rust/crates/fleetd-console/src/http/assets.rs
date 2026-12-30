@@ -66,7 +66,6 @@ const HOME_SAID: &str = "<details class=\"saying";
 /// What loads a page's parts, and an agent's opened row, is one file such a page asks for.
 const PARTS_LOAD: &str = "import(\"/console_parts.js\")\n";
 pub(super) static ACTUATORS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), include_str!("../../assets/console_actuators.js")]));
-pub(super) static EXPERTS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), include_str!("../../assets/console_experts.js")]));
 pub(super) static MODELS_SCRIPT: LazyLock<String> = LazyLock::new(|| shipped_js(&[include_str!("../../assets/console.js"), include_str!("../../assets/console_models.js")]));
 
 const JS: &str = "text/javascript; charset=utf-8";
@@ -105,28 +104,68 @@ static ASSETS: LazyLock<[Asset; 23]> = LazyLock::new(|| [
 /// did, a release that changes none of them leaves the browser what it has, and the page tells a visitor no release.
 pub(crate) static ASSETS_AT: LazyLock<String> = LazyLock::new(|| assets_at(&*ASSETS));
 
+static VILLAGE: LazyLock<[Asset; 30]> = LazyLock::new(|| [
+    ("/village/style.css", CSS, "", include_bytes!("../../assets/village/style.css")),
+    ("/village/village.js", JS, "", include_bytes!("../../assets/village/village.js")),
+    ("/village/auth.js", JS, "", include_bytes!("../../assets/village/auth.js")),
+    ("/village/boxmap.js", JS, "", include_bytes!("../../assets/village/boxmap.js")),
+    ("/village/book-export.js", JS, "", include_bytes!("../../assets/village/book-export.js")),
+    ("/village/chat.js", JS, "", include_bytes!("../../assets/village/chat.js")),
+    ("/village/house.js", JS, "", include_bytes!("../../assets/village/house.js")),
+    ("/village/land.js", JS, "", include_bytes!("../../assets/village/land.js")),
+    ("/village/minimap.js", JS, "", include_bytes!("../../assets/village/minimap.js")),
+    ("/village/office.js", JS, "", include_bytes!("../../assets/village/office.js")),
+    ("/village/residents.js", JS, "", include_bytes!("../../assets/village/residents.js")),
+    ("/village/screen.js", JS, "", include_bytes!("../../assets/village/screen.js")),
+    ("/village/session-mobility.js", JS, "", include_bytes!("../../assets/village/session-mobility.js")),
+    ("/village/stream.js", JS, "", include_bytes!("../../assets/village/stream.js")),
+    ("/village/townlayout.js", JS, "", include_bytes!("../../assets/village/townlayout.js")),
+    ("/village/voice.js", JS, "", include_bytes!("../../assets/village/voice.js")),
+    ("/village/avatars/index.js", JS, "", include_bytes!("../../assets/village/avatars/index.js")),
+    ("/village/avatars/cat.js", JS, "", include_bytes!("../../assets/village/avatars/cat.js")),
+    ("/village/avatars/dog.js", JS, "", include_bytes!("../../assets/village/avatars/dog.js")),
+    ("/village/avatars/fox.js", JS, "", include_bytes!("../../assets/village/avatars/fox.js")),
+    ("/village/avatars/human.js", JS, "", include_bytes!("../../assets/village/avatars/human.js")),
+    ("/village/avatars/owl.js", JS, "", include_bytes!("../../assets/village/avatars/owl.js")),
+    ("/village/avatars/robot.js", JS, "", include_bytes!("../../assets/village/avatars/robot.js")),
+    ("/village/backends/ember.js", JS, "", include_bytes!("../../assets/village/backends/ember.js")),
+    ("/village/chassis/corsair-4000d-am5.js", JS, "", include_bytes!("../../assets/village/chassis/corsair-4000d-am5.js")),
+    ("/village/chassis/hp-z8.js", JS, "", include_bytes!("../../assets/village/chassis/hp-z8.js")),
+    ("/village/chassis/hp-z840.js", JS, "", include_bytes!("../../assets/village/chassis/hp-z840.js")),
+    ("/village/chassis/lenovo-chassisA-p14s.js", JS, "", include_bytes!("../../assets/village/chassis/lenovo-chassisA-p14s.js")),
+    // The village's own vendored three.js r160: its OFFLINE LAW asks for no runtime external request, so it ships here.
+    ("/village/vendor/three.module.js", JS, "", include_bytes!("../../assets/village/vendor/three.module.js")),
+    ("/village/vendor/OrbitControls.js", JS, "", include_bytes!("../../assets/village/vendor/OrbitControls.js")),
+]);
+/// Where the village's files are found, by their own bytes, the same way as [`ASSETS_AT`].
+pub(crate) static VILLAGE_AT: LazyLock<String> = LazyLock::new(|| assets_at(&*VILLAGE));
+
 fn assets_at(files: &[Asset]) -> String {
     let bytes: Vec<&[u8]> = files.iter().flat_map(|(path, .., bytes)| [path.as_bytes(), bytes]).collect();
     fleetd_infra::crypto::sha256(&bytes)[..6].iter().fold("/v/".to_owned(), |at, b| format!("{at}{b:02x}"))
 }
 
-/// The file at `path`: its kind, the header on keeping it, its bytes. Under [`ASSETS_AT`] a browser keeps it. Under the name
-/// of other bytes (a page left open over a release) or under none it is the file as it is now, and no browser keeps it.
+/// The file at `path`: its kind, the header on keeping it, its bytes. Under [`ASSETS_AT`] or [`VILLAGE_AT`] a browser
+/// keeps it. Under the name of other bytes (a page left open over a release) or under none it is the file as it is now,
+/// and no browser keeps it.
 pub(crate) fn asset(path: &str) -> Option<(&'static str, &'static str, &'static [u8])> {
     let slash = path.strip_prefix("/v/").and_then(|rest| rest.find('/')).map_or(0, |at| at + "/v/".len());
     let (at, name) = path.split_at(slash);
-    let &(_, kind, keep, bytes) = ASSETS.iter().find(|(path, ..)| *path == name)?;
-    Some((kind, if keep.is_empty() && at == *ASSETS_AT { KEPT_A_YEAR } else { keep }, bytes))
+    let kept = at == *ASSETS_AT || at == *VILLAGE_AT;
+    let &(_, kind, keep, bytes) = ASSETS.iter().chain(VILLAGE.iter()).find(|(path, ..)| *path == name)?;
+    Some((kind, if keep.is_empty() && kept { KEPT_A_YEAR } else { keep }, bytes))
 }
 
 pub(super) fn script(script: &str, page: &crate::registry::Page, main: Option<&str>) -> String {
     // Every table sorts and folds the same way; what does it is one file any page with a table asks for.
     let tables = main.is_some_and(|m| ["<table", "class=\"agh\""].iter().any(|t| m.contains(t)));
     let answers = page.key == "home" && main.is_some_and(|m| m.contains(HOME_SAID));
+    // The press on the row of an agent whose program ended (crate::look_home).
+    let starts = page.key == "home" && main.is_some_and(|m| m.contains(r#"data-act="resume""#));
     let boxed = page.key == "projects" && main.is_some_and(|m| m.contains(r#"<form id="write""#));
     let opens = if answers || !page.parts.is_empty() || main.is_some_and(|m| m.contains(r#"class="ag-list""#) || m.contains(" data-opens>")) { PARTS_LOAD } else { "" };
     let places = if main.is_some_and(|m| m.contains(r#"<div class="places">"#)) { PLACES_LOAD } else { "" };
-    format!("{script}{}{opens}{places}{}", if answers || boxed { SEATS_PRESS } else { "" }, if tables { TABLE_LOAD } else { "" })
+    format!("{script}{}{opens}{places}{}", if answers || boxed || starts { SEATS_PRESS } else { "" }, if tables { TABLE_LOAD } else { "" })
 }
 
 pub(super) fn style(page: &crate::registry::Page, main: Option<&str>, chat_page: bool, on_you_page: bool, presses: bool) -> String {

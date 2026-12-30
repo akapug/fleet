@@ -4,7 +4,7 @@ This page is for you if several agents work on one project and their finished ch
 
 The usual way is tests first: a pull request waits for its checks, and a merge queue tests changes, alone or in groups, before they go in. With a long test suite and many changes, that wait becomes the narrow place. Fleet can turn the order around:
 
-1. **In front of `main`: a quick look at the merge.** Your change is merged with the newest `main` and the result is built or type-checked, not tested. Changes that arrive together share one look.
+1. **In front of `main`: a quick look at the merge.** Your change is merged with the newest `main` and the result is built or type-checked, not tested. When a project enables grouping (`"door":{"together":N}` with `N` above 1 in its engine file; off by default, where each change is checked alone), eligible plain changes waiting together share one look.
 2. **Behind `main`: the tests.** They run on the newest `main`, over and over. If ten changes came in meanwhile, one run covers all ten.
 3. **A test turns red: the engine looks for the change that did it.** It runs that one test again, then on `main` without each suspect, until one change is proven.
 4. **That change goes out by itself, in most cases.** The others stay. Its author hears which test, why, and how to bring it back. Sometimes the author is quicker with a cure, or somebody asks for the change to be taken out.
@@ -18,7 +18,7 @@ So `main` moves fast and is sometimes broken for a while, on purpose. That is th
 |---|---|
 | Pull request | `fleet land enter`, one command in the change's folder |
 | Required checks | the quick look in front of `main` |
-| Merge queue | changes that wait together share one look |
+| Merge queue | each change is checked alone by default, or eligible waiting changes share one look when `"door":{"together":N}` is set above 1 |
 | CI on every pull request | the tests behind `main`, on its newest commit only |
 | Bisect and revert by hand | the engine finds the change, proves it and takes it out |
 | Review before merge | a reader of another model family, after; before, for what you choose |

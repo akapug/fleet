@@ -25,7 +25,7 @@ use serde_json::{Map, Value};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, SocketAddr};
 
-mod assets;
+pub(crate) mod assets;
 mod fills;
 mod wire;
 use assets::*;
@@ -362,6 +362,25 @@ impl Console {
         if from_hold { self.metrics.note_held_read(key, read) } else { self.metrics.note_page_read(key, read) }
     }
 
+    /// Whether `console.village` is on right now, read live so a flip needs no restart. Off is the shipped value, so
+    /// turning it off takes the key away: a file that reads and omits it says off, whatever this console started with.
+    /// The start setting stands only while the file does not read.
+    fn village_enabled(&self) -> bool {
+        let path = self.store.global_dir().join("settings.json");
+        crate::backing::read_json_document(&path, 4 << 20)
+            .map_or(self.settings.village, |(doc, _)| doc.get("console.village").and_then(Value::as_bool) == Some(true))
+    }
+
+    fn village_ask(&self, path: &str, signed_in: bool) -> Option<Value> {
+        let on = self.village_enabled();
+        if !on || !signed_in { return None; }
+        let seats = self.read_data(crate::registry::page_by_key("seats")?, "", &Map::new());
+        let records = seats.facts.get("records").and_then(Value::as_array).cloned().unwrap_or_default();
+        let nodes = crate::registry::page_by_key("nodes").map(|page| self.read_data(&page, "", &Map::new()));
+        let read_at = (seats.state == "ok").then(|| crate::home_work::now_s() as f64);
+        crate::village::serve(path, on, signed_in, &records, nodes.as_ref(), read_at)
+    }
+
     /// A page's data: live Chat, Health, Home, Work, Seats, Team, Roster, and bound resident readers, every other page from backing reads.
     fn read_data(&self, page: &Page, arg: &str, query: &Map<String, Value>) -> PageData {
         self.read_data_tracking(page, arg, query, None)
@@ -561,7 +580,7 @@ impl Console {
         if listener == ListenerKind::Loopback {
             return "console.write_routes is empty, so this console only reads. Ask an agent to set it back to the default.".to_owned();
         }
-        format!("{} Ask an agent to set it back to the default, or press them on the hub.", self.route_gap())
+        format!("{} Ask an agent to set it back to the default, or press them on the computer fleet runs on.", self.route_gap())
     }
 
     /// Which of the Agents page's buttons its signed-in owner lacks here, why, and what to do; None when he has them all.
@@ -898,9 +917,6 @@ impl Console {
                 status: 200, content_type: content_type.into(), body: bytes.to_vec(), extra_headers: keep.to_owned(), head_only: request.method == "HEAD",
             });
         }
-        if target.path.starts_with("/api") {
-            return Dispatch::Response(HttpResponse::plain(404, "no such page"));
-        }
         let is_json = target.query.get("format").and_then(Value::as_str) == Some("json");
         let renewal = device.and_then(|d| self.device_cookie(request, d));
         let on_hub = self.drawn_on_hub(listener, peer);
@@ -917,6 +933,13 @@ impl Console {
         // Who may read what the agents say and work on, on every address below: whoever may answer on On you, on his device
         // or in a window he approved, and the owner on the LAN, where lan_gate lets nobody else in.
         let signed_in = owner_ok || window.is_some() || listener == ListenerKind::Lan;
+        if target.path.starts_with("/api") {
+            if let Some(body) = self.village_ask(&target.path, signed_in && call.is_none()) {
+                return Dispatch::Response(HttpResponse::json(200, body));
+            }
+            return Dispatch::Response(HttpResponse::plain(404, "no such page"));
+        }
+
         // Our own calling app, for a signed-in device of the owner alone; for anyone else there is no such page.
         if let Some((mut head, file, len)) = renewal.as_ref().and_then(|_| calls::own_download(&self.store.global_dir(), &target.path)) {
             head.head_only = request.method == "HEAD";
@@ -1280,7 +1303,7 @@ impl Console {
         if matches!(page.key, "sessions" | "projects") && owner_ok && door.is_none() {
             let why = if self.settings.write_routes.is_empty() { self.no_door(ListenerKind::Loopback) }
                 else if listener == ListenerKind::Loopback { "Changes are not set up on this computer, so this page only reads. Ask an agent to set them up.".to_owned() }
-                else { "The presses of this page are on the hub.".to_owned() };
+                else { "The presses of this page are on the computer fleet runs on.".to_owned() };
             data.facts.insert("no_door".into(), Value::from(why));
         }
         let tray = (page.key == "sessions").then(|| crate::pages_tail::tray_cut(&target.query, self.settings.tray_max));
@@ -1356,6 +1379,7 @@ impl Console {
                 chart: &|project| self.waited_chart(project, data.facts.get("records"), self.settings.effective_ttl_s("seats", gauge)), owner: self.decisions.as_ref().map_or("", |d| d.owner_name()), ask_label: self.settings.owner_ask_label.trim(),
                 waits: &|| self.decisions.as_ref().ok_or_else(String::new)?.waiting_titles(&self.settings).map(|all| all.into_iter().map(|(_, title, seat)| (title, seat)).collect()),
                 nodes: &nodes,
+                village: self.village_enabled(),
                 global: Some(&self.store.global_dir()) };
             let hand = crate::look_seats::Hand { door: door.as_deref(), can_dm, can_picture, signed_in, missing: missing.as_deref(), press };
             Some(crate::pages_people_trace::draw_seats_page(own.as_ref().unwrap_or(&data), hand, &target.query, &zone, &reads))
@@ -1366,7 +1390,9 @@ impl Console {
             Some(crate::due_truth::draw(&data))
         } else if page.key == "home" {
             // The tab of all tiles names no agent's words, so it reads none.
-            let hand = crate::look_seats::Hand { door: None, can_dm, can_picture, signed_in, missing: None, press: false };
+            // Where Agents would press in place so does Home; elsewhere the press is a link to the agent's own page.
+            let in_place = press && (device.is_some() || self.authority.signs_in_owner());
+            let hand = crate::look_seats::Hand { door: in_place.then_some(device::CONTROLS), can_dm, can_picture, signed_in, missing: None, press };
             let to = target.query.get("to").and_then(Value::as_str).unwrap_or_default();
             let going = if signed_in && crate::home_work::shows_now(&target.query) { self.going(to, hand) } else { Vec::new() };
             let mut home = crate::home_work::draw_home(&data, door.as_deref(), &target.query, &self.settings, signed_in.then_some(&going));
@@ -1487,6 +1513,12 @@ impl Console {
                     *body = body.replace(crate::stop_press::HERE, &crate::stop_press::draw(store, page.key, whom, target.query.contains_key("stop")));
                 }
             }
+            // The answer to what he asked an expert, read for the signed-in owner alone.
+            if page.key == "experts" && can_exp {
+                if let (Some(store), Some(id)) = (self.decisions.as_ref(), target.query.get("ask").and_then(Value::as_str).filter(|id| !id.starts_with('-'))) {
+                    *body = body.replacen("<h2>Library</h2>", &format!("{}<h2>Library</h2>", crate::owner_writes::expert_answer(store, id)), 1);
+                }
+            }
             // Where the project's page shows the step that starts this agent, its own page links there and names no command.
             if page.key == "seats" && press {
                 if let (Some(store), Some(seat)) = (self.decisions.as_ref(), target.query.get("seat").and_then(Value::as_str)) {
@@ -1524,7 +1556,6 @@ impl Console {
         let script = if chat_page { CHAT_SCRIPT.as_str() }
             else if on_you_page && !read_only && token.is_some() { DECIDE_SCRIPT.as_str() }
             else if page.key == "actuators" && can_act { ACTUATORS_SCRIPT.as_str() }
-            else if page.key == "experts" && can_exp { EXPERTS_SCRIPT.as_str() }
             else if page.key == "models" && can_mod { MODELS_SCRIPT.as_str() }
             else if page.key == "seats" { if !read_only && token.is_some() { SEATS_SCRIPT.as_str() } else { SHELL_SCRIPT.as_str() } }
             else if page.key == "home" { HOME_SCRIPT.as_str() }
@@ -1544,7 +1575,7 @@ impl Console {
             token
         };
         // The forms' look goes with a page that holds one, and with his Agents page: a row's buttons make one, and the row comes later.
-        let presses = main.as_deref().is_some_and(|m| m.contains(" data-press=\"") || (page.key == "seats" && (rendered_token.is_some() || m.contains(" data-act=\""))));
+        let presses = main.as_deref().is_some_and(|m| m.contains(" data-press=\"") || (page.key == "seats" && (rendered_token.is_some() || m.contains(" data-act=\""))) || (page.key == "home" && m.contains("data-act=\"resume\"")));
         let style = assets::style(page, main.as_deref(), chat_page, on_you_page, presses);
         // The theme, chosen by anybody who reads, is kept in the browser for a year.
         let asked = target.query.get("theme").and_then(Value::as_str).filter(|_| !cross_nav).and_then(crate::render::theme_key);
@@ -1773,7 +1804,7 @@ impl Console {
         let global = self.store.global_dir();
         let first = chat.first_agents(&agents, &global, crate::home_work::AGENTS_READ);
         let nothing = PageData::ready(Vec::new(), Map::new());
-        let mut rows = crate::pages_people_trace::going_of(held.as_deref().unwrap_or(&nothing), &first, &self.board_cache.held().map(|board| crate::live::free_places(&board)).unwrap_or_default(), |seats| self.store.statuses(seats), &crate::render::display_zone(&self.settings), &global);
+        let mut rows = crate::pages_people_trace::going_of(held.as_deref().unwrap_or(&nothing), &first, &self.board_cache.held().map(|board| crate::live::free_places(&board)).unwrap_or_default(), |seats| self.store.statuses(seats), &crate::render::display_zone(&self.settings), &global, hand);
         let wrote = chat.wrote_last(&agents);
         for row in &mut rows {
             let Some(oldest) = row.said.last() else { continue };

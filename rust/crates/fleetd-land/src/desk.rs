@@ -1515,6 +1515,12 @@ pub fn waits_on(log: &Path) -> Now {
     serde_json::from_slice(&text).unwrap_or_default()
 }
 
+/// What the engine says a change on its way stands at, in the words `fleet land heads` gives it: what it waits for, and
+/// how long so far. None: the engine's now does not hold this change, so nothing is said of a wait.
+pub fn waits_word(now: &Now, id: &str, now_ms: u64) -> Option<String> {
+    now.get(id).map(|(what, since)| format!("{what}, {} s so far", now_ms.saturating_sub(*since) / 1000))
+}
+
 /// From the first ask of this very commit to its landing, or to now when it is not in. Its author can have asked many times.
 pub fn took_ms(log: &[Entry], change: &Change, now_ms: u64) -> u64 {
     let first = log.iter().find(|e| matches!(&e.event, Event::Asked(c) if c.tip == change.tip && branch_of(&c.id) == branch_of(&change.id)));

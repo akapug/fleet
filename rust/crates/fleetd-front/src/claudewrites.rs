@@ -1047,7 +1047,7 @@ const OUTSIDE: &[OutsideDef] = &[
     },
     OutsideDef {
         place: Place::Setting("gcloop.trash_dir"),
-        when: "cleanup moves old logs and finished work here; they are deleted only once you turn on `trash.reap_apply`",
+        when: "cleanup moves old logs and finished work here; they are deleted automatically only once you turn on `trash.reap_apply`, or manually when you run `fleet gc --step trash-reap --apply` with a reviewed dry manifest",
         undo: "look through `gcloop`, `work-gc` and `fleet-disk` in it, then delete them; the setting stops the server's own cleanup, not a `fab work gc --apply` you run",
         off: Some("gcloop.enabled"),
     },

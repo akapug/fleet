@@ -57,6 +57,10 @@ fn peer_ip(n: u8) -> std::net::Ipv4Addr { std::net::Ipv4Addr::new(100, 64, 0, n)
 
 impl Served {
     fn over(root: PathBuf, keep: bool) -> Self {
+        Self::over_tuned(root, keep, false)
+    }
+
+    fn over_tuned(root: PathBuf, keep: bool, tls: bool) -> Self {
         let (global, chat) = (root.join("_global"), root.join("chat"));
         for dir in [&global, &chat] { std::fs::create_dir_all(dir).unwrap(); }
         // The agents' own verb, as a resting agent answers it.
@@ -110,7 +114,7 @@ impl Served {
         let door = Arc::new(OwnerDoor::new_unpublished(door, backend.clone()).unwrap());
         let session = door.mint_session().unwrap();
         let policy = json!({"console.tailnet_bind": peer_ip(1).to_string(), "console.tailnet_peers": [peer_ip(1).to_string(), peer_ip(5).to_string()],
-            "console.owner_devices": ["sam@example.invalid/phone"], "console.worker_devices": ["build/worker"]});
+            "console.tls": tls, "console.owner_devices": ["sam@example.invalid/phone"], "console.worker_devices": ["build/worker"]});
         let policy = policy.as_object().unwrap().clone();
         let mut settings = ConsoleSettings { port, stream_hold_s: 86_400, node_history_dir: root.join("history").to_string_lossy().into_owned(), ..Default::default() };
         settings.apply_overrides(&policy);
@@ -289,12 +293,16 @@ fn waiting(root: &Path) {
 /// A busy room: forty rows of agents, long ones among them, and a run of automatic ones.
 fn estate(tag: &str) -> Served { estate_over(new_root(tag)) }
 
-fn estate_over(root: PathBuf) -> Served {
+fn estate_over(root: PathBuf) -> Served { estate_tuned(root, false) }
+
+fn estate_tls(tag: &str) -> Served { estate_tuned(new_root(tag), true) }
+
+fn estate_tuned(root: PathBuf, tls: bool) -> Served {
     std::fs::create_dir_all(root.join("chat/dm")).unwrap();
     // The longest time he may set for a window: past what one browser timer holds (about 24.8 days).
     std::fs::write(root.join("_global/settings.json"), sams_settings(2_592_000)).unwrap();
     std::fs::write(root.join("chat/.roster.json"), json!({"seat-one": {"last_seen": 1.0}, "seat-two": {"last_seen": 1.0}, "helper": {"last_seen": 1.0}}).to_string()).unwrap();
-    let served = Served::over(root, false);
+    let served = Served::over_tuned(root, false, tls);
     for i in 1..=34 {
         let long = "The gate ran on two machines and both agree with the reading of this morning. ".repeat(20);
         served.append("alpha", &row(i, if i % 2 == 0 { "seat-one" } else { "seat-two" }, if i % 7 == 0 { &long } else { "a short line of work" }));
@@ -1560,8 +1568,9 @@ fn every_page_reads_on_a_phone_and_a_tablet() {
 
 #[test]
 fn a_phone_is_offered_the_home_screen_and_never_after_a_no() {
+    let rule = format!("--host-resolver-rules=MAP {HUB} {HUB_AT}");
     // skip-vacuity-allow: as above, never in a fab job
-    let Some(mut p) = Page::launch("a_phone_is_offered_the_home_screen_and_never_after_a_no") else { return };
+    let Some(mut p) = Page::launch_with("a_phone_is_offered_the_home_screen_and_never_after_a_no", &[&rule]) else { return };
     let s = estate("small");
     s.sign_in(&mut p);
     p.size(390, 844);
@@ -1624,6 +1633,27 @@ fn a_phone_is_offered_the_home_screen_and_never_after_a_no() {
         assert_eq!(p.js("document.querySelector('header').offsetHeight"), header, "the header after a tap");
         p.call("Page.removeScriptToEvaluateOnNewDocument", json!({"identifier": script["identifier"]}));
     }
+
+    p.call("Emulation.setUserAgentOverride", json!({"userAgent": "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36"}));
+    p.js("localStorage.clear()");
+    let secure = estate_tls("install-plain");
+    assert!(secure.tailnet_door(), "the tailnet door opens on {HUB_AT}:{}", secure.port);
+    secure.sign_in_as_device(&mut p);
+    p.open(&secure.at(Door::Device, "/on-you"));
+    assert!(p.is(&format!("({CARD}?.textContent || '').includes('This address is not secure') && {CARD}?.querySelector('a.button')?.textContent === 'Open the secure page'")),
+        "the plain address names the secure page: {}", p.js("document.body.innerText"));
+    let secure_page = format!("https://{HUB}:7443/on-you");
+    assert!(p.is(&format!("document.querySelector('#install a.button')?.getAttribute('href') === '{secure_page}'")),
+        "the link is the same page on the secure door: {}", p.js("document.querySelector('#install a.button')?.outerHTML"));
+    assert!(p.mouse("#install button", true) && p.is(NONE), "No thanks takes it away");
+    p.open(&secure.at(Door::Device, "/on-you"));
+    assert!(p.is(NONE), "back after No thanks on the plain address");
+
+    let plain = estate("install-plain-off");
+    assert!(plain.tailnet_door(), "the tailnet door opens on {HUB_AT}:{}", plain.port);
+    plain.sign_in_as_device(&mut p);
+    p.open(&plain.at(Door::Device, "/on-you"));
+    assert!(p.is(NONE), "no secure door configured: no card, no link");
 }
 
 /// An agent with a record and one answer in its own transcript.
@@ -2373,6 +2403,43 @@ fn by_place_tab_groups_machines_quiet_first_and_fits_390_and_1440() {
             p.is("![...document.scripts].some(s => (s.src || '').includes('village') || (s.src || '').includes('three'))"),
             "{w}: Slice 1 loads no village JS"
         );
+    }
+}
+
+#[test]
+fn village_tab_renders_in_chromium_without_errors_at_390_and_1440() {
+    // skip-vacuity-allow: real-browser check, skipped only where no headless Chromium is installed
+    let Some(mut p) = Page::launch_with("village_tab_renders_in_chromium_without_errors_at_390_and_1440", &["--use-gl=angle", "--use-angle=swiftshader", "--enable-unsafe-swiftshader"]) else { return };
+    let root = new_root("village-live");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+    for dir in ["_global", "seats"] { std::fs::create_dir_all(root.join(dir)).unwrap(); }
+    std::fs::write(root.join("_global/capacity.json"), json!({"at": now, "basis": "fab", "nodes": [
+        {"host": "local", "executor": "local", "also": "hub-box", "state": "UP", "probe": {"load": 2.4}, "ram": {"free_gb": 64.0}},
+        {"host": "quiet-box", "state": "UP", "probe": {"load": 0.2}, "ram": {"free_gb": 32.0}},
+    ]}).to_string()).unwrap();
+    for rec in [
+        json!({"seat": "hub-active", "state": "Working", "project": "fleet", "family": "claude", "updated": now}),
+        json!({"seat": "quiet-one", "state": "Asleep", "project": "fleet", "family": "codex", "machine": "quiet-box", "avatar": "owl", "tint": "9a6bd0", "updated": now - 7200.0}),
+    ] { std::fs::write(root.join(format!("seats/{}.json", rec["seat"].as_str().unwrap())), rec.to_string()).unwrap(); }
+    let s = estate_over(root.clone());
+    s.sign_in(&mut p);
+    p.size(390, 844);
+    p.open(&s.url("/seats?tab=village"));
+    assert!(p.is("!document.getElementById('village-canvas') && !performance.getEntriesByType('resource').some(r => r.name.includes('/village/') || r.name.includes('/api/world'))"), "off loads zero village bytes");
+    std::fs::write(root.join("_global/settings.json"), r#"{"console.village":true}"#).unwrap();
+    let pics = std::env::var_os("CONSOLE_PICTURES").map(PathBuf::from);
+    if let Some(dir) = &pics { std::fs::create_dir_all(dir).unwrap(); }
+    for (w, h) in [(390, 844), (1440, 900)] {
+        p.size(w, h);
+        p.open(&s.url("/seats?tab=village"));
+        assert!(p.within(STEP, "window.__commons && window.__commons.houses && window.__commons.houses.size >= 2 && document.querySelector('#village-canvas canvas')"), "{w}: village mounted houses");
+        let bad = p.js("performance.getEntriesByType('resource').filter(r => r.responseStatus >= 400).map(r => r.responseStatus + ' ' + r.name)");
+        assert_eq!(bad, json!([]), "{w}: failed village requests: {bad}");
+        assert!(p.is("document.getElementById('error-ribbon').classList.contains('hidden')"), "{w}: error ribbon visible: {}", p.js("document.getElementById('error-ribbon').textContent"));
+        assert!(p.is("document.documentElement.scrollWidth <= innerWidth"), "{w}: horizontal overflow");
+        if let Some(dir) = &pics { p.picture(&dir.join(format!("village-{w}x{h}.png"))); }
+        let geo = p.js("(() => { const b = document.querySelector('header.bar').getBoundingClientRect(), st = document.getElementById('village-stage').getBoundingClientRect(), cv = document.querySelector('#village-canvas canvas').getBoundingClientRect(); return { ok: b.height > 20 && b.bottom <= st.top + 1 && st.height >= 380 && cv.width > 200 && cv.height >= 380 && cv.bottom <= st.bottom + 2, b: { t: b.top, b: b.bottom, h: b.height }, st: { t: st.top, b: st.bottom, w: st.width, h: st.height }, cv: { t: cv.top, b: cv.bottom, w: cv.width, h: cv.height } }; })()");
+        assert_eq!(geo["ok"], json!(true), "{w}: stage/header geometry wrong: {geo}");
     }
 }
 

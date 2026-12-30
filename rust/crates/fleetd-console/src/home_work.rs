@@ -355,7 +355,7 @@ fn page_fact(store: &BackingStore, cache: &crate::cache::PageCache, settings: &C
     fold(doc)
 }
 
-const NO_AI_ACCOUNT: &str = "no AI account is set up";
+const NO_AI_ACCOUNT: &str = "no AI account read yet";
 
 fn reboot_fact(store: &BackingStore) -> Value {
     match read_json_document(&store.global_path("reboot-plan.json"), store.limits().max_json_document_bytes) {
@@ -793,7 +793,7 @@ fn ai_left(supply: &Value, settings: &ConsoleSettings, now: f64) -> Vec<String> 
     let in_use = supply["families"].as_array().map_or(&[][..], Vec::as_slice);
     let main = [&supply["claude"], &supply["shared"]].into_iter().find(|p| p["share_pct"].is_number());
     let shown: Vec<&Value> = if in_use.is_empty() { main.into_iter().collect() } else { in_use.iter().collect() };
-    if shown.is_empty() { return vec![link("no AI plan could be read")]; }
+    if shown.is_empty() { return vec![link(NO_AI_ACCOUNT)]; }
     shown.into_iter().map(|p| {
         let refill = match p["refill_at"].as_f64() {
             Some(at) => format!(", refills {}", crate::decisions::owner_when(&(at as i64).to_string(), &crate::decisions::owner_zone(settings), now as i64)),
@@ -872,7 +872,7 @@ fn draw_now(f: &Map<String, Value>, settings: &ConsoleSettings, now: f64) -> Str
         if n(&s["pools"]) == 0 { return ("none yet".into(), format!("{NO_AI_ACCOUNT}{held}"), false); }
         let share = |p: &Value| p["share_pct"].as_f64();
         // The pool that carries the work first; the lowest one in use only when it is another and lower.
-        let Some(main) = [&s["claude"], &s["shared"]].into_iter().find(|p| share(p).is_some()) else { return ("not read".into(), format!("no AI plan could be read{held}"), true) };
+        let Some(main) = [&s["claude"], &s["shared"]].into_iter().find(|p| share(p).is_some()) else { return ("not read".into(), format!("{NO_AI_ACCOUNT}{held}"), true) };
         let (left, name) = (share(main).unwrap_or(0.0), str_of(main, "name"));
         let low = share(&s["lowest"]).filter(|low| *low < left && str_of(&s["lowest"], "name") != name);
         let of = format!("of {}", plan_name(name));
@@ -1102,7 +1102,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
                     format!(r#"<p><a class="button" href="{}">Resume</a> <a class="button" href="{}">Archive</a></p>"#, esc(&href), esc(&format!("{href}&action=archive#act")))
                 });
                 format!(r#"<div class="node"><h3>{} <span class="pill {tone}">{}</span></h3><p class="sub">{}</p>{act}</div>"#,
-                    esc(seat), esc(crate::pages_people_trace::state_shown(state, r)), esc(&str_of(r, "reason").chars().take(240).collect::<String>()))
+                    esc(seat), esc(crate::pages_people_trace::state_shown(state, r)), esc(&crate::seat_rest::stopped(str_of(r, "reason")).unwrap_or_else(|| str_of(r, "reason").to_string()).chars().take(240).collect::<String>()))
             }).collect();
             let gone = down.len() - resting;
             let rest = if resting > 0 { format!("; {resting} at rest beside them") } else { String::new() };
@@ -1111,7 +1111,7 @@ fn draw_all_tiles(data: &PageData, door: Option<&str>, signed_in: bool) -> Strin
             let (head, says) = if gone == 0 {
                 ("Agents at rest", format!("{resting} that {} nothing until their rest ends{pace_note}", if resting == 1 { "answers" } else { "answer" }))
             } else {
-                ("Agents down", format!("{gone} meant to be awake with no process{rest}"))
+                ("Agents down", format!("{gone} whose program ended and nobody stopped{rest}"))
             };
             cards.push_str(&format!(r#"<h2>{head} <small>{says}; each opens its page</small></h2><div class="nodes">{each}</div>"#));
             if door.is_none() {

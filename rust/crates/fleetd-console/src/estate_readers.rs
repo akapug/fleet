@@ -839,9 +839,10 @@ pub(crate) fn read_guards(store: &BackingStore, decisions: Option<&crate::decisi
     doc["turn"] = settings.get(crate::guards_page::TURN_KEY).cloned().unwrap_or(Value::Null);
     doc["guest"] = settings.get(crate::guards_page::GUEST_KEY).cloned().unwrap_or(Value::Null);
     doc["grant_scope"] = settings.get(crate::guards_page::GRANT_SCOPE_KEY).cloned().unwrap_or(Value::Null);
+    doc["paths"] = settings.get(crate::guards_page::PATHS_KEY).cloned().unwrap_or(Value::Null);
     let product = decisions.and_then(|d| crate::owner_writes::settings_product(d).ok());
     let end = |key| product.as_ref().and_then(|p| crate::guards_page::key_end(p, key));
-    doc["ends"] = json!({"modes": end(fleetd_infra::guardmodes::KEY), "turn": end(crate::guards_page::TURN_KEY), "guest": end(crate::guards_page::GUEST_KEY), "machines": end(crate::guards_page::HOSTS_KEY), "grant_scope": end(crate::guards_page::GRANT_SCOPE_KEY), "trust": end(fleetd_seats::cliprompt::KEY)});
+    doc["ends"] = json!({"modes": end(fleetd_infra::guardmodes::KEY), "turn": end(crate::guards_page::TURN_KEY), "guest": end(crate::guards_page::GUEST_KEY), "machines": end(crate::guards_page::HOSTS_KEY), "grant_scope": end(crate::guards_page::GRANT_SCOPE_KEY), "paths": end(crate::guards_page::PATHS_KEY), "trust": end(fleetd_seats::cliprompt::KEY)});
     doc["trust"] = crate::guards_page::read_trust(product.as_ref());
     doc["machines"] = Value::Array(crate::guards_page::read_machines(&store.global_dir(), settings.get(crate::guards_page::HOSTS_KEY)));
     doc["outward"] = decisions.map_or_else(|| Value::from("this door has no card record"), |d| crate::outward::read(d).map_or_else(Value::from, Value::from));

@@ -309,7 +309,7 @@ impl OwnerDoor {
 
     fn get(&self, path: &str, query: &Map<String, Value>, req: &HttpRequest, host: &str) -> HttpResponse {
         match path {
-            "/auth" => self.auth_get(query, host),
+            "/auth" => self.auth_get(query, req, host),
             "/" | "/forms" => self.door_page(query, req, host),
             _ if KNOWN_GET_API_ENDPOINTS.contains(&path) => {
                 // They answer from the owner's own files, so all of them are his; nothing probes one.
@@ -328,12 +328,12 @@ impl OwnerDoor {
 
     /// GET /auth: spend the one-use exchange token or handoff code, mint a
     /// session, land on the console (or a local `next`).
-    fn auth_get(&self, query: &Map<String, Value>, host: &str) -> HttpResponse {
+    fn auth_get(&self, query: &Map<String, Value>, req: &HttpRequest, host: &str) -> HttpResponse {
         let tok = query.get("token").and_then(Value::as_str).unwrap_or("");
         let once = query.get("once").and_then(Value::as_str).unwrap_or("");
         let spent = (!tok.is_empty() && self.take_exchange(tok)) || (!once.is_empty() && self.take_handoff(once));
         if !spent {
-            return json_err(403, "expired, spent or invalid sign-in token");
+            return self.spent_link(req, host);
         }
         let cookie = match self.mint_session_cookie() {
             Ok(c) => c,
@@ -344,6 +344,17 @@ impl OwnerDoor {
             None => self.console_url_on(host).unwrap_or_else(|| "/".to_owned()),
         };
         redirect_302(b"ok\n", format!("Location: {location}\r\nSet-Cookie: {cookie}\r\n"))
+    }
+
+    /// A sign-in link that signs nobody in. A browser gets a page that names the way on, a program the JSON it had; the
+    /// same for every link, so it tells nothing about whether one like it was ever made.
+    fn spent_link(&self, req: &HttpRequest, host: &str) -> HttpResponse {
+        if !req.header("accept").is_some_and(|a| a.contains("text/html")) {
+            return json_err(403, "expired, spent or invalid sign-in token");
+        }
+        let main = r#"<section class="asked-form"><h2>This sign-in link no longer works</h2><p>A link signs in once, and only for a short while.</p><p>Run <code>fleet door</code> again on that computer and open the new link.</p></section>"#;
+        let page = crate::render::door_shell("Sign-in link", &self.console_url_on(host).unwrap_or_default(), main);
+        HttpResponse { status: 403, ..html_ok(page) }
     }
 
     /// `OwnerWeb.base_url`: the door's own canonical loopback address.

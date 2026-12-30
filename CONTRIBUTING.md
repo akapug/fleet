@@ -61,7 +61,7 @@ flowchart LR
 | `rules/` | hook rules (TypeScript), listed in `rules/files.txt` |
 | `culture/`, `contrib/cultures/` | rule sets and team styles. `plain`, seven short engineering rules, is the default |
 | `docs/` | guides for people who use Fleet |
-| `go/kept-client/routes.json` | the route table: one entry per `fleet` and `fab` command. `scripts/routes-client` makes the small copy an installed client reads |
+| `go/kept-client/routes.json` | the route table for routed `fleet` and `fab` commands (a few commands, such as `fab init-local`, are handled directly in Go in `go/client/cmd/fleet/route.go`). `scripts/routes-client` makes the small copy an installed client reads |
 | `ledger/` | the JSONL tables the server embeds at build time: routes, jobs and verbs, settings and verbs, one per duty |
 | `checks/` | the push scan the Git hooks run (`checks --pushed`), its policy in `settings.json`, and the budgets the server's build-time wiring check reads; the rest of the internal checks stay out of this copy |
 | `blackbox/` | one expected-answer fixture the chat boundary lib tests read at build time; the other recordings stay out of this copy |
@@ -83,7 +83,23 @@ The full development test suites are kept with the private sources; this copy sh
 
 Add `--nocapture` to see its output. The test builds Fab first, which takes a few minutes the first time.
 
-The same checks through an installed Fleet: after `sh scripts/install` and starting `fleetd`, set up Fab once with `fab init-local`, then run a command in a clean copy of your commit with `fab test -- <your test command>`. `fab test -- sh -c 'echo hello from fab'` prints `hello from fab` when Fab works. To see a job's log, read its id from `fab job list` and print it with `fab logs <job id>`.
+The same checks through an installed Fleet: after `sh scripts/install` and starting `fleetd`, set up Fab once with `fab init-local`, then run a command in an isolated copy of your working tree (including uncommitted changes; pass `--no-snapshot` or `--ref HEAD` to test committed files only) with `fab test -- <your test command>`. `fab test -- sh -c 'echo hello from fab'` prints `hello from fab` when Fab works. To see a job's log, read its id from `fab job list` and print it with `fab logs <job id>`.
+
+## Retire a setting
+
+A setting is retired by moving its line from `keys` to `retired` in
+`rust/crates/fleetd-store/src/settings/shipped_fleet.json` (or `shipped_fab.json`) and taking out its reader.
+
+Before you retire a key, `git grep` it in the public notes and docs too:
+
+```sh
+git grep -n "some.setting.key" -- README.md docs export culture
+```
+
+A key a public page names as coming or staying is not retired without a new public note saying so. A promise on a
+release page is a promise to whoever installed that version, and a setting that disappears without a word reads as one
+that never worked. When the key is back, its shipped default is the value the inlined constant already carried, so
+nobody who sets nothing changes.
 
 ## Change the command line
 

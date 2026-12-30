@@ -152,7 +152,7 @@ pub(crate) use start::{GuideRender, project_mcp, render_guide_with};
 pub use start::{project_key_from_global, TRUST_STOP};
 pub use chart::plain as right_in_plain_words;
 use start::{
-    DutyRecipeSettings, HomePrep, StartAsker, StartMode, StartReq, account_at_start, build_start, catalog_record, confirm_and_record, fab_home, homeless_claude, into_its_pane, paid_start_refusal, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
+    DutyRecipeSettings, HomePrep, StartAsker, StartMode, StartReq, account_at_start, build_start, catalog_record, confirm_and_record, fab_home, homeless_claude, into_its_pane, isolated_seat_refusal, paid_start_refusal, pane_quota_line, placed, prepare_home, published_session, registry_json, seat_recipe, seat_start_verb, standing_card, start_role
 };
 /// The end `fleet stop` gives one agent: `fleet seat stop`'s own, with no row for whoever opened it, as a start is owed.
 pub(crate) fn end_for_stop(duty: &SeatsDuty, seat: &str, record: &serde_json::Map<String, serde_json::Value>) -> Result<Option<Vec<String>>, String> {
@@ -2054,6 +2054,8 @@ mod wall_door_meter_tests;
 mod hand_wall_tests;
 #[cfg(test)]
 mod owner_name_tests;
+#[cfg(test)]
+mod isolated_seats_tests;
 
 #[cfg(test)]
 mod wall_memory {
@@ -5288,6 +5290,22 @@ mod relaunch_tests {
         env.host.seen.lock().unwrap().screen = format!("────────\n❯ {line}\n────────\n");
         assert!(env.wait_seen(Duration::from_secs(10), |s| s.events.iter().any(|e| e == "send \"\" enter=true")),
             "its Enter was not typed again: {:?}", env.events());
+    }
+
+    /// A person's first message lay 2 min 27 s.
+    #[test]
+    fn a_first_turn_over_before_a_look_holds_nothing_back() {
+        let mut env = pi("pi-short-turn", json!({"beacons.rearm_verify_s": 30}));
+        env.duty.timings.pane_busy_s = Some(20.0); // Fifteen of these pass what a test waits.
+        turn_ended(&env);
+        let line = "read your room and answer what is asked of you there";
+        let (rc, text) = env.relaunch(&["--now", "--first-turn", line]);
+        assert_eq!(rc, 0, "{text} {:?}", env.events());
+        assert!(env.wait_seen(crate::testwait::HANG, |s| s.events.iter().any(|e| e.contains(line))), "never typed: {:?}", env.events());
+        env.host.seen.lock().unwrap().screen = format!("❯ {line}\n\nready\n\n────────\n❯ \n────────\n");
+        let log = env.root.join("_global/fleetd-front/seats/me.relaunch.log");
+        crate::testwait::until("the first turn is let go", || fs::read_to_string(&log).unwrap_or_default().contains("first turn typed into pane"));
+        assert!(!env.events().iter().any(|e| e == "send \"\" enter=true"), "an Enter into an empty box: {:?}", env.events());
     }
 
     #[test]

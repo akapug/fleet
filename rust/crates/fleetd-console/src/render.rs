@@ -129,7 +129,7 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
         Entry::Hub(base, None) => {
             let url = hub_on_you(base, card);
             let (href, text) = (esc(&url), break_url(&url));
-            format!(r#"<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2><p>This window is drawn on the hub, the computer fleet runs on, so it only reads. Open <a href="{href}" rel="noreferrer">{text}</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
+            format!(r#"<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2><p>This window is drawn on the computer fleet runs on, so it only reads. Open <a href="{href}" rel="noreferrer">{text}</a> in your laptop’s or phone’s own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there.</p>"#)
         }
         Entry::Hub(base, Some(ttl)) => {
             let url = hub_on_you(base, card);
@@ -137,7 +137,7 @@ pub(crate) fn sign_in_card(entry: Entry<'_>, card: Option<&str>) -> String {
             let span = match ttl { 0 => window_span(0), n => format!("for {}", window_span(n)) };
             return format!(r#"<section class="signin window" id="sign-in"><div class="windows" id="hub-window"><p role="status">Reading only.</p>
                 <button type="button" data-win id="ask-window">Sign in</button><button type="button" data-win id="use-window" hidden>Use my approved window here</button><button type="button" data-win id="check-window" hidden>Check approval</button><span class="remaining"></span>
-                <details><summary>How</summary><p>Press <strong>Sign in</strong>, then approve this window from your phone or laptop. It lasts {span}. This window is drawn on the hub, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
+                <details><summary>How</summary><p>Press <strong>Sign in</strong>, then approve this window from your phone or laptop. It lasts {span}. This window is drawn on the computer fleet runs on, so it only reads until you approve it. On your phone or laptop, open <a href="{href}" rel="noreferrer">{text}</a> in its own browser, not in an Orca tab, and press <strong>Sign in on this device</strong> there. Open <strong>Windows</strong> at the foot of the page and approve only if the code and address match. Then come back here and press <strong>Check approval</strong>.</p></details></div></section>"#);
         }
         Entry::Here => r#"<h2>Fleet runs the AI agents that work for you. Sign in to answer what they ask.</h2><p>Run <code>fleet door</code> <button type="button" data-win id="copy-door">Copy command</button> in a terminal on this computer and open the private link it prints in this browser. Anyone with that link can sign in, so don’t share it.</p>"#.to_owned(),
     };
@@ -183,8 +183,8 @@ pub(crate) fn away_line(device: bool, away: Option<&str>) -> String {
     }
     if device {
         out.push_str(r#"<details class="windows" id="device-windows"><summary data-win>Windows</summary>
-            <p>Compare the code and address with the window on the hub. Decline if either differs or you didn’t ask.</p>
-            <p><strong>Other programs on the hub could read data in this tab and drive this window.</strong> Chat and everyday answers only. No grants.</p>
+            <p>Compare the code and address with the window that asks. Decline if either differs or you didn’t ask.</p>
+            <p><strong>Other programs on the computer fleet runs on could read data in this tab and drive this window.</strong> Chat and everyday answers only. No grants.</p>
             <div role="status"></div><button type="button" data-win id="refresh-windows">Refresh windows</button></details>"#);
     }
     out
@@ -292,11 +292,26 @@ pub fn render_html_with_meta(
     let asked = crate::http::sheet(page);
     let inline: &str = if asked.is_empty() { opts.style } else { "" };
     let mode = if opts.advanced { "advanced" } else { "basic" };
+    let hub_https = meta.hub_https.filter(|s| s.starts_with("https://") && s.len() > "https://".len());
     // Every import on the page, and in what it imports, is asked for where the browser keeps it (crate::http::ASSETS_AT).
+    // Non-village pages carry only `/` -> `ASSETS_AT/` (keeping `/on-you` under its 8,192-byte script bar while still
+    // letting `console_voice.js` and dynamic `/console_*.js` imports resolve). Only the Village tab adds `/v/` -> `/v/`
+    // (longest-prefix wins over `/` so village modules under `VILLAGE_AT` and their `./` imports stay under `/v/`) and
+    // `"three"`, so pages with `console.village` off carry zero extra importmap bytes and zero mention of three.js.
+    let mut imports = Map::new();
+    imports.insert("/".into(), Value::String(format!("{}/", *crate::http::ASSETS_AT)));
+    if opts.main.is_some_and(|m| m.contains(r#"<div class="vl" data-view="village">"#)) {
+        imports.insert("/v/".into(), Value::String("/v/".into()));
+        imports.insert(
+            "three".into(),
+            Value::String(format!("{}/village/vendor/three.module.js", *crate::http::assets::VILLAGE_AT)),
+        );
+    }
     let _ = write!(html, "{} - fleet</title><script type=\"importmap\">{}</script><style>{}{}{}{}{home_css}{}</style>{}</head><body class=\"{mode}\" data-mentions=\"{mentions}\" data-unread=\"{unread}\"",
-        esc(page.title), serde_json::json!({"imports": {"/": format!("{}/", *crate::http::ASSETS_AT)}}), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), inline, theme.css, asked);
+        esc(page.title), serde_json::json!({"imports": imports}), CSS.as_str(), column_css(settings), PALETTE_CSS.as_str(), inline, theme.css, asked);
     if let Some(token) = opts.write_token { let _ = write!(html, " data-key=\"{}\" data-rel=\"{}\"", esc(token), esc(&RELEASE)); }
     if opts.read_only { html.push_str(" data-readonly=\"1\""); }
+    if let (true, Some(base)) = (meta.tailnet_http, hub_https) { let _ = write!(html, " data-secure=\"{}\"", esc(base)); }
     html.push_str("><header class=\"bar\">");
     let brand = &crate::navplan::ROWS[0];
     let _ = write!(html, "<a class=\"brand{}\" href=\"{}\">fleet</a>", if brand.holds(page.key) { " on" } else { "" }, brand.path(false));
@@ -322,7 +337,6 @@ pub fn render_html_with_meta(
         html.insert_str(at + " not loaded".len(), &format!(": {}{more}", esc(first)));
     }
     html.push_str("</span></header>");
-    let hub_https = meta.hub_https.filter(|s| s.starts_with("https://") && s.len() > "https://".len());
     // How the page got here is for whoever wonders about the browser's warning: folded, last on Settings.
     let mut foot = String::new();
     if meta.tailnet_http && page.key == "settings" {

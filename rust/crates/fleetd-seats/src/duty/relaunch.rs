@@ -802,6 +802,7 @@ fn relaunch_asked(duty: &SeatsDuty, call: &Call<'_>, rest: &[String], answer: Re
         more: (bools.contains("--node-local") || super::noderelaunch::WIRE.iter().any(|word| flags.contains_key(word))).then_some("a word of the wire between two computers"),
     };
     if let Err(ans) = require_act(duty, call, "fleet seat relaunch", "relaunch", seat, &record, &beyond) { return ans; }
+    if let Err(why) = isolated_seat_refusal(duty, seat, "fleet seat relaunch") { return CliAnswer::refuse(1, why); }
     if let Err(why) = paid_start_refusal(duty, &record, "fleet seat relaunch") { return CliAnswer::refuse(1, why); }
     // An ask whose stop is done was let past before that stop: its seat is never left down by the same question.
     let queued_by = (call.caller_text("name") == Some(crate::waketick::SENDER)).then(|| crate::relaunchqueue::read(&duty.state_root.join("seats"), seat)).flatten()
@@ -1932,25 +1933,37 @@ pub(super) fn arm_typed_turn(duty: &SeatsDuty, seat: &str, handle: &str, turn: &
     arm_typed_turn_for(duty, seat, handle, turn, None)
 }
 
-/// The looks at a typed first turn after it went in, one each `pane_busy_s`.
-const TAKEN_LOOKS: u32 = 15;
+/// The looks at a typed first turn after it went in: soon after it at first, then one each `pane_busy_s`.
+const TAKEN_LOOKS: u32 = 18;
 
 /// THE ENTER OF A FIRST TURN CAN BE LOST where the program draws late: the box read right after the line is still
 /// empty, reads as taken, and the line then stands there; the next line goes in glued to it, or the agent never
 /// begins. Until its turn runs, look again: a box that holds our line and nothing else gets its Enter. The text is
-/// never typed twice. The seat's pane queue stays held meanwhile.
-fn see_it_taken(duty: &SeatsDuty, seat: &str, pane: &str, line: &str, look: std::time::Duration) {
-    let named = duty.register().get_map(seat).ok().flatten().and_then(|r| r.get("pane_host").and_then(Value::as_str).map(str::to_owned));
-    let Ok(host) = resolve_host(duty, named.as_deref(), "type") else { return };
+/// never typed twice. The seat's pane queue stays held meanwhile, so what somebody writes to the agent waits: a
+/// turn shorter than a look is told by the line standing in the talk, with something under it that was not there
+/// `before`.
+fn see_it_taken(duty: &SeatsDuty, seat: &str, pane: &str, line: &str, look: std::time::Duration, before: Option<String>) {
+    let Some(host) = host_named(duty, seat) else { return };
+    let mut wait = look / 10;
     for _ in 0..TAKEN_LOOKS {
-        std::thread::sleep(look);
+        std::thread::sleep(wait);
+        wait = (wait * 2).min(look);
         if duty.watches().is_stopping() || duty.verdict(seat).is_ok_and(|(_, f)| f.turn.as_word().is_some_and(|w| w != crate::state::TURN_BETWEEN)) {
             return;
         }
-        if host.tail(pane, crate::host::SUBMIT_TAIL_LINES).is_ok_and(|screen| crate::host::box_is_only(&screen, line)) && host.send(pane, "", true).is_err() {
+        let Ok(screen) = host.tail(pane, crate::host::SUBMIT_TAIL_LINES) else { continue };
+        if crate::host::box_is_only(&screen, line) {
+            if host.send(pane, "", true).is_err() { return; }
+        } else if crate::host::under_line(&screen, line).is_some_and(|under| Some(under) != before) {
             return;
         }
     }
+}
+
+/// The host of the seat's pane, as its record names it.
+fn host_named(duty: &SeatsDuty, seat: &str) -> Option<Box<dyn crate::host::PaneHost>> {
+    let named = duty.register().get_map(seat).ok().flatten().and_then(|r| r.get("pane_host").and_then(Value::as_str).map(str::to_owned));
+    resolve_host(duty, named.as_deref(), "type").ok()
 }
 
 /// A recovered opening beside a live old window has two mains. Even a waiter younger than both
@@ -1993,6 +2006,7 @@ fn arm_typed_turn_for(duty: &SeatsDuty, seat: &str, handle: &str, turn: &str, re
         move |text: &str, _row: &str| {
             // The typer resolves the seat again. Exclude another local start between
             // the last identity check and that lookup, including same-handle reuse.
+            let before = host_named(&d, &s).and_then(|host| host.tail(&h, crate::host::SUBMIT_TAIL_LINES).ok()).and_then(|screen| crate::host::under_line(&screen, text));
             let typed = {
                 let _held = d.hold_relaunch(&s, "first turn")?;
                 if !launch_still_bound(&d, &s, &h, at) { return Err("the launch changed".into()); }
@@ -2000,7 +2014,7 @@ fn arm_typed_turn_for(duty: &SeatsDuty, seat: &str, handle: &str, turn: &str, re
             };
             match typed {
                 TypeAs::Sent(pane) => {
-                    see_it_taken(&d, &s, &pane, text, look);
+                    see_it_taken(&d, &s, &pane, text, look, before);
                     Ok(())
                 }
                 TypeAs::Held(w) | TypeAs::Refused(w) => Err(w),

@@ -74,6 +74,8 @@ pub struct Item {
     pub at: i64,
     /// The second its agent was done with it without a word; 0 for not yet.
     pub read: i64,
+    /// The room has heard that its agent shows no work: said once a question, in whatever words it has later.
+    pub quiet: bool,
     /// Tries that did not become a row, and no try before this second.
     pub tries: u32,
     pub not_before: i64,

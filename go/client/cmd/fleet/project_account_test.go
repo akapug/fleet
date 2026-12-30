@@ -24,6 +24,21 @@ func TestAKeyTypedAsAWordIsNotSent(t *testing.T) {
 	}
 }
 
+// danger: reached-people: who only names a new caller of a room he joined is asked for a key he no longer has, and
+// not told that Enter keeps it.
+func TestASecondJoinIsToldThatEnterKeepsTheKey(t *testing.T) {
+	const kept = "if the project is in this room already, press Enter and the key it has stays"
+	for line, says := range map[string]bool{
+		"https://home.example.org alpha":                    false,
+		"https://home.example.org alpha callers=github:mia": true,
+	} {
+		ask := asksProjectKey(append([]string{"room", "join"}, strings.Fields(line)...))
+		if !strings.Contains(ask, "it is not shown") || strings.Contains(ask, kept) != says {
+			t.Errorf("%s: asks %q", line, ask)
+		}
+	}
+}
+
 // danger: secret: the key of a room typed as a word goes to the server, and into what keeps the words of a call.
 func TestARoomsKeyTypedAsAWordIsNotSent(t *testing.T) {
 	token := strings.Repeat("0123456789abcdef", 4)

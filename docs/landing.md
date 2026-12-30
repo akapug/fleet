@@ -27,6 +27,7 @@ A project you add now has its tests behind `main`. You start nothing for it: `fl
 |---|---|---|
 | `Cargo.toml` | `cargo check` | `cargo test` |
 | `go.mod` | `go vet` | `go test` |
+| `Gemfile` | Ruby syntax compile check | `bundle exec rspec` or `bundle exec rake test` |
 | `package.json` | its type check, `tsc` or `build` script | its `test` script |
 | a Python project | `mypy`, `pyright` or `compileall` | `pytest` or `unittest` |
 | `Makefile`, `justfile` | `check` | `test` |

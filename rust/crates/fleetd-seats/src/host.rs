@@ -1230,9 +1230,23 @@ pub fn holds_line(screen: &str, line: &str) -> Option<bool> {
 /// Whether the input box on `screen` holds `line` and nothing else: every character in it is the line's (or it is the paste
 /// placeholder), so an Enter there sends no words of a person's.
 pub(crate) fn box_is_only(screen: &str, line: &str) -> bool {
-    let squeeze = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
     let Some(held) = claude_box(screen).or_else(|| orca::screen_box(screen)) else { return false };
     text_is_line(&held, line) && (squeeze(&held).starts_with("[Pastedtext#") || squeeze(line).contains(&squeeze(&held)))
+}
+
+fn squeeze(s: &str) -> String { s.chars().filter(|c| !c.is_whitespace()).collect() }
+
+/// What stands on `screen` under the last row that is a piece of `line`, wide enough to be no chance: None while no row is.
+/// A program draws a line it took into its talk, wrapped, behind a mark of its own; a panel beside it stands after a gap.
+pub(crate) fn under_line(screen: &str, line: &str) -> Option<String> {
+    let line = squeeze(line);
+    let enough = line.chars().count().min(24);
+    let rows: Vec<&str> = screen.lines().collect();
+    let last = rows.iter().rposition(|row| {
+        let row = squeeze(row.trim_start_matches(|c: char| !c.is_alphanumeric()).split("   ").next().unwrap_or_default());
+        row.chars().count() >= enough && line.contains(&row)
+    })?;
+    Some(rows[last + 1..].join("\n"))
 }
 
 /// Whether `held`, a box's text, is `line` or the program's paste placeholder for it.
@@ -7290,5 +7304,13 @@ mod box_is_only_tests {
             assert!(super::box_is_only(screen, line), "our line stands there and was not read: {screen}");
             assert!(!super::box_is_only(&screen.replace("it names.", "it names. and my own words"), line), "a person's words beside it: {screen}");
         }
+    }
+
+    #[test]
+    fn a_line_in_the_talk_is_found_with_what_stands_under_it() {
+        let line = "Back after a restart of your process. Arm no inbox beacon: fleet wakes you through your pane. Then read your room.";
+        let talk = "  ┃\n  ┃  Back after a restart of your process. Arm no inbox beacon: fleet wakes            Context\n  ┃  you through your pane. Then read your room.\n  ┃\n\n     ready\n\n  ┃\n  ┃  Build auto\n";
+        assert!(super::under_line(talk, line).is_some_and(|under| under.contains("ready") && !under.contains("Then read")));
+        assert_eq!(super::under_line("  ┃\n  ┃  your\n  ┃  Build auto · qwen4\n     read your mail\n", line), None, "a word or two is chance");
     }
 }

@@ -329,6 +329,8 @@ pub struct Merger {
     git: Mutex<Option<Open>>,
     look: Mutex<Option<Look>>,
     history: Mutex<memory::History>,
+    /// The last main whose every object was seen in the store, where a git was killed in it ([Self::whole]).
+    whole: Mutex<Option<Oid>>,
     temp: AtomicU64,
     /// Whether `git merge-tree --stdin` was found to answer only when its input ends: then each merge is a process of its own.
     merge_eof: AtomicBool,
@@ -595,6 +597,7 @@ impl Merger {
             git: Mutex::new(None),
             look: Mutex::new(None),
             history: Mutex::default(),
+            whole: Mutex::default(),
             temp: AtomicU64::new(0),
             merge_eof: AtomicBool::new(false),
             attr_git: AtomicU8::new(0),
@@ -1405,14 +1408,38 @@ impl Merger {
                 };
                 let line = String::from_utf8_lossy(&out).trim().to_string();
                 let head = oid(line.split_whitespace().next().unwrap_or_default())?;
-                if self.known(&format!("{head}^{{commit}}"))?.is_none() {
+                if !self.whole(&head)? {
                     self.git(&["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", remote, &trunk])?;
+                    *held(&self.whole) = Some(head.clone());
                 }
                 head
             }
         };
         self.observe_main(seq, &head);
         Ok(head)
+    }
+
+    /// Whether the store has this commit of main with all it names. A git that is killed as it moves in what it fetched leaves
+    /// the commit without its files, and its folder beside the objects: only then git is asked to follow every name.
+    fn whole(&self, head: &Oid) -> Said<bool> {
+        if self.known(&format!("{head}^{{commit}}"))?.is_none() {
+            return Ok(false);
+        }
+        let store = &self.repo.store;
+        let objects = [store.join(".git/objects"), store.join("objects")];
+        // fail-open-allow: one of the two is never there, and a store that does not read is named by the next git
+        let cut_short = objects.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).flatten().flatten().any(|e| e.file_name().to_string_lossy().starts_with("tmp_objdir-"));
+        if !cut_short || held(&self.whole).as_ref() == Some(head) {
+            return Ok(true);
+        }
+        let last = held(&self.whole).clone();
+        let mut ask = vec!["rev-list", "--objects", "--quiet", head.as_str(), "--not", "--all"];
+        ask.extend(last.as_ref().map(Oid::as_str));
+        let whole = self.git(&ask).is_ok();
+        if whole {
+            *held(&self.whole) = Some(head.clone());
+        }
+        Ok(whole)
     }
 
     /// Merges onto one exact head and publishes nothing.
@@ -3025,6 +3052,34 @@ mod tests {
             assert!(names.next().is_some_and(|n| !n.is_empty() && n != "--") && names.next().is_some_and(|n| !n.is_empty()) && names.next().is_none(), "merge-tree was asked {line:?}");
         }
         assert!(asked.lines().any(|l| { let mut n = l.split(' '); n.next() != n.next() }), "no merge of two different commits was asked: {asked:?}");
+        let _ = std::fs::remove_dir_all(&at.dir);
+    }
+
+    /// Main's commit was there without its files, nothing fetched it again, and no change of the project ever got an
+    /// answer.
+    #[test]
+    fn a_main_whose_fetch_was_killed_half_way_is_fetched_again() {
+        let at = Stage::new("half");
+        let work = at.work.clone();
+        let take = at.change(&at.start, "tip.txt");
+        git_in(&work, &["checkout", "-q", "--detach", at.start.as_str()]);
+        std::fs::write(work.join("main.txt"), "main\n").unwrap();
+        git_in(&work, &["add", "main.txt"]);
+        git_in(&work, &["commit", "-q", "-m", "main goes on"]);
+        git_in(&work, &["push", "-q", at.bare.to_str().unwrap(), "HEAD:refs/heads/main"]);
+        let main = oid(&git_in(&work, &["rev-parse", "HEAD"])).unwrap();
+        // What the killed git leaves: the commit in its place, the rest in the folder it moved from.
+        let commit = at.dir.join("commit");
+        std::fs::write(&commit, git_in(&work, &["cat-file", "commit", main.as_str()]) + "\n").unwrap();
+        assert_eq!(git_in(&at.store, &["hash-object", "-t", "commit", "-w", commit.to_str().unwrap()]), main.as_str());
+        std::fs::create_dir_all(at.store.join("objects/tmp_objdir-bulk-fsync-OtcK2r/62")).unwrap();
+        assert_eq!(at.merger.head().unwrap(), main);
+        let said = at.merger.merge(&main, &take);
+        assert!(matches!(said, Merge::Clean(_)), "the half that was missing is still missing: {said:?}");
+        // It is whole now, so main is not fetched and not followed name by name at every look.
+        let started = at.merger.started.load(Ordering::SeqCst);
+        assert_eq!(at.merger.head().unwrap(), main);
+        assert_eq!(at.merger.started.load(Ordering::SeqCst) - started, 1, "only where main stands is asked");
         let _ = std::fs::remove_dir_all(&at.dir);
     }
 }

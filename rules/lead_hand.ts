@@ -19,7 +19,7 @@ export const descriptor: RungDescriptor = {
   facts: [
     "payload:agent_id", "payload:tool_input", "payload:transcript_path",
     "payload:session_id", "env", "shell.parse", "seat.of", "seat.fresh_start_drain", "state.session", "width.room",
-    "subagents.live", "subagent_cap.limit",
+    "subagents.live", "subagent_cap.limit", "setting:lanefill.headless_seats", "setting:bones.lanefill.enabled",
   ],
   effects: ["set_state"],
 };
@@ -333,7 +333,32 @@ function today(row: Row, now: number): Day {
 }
 
 const ORCHESTRATOR_LINE = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nTake each ready row to a helper with a brief \u2014 first the expert whose area it is, then a worker with room; an own helper only for what lies between areas \u2014 and keep your own calls for choosing, reading results and landing.";
+const ORCHESTRATOR_LINE_HEADLESS = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nFleet starts a helper for each row of yours whose brief is whole. Your calls are for reading what comes back, answering, landing, closing and completing briefs; start by hand only what no row holds.";
 const HAND_STEER = "[fleet hand] {free} of {width} helpers free{waiting}; ready: {rows}. {n} calls of your own in {minutes} min and no helper started.{helpers} You orchestrate: give each piece of that work its own helper now, then read and land what comes back.";
+
+/** Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case), as
+ *  lane-fill's `names` reads it. A setting that does not read names nobody. */
+function wordsSeatOn(value: Json | null, seat: string): boolean {
+  if (!Array.isArray(value)) return false;
+  let on = false;
+  for (const word of value) {
+    if (typeof word !== "string") continue;
+    const at = word.indexOf("=");
+    if (at < 0) continue;
+    if (word.slice(0, at).trim().toLowerCase() === seat.trim().toLowerCase()) on = word.slice(at + 1).trim().toLowerCase() === "on";
+  }
+  return on;
+}
+
+function laneFillHeadless(host: Host, seat: string): boolean {
+  const enabled = host.fact("setting", "bones.lanefill.enabled");
+  return enabled === true && wordsSeatOn(host.fact("setting", "lanefill.headless_seats"), seat);
+}
+
+function orchestratorLine(host: Host, seat: string, width: number): string {
+  const headless = laneFillHeadless(host, seat);
+  return filled(headless ? ORCHESTRATOR_LINE_HEADLESS : ORCHESTRATOR_LINE, { width });
+}
 
 function filled(template: string, slots: { readonly [slot: string]: string | number }): string {
   let text = template;
@@ -407,7 +432,7 @@ export function judge(facts: Facts, host: Host): Verdict {
       const room = host.fact("width.room", of.seat);
       if (room !== null && tell) {
         row.told = unheard;
-        if (room.width > 1) lines.push(filled(ORCHESTRATOR_LINE, { width: room.width }));
+        if (room.width > 1) lines.push(orchestratorLine(host, of.seat, room.width));
       }
       const asks = room === null ? [] : (room.asks ?? []).slice(0, 3);
       const asksShown = asks.map((a) => "[ACT] " + a.id + " from " + a.from);

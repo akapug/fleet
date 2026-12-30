@@ -142,6 +142,8 @@ fi
 # Said at the first install only: an update is no time for it.
 have cv || [ -L "$runtime/live" ] || printf 'install: recommended, not found: cv, the session search agents use. Install it: %s\n' \
     "curl --proto '=https' --tlsv1.2 -LsSf https://github.com/emberian/cv/releases/latest/download/clustervision-installer.sh | sh" >&2
+# Recommended, never required (docs/install.md, "1. Install"): age keeps the key of a joined room and every stored secret encrypted.
+have age || [ -L "$runtime/live" ] || printf 'install: recommended, not found: age, which Fleet needs to join a room of another home and to keep secrets. Install it: sudo apt install age, or brew install age\n' >&2
 # Recommended, never required (docs/install.md, "macOS notes"): macOS has no `timeout`, and Fleet needs it to check the
 # sign-in of agy, codex, devin, grok or opencode. Said at the first install only, Darwin only.
 if [ "$os" = 'Darwin' ]; then

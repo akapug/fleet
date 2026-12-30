@@ -45,11 +45,93 @@ pub fn read_setting_str(global: &std::path::Path, key: &str) -> Option<String> {
     doc.get(key)?.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// Every key in the host's (or a project's) settings file this release does not know, with stored value and current
-/// status/replacement: an update leaves them where they are, and they change nothing.
-pub fn unread_entries(global: &std::path::Path) -> Vec<fleetd_store::settings::products::UnreadEntry> {
+/// Unknown or retired keys found in Fleet's and Fab's settings files (host or registered project overrides).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UnreadSettings {
+    pub fleet: Vec<fleetd_store::settings::products::UnreadEntry>,
+    pub fab: Vec<fleetd_store::settings::products::UnreadEntry>,
+}
+
+impl UnreadSettings {
+    /// Every unread entry across Fleet and Fab in deterministic product-then-key order.
+    pub fn all(&self) -> Vec<fleetd_store::settings::products::UnreadEntry> {
+        let mut out = Vec::with_capacity(self.fleet.len() + self.fab.len());
+        out.extend_from_slice(&self.fleet);
+        out.extend_from_slice(&self.fab);
+        out
+    }
+}
+
+/// Every key in Fleet's and Fab's settings files (host or registered project overrides) this release does not know,
+/// with stored value and current status/replacement, split by product. Uses the merged shipped catalogs matching
+/// `SettingsDuty::with_homes`, and never double-scans when `fab_home` aliases `global`'s own directory.
+pub fn unread_entries_with_fab(global: &std::path::Path, fab_home: &std::path::Path) -> UnreadSettings {
     use fleetd_store::settings::{catalog::Catalog, products::Product};
-    Product::fleet(global, None, Catalog::shipped_fleet_arc()).unread_entries()
+    let (fleet_cat, fab_cat) = Catalog::shipped_merged_arcs();
+    let fleet = Product::fleet(global, Some(fab_home), fleet_cat);
+    let fab = Product::fab(fab_home, Some(global), fab_cat);
+    let same_store = fleetd_infra::fabhome::same(&fab.own_path, &fleet.own_path)
+        || fleetd_infra::fabhome::same(&fab.state_root, &fleet.state_root);
+    if same_store {
+        return UnreadSettings {
+            fleet: fleet.unread_entries(),
+            fab: Vec::new(),
+        };
+    }
+    let fleet_wants = fleet.wants_project_scan();
+    let fab_wants = fab.wants_project_scan();
+    if !fleet_wants && !fab_wants {
+        return UnreadSettings {
+            fleet: fleet.unread_entries_with_projects(Some(&[])),
+            fab: fab.unread_entries_with_projects(Some(&[])),
+        };
+    }
+    let fleet_registered = if fleet_wants {
+        fleet.registered_projects()
+    } else {
+        Ok(None)
+    };
+    let fleet_slice: Option<&[String]> = match &fleet_registered {
+        Ok(Some(names)) => Some(names.as_slice()),
+        Ok(None) => None,
+        Err(_) => Some(&[]),
+    };
+    let fleet_entries = if fleet_wants {
+        fleet.unread_entries_with_projects(fleet_slice)
+    } else {
+        fleet.unread_entries_with_projects(Some(&[]))
+    };
+    let fab_entries = if !fab_wants {
+        fab.unread_entries_with_projects(Some(&[]))
+    } else if !fleet_wants {
+        fab.unread_entries()
+    } else {
+        let fab_own = fab.own_registered_projects();
+        let fab_slice: Option<&[String]> = match &fab_own {
+            Ok(Some(names)) => Some(names.as_slice()),
+            Ok(None) => fleet_slice,
+            Err(_) => Some(&[]),
+        };
+        fab.unread_entries_with_projects(fab_slice)
+    };
+    UnreadSettings {
+        fleet: fleet_entries,
+        fab: fab_entries,
+    }
+}
+
+/// As [`unread_entries_with_fab`], resolving Fab's home through the front's `compose.homes` rule
+/// (`fleetd_store::registry_bindings::resolve_fab_home`), matching `SettingsDuty::new_at`.
+pub fn unread_entries_at(global: &std::path::Path, state_root: &std::path::Path) -> UnreadSettings {
+    let fab_home = fleetd_store::registry_bindings::resolve_fab_home(state_root, global);
+    unread_entries_with_fab(global, &fab_home)
+}
+
+/// Every key in Fleet's and Fab's host (or registered project) settings files this release does not know, with stored
+/// value and current status/replacement: an update leaves them where they are, and they change nothing.
+pub fn unread_entries(global: &std::path::Path) -> Vec<fleetd_store::settings::products::UnreadEntry> {
+    let fab_home = fleetd_infra::fabhome::for_global(global);
+    unread_entries_with_fab(global, &fab_home).all()
 }
 
 pub fn ignored(values: &Map<String, Value>) -> Vec<String> {

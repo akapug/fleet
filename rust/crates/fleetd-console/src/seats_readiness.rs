@@ -172,7 +172,7 @@ fn families_signal(global_dir: &Path, _cfg: &SettingsView<'_>, now: f64) -> (&'s
             let suffix = if detail.is_empty() { String::new() } else { format!(": {detail}") };
             return (
                 "UNKNOWN",
-                format!("hub network fault during proxywatch pass{suffix} (written {ago} ago)"),
+                format!("network fault on this computer during proxywatch pass{suffix} (written {ago} ago)"),
             );
         }
     }

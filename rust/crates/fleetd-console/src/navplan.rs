@@ -12,6 +12,7 @@ pub struct Row {
     /// The own page's sections (`?tab=<key>`, the first at the bare address), drawn in the same strip before `tabs`. A
     /// page with sections calls [`strip`] itself, because only it knows its query.
     pub views: &'static [(&'static str, &'static str)],
+    pub held: &'static [(&'static str, &'static str)],
     pub tabs: &'static [(&'static str, &'static str)],
 }
 
@@ -20,19 +21,20 @@ pub const EXPERIMENTAL: &str = "Experimental";
 
 /// The menu, left to right. The first row is the brand.
 pub const ROWS: &[Row] = &[
-    Row { label: "Home", page: "home", views: &crate::home_work::TABS, tabs: &[("health", "Health"), ("climbs", "Climbs")] },
-    Row { label: "On you", page: "on-you", views: &crate::decisions::TABS, tabs: &[] },
-    Row { label: "Chat", page: "chat", views: &[], tabs: &[] },
-    Row { label: "Activity", page: "activity", views: &crate::activity_page::TABS, tabs: &[("landed", "Land record"), ("signing", "Signing")] },
-    Row { label: "Work", page: "work", views: crate::work_page::TABS, tabs: &[("projects", "Projects"), ("lanes", "Branches"), ("burndown", "Burndown"), ("rainbow-compact", "Rainbow Compact")] },
-    Row { label: "Agents", page: "seats", views: &crate::pages_people_trace::TABS, tabs: &[("sessions", "Sessions"), ("experts", "Experts")] },
-    Row { label: "Machines", page: "nodes", views: &crate::nodes_page::TABS, tabs: &[("drives", "Disks")] },
-    Row { label: "Capacity", page: "capacity", views: crate::capacity_page::TABS, tabs: &[] },
-    Row { label: "Settings", page: "settings", views: &[], tabs: &[("choices", "Choices"), ("guards", "Guards"), ("models", "Models"), ("configs", "Skills"), ("features", "Features"), ("actuators", "Switches")] },
+    Row { label: "Home", page: "home", views: &crate::home_work::TABS, held: &[], tabs: &[("health", "Health"), ("climbs", "Climbs")] },
+    Row { label: "On you", page: "on-you", views: &crate::decisions::TABS, held: &[], tabs: &[] },
+    Row { label: "Chat", page: "chat", views: &[], held: &[], tabs: &[] },
+    Row { label: "Activity", page: "activity", views: &crate::activity_page::TABS, held: &[], tabs: &[("landed", "Land record"), ("signing", "Signing")] },
+    Row { label: "Work", page: "work", views: crate::work_page::TABS, held: &[], tabs: &[("projects", "Projects"), ("lanes", "Branches"), ("burndown", "Burndown"), ("rainbow-compact", "Rainbow Compact")] },
+    Row { label: "Agents", page: "seats", views: &crate::pages_people_trace::TABS, held: &[], tabs: &[("sessions", "Sessions"), ("experts", "Experts")] },
+    Row { label: "Machines", page: "nodes", views: &crate::nodes_page::TABS, held: &[], tabs: &[("drives", "Disks")] },
+    Row { label: "Capacity", page: "capacity", views: crate::capacity_page::TABS, held: &[], tabs: &[] },
+    Row { label: "Settings", page: "settings", views: &[], held: &[], tabs: &[("choices", "Choices"), ("guards", "Guards"), ("models", "Models"), ("configs", "Skills"), ("features", "Features"), ("actuators", "Switches")] },
     Row {
         label: EXPERIMENTAL,
         page: "",
         views: &[],
+        held: &[],
         tabs: &[("fire", "Fire"), ("map", "Map"), ("morning-trend", "Morning trend")],
     },
 ];
@@ -48,7 +50,7 @@ fn held_views(key: &str) -> Option<&'static [(&'static str, &'static str)]> {
 /// The strip of a page in [`HELD_VIEWS`]. `on` is the section drawn; empty while the page shows one named record.
 pub(crate) fn held_strip(key: &str, on: &str, board: bool) -> String {
     let (Some(row), Some(page), Some(views)) = (row_of(key), page_by_key(key), held_views(key)) else { return String::new() };
-    let mut links = view_links(Here { route: page.path, on: Some(on), keep: "" }, views);
+    let mut links = view_links(Here { route: page.path, on: Some(on), keep: "", held: &[] }, views, 0);
     links.push((row.path(board).to_owned(), row.label, false));
     look::strip(look::Heading::Page(page.title), &links)
 }
@@ -63,11 +65,13 @@ pub(crate) struct Here<'a> {
     /// The rest of his address (`range=7d&sort=load`, already encoded), carried by every section so that changing sections
     /// loses none of it.
     pub keep: &'a str,
+    pub held: &'static [(&'static str, &'static str)],
 }
 
 /// A page's sections as links, the first at the page's bare address.
-fn view_links(here: Here<'_>, views: &'static [(&'static str, &'static str)]) -> Vec<(String, &'static str, bool)> {
-    views.iter().enumerate().map(|(i, (view, label))| {
+fn view_links(here: Here<'_>, views: &'static [(&'static str, &'static str)], start: usize) -> Vec<(String, &'static str, bool)> {
+    views.iter().enumerate().map(|(n, (view, label))| {
+        let i = start + n;
         let tab = if i == 0 { String::new() } else { format!("tab={view}") };
         let ask = [tab.as_str(), here.keep].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("&");
         (if ask.is_empty() { here.route.to_owned() } else { format!("{}?{ask}", here.route) }, *label, here.on == Some(*view))
@@ -118,7 +122,7 @@ pub(crate) fn draws_own_strip(key: &str) -> bool {
 /// The one tab strip of the page `key`, marking the section its address names (see [`strip_on`]).
 pub(crate) fn strip(key: &str, route: &str, query: &Map<String, Value>, board: bool) -> String {
     let views = row_of(key).filter(|row| row.opens(key)).map_or(&[][..], |row| row.views);
-    strip_on(key, Here { route, on: Some(look::tab_on(views, query)), keep: "" }, board)
+    strip_on(key, Here { route, on: Some(look::tab_on(views, query)), keep: "", held: &[] }, board)
 }
 
 /// The one tab strip of the page `key`: its row's sections and pages, each a plain link. Empty when the row has nothing
@@ -132,7 +136,8 @@ pub(crate) fn strip_on(key: &str, here: Here<'_>, board: bool) -> String {
         if row.views.is_empty() {
             links.push((here.route.to_owned(), row.label, opens));
         }
-        links.extend(view_links(here, row.views));
+        links.extend(view_links(here, row.views, 0));
+        links.extend(view_links(here, here.held, row.views.len()));
     }
     for (tab, label) in row.tabs {
         if let Some(page) = page_by_key(tab) {

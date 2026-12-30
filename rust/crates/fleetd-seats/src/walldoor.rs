@@ -20,7 +20,7 @@
 //! reading seconds apart, or none, moves nothing.
 
 use crate::health::ApiReading;
-use crate::recipe::Settings;
+use crate::recipe::{Lookup, Settings};
 use crate::wake::{read, rest, Reader};
 use fleetd_infra::fs::{create_private_dirs, LockGuard};
 use serde_json::{json, Map, Value};
@@ -39,6 +39,8 @@ pub const RESET_TOLERANCE_S: i64 = 300;
 /// How long after a wall rest a non-Claude seat's write still counts as the walled turn's own, not progress past the wall (prior default of seats.wall_ran_past_grace_s).
 pub const RAN_PAST_GRACE_DEFAULT_S: f64 = 120.0;
 pub const LINE_DEFAULT: &str = "[fleet wall-wake] your wall reset at {reset} and nothing ran after it. Please continue the work you were doing, and re-arm your beacon if it is down.";
+/// `seats.wall_continue_line`: the turn a wall's end types; `{reset}` is the stated reset's clock. Empty is the rollback.
+pub const LINE_KEY: &str = "seats.wall_continue_line";
 /// The waker's answers that END a wall's continue.
 pub const CONTINUED: [&str; 4] = ["sent", "queued", "already", "running"];
 /// The waker's answers no later look can change (`blind` / `stuck`): stop looking and page the lead once.
@@ -59,8 +61,14 @@ pub struct Knobs {
 }
 
 impl Knobs {
-    pub fn read(_settings: &dyn Settings) -> Knobs {
-        Knobs { line: LINE_DEFAULT.to_owned(), retry_s: WALL_CONTINUE_RETRY_S, max_misses: WALL_CONTINUE_MAX_MISSES, skew_s: WALL_CONTINUE_SKEW_S, tolerance_s: RESET_TOLERANCE_S }
+    /// The wall's continue turn: [`LINE_KEY`] when the home holds a string for it, [`LINE_DEFAULT`] when it holds none
+    /// or anything else (an unreadable home is UNKNOWN and takes the default too, never a refusal of the wall).
+    pub fn read(settings: &dyn Settings) -> Knobs {
+        let line = match settings.setting(LINE_KEY) {
+            Lookup::Value(Value::String(line)) => line,
+            _ => LINE_DEFAULT.to_owned(),
+        };
+        Knobs { line, retry_s: WALL_CONTINUE_RETRY_S, max_misses: WALL_CONTINUE_MAX_MISSES, skew_s: WALL_CONTINUE_SKEW_S, tolerance_s: RESET_TOLERANCE_S }
     }
 
     /// Continue line with `{reset}` replaced by the stated reset's `HH:MMZ`, whitespace collapsed. Empty is off.
@@ -100,7 +108,7 @@ pub trait Waker {
 pub fn type_continue(waker: Option<&dyn Waker>, seat: &str, line: &str, key: &str, reset_at: f64, slack: i64) -> (String, String) {
     let Some(waker) = waker else { return ("unbound".into(), "no pane waker is bound here".into()) };
     if line.is_empty() {
-        return ("off".into(), "continue line is empty: no turn is typed".into());
+        return ("off".into(), format!("{LINE_KEY} is empty: no turn is typed (the rollback)"));
     }
     if let Some(typed) = typed_near(&waker.typed_rows(seat), seat, reset_at, slack) {
         return ("already".into(), format!("this wall's turn was already typed into its pane ({typed})"));
@@ -2863,17 +2871,38 @@ mod wall_state_tests {
         let _ = std::fs::remove_dir_all(&global);
     }
 
+    /// A home's own settings stand in for a seat's: one key at a time, Absent when the home holds no such key.
+    struct MapSettings(Map<String, Value>);
+    impl Settings for MapSettings {
+        fn setting(&self, key: &str) -> crate::recipe::Lookup {
+            self.0.get(key).cloned().map_or(crate::recipe::Lookup::Absent, crate::recipe::Lookup::Value)
+        }
+    }
+
     #[test]
     fn wall_continue_line_uses_fixed_default_and_formats_reset() {
-        struct MapSettings(Map<String, Value>);
-        impl Settings for MapSettings {
-            fn setting(&self, key: &str) -> crate::recipe::Lookup {
-                self.0.get(key).cloned().map_or(crate::recipe::Lookup::Absent, crate::recipe::Lookup::Value)
-            }
-        }
         let absent = Knobs::read(&MapSettings(Map::new()));
         assert_eq!(absent.line, LINE_DEFAULT);
         assert!(absent.line_for(0.0).contains("its stated reset"));
+    }
+
+    /// A stored `seats.wall_continue_line` counts: the wall types the owner's own words, `{reset}` filled in, and a home
+    /// that holds anything other than a string (or nothing) still takes the shipped line.
+    #[test]
+    fn wall_continue_line_counts_a_stored_value() {
+        let mut held = Map::new();
+        held.insert(LINE_KEY.to_owned(), json!("wall is back at {reset}; carry on and re-arm your beacon"));
+        let stored = Knobs::read(&MapSettings(held.clone()));
+        assert_eq!(stored.line, "wall is back at {reset}; carry on and re-arm your beacon");
+        assert_eq!(stored.line_for(0.0), "wall is back at its stated reset; carry on and re-arm your beacon");
+
+        held.insert(LINE_KEY.to_owned(), json!(42));
+        assert_eq!(Knobs::read(&MapSettings(held.clone())).line, LINE_DEFAULT, "a stored line that is not a string takes the default");
+
+        held.insert(LINE_KEY.to_owned(), json!(""));
+        let off = Knobs::read(&MapSettings(held.clone()));
+        assert!(off.line.is_empty(), "an empty stored line is the rollback: {off:?}");
+        assert_eq!(type_continue(None, "s", &off.line, "k", 0.0, 0).0, "unbound");
     }
 }
 

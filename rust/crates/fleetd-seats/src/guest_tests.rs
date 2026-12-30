@@ -743,6 +743,70 @@ fn a_guests_bundle_reaches_its_own_names_in_the_gates_clone_and_nothing_else() {
 }
 
 #[test]
+fn a_guests_push_answer_names_who_sees_the_branch_and_one_command_to_read_it() {
+    let home = Home::new("push-see");
+    // The gate's clone stands under the fleet home, as it does on a hub: gates_dir is <fleet home>/remote-seat/gates.
+    let mut gate = home.gate();
+    gate.base = home.0.join(".fleet/remote-seat/gates/sam");
+    fs::create_dir_all(gate.base.parent().unwrap()).unwrap();
+    gate.rights.insert("push".into());
+    let git = |dir: &str, words: &[&str], stdin: &[u8]| {
+        let mut cmd = Command::new("git");
+        cmd.args(["-c", "user.name=a", "-c", "user.email=a@example.com", "-C"]).arg(home.0.join(dir)).args(words).env("GIT_CONFIG_GLOBAL", "/dev/null");
+        let done = bounded(&mut cmd, Some(stdin), Duration::from_secs(20)).unwrap();
+        assert!(done.ok(), "{words:?}: {}", done.err_text());
+        done.out
+    };
+    let word = |bytes: Vec<u8>| String::from_utf8(bytes).unwrap().trim().to_owned();
+    let push = |name: &str, bundle: &[u8]| gate.answer(&["push".to_owned(), name.to_owned()], &mut { bundle }).map(|r| String::from_utf8(r.out).unwrap());
+    for dir in ["remote", "far"] {
+        fs::create_dir(home.0.join(dir)).unwrap();
+    }
+    git("remote", &["init", "-q", "-b", "main"], b"");
+    git("remote", &["commit", "-q", "--allow-empty", "-m", "one"], b"");
+    let remote = home.0.join("remote").display().to_string();
+    git("", &["init", "-q"], b"");
+    git("", &["remote", "add", "origin", &remote], b"");
+    git("far", &["clone", "-q", &remote, "."], b"");
+    git("far", &["switch", "-q", "-c", "fix"], b"");
+    fs::write(home.0.join("far/new"), "new").unwrap();
+    git("far", &["add", "new"], b"");
+    git("far", &["commit", "-q", "-m", "two\n\nReady: yes"], b"");
+    let tip = word(git("far", &["rev-parse", "fix"], b""));
+    let bundle = git("far", &["bundle", "create", "-q", "-", "fix", "^origin/main"], b"");
+    // A git that does not check a bundle's objects answers nothing to test here.
+    let said = match push("fix", &bundle) {
+        Ok(said) => said,
+        Err(why) if why.contains("it takes git 2.46") => {
+            fleetd_infra::not_run_here!("needs git 2.46 to check a bundle");
+            return;
+        }
+        Err(why) => panic!("push: {why}"),
+    };
+    // The first line stands as it was, and the answer holds a second that says who sees the branch.
+    assert!(said.starts_with(&format!("sam/fix at {tip}\n")), "{said}");
+    assert!(said.contains("Nobody else sees it yet: land it yourself with land fix."), "{said}");
+    assert!(said.contains("git fetch $FLEET_HOME/"), "{said}");
+    // No host path in the answer: the folder is named from the fleet home on.
+    assert!(!said.contains(home.0.to_str().unwrap()), "the answer holds this machine's path: {said}");
+    // The fetch it names, run in a second clone with FLEET_HOME set, gives the pushed commit.
+    let fetch_home = home.0.join(".fleet");
+    let clone = gate.base.with_extension("clone");
+    let rest = clone.strip_prefix(&fetch_home).unwrap();
+    let fetch = format!("git fetch $FLEET_HOME/{} refs/heads/sam/fix", rest.display());
+    assert!(said.contains(&fetch), "the answer does not hold the fetch it names: {said}");
+    // A second clone of its own, the folder an agent on the hub would fetch into.
+    fs::create_dir(home.0.join("second")).unwrap();
+    git("second", &["init", "-q"], b"");
+    let mut cmd = Command::new("git");
+    cmd.args(["-C"]).arg(home.0.join("second")).args(["fetch", "-q", "--no-tags", "--no-recurse-submodules", clone.to_str().unwrap(), "refs/heads/sam/fix"]).env("GIT_CONFIG_GLOBAL", "/dev/null");
+    let done = bounded(&mut cmd, None, Duration::from_secs(20)).unwrap();
+    assert!(done.ok(), "fetch: {}", done.err_text());
+    let got = word(git("second", &["rev-parse", "FETCH_HEAD"], b""));
+    assert_eq!(got, tip, "the named fetch did not give the pushed commit");
+}
+
+#[test]
 fn a_member_pushes_a_branch_of_a_code_copy_only_of_its_own_project() {
     let home = Home::new("pushcopy");
     let git = |dir: &Path, words: &[&str]| {

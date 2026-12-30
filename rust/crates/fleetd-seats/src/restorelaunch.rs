@@ -20,7 +20,7 @@
 //!
 //! Read-only: the register's own records, one census walk, the rest record and the settings the start reads.
 
-use super::{build_relaunch_start, account_at_start, paid_start_refusal, project_mcp, SeatsDuty, StartAsker};
+use super::{build_relaunch_start, account_at_start, isolated_seat_refusal, paid_start_refusal, project_mcp, SeatsDuty, StartAsker};
 use crate::wake::relaunch::{process_gone, unknown_why, ProcessGone};
 use fleetd_infra::duty::{Call, CliAnswer, Refusal};
 use fleetd_infra::time::UtcTimestamp;
@@ -136,6 +136,9 @@ fn answer(duty: &SeatsDuty, args: &[String], env: Option<&Map<String, Value>>, a
     }
     if let Some(end) = super::expertwake::ended(record, crate::record::now_epoch()) {
         return refused(format!("{say} is seat {seat}, an expert whose goal's time ended at {end}; nothing starts here and a shell is left. `fleet expert open TOPIC --goal TEXT --apply` wakes it again"));
+    }
+    if let Err(why) = isolated_seat_refusal(duty, seat, "fleet seat restore-launch") {
+        return refused(format!("{say}: {why}"));
     }
     if let Some(why) = running(duty, seat, record, &session) {
         return refused(format!("{say} is seat {seat}'s, and it runs now ({why}); nothing started, so the session is never open twice: `fleet seat relaunch {seat}` restarts it"));

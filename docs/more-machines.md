@@ -1,6 +1,6 @@
 # More machines for builds and tests
 
-Any Linux machine you can sign in to with `ssh` can run this project's builds and tests: a spare computer, a friend's, or one you rent by the hour. One command brings it in and one takes it out. [Which of your computers can do what](which-computer.md) helps you choose. You need Fleet installed and [Fab set up](install.md) on your own machine; on the other one Fab keeps all its files in one folder and takes it away again at the end.
+A Linux machine you can sign in to with `ssh` can run this project's builds and tests — a spare computer, a friend's, or one you rent by the hour — provided it meets Fab's checks (at least 8 GB of memory, 10 GB of free disk, SSH host keys, required tools, and working sandbox support; section 2 lists the requirements, and Fab refuses a machine that falls short before changing anything). One command brings it in and one takes it out. [Which of your computers can do what](which-computer.md) helps you choose. You need Fleet installed and [Fab set up](install.md) on your own machine; on the other one Fab keeps all its files in one folder and takes it away again at the end.
 
 **A fresh machine usually needs one or two commands from its own administrator first.** One installs `bubblewrap`. Some systems also need one that allows the sandbox jobs run in; that one ends with the machine's next restart and must then be given again. Section 2 has both, and says what the second one opens.
 
@@ -22,7 +22,7 @@ In your project's folder:
 fab node add rented --ssh me@203.0.113.7 --project app --hours 4
 ```
 
-`rented` is any name you like, `app` is the project it may work for (`fleet projects list` names yours). It takes about a minute. `--idle 30` lets it go once nothing has run there for 30 minutes; with neither `--hours` nor `--idle` it stays until you take it out.
+`rented` is a name you choose (lowercase ASCII letters, digits and hyphens only, up to 40 bytes, not empty, not starting with a hyphen, and not `local`), and `app` is the project it may work for (`fleet projects list` names yours). Setup time depends on the connection and machine. `--idle 30` lets it go once nothing has run there for 30 minutes; with neither `--hours` nor `--idle` it stays until you take it out.
 
 First the machine is only looked at, and you read what it is good for and which settings follow ([how it judges](which-computer.md)). It is set up when you answer `y`, or at once with `--yes`. It needs 8 GB of memory, 10 GB of free disk, a few common programs, and the right to make a sandbox for the jobs. If something is missing, nothing is changed there, and the answer says what to run on that machine as its administrator. On a fresh Ubuntu that is:
 

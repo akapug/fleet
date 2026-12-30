@@ -21,7 +21,8 @@ func asksProjectKey(words []string) string {
 	case words[0] == "projects" && words[1] == "account" && slices.Contains(words[2:], "--api-key") && slices.Contains(words[2:], "--apply"):
 		return "The project's Claude API key (it is not shown): "
 	case words[0] == "room" && words[1] == "join" && slices.ContainsFunc(words[2:], func(w string) bool { return strings.HasPrefix(w, "callers=") }):
-		return "The key that the owner of the room gave you (it is not shown; nothing, where only the list of a joined room changes): "
+		// This program does not know what is joined, so the words fit a first join and a later one.
+		return "The key that the owner of the room gave you (it is not shown; if the project is in this room already, press Enter and the key it has stays): "
 	case words[0] == "room" && words[1] == "join":
 		return "The key that the owner of the room gave you (it is not shown): "
 	}

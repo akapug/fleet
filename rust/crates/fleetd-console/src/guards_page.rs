@@ -22,6 +22,9 @@ pub(crate) const TURN_KEY: &str = "hooks.owner_turn_pass_kinds";
 pub(crate) const GUEST_KEY: &str = "hooks.foreign_turn_allows";
 pub(crate) const HOSTS_KEY: &str = "judge.administered_hosts";
 pub(crate) const GRANT_SCOPE_KEY: &str = "judge.task_grant_scope";
+pub(crate) const PATHS_KEY: &str = "judge.protected_write_paths";
+/// The one word of [`PATHS_KEY`] a press here takes out or puts back; every other path of the list has no button.
+const WORKFLOWS: &str = ".github/workflows/**";
 /// The three states of a guard, and the word on each button. On is the guard's name not standing in the setting.
 fn states() -> [(&'static str, &'static str); 3] { [("on", "On"), (Mode::Note.word(), "Only a note"), (Mode::Off.word(), "Off")] }
 #[derive(Deserialize)]
@@ -451,6 +454,45 @@ fn post_grant_scope(store: &DecisionStore, what: &str, mode: &str, expected: &st
     Ok(json!({"ok": true, "said": format!("Task write grants across repositories: {}.", word.1)}))
 }
 
+fn workflow_words() -> [(&'static str, &'static str); 2] { [("on", "No"), ("off", "Yes")] }
+
+/// Whether the files that tell GitHub what to run are protected. A setting that does not read as a list counts as so.
+fn workflows_held(held: Option<&Value>) -> &'static str {
+    if held.and_then(Value::as_array).is_some_and(|words| !words.iter().any(|w| w == WORKFLOWS)) { "off" } else { "on" }
+}
+
+/// "Files that tell GitHub what to run": whether an agent may edit them without a word of his for each.
+fn workflows_section(held: Option<&Value>, end: Option<f64>, press: bool) -> String {
+    let mode = workflows_held(held);
+    let mut out = format!(r#"<h2>Files that tell GitHub what to run</h2><div class="gds"><article class="gd" data-files="workflows" data-mode="{mode}"><h3>Agents may edit the files that tell GitHub what to run, without asking you</h3><p class="gd-eg">Such a file can start a live release or use a project’s stored keys. In a project that lands through Fleet’s door, a second agent reads each change after it lands. The other protected files stay as they are.</p>"#);
+    if press {
+        if let Some(at) = end { let _ = write!(out, r#"<p class="gd-eg">This setting ends {}. What stood before comes back then.</p>"#, crate::outward::pacific(at)); }
+        let ask = ("off", "Every agent can then edit these files in every project. Such a file can start a live release or use a project’s stored keys. Yes?".to_owned());
+        presses(&mut out, ROUTE, "files:workflows", &json!({"id": "files:workflows", "expected": seen(mode, end)}), &workflow_words(), mode, Some(ask));
+    } else {
+        // Without the buttons the heading alone reads as a fact.
+        let _ = write!(out, "<p>Now: {}.</p>", workflow_words().into_iter().find(|w| w.0 == mode).map_or("No", |w| w.1));
+    }
+    out.push_str("</article></div>");
+    out
+}
+
+/// One press: the one word in or out of `judge.protected_write_paths`, the rest of the list untouched.
+fn post_workflows(store: &DecisionStore, what: &str, mode: &str, expected: &str) -> WriteRes {
+    let Some(word) = workflow_words().into_iter().find(|w| what == "workflows" && w.0 == mode) else {
+        return Err(e400("That is not a line of the protected files; nothing was set."));
+    };
+    press_key(store, PATHS_KEY, expected, |product, _| {
+        // As the judge reads it: the shipped list where he set none.
+        let value = product.lookup(PATHS_KEY, None).map(|(v, _)| fleetd_store::settings::val::to_serde(&v));
+        if !value.as_ref().is_some_and(Value::is_array) { return Err(e503("Not set: the list of protected files does not read.")); }
+        let held = workflows_held(value.as_ref());
+        let words = if held == mode { Vec::new() } else { vec![WORKFLOWS.to_owned()] };
+        Ok((held.to_owned(), if mode == "off" { Put::Drop(words) } else { Put::Add(words) }))
+    })?;
+    Ok(json!({"ok": true, "said": format!("Agents may edit the files that tell GitHub what to run: {}.", word.1)}))
+}
+
 /// Active store rules carrying a staged revision awaiting owner approval (e.g. guarded-loosening holds).
 pub(crate) fn read_store_edits(global_dir: &std::path::Path) -> Vec<Value> {
     let now = fleetd_infra::time::UtcTimestamp::now().map_or(0.0, fleetd_infra::time::UtcTimestamp::as_unix_f64);
@@ -640,9 +682,10 @@ fn drawn(data: &PageData, press: bool, rest_only: bool) -> String {
     };
     let how = if press { " On: it refuses. Only a note: it lets the act through and writes it down. Off: it does nothing." } else { "" };
     format!(
-        r#"<section class="panel" data-view="guards"><h1>Guards</h1>{sum}{}{}{}{}{}<h2>The guards</h2><p class="sub">A guard stops an agent from doing one thing. Most refusals first.{how} Wrong ones were counted by reading a sample on {}.</p>{unread}<div class="gds">{open}</div>{}</section>"#,
+        r#"<section class="panel" data-view="guards"><h1>Guards</h1>{sum}{}{}{}{}{}{}<h2>The guards</h2><p class="sub">A guard stops an agent from doing one thing. Most refusals first.{how} Wrong ones were counted by reading a sample on {}.</p>{unread}<div class="gds">{open}</div>{}</section>"#,
         store_edits_section(doc.get("store_edits"), press),
         machines_section(doc.get("machines"), doc["ends"]["machines"].as_f64(), press),
+        workflows_section(doc.get("paths"), doc["ends"]["paths"].as_f64(), press),
         grant_scope_section(doc.get("grant_scope"), doc["ends"]["grant_scope"].as_f64(), press),
         trust_section(&doc["trust"], doc["ends"]["trust"].as_f64(), press),
         TURN.section(doc.get("turn"), doc["ends"]["turn"].as_f64(), press) + &GUEST.section(doc.get("guest"), doc["ends"]["guest"].as_f64(), press), esc(&SHIPPED.sampled_on), crate::outward::draw(&doc["outward"], press),
@@ -658,6 +701,7 @@ pub(crate) fn post(store: &DecisionStore, payload: &Map<String, Value>) -> Write
     }
     if let Some(name) = id.strip_prefix("machine:") { return post_machine(store, name, mode, expected); }
     if let Some(what) = id.strip_prefix("grant-scope:") { return post_grant_scope(store, what, mode, expected); }
+    if let Some(what) = id.strip_prefix("files:") { return post_workflows(store, what, mode, expected); }
     if let Some(what) = id.strip_prefix("trust:") { return post_trust(store, what, mode, expected); }
     if let Some(spec) = id.strip_prefix("store:") { return post_store_edit(store, spec, mode, expected); }
     let Some(guard) = SHIPPED.guards.iter().find(|g| g.id == id && !g.fixed) else { return Err(e400("That is not a guard in the list; nothing was set.")) };

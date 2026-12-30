@@ -450,12 +450,17 @@ pub fn declared_fyi_for(text: &str, names: &[String]) -> bool {
     !fyi.is_empty() && lead_names_match(&fyi, names) && !lead_names_match(&act, names)
 }
 
-/// `_mention_re(name).search(text)`: `@name` in any case (with a `/label` child suffix when the name has none), with no name
-/// character before the `@` (`[A-Za-z0-9._\`-]`) and none after (`[A-Za-z0-9_/\`-]`, or a `.` that goes on into one).
 pub fn mentions(text: &str, name: &str) -> bool {
     if name.is_empty() {
         return false;
     }
+    let owned;
+    let text = if text.contains('\u{60}') || text.contains("~~~") {
+        owned = strip_code_spans(text);
+        &owned
+    } else {
+        text
+    };
     let (t, n): (Vec<char>, Vec<char>) = (text.chars().collect(), name.chars().collect());
     let edge = |c: char| c.is_ascii_alphanumeric() || "._\u{60}-".contains(c);
     let clear = |e: usize| match t.get(e) {
@@ -479,13 +484,9 @@ pub fn mentions(text: &str, name: &str) -> bool {
     })
 }
 
-/// `mentions_any`: does `text` address any name in `names` outside code spans and blocks?
+/// Does `text` `@`-name any name in `names`: `mentions` over each, the one reader's answer for every one of them.
 pub fn mentions_any(text: &str, names: &[String]) -> bool {
-    if text.is_empty() || names.is_empty() {
-        return false;
-    }
-    let clean = strip_code_spans(text);
-    names.iter().any(|n| mentions(&clean, n))
+    !text.is_empty() && !names.is_empty() && names.iter().any(|n| mentions(text, n))
 }
 
 /// address.split: a child address `seat/label`, or None.
@@ -514,5 +515,33 @@ mod tests {
         assert!(declared_fyi("@a [FYI] hi") && !declared_fyi("[FYIX] hi") && declared_act("[ACT] do"));
         assert_eq!(split("seat/label"), Some(("seat".into(), "label".into())));
         assert_eq!(split("seat/a/b"), None);
+    }
+
+    #[test]
+    fn one_reader_of_an_at_mention() {
+        let (dave, owner) = ("dave".to_string(), "owner-fixture".to_string());
+        // An @ right after a name character names nobody: `x@dave` is an e-mail address.
+        assert!(!mentions("x@dave please look", &dave));
+        assert!(!mentions("me@owner-fixture", &owner));
+        // An @-name in a code span names nobody; outside it the same name does.
+        assert!(!mentions_any("run `@dave go`", std::slice::from_ref(&dave)));
+        assert!(mentions("run `@dave go` and @dave too", &dave));
+        // A full stop at the end of a sentence belongs to the sentence.
+        assert!(mentions("thanks @dave.", &dave));
+        assert!(mentions("tell @seat-b. now", "seat-b"), "a full stop ends a sentence, not a name");
+        assert!(!mentions("tell @seat-b.keeper now", "seat-b"), "a dotted child is another name");
+        // A child address SEAT/child names SEAT.
+        assert!(mentions("@seat-b/child go", "seat-b"));
+        // A whole name, in any case, and no longer name that happens to start with it.
+        assert!(mentions("@owner-fixture please look", &owner));
+        assert!(mentions("hi (@Owner-Fixture)", &owner));
+        assert!(!mentions("@owner-fixtures", &owner));
+        assert!(mentions("@seat-b go", "seat-b"));
+        assert!(!mentions("@seat-b2 go", "seat-b"), "a longer name is another seat");
+        assert!(!mentions("@seat-b-extra go", "seat-b"));
+        assert!(!mentions("owner-fixture", &owner), "no @ at all names nobody");
+        // `mentions_any` is the one reader over a list of names, and reads the text as typed.
+        assert!(mentions_any("thanks @DAVE.", std::slice::from_ref(&dave)));
+        assert!(!mentions_any("thanks nobody.", &[dave]));
     }
 }

@@ -299,7 +299,7 @@ fn now_tab(data: &PageData) -> String {
     let place = |(p, o): &(&Value, Outlook)| { let (rank, h) = o.rank(); (rank, sopt(p, "scope") == Some("detail"), h) };
     pools.sort_by(|a, b| place(a).partial_cmp(&place(b)).unwrap_or(std::cmp::Ordering::Equal));
     if pools.is_empty() {
-        return format!(r#"<p class="lead">No AI account is set up yet.</p>{}{numbers}{}{}"#, board_note(data), credit(data), beyond(data));
+        return format!(r#"<p class="lead">No AI account read yet.</p>{}{numbers}{}{}"#, board_note(data), credit(data), beyond(data));
     }
     let rows: String = pools.iter().map(|(p, o)| {
         let (word, class) = verdict(p);

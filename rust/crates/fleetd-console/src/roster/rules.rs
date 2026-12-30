@@ -1658,7 +1658,7 @@ pub(crate) fn rules_kept() -> Value {
     let (Ok(talks), Ok(fires)) = (transcript_rules_cache().lock(), rules_cache().lock()) else { return Value::Null };
     let rows: Vec<_> = talks.entries.iter().filter(|(_, e)| e.stamp.is_some()).collect();
     let pi: Vec<(String, PiLedgerKept)> = pi_ledger_cache().lock().map(|c| c.iter().map(|(p, k)| (p.display().to_string(), k.clone())).collect()).unwrap_or_default();
-    json!({"reader": RULES_READER, "rows": rows, "fires": fires.files.iter().collect::<Vec<_>>(),
+    json!({"reader": RULES_READER, "rows": rows, "fires": fires.cache.iter().collect::<Vec<_>>(),
         "always": fires.always.iter().collect::<Vec<_>>(), "said": crate::sensors::said_kept(), "no_rule": fleetd_seats::guide::files_without_rule(), "pi": pi})
 }
 
@@ -1671,7 +1671,10 @@ pub(crate) fn hold_kept_rules(kept: &Value) {
     if kept["reader"] != RULES_READER { return; }
     for (key, entry) in part(kept, "rows") { store_transcript_rules_entry(key, entry); }
     if let Ok(mut fires) = rules_cache().lock() {
-        for (path, entry) in part(kept, "fires") { fires.insert_entry(path, entry); }
+        for (path, entry) in part::<(PathBuf, CachedRulesFile)>(kept, "fires") {
+            let bytes = entry.approx_bytes(&path);
+            fires.cache.insert(path, entry, bytes);
+        }
         fires.always.extend(part::<(u64, Vec<AlwaysRow>)>(kept, "always"));
     }
     crate::sensors::hold_said(part(kept, "said"));

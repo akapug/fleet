@@ -68,19 +68,6 @@ pub fn cursor(store: &ChatStore, room: &str, src: &Checked) -> usize {
     st.get("n").and_then(Value::as_u64).map(|n| n as usize).filter(|n| *n <= src.total()).unwrap_or(0)
 }
 
-pub fn mentions(text: &str, names: &[String]) -> bool {
-    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
-    let lower = text.to_lowercase();
-    lower.char_indices().any(|(i, c)| {
-        if c != '@' || lower[..i].chars().next_back().is_some_and(word) { return false; }
-        let rest = &lower[i + 1..];
-        names.iter().any(|n| {
-            let n = n.to_lowercase();
-            !n.is_empty() && rest.starts_with(&n) && !rest[n.len()..].chars().next().is_some_and(word)
-        })
-    })
-}
-
 /// What landed past the owner's mark in `room` (read from `src`, or the room's file), or None when it cannot be read.
 pub fn unread(store: &ChatStore, room: &str, cap: usize, names: &[String], src: Option<&Checked>) -> Option<Unread> {
     let owned;
@@ -95,7 +82,7 @@ pub fn unread(store: &ChatStore, room: &str, cap: usize, names: &[String], src: 
         let text = row.get("text").and_then(Value::as_str).unwrap_or("");
         if text.is_empty() || crate::render::truthy(row.get("react")) || owner_message_with_names(row, names) { continue; }
         out.unread += 1;
-        if mentions(text, names) {
+        if crate::address::mentions_any(text, names) {
             out.mentions += 1;
             let from = row.get("from").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or("?");
             out.answers.insert(0, json!({"room": room, "id": row.get("id"), "from": from, "ts": row.get("ts"), "text": text}));
@@ -186,7 +173,7 @@ pub fn mark_read(store: &ChatStore, room: &str, drawn: Option<usize>) -> std::io
 
 #[cfg(test)]
 mod tests {
-    use super::{mark_path, mentions, read_mark, MARK_MAX_BYTES};
+    use super::{mark_path, read_mark, MARK_MAX_BYTES};
     use crate::store::ChatStore;
 
     #[test]
@@ -240,13 +227,4 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn a_mention_is_a_whole_at_word() {
-        let names = vec!["owner-fixture".to_string()];
-        assert!(mentions("@owner-fixture please look", &names));
-        assert!(mentions("hi (@Owner-Fixture)", &names));
-        assert!(!mentions("@owner-fixtures", &names));
-        assert!(!mentions("me@owner-fixture", &names));
-        assert!(!mentions("owner-fixture", &names));
-    }
 }

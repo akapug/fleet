@@ -42,6 +42,12 @@ pub fn closed(work: &str, why: &str) -> PostBody {
     said(format!("closed-{work}"), work, Said { kind: Kind::Work, state: Some("closed".into()), body: Some(why.into()), ..Said::default() })
 }
 
+/// Words about a piece of work that stays open: a message under the question, which ends nothing, so the answer still goes as ever.
+pub fn meanwhile(work: &str, agent: &str, to: &str, body: &str) -> PostBody {
+    let said = Said { kind: Kind::Message, agent_id: Some(agent.into()), reply_to: Some(to.into()), body: Some(body.into()), ..Said::default() };
+    PostBody { request_id: format!("quiet-{work}"), said, mark: None }
+}
+
 /// Words from the home, as one part of a path or a query: letters that need no other form stay as they are.
 pub(crate) fn enc(s: &str) -> String {
     s.bytes().map(|b| match b {

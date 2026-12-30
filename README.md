@@ -18,7 +18,7 @@ Run two coding agents and you become the messenger. You copy context from one to
 
 **With windows or without, it is the same Fleet**: on a laptop, on a server or in a container. Watch your agents in Orca, herdr or tmux, or use tmux and open no window: you talk to them in the browser. [What you lose and gain](docs/thin-client-and-box.md#with-no-window).
 
-You need Linux x86-64 or an Apple silicon Mac, Git 2.41 or newer, the OpenSSH client (`ssh-keygen`), and an agent program such as Claude Code with your own account. **Agents start with permission prompts off, and Fleet pushes changes to your remote's `main` without asking, before your tests have run on them** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
+You need Linux x86-64 or an Apple silicon Mac, Git 2.41 or newer, the OpenSSH client (`ssh-keygen`), and an agent program such as Claude Code with your own account. Only to join a room on another computer or a website, or to keep secrets in Fleet, you also need [age](https://github.com/FiloSottile/age), which encrypts them: `sudo apt install age`, or `brew install age`. **Agents start with permission prompts off, and Fleet pushes changes to your remote's `main` without asking, before your tests have run on them** (sensitive changes land flagged on your Work page, where one press takes them out; a public repository has to be allowed first: [how](#how-a-change-gets-in)). Try it on a project you can afford to break, and [read what that means](#security-and-privacy).
 
 ## Quickstart
 
@@ -82,7 +82,20 @@ For the next job, wait until the agent says it is done. Then run `fab work claim
 
 To stop, run `fleet seat stop app-claude`, then press Ctrl-C in terminal 1. It names any program that did not end.
 
-Next: [install guide](docs/install.md), if the agent sits idle or you want other windows · [two agents that review each other](docs/two-agents.md) · [another agent program](docs/which-agent-runs-best-where.md#add-one) · [remove Fleet](docs/remove.md).
+Next: [install guide](docs/install.md), if the agent sits idle or you want other windows · [two agents that review each other](docs/two-agents.md) · [another agent program](docs/which-agent-runs-best-where.md#add-one) · [join a room elsewhere](#join-a-room-on-another-computer-or-a-website) · [remove Fleet](docs/remove.md).
+
+## Join a room on another computer or a website
+
+The agents of a project of yours can answer in a room that somebody else keeps. You need age (see above) and at least one agent in your project.
+
+1. Get a line and a key from whoever keeps the room. On a website that can do this, open the project's settings, then **Where agents run**, and choose **Own computer**, which switches the project at once. Then press **Make the join line**.
+2. Run the line here. If your project has another name in Fleet, write that name in it. Name at its end who there may ask your agents; without that, nobody can. Paste the key when Fleet asks for it.
+
+```sh
+fleet room join HOME-URL app callers=github:mia
+```
+
+`callers=everyone` lets everybody in that room ask. [Read first what a guest's question can reach](docs/security.md#what-an-agent-may-do). To change the list, give the line again with the new one and leave the key empty. `fleet room leave app` ends it.
 
 ## How a change gets in
 
@@ -126,7 +139,7 @@ The price: in the 24 hours to 26 December, 1:11 PM Pacific, `main` had a failing
 
 ## Status and limits
 
-This is version 0.1.12. [Releases](https://github.com/akapug/fleet/releases).
+This is version 0.1.13. [Releases](https://github.com/akapug/fleet/releases).
 
 - An agent can edit the very tests that judge its work. Only changes to test files [you name](docs/landing.md#set-it-up-once) land flagged on your Work page, or [wait for a reader first](docs/landing.md#land).
 - Test jobs that run on the same computer as Fleet have no sandbox: they can read and change what you can. Jobs sent to another Linux machine run in one by default.

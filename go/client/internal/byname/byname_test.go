@@ -292,6 +292,42 @@ func TestByNameJobFailsWhenNothingRan(t *testing.T) {
 	}
 }
 
+func TestByNameJobSumsThePlacesOfOneWord(t *testing.T) {
+	place := func(file, result string) testRun {
+		return testRun{label: "rules.rs", count: "rust", file: file, dir: ".",
+			argv: []string{"sh", "-c", "echo 'test result: " + result + "'"}}
+	}
+	green := place("rust/crates/a/tests/rules.rs", "ok. 51 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out")
+	empty := place("rust/crates/b/src/rules.rs", "ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+	for name, tc := range map[string]struct {
+		runs    []testRun
+		want    int
+		note    string
+		failure string
+	}{
+		"one place empty beside a green one": {[]testRun{green, empty}, 0,
+			"rules.rs ran 0 tests in rust/crates/b/src/rules.rs, counted elsewhere", ""},
+		"every place empty": {[]testRun{empty, place("rust/crates/c/src/rules.rs", "ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")}, 3,
+			"", "FAILED: rules.rs ran 0 tests"},
+		"one place alone empty": {[]testRun{empty}, 3, "", "FAILED: rules.rs ran 0 tests"},
+	} {
+		out, err := exec.Command("bash", "-c", jobScript(tc.runs)).CombinedOutput()
+		got := 0
+		if exit, ok := err.(*exec.ExitError); ok {
+			got = exit.ExitCode()
+		}
+		if got != tc.want {
+			t.Errorf("%s: exit %d, want %d (%s)", name, got, tc.want, out)
+		}
+		if tc.note != "" && !strings.Contains(string(out), tc.note) {
+			t.Errorf("%s: output %q, want the note %q", name, out, tc.note)
+		}
+		if tc.failure != "" && !strings.Contains(string(out), tc.failure) {
+			t.Errorf("%s: output %q, want %q", name, out, tc.failure)
+		}
+	}
+}
+
 // fabd sizes a job by its script's first program: it must be the runner, after nothing but setup.
 func TestByNameJobStartsWithTheRunner(t *testing.T) {
 	script, _, err := Command(byNameRepo(t), "HEAD", "", []string{"a_row_is_refused"})

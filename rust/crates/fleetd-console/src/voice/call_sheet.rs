@@ -985,7 +985,16 @@ impl CallSheetStore {
     /// The same for a question, with what waits for him, which stands right before his words at all times: asked after
     /// a look-up, she told him of the look-up instead.
     pub(crate) fn status_now(&self, digest: &LiveDigest) -> String {
-        waiting_line(digest.briefing.waiting.as_deref()) + &self.status_since(digest)
+        waiting_line(digest.briefing.waiting.as_deref(), &|title| self.has_named(title)) + &self.status_since(digest)
+    }
+
+    /// Whether something she said in this call holds this title, two of three of its longer words: the model says it in its own.
+    /// What he cut off he has not heard.
+    fn has_named(&self, title: &str) -> bool {
+        let words = |text: &str| normalize_sentence(text).split(' ').filter(|w| w.chars().count() > 3).map(str::to_owned).collect::<HashSet<_>>();
+        let title = words(title);
+        let mut said = self.current.iter().flat_map(|c| &c.turns).filter(|t| t.role == "assistant" && t.heard != HeardState::Unheard);
+        title.len() > 1 && said.any(|t| 3 * words(&t.text).intersection(&title).count() >= 2 * title.len())
     }
 
     /// All of the talk as it stands now, with the notes in it.

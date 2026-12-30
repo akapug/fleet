@@ -55,7 +55,7 @@ When a Claude account reaches its limit, `fleet autoswitch` can move the agent t
 - **A maker's own program is woken differently.** Fleet types a line into its window. Its shell commands and file writes meet the same protection rules as Claude Code's.
 - **Keep what matters at the top or the bottom for `agy`.** It shortens a long result to about its first and last 4.5 KB. Write longer results to a file.
 - **A Devin agent can sit and wait for its own helper.** Ctrl-B moves the helper to the background.
-- **A local model needs a proxy between it and Claude Code.** Claude Code sends effort settings that some model servers refuse, and gives up after 300 seconds without a byte. The proxy translates the first and keeps the line alive.
+- **A local model can connect directly to Claude Code or through a proxy.** A server that speaks Claude Code's API directly can use `--harness claude-native --endpoint URL` (with `--token-file PATH` when needed). Use a proxy when a particular model server rejects Claude Code's request options (such as effort settings) or needs request translation or keepalives.
 - **A small card wants a small first prompt.** pi adds about 1,400 tokens of its own. Claude Code's tool list alone was about 42,000 until we dropped the tools the agent never used.
 
 ## Add one
@@ -119,7 +119,7 @@ Start it with `fleet seat spawn NAME`. `fleet seat list` shows what is running.
 | `--cwd` | the top folder of that checkout |
 | `--repo` | for the programs other than Claude Code: the agent's folder, at each start |
 | `--room` | the room the project's other agents use, else the project's name |
-| `--config-home` | for Claude on its own login, the fleet home (`accounts.fleet_home_path`) when it is signed in and its account may serve the project; else the agent's own folder, `~/.fleet/_global/seats/NAME/claude` |
+| `--config-home` | for Claude on its own login: the project's bound account folder (`fleet projects account`) if the project has one; else the seat's own folder (`~/.fleet/_global/seats/NAME/claude`) if it already holds a sign-in; else the shared fleet home (`accounts.fleet_home_path`) when signed in and eligible for the project; else `~/.fleet/_global/seats/NAME/claude` |
 
 With `--harness`, `--endpoint` or a proxy flag, only `--config-home` is taken for you. Without `--cwd` the folder comes from where you run it, so run it inside the project.
 

@@ -328,6 +328,56 @@ fn say_unstarted<'r>(t: &Tasks, say: &mut Say, to: &str, rows: impl IntoIterator
     }
 }
 
+pub(crate) fn helper_note(t: &Tasks, rid: &str, old: &str) -> Option<String> {
+    let old = old.trim();
+    if old.is_empty() {
+        return None;
+    }
+    let (global, state_root) = (t.root().to_path_buf(), t.state_root());
+    let owners = crate::resident::lanefill::active_helper_owners_for_row_in(
+        &global, &state_root, old, None, crate::clock::now(), None, None,
+    )
+    .ok()?;
+    let who = owners
+        .iter()
+        .find(|(key, who)| fleetd_infra::helperplaces::split_row_key(key).0 == rid && names_seat(who, old))
+        .map(|(_, who)| who.clone())?;
+    let tail = headless_tail(&global, &state_root, &who).map(|tail| format!(" ({tail})")).unwrap_or_default();
+    Some(format!("{rid}: {who} is on it{tail}: let it finish, or tell it to stop first"))
+}
+
+/// `who` is `<kind> helper <id> of <seat>` (the words the census writes): true when the seat it names is `seat`.
+fn names_seat(who: &str, seat: &str) -> bool {
+    who.rsplit_once(" of ")
+        .is_some_and(|(_, tail)| tail.trim().eq_ignore_ascii_case(seat))
+}
+
+/// The `running since …, lane …` detail a headless helper's own pane record gives the note; None for an in-agent
+/// helper or a record that does not read — the clause is left out, never guessed.
+fn headless_tail(global: &Path, state_root: &Path, who: &str) -> Option<String> {
+    let helper = fleetd_seats::duty::headless_helpers(global, state_root, None)
+        .ok()?
+        .into_iter()
+        .find(|h| h.words() == who)?;
+    let mut parts = Vec::new();
+    if let Some(at) = helper
+        .pid
+        .and_then(|pid| u32::try_from(pid).ok())
+        .and_then(fleetd_infra::proc::process_starttime)
+        .and_then(|ticks| {
+            let stat = std::fs::read_to_string("/proc/stat").ok()?; // fail-open-allow: words only, the clause is left out
+            let boot: u64 = stat.lines().find_map(|l| l.strip_prefix("btime "))?.trim().parse().ok()?;
+            Some(boot + u64::try_from(ticks).ok()? / fleetd_infra::proc::clock_ticks()?)
+        })
+    {
+        parts.push(format!("running since {}", fleetd_bones::health_passes::clock_hm(at as f64)));
+    }
+    if let Some(lane) = fleetd_seats::duty::helper_lane(&helper.seat, &helper.row) {
+        parts.push(format!("lane {lane}"));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
 pub(crate) const READS: [&str; 2] = ["because", "project"];
 
 /// `fab task handoff ID [ID...] SEAT [--because TEXT]` over the native record.
@@ -479,7 +529,11 @@ pub fn handoff(
                     Some(n) => format!("{rid} ({title}) {n}"),
                     None => format!("{rid} ({title})"),
                 };
-                say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &[rid.as_str()], &listed)));
+                let carried = rows.get(rid).and_then(|r| helper_note(t, rid, s(r, "owner")));
+                say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &[rid.as_str()], &listed, carried.as_deref())));
+                if let Some(note) = &carried {
+                    say.out(note);
+                }
                 if let Some(note) = brief_note {
                     say.out(&note);
                 }
@@ -507,7 +561,17 @@ pub fn handoff(
                     let _ = crate::automeld::after_native(t, &st, rid, "handoff", by);
                     say.out(&format!("{} {} [{}]", s(&row, "id"), s(&row, "ev"), s(&row, "state")));
                     let brief_note = brief_note_for(t, &row, &to);
-                    say.out(&format!("  {}", tell_with_note(t, &row, by, because, brief_note.as_deref())));
+                    let carried = helper_note(t, rid, s(rec, "owner"));
+                    let extra = [brief_note.as_deref(), carried.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let extra = (!extra.is_empty()).then_some(extra);
+                    say.out(&format!("  {}", tell_with_note(t, &row, by, because, extra.as_deref())));
+                    if let Some(note) = &carried {
+                        say.out(note);
+                    }
                     if let Some(note) = brief_note {
                         say.out(&note);
                     }
@@ -577,7 +641,26 @@ pub fn handoff(
         let ids: Vec<&str> = moved_legacy.iter().map(|(id, _)| id.as_str()).chain(moved_native.iter().map(|r| s(r, "id"))).collect();
         let entries: Vec<String> = moved_legacy.iter().map(|(id, title)| format!("{id} ({title})")).collect();
         let listed = [entries.join("; "), listing(&moved_native)].into_iter().filter(|l| !l.is_empty()).collect::<Vec<_>>().join("; ");
-        say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &ids, &listed)));
+        let carried: Vec<(String, String)> = moved_legacy
+            .iter()
+            .filter_map(|(id, _)| rows.get(id).map(|r| (id.clone(), s(r, "owner").to_owned())))
+            .chain(moved_native.iter().filter_map(|row| {
+                let rid = s(row, "id");
+                native_snapshot
+                    .iter()
+                    .find(|(i, _)| i.as_str() == rid)
+                    .and_then(|(_, r)| r.as_ref())
+                    .map(|r| (rid.to_owned(), s(r, "owner").to_owned()))
+            }))
+            .collect();
+        let carried_notes: Vec<String> = crate::resident::lanefill::with_pass_scope(|| {
+            carried.iter().filter_map(|(rid, old)| helper_note(t, rid, old)).collect()
+        });
+        let carried_text = (!carried_notes.is_empty()).then(|| carried_notes.join(" "));
+        say.out(&format!("  {}", tell_new_owner(t, &to, by, because, &ids, &listed, carried_text.as_deref())));
+        for note in &carried_notes {
+            say.out(note);
+        }
         let moved = moved_legacy.iter().filter_map(|(id, _)| rows.get(id)).chain(&moved_native);
         if let Some(note) = whose_note(t.root(), &t.seat_domain().state_root, by, &to, moved) {
             say.out(&note);
@@ -700,12 +783,13 @@ fn legacy_handoff(
 
 /// The one `[ACT]` notice a handoff call sends its new owner, naming every row it took (`listed`), and the line the caller
 /// prints about it; nobody is told when the actor hands rows to itself.
-fn tell_new_owner(t: &Tasks, to: &str, by: &str, because: Option<&str>, ids: &[&str], listed: &str) -> String {
+fn tell_new_owner(t: &Tasks, to: &str, by: &str, because: Option<&str>, ids: &[&str], listed: &str, extra: Option<&str>) -> String {
     if to.eq_ignore_ascii_case(by) {
         return "you hold it yourself, so nobody is told".to_owned();
     }
     let because = because.map(|b| b.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|b| !b.is_empty());
-    post_with(t, to, &act_text(ids, by, because.as_deref(), listed))
+    let tail = extra.map(str::trim).filter(|e| !e.is_empty()).map(|e| format!(" {e}")).unwrap_or_default();
+    post_with(t, to, &format!("{}{}", act_text(ids, by, because.as_deref(), listed), tail))
 }
 
 pub(crate) fn post_with(t: &Tasks, owner: &str, text: &str) -> String {
@@ -1058,6 +1142,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
     let mut errs: Vec<(String, String)> = Vec::new();
     let mut moved: Vec<Row> = Vec::new();
     let mut prev: Vec<(String, Vec<Row>)> = Vec::new();
+    let mut carried: Vec<(String, String)> = Vec::new();
     let read_rows: Vec<Option<Row>> = rows.clone();
     for (rid, rec) in rids.iter().zip(rows) {
         let Some(rec) = rec else {
@@ -1069,6 +1154,7 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
             Ok(Some(row)) => {
                 let _ = crate::automeld::after_native(t, st, s(&row, "id"), "handoff", by);
                 let old = s(&rec, "owner").to_owned();
+                carried.push((s(&row, "id").to_owned(), old.clone()));
                 if !old.is_empty() && old != by && old != to {
                     match prev.iter_mut().find(|(o, _)| *o == old) {
                         Some((_, rows)) => rows.push(row.clone()),
@@ -1082,6 +1168,16 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
     }
     for row in &moved {
         say.out(&format!("{} {} [{}]", s(row, "id"), s(row, "ev"), s(row, "state")));
+    }
+    let carried_notes: Vec<String> = if notice.act && authority == Authority::Caller {
+        crate::resident::lanefill::with_pass_scope(|| {
+            carried.iter().filter_map(|(rid, old)| helper_note(t, rid, old)).collect()
+        })
+    } else {
+        Vec::new()
+    };
+    for note in &carried_notes {
+        say.out(note);
     }
     for (rid, why) in &errs {
         say.err(&format!("fab task handoff: {rid} did NOT move to {to}: {why}"));
@@ -1097,6 +1193,10 @@ fn many(t: &Tasks, st: &Settings, rids: &[String], to: &str, by: &str, authority
         if !bnotes.is_empty() {
             text.push(' ');
             text.push_str(&bnotes.join(" "));
+        }
+        if !carried_notes.is_empty() {
+            text.push(' ');
+            text.push_str(&carried_notes.join(" "));
         }
         say.out(&format!("  {}", post_with(t, to, &text)));
     }
@@ -2534,6 +2634,95 @@ mod start_note_tests {
         assert!(last(&handed).starts_with("task/1: not started until it has a criterion, "), "{handed}");
         let (_, strong) = said("add", &["five", "--act", "x", "--due", "1d", "--owner", "seat-c"]);
         assert_eq!(last(&strong), "filed: task/8", "{strong}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod helper_note_tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Seats;
+    impl Roster for Seats {
+        fn known(&self, name: &str) -> Option<bool> {
+            Some(["seat-a", "seat-b", "seat-c"].contains(&name))
+        }
+    }
+
+    fn estate(tag: &str, helper: bool) -> (std::path::PathBuf, Tasks, Option<std::process::Child>) {
+        let dir = std::env::temp_dir().join(format!("g5-handoff-carried-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("chat")).unwrap();
+        std::fs::write(dir.join("settings.json"), "{}").unwrap();
+        let now = crate::clock::now();
+        let row = json!({"id": "task/1", "kind": "task", "state": "open", "title": "t", "owner": "seat-a", "refs": [],
+            "next": "do it", "due": now + 86_400.0, "created": now - 60.0, "rev": 1, "ev": "add", "by": "seat-a", "at": now - 30.0});
+        std::fs::write(dir.join("follow.jsonl"), format!("{row}\n")).unwrap();
+        let mut child = None;
+        if helper {
+            std::fs::create_dir_all(dir.join("panes")).unwrap();
+            let c = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+            let start = fleetd_infra::proc::process_starttime(c.id()).unwrap();
+            std::fs::write(dir.join("panes/pane_h.json"), json!({
+                "handle": "pane_h", "title": "seat-a helper task/1", "cwd": "/tmp/helper-room",
+                "pid": c.id(), "start": start, "log": "/dev/null"}).to_string()).unwrap();
+            child = Some(c);
+        }
+        let t = Tasks::open(&dir).with_custody_domain(&dir, &dir.join("chat"));
+        (dir, t, child)
+    }
+
+    fn hand(t: &Tasks, words: &[&str]) -> Say {
+        let caller = Caller { principal_id: "p-c", name: Some("seat-c"), project_id: None, session_id: None };
+        let args: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+        handoff(t, &args, &caller, &Seats).expect("the handoff answers")
+    }
+
+    fn dm(t: &Tasks, seat: &str) -> String {
+        let store = t.chat_store();
+        std::fs::read_to_string(store.room_path(&fleetd_chat::store::dm_room(seat))).unwrap_or_default()
+    }
+
+    /// danger: lost-data: a row handed on while its old owner's helper still works it says so to both sides, or two
+    /// helpers meet on the same files with nothing said.
+    #[test]
+    fn a_handoff_says_when_the_old_owners_helper_still_carries_the_row() {
+        let (dir, t, child) = estate("handoff-yes", true);
+        let say = hand(&t, &["task/1", "seat-b"]);
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(answer.contains("seat-a") && answer.contains("is on it") && answer.contains("let it finish"),
+            "the answer names the old owner's living helper: {answer}");
+        let notice = dm(&t, "seat-b");
+        assert!(notice.contains("is on it") && notice.contains("seat-a"),
+            "the new owner's DM carries the same line: {notice}");
+        let _ = child.map(|mut c| c.kill());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_handoff_with_no_living_helper_says_nothing_of_one() {
+        let (dir, t, _child) = estate("handoff-no", false);
+        let say = hand(&t, &["task/1", "seat-b"]);
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = say.lines().join("\n");
+        assert!(!answer.contains("is on it"), "no helper, no line: {answer}");
+        let notice = dm(&t, "seat-b");
+        assert!(!notice.contains("is on it"), "the DM carries no such line either: {notice}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_step_owner_change_says_when_the_old_owners_helper_still_carries_the_row() {
+        let (dir, t, child) = estate("step-yes", true);
+        let args: Vec<String> = ["task/1", "--owner", "seat-b"].iter().map(|w| w.to_string()).collect();
+        let say = crate::goals::step(&t, &args, Some("seat-c"), &Seats);
+        assert_eq!(say.code, 0, "{:?}", say.notes());
+        let answer = format!("{}\n{}", say.lines().join("\n"), say.notes().join("\n"));
+        assert!(answer.contains("seat-a") && answer.contains("is on it"),
+            "the step's answer names the old owner's living helper: {answer}");
+        let _ = child.map(|mut c| c.kill());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

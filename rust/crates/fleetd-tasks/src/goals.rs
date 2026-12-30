@@ -482,7 +482,7 @@ pub(crate) fn step(t: &Tasks, args: &[String], seat: Option<&str>, roster: &dyn 
         if !one_task {
             return Ok((say.fail(2, STEP_USAGE), None));
         }
-        Ok(step_row(r, say, task_word.as_deref().unwrap(), fields, by, roster, dry))
+        Ok(step_row(t, r, say, task_word.as_deref().unwrap(), fields, by, roster, dry))
     })
     .unwrap_or_else(|e| (Say::default().fail(3, &format!("fleet step: {e}")), None));
     if !dry {
@@ -566,7 +566,11 @@ fn forced_owner_move(t: &Tasks, rid: &str, fields: &Map<String, Value>, by: &str
         Ok(verbs::Moved::Proposed(apply)) => vec![format!("forced move of {rid}: proposed, nothing was written; apply it with: {apply}")],
         Ok(verbs::Moved::Done { undo }) => {
             let _ = crate::automeld::after_native(t, &st, rid, "revise", by);
-            vec![format!("{rid} revise [{state}]"), format!("  {rid} is {to}'s, forced from {old}; {old} is fenced off it and told. Undo: {undo}")]
+            let mut lines = vec![format!("{rid} revise [{state}]"), format!("  {rid} is {to}'s, forced from {old}; {old} is fenced off it and told. Undo: {undo}")];
+            if let Some(note) = crate::handoff::helper_note(t, rid, &old) {
+                lines.push(format!("  {note}"));
+            }
+            lines
         }
         Err(why) => return Err((1, why)),
     })
@@ -580,6 +584,7 @@ fn step_forced(t: &Tasks, rid: &str, fields: &Map<String, Value>, by: &str, rost
 }
 
 fn step_row(
+    t: &Tasks,
     r: &mut Record,
     say: Say,
     rid: &str,
@@ -626,6 +631,16 @@ fn step_row(
     if current.as_ref().is_some_and(|c| !closed(c)) {
         let mut notes = Vec::new();
         let got = revise(r, rid, &fields, by, roster, force, dry, &mut notes);
+        if !dry && fields.contains_key("owner") {
+            if let Ok(row) = &got {
+                let old = current.as_ref().map(|c| s(c, "owner")).unwrap_or_default();
+                if !old.trim().is_empty() && !old.trim().eq_ignore_ascii_case(s(row, "owner")) {
+                    if let Some(note) = crate::handoff::helper_note(t, rid, old.trim()) {
+                        notes.push(note);
+                    }
+                }
+            }
+        }
         return (answer(say, got, &notes), None);
     }
     if force {

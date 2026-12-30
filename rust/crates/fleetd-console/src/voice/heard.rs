@@ -5,7 +5,7 @@ use super::front::FrontRuntime;
 use super::his_words::{hand_on, is_cut_sentence, is_hold_phrase, is_pure_small_talk, is_question_change_or_drop, points_back, takes_it_back, HandOn};
 use super::line::line_of;
 use super::names::match_seat_by_sound;
-use super::prompt::{call_chat_completion, no_think_chat_body, NEAR_RULE, WHOLE_RULE, WORK_RULE};
+use super::prompt::{call_chat_completion, no_think_chat_body, NEAR_RULE, WHICH_RULE, WHOLE_RULE, WORK_RULE};
 use super::say::{append_front_reply_or_dm, append_triage_ledger, say_without_model};
 use super::settings::FrontConfig;
 use super::stream::{llm_request_target, LlmGate, LlmPriority};
@@ -282,20 +282,45 @@ fn one_word(rule: &str, words: &str, cfg: &FrontConfig) -> Option<String> {
     Some(call_chat_completion(&endpoint, &headers, &body, Duration::from_secs(1))?.trim().to_ascii_lowercase())
 }
 
-/// What his words ask for, taken as a whole.
+/// What his words ask for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Wants {
     Work,
     ToKnow,
     Nothing,
+    /// No word came in time.
+    Unheard,
 }
 
+impl Wants {
+    /// Whether nothing of his words is to go to an agent on a guess. With no word in time it goes: nothing of his is lost.
+    pub(super) fn no_work(self) -> bool {
+        matches!(self, Self::ToKnow | Self::Nothing)
+    }
+}
+
+/// From so many words on he tells more than one thing, and one of them may be the work.
+pub(super) const LONG_TALK: usize = 50;
+
 pub(super) fn what_he_wants(gate: &LlmGate, words: &str, cfg: &FrontConfig) -> Wants {
+    let whole = asks_for(gate, words, cfg);
+    let holds_work = || {
+        let said = crate::voice::text::split_sentences_for_dedup(words);
+        let numbered: Vec<String> = said.iter().enumerate().map(|(n, s)| format!("{}. {s}", n + 1)).collect();
+        let answer = gate.acquire_sparing(NEAR_WAITS).and_then(|_permit| one_word(WHICH_RULE, &numbered.join("\n"), cfg)).unwrap_or_default();
+        let n: usize = answer.trim_matches(|c: char| !c.is_ascii_digit()).parse().unwrap_or(0);
+        n > 0 && said.get(n - 1).is_some_and(|s| asks_for(gate, s, cfg) == Wants::Work)
+    };
+    if whole.no_work() && words.split_whitespace().count() >= LONG_TALK && holds_work() { Wants::Work } else { whole }
+}
+
+fn asks_for(gate: &LlmGate, words: &str, cfg: &FrontConfig) -> Wants {
     let said = gate.acquire_sparing(NEAR_WAITS).and_then(|_permit| one_word(WORK_RULE, words, cfg)).unwrap_or_default();
     match () {
         () if said.starts_with("ask") => Wants::ToKnow,
         () if said.starts_with("talk") => Wants::Nothing,
-        () => Wants::Work,
+        () if said.starts_with("work") => Wants::Work,
+        () => Wants::Unheard,
     }
 }
 

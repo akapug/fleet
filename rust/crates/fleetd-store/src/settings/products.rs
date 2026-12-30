@@ -938,25 +938,14 @@ impl Product {
             .any(|marker| dir.join(marker).exists())
     }
 
-    /// Append every readable project notice in name order, even after a failed read.
-    /// Only doctor requires a complete scan; startup and diff keep partial results.
-    fn collect_project_unread(&self, out: &mut Vec<UnreadEntry>) -> Result<(), String> {
+    /// Read the registered project list from `<own_dir>/registry.json` (or `<other_dir>/registry.json` when absent).
+    /// Returns `Ok(None)` when neither registry exists on disk.
+    pub fn registered_projects(&self) -> Result<Option<Vec<String>>, String> {
         use crate::registry_read::{Projection, ProjectionFailure};
-        let Some(root) = &self.projects_root else { return Ok(()) };
         let own_dir = self.own_path.parent();
-        let implicit_non_global = own_dir.is_some_and(|d| {
-            d.parent() == Some(root.as_path()) && d.file_name() != Some(std::ffi::OsStr::new("_global"))
-        });
-        if implicit_non_global {
-            return Ok(());
-        }
-        let mut registered = None;
         for dir in [own_dir, self.other_path.as_deref().and_then(Path::parent)].into_iter().flatten() {
             match Projection::read(dir) {
-                Ok(projection) => {
-                    registered = Some(projection.keys());
-                    break;
-                }
+                Ok(projection) => return Ok(Some(projection.keys())),
                 // Projection also classifies some stat failures as absent. Only a confirmed
                 // missing registry permits trying the sibling or scanning directories.
                 Err(e) if e.kind == ProjectionFailure::Absent && matches!(
@@ -966,8 +955,55 @@ impl Product {
                 Err(_) => return Err("project scan incomplete: cannot read registry.json".into()),
             }
         }
-        let projects = match registered {
-            Some(names) => names,
+        Ok(None)
+    }
+
+    /// Read `<own_dir>/registry.json` only (no fallback to `other_path`), returning `Ok(None)` when absent.
+    pub fn own_registered_projects(&self) -> Result<Option<Vec<String>>, String> {
+        use crate::registry_read::{Projection, ProjectionFailure};
+        let Some(own_dir) = self.own_path.parent() else { return Ok(None) };
+        match Projection::read(own_dir) {
+            Ok(projection) => Ok(Some(projection.keys())),
+            Err(e) if e.kind == ProjectionFailure::Absent && matches!(
+                fs::symlink_metadata(own_dir.join("registry.json")),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound
+            ) => Ok(None),
+            Err(_) => Err("project scan incomplete: cannot read registry.json".into()),
+        }
+    }
+
+    /// Whether this product has a live project-overrides directory to scan (skipping non-existent `projects_root`
+    /// and isolated non-`_global` test roots so startup never reads a large `registry.json` for nothing).
+    pub fn wants_project_scan(&self) -> bool {
+        let Some(root) = &self.projects_root else { return false };
+        if !root.is_dir() {
+            return false;
+        }
+        let own_dir = self.own_path.parent();
+        let implicit_non_global = own_dir.is_some_and(|d| {
+            d.parent() == Some(root.as_path()) && d.file_name() != Some(std::ffi::OsStr::new("_global"))
+        });
+        !implicit_non_global
+    }
+
+    /// Append every readable project notice in name order, even after a failed read.
+    /// Only doctor requires a complete scan; startup and diff keep partial results.
+    fn collect_project_unread_with(
+        &self,
+        preloaded: Option<&[String]>,
+        out: &mut Vec<UnreadEntry>,
+    ) -> Result<(), String> {
+        if !self.wants_project_scan() {
+            return Ok(());
+        }
+        let Some(root) = &self.projects_root else { return Ok(()) };
+        let owned_registered = match preloaded {
+            Some(_) => None,
+            None => self.registered_projects()?,
+        };
+        let registered: Option<&[String]> = preloaded.or(owned_registered.as_deref());
+        let projects: Vec<String> = match registered {
+            Some(names) => names.to_vec(),
             None => {
                 // No registry.json (isolated unit tests or fresh install before first project): scan non-credhome dirs.
                 // fail-open-allow: absent or unreadable projects_root yields no project overrides and never blocks startup
@@ -1005,6 +1041,10 @@ impl Product {
         status
     }
 
+    fn collect_project_unread(&self, out: &mut Vec<UnreadEntry>) -> Result<(), String> {
+        self.collect_project_unread_with(None, out)
+    }
+
     fn collect_unread_from_doc(&self, doc: &Value, project: Option<&str>, out: &mut Vec<UnreadEntry>) {
         let Some(pairs) = val::as_map(doc) else { return };
         let mut keys: Vec<(&str, &Value)> = pairs
@@ -1027,25 +1067,29 @@ impl Product {
         }
     }
 
-    fn collect_unread(&self) -> (Vec<UnreadEntry>, Result<(), String>) {
+    fn collect_unread_with(&self, preloaded: Option<&[String]>) -> (Vec<UnreadEntry>, Result<(), String>) {
         let (doc, why) = read_file_shared(&self.own_path);
         let mut out = Vec::new();
         if let Some(doc) = doc.as_deref() {
             self.collect_unread_from_doc(doc, None, &mut out);
         }
-        let status = self.collect_project_unread(&mut out);
+        let status = self.collect_project_unread_with(preloaded, &mut out);
         (out, why.map_or(status, Err))
     }
 
     /// Doctor must not report a clean host when any registered override could not be checked.
     pub fn unread_entries_checked(&self) -> Result<Vec<UnreadEntry>, String> {
-        let (entries, status) = self.collect_unread();
+        let (entries, status) = self.collect_unread_with(None);
         status.map(|()| entries)
     }
 
     /// Startup announces unknown or retired keys from every readable file, even on a partial scan.
     pub fn unread_entries(&self) -> Vec<UnreadEntry> {
-        self.collect_unread().0
+        self.collect_unread_with(None).0
+    }
+
+    pub fn unread_entries_with_projects(&self, registered: Option<&[String]>) -> Vec<UnreadEntry> {
+        self.collect_unread_with(registered).0
     }
 
     /// Whether `key` sits in the override `project` names (the host's own when None) while this catalog cannot resolve

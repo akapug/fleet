@@ -29,5 +29,4 @@ On Linux we went back from 0.1.10 to 0.1.9 and forward again with `fleet-upgrade
 
 - There are prebuilt files for Linux on x86-64 and for Macs with Apple silicon. For another machine, [build from source](build-from-source.md).
 - On a Mac we have not tried an Intel processor, going back to an older release, or an agent on a Claude account; agents there were answered by a model we run ourselves. The LaunchAgents that `install --service` writes were checked as files, not loaded by launchd.
-- A program that cut itself loose from its agent, such as a daemon, can go on after `fleet seat stop`.
-- Some settings of 0.1.11 are gone. At its first start Fleet names each one you had set, and `fleet settings diff` shows them again. Fab does not name its own by itself: `fab settings diff` does. If you limited spending or access, look at both lists before you go on. An agent you had set to run as another Linux user would now start as your own user: do not start it with this version.
+- On Linux, `fleet seat stop` also ends a program that cut itself loose from its agent, when it still carries what the agent's start gave it. A shared server (the Fleet server, Fab, sccache, a tmux server) goes on, and the stop names it. A program that cleared its environment, or one left by an agent with no window, can go on unnamed. On a Mac such a program can go on.

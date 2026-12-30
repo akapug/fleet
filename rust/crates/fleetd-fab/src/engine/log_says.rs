@@ -58,6 +58,8 @@ pub(crate) enum RedTest {
         package: String,
         test: String,
     },
+    /// unittest's `module.Class` or pytest's file, and the test in it.
+    Python { suite: String, test: String },
 }
 
 pub(crate) fn read_log_tail(path: &str, max_bytes: usize) -> Vec<u8> {
@@ -408,7 +410,7 @@ fn is_plain_test_id(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b"_:./-".contains(&b))
 }
 
-/// Extracts failed Cargo and Go test names from a finished job's log (up to `MAX_RED_TESTS`).
+/// Extracts failed Cargo, Go, unittest and pytest test names from a finished job's log (up to `MAX_RED_TESTS`).
 /// Ignores nested
 /// child `cargo test` output inside `---- <test> stdout ----`, and collapses Go parent containers
 /// (`TestSuites`, `TestParent`) to their failing leaf subtests.
@@ -426,6 +428,12 @@ pub(crate) fn extract_red_tests(tail: &[u8], cut: bool) -> Vec<RedTest> {
         LazyLock::new(|| Regex::new(r"^\s*--- FAIL: ([^\s]+)(?: \([0-9.]+s\))?$").unwrap());
     static GO_PKG_FAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^FAIL\t([^\t]+)\t").unwrap());
     static GO_PKG_OK: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ok  ?\t[^\t]+\t").unwrap());
+    // Read only under unittest's own rule of `=`, and pytest's only in its short summary: a printed line that looks like
+    // either names nothing.
+    static UNITTEST_FAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:FAIL|ERROR): (\S+) \(([^()\s]+)\)(?: .*)?$").unwrap());
+    static PYTEST_FAIL: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^(?:FAILED|ERROR) (\S+?)::(.+?)(?: - .*)?$").unwrap());
 
     let text = String::from_utf8_lossy(tail);
     let text = COLOUR.replace_all(&text, "");
@@ -484,10 +492,27 @@ pub(crate) fn extract_red_tests(tail: &[u8], cut: bool) -> Vec<RedTest> {
     let mut listing = false;
     let mut pending_target_reds: Option<(Option<String>, Option<String>, Vec<String>)> = None;
     let mut go_pending: Vec<String> = Vec::new();
+    let (mut after_rule, mut pytest_summary) = (false, false);
 
     for raw in text.lines().skip(usize::from(cut)) {
         let line = raw.trim_end();
         let trimmed = line.trim_start();
+        let ruled = std::mem::replace(&mut after_rule, line.len() == 70 && line.bytes().all(|b| b == b'='));
+        if line.starts_with("=====") {
+            pytest_summary = line.contains(" short test summary info ");
+        }
+        if !in_stdout {
+            if let Some(c) = UNITTEST_FAIL.captures(line).filter(|_| ruled) {
+                // Since 3.11 the parentheses end with the test's own name.
+                let suite = c[2].strip_suffix(&c[1]).and_then(|s| s.strip_suffix('.')).unwrap_or(&c[2]);
+                push_unique(&mut out, RedTest::Python { suite: suite.to_owned(), test: c[1].to_owned() });
+                continue;
+            }
+            if let Some(c) = PYTEST_FAIL.captures(line).filter(|_| pytest_summary) {
+                push_unique(&mut out, RedTest::Python { suite: c[1].to_owned(), test: c[2].to_owned() });
+                continue;
+            }
+        }
         if let Some(crate_name) = cargo_crate_name(trimmed) {
             flush_cargo(&mut out, &mut pending_target_reds, None, None);
             inferred_crate = Some(crate_name);
@@ -1541,6 +1566,18 @@ mod tests {
             super::RedTest::Go { package: "fleet/go/suites".into(), test: "TestSuites/scripts/a".into() },
             super::RedTest::Go { package: "fleet/go/suites".into(), test: "TestSuites/scripts/b".into() },
         ]);
+        // job_03d99642d36173e21c488e73: unittest named its red only here, and the record had no `red_tests`. A print that
+        // only looks like one, without the rule above it, names nothing; a subtest or a second report names no second test.
+        let rule = "=".repeat(70);
+        let ulog = format!("test_whole_source_and_published_pair (__main__.MaintainedIntegration.test_whole_source_and_published_pair) ... FAIL\nERROR: not a report (of.anything)\nFAIL\n\n{rule}\nFAIL: test_whole_source_and_published_pair (__main__.MaintainedIntegration.test_whole_source_and_published_pair)\n{}\nTraceback (most recent call last):\n{rule}\nFAIL: test_whole_source_and_published_pair (__main__.MaintainedIntegration.test_whole_source_and_published_pair) (i=1)\n{rule}\nERROR: setUpClass (__main__.Older)\n{rule}\nERROR: test_old (pkg.test_mod.Before311)\nRan 13 tests in 12.150s\n\nFAILED (failures=1)\n", "-".repeat(70));
+        let py = |suite: &str, test: &str| serde_json::json!({"runner": "python", "suite": suite, "test": test});
+        assert_eq!(serde_json::to_value(super::extract_red_tests(ulog.as_bytes(), false)).unwrap(), serde_json::json!([
+            py("__main__.MaintainedIntegration", "test_whole_source_and_published_pair"), py("__main__.Older", "setUpClass"), py("pkg.test_mod.Before311", "test_old"),
+        ]));
+        let plog = "FAILED before/the::summary\n=========================== short test summary info ============================\nFAILED tests/test_a.py::TestA::test_b - assert 1 == 2\nERROR tests/test_a.py::test_c[x y] - KeyError\nFAILED tests/test_a.py::TestA::test_b\n========================= 2 failed, 1 error in 0.12s ==========================\nFAILED after/the::summary\n";
+        assert_eq!(serde_json::to_value(super::extract_red_tests(plog.as_bytes(), false)).unwrap(), serde_json::json!([
+            py("tests/test_a.py", "TestA::test_b"), py("tests/test_a.py", "test_c[x y]"),
+        ]));
         // Clippy warning extraction: denied clippy lint captured; error[E....] suppresses warnings to empty vec.
         let warn_msg = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"clippy::unnecessary_to_owned"},"spans":[{"file_name":"crates/fleetd-fab/src/server.rs","line_start":42,"is_primary":true}]}}"#;
         let err_msg = r#"{"reason":"compiler-message","message":{"level":"error","code":{"code":"E0716"},"spans":[{"file_name":"crates/fleetd-fab/src/server.rs","line_start":43,"is_primary":true}]}}"#;

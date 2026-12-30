@@ -3178,6 +3178,39 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn the_owners_ask_forks_the_experts_session_and_its_answer_reads() {
+        use std::os::unix::fs::PermissionsExt;
+        struct Nobody;
+        impl fleetd_infra::duty::Roster for Nobody { fn known(&self, _: &str) -> Option<bool> { None } }
+        let root = std::env::temp_dir().join(format!("g5-owner-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (global, home, work) = (root.join("_global"), root.join("claude-home"), root.join("w"));
+        let (state_root, proc_root) = (global.join("fleetd-front"), root.join("proc"));
+        for d in [state_root.join("chat"), proc_root.clone(), work.clone(), home.join("projects/-w")] { std::fs::create_dir_all(&d).unwrap(); }
+        let sid = "a1b2c3d4-0000-4000-8000-000000017742";
+        let transcript = home.join("projects/-w").join(format!("{sid}.jsonl"));
+        let said = json!({"type": "assistant", "timestamp": "2026-12-18T09:00:00Z", "cwd": work.to_string_lossy(), "sessionId": sid, "message": {"model": "claude-test-1",
+            "usage": {"input_tokens": 2, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 100}}});
+        std::fs::write(&transcript, format!("{said}\n")).unwrap();
+        let claude = root.join("fake-claude");
+        std::fs::write(&claude, format!("#!/bin/sh\ncat > '{}'\ncat <<'STREAM'\n{}\nSTREAM\n", root.join("asked").display(),
+            json!({"type": "result", "subtype": "success", "is_error": false, "result": "PERSIMMON", "session_id": "f-new"}))).unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(global.join("settings.json"), json!({"seats.claude_exe": claude.to_string_lossy(), "fleetd.request_spawn": false}).to_string()).unwrap();
+        std::fs::write(global.join("session-experts.json"), json!({sid: {"domain": "ponds", "topic": "ponds", "state": "warm", "harness": "claude", "config_home": home.to_string_lossy()}}).to_string()).unwrap();
+        let duty = fleetd_seats::SeatsDuty::new(&global, &state_root, None).with_runtime(proc_root, Arc::new(|_| fleetd_seats::census::Census::default()), Arc::new(|| Ok(Vec::new())));
+        let verb = owner_seat_verb(Arc::new(duty), Arc::new(Nobody), "the-owner".into(), &global, &state_root);
+        let store = DecisionStore::new(global.clone(), state_root.join("chat"), state_root.clone()).with_seat_verb(Arc::clone(&verb));
+        let (st, body) = store.handle_post("/api/owner/experts", json!({"action": "ask", "topic": "ponds", "question": "what word?"}).as_object().unwrap()).unwrap();
+        assert_eq!((st, body["ok"].as_bool()), (200, Some(true)), "{body}");
+        let id = body["ask_id"].as_str().unwrap().to_owned();
+        let (rc, read) = verb(&["expert", "ask", "--status", &id, "--wait", "--json"]).unwrap();
+        assert!(rc == 0 && read.contains("\"answer\": \"PERSIMMON\""), "{rc} {read}");
+        assert!(std::fs::read_to_string(root.join("asked")).is_ok_and(|q| q.starts_with("what word?")), "the fork was asked his question");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A scratch estate for the owner's Resume press: `seat` with a session and `more` on its record, the front's own duty 2,
     /// and a pane host that logs what it is asked. -> its root, global dir, state root, that duty and the log.
     fn resume_estate(seat: &str, more: &Value) -> (PathBuf, PathBuf, PathBuf, Arc<dyn Duty>, PathBuf) {

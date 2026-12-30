@@ -488,7 +488,7 @@ impl CachedHeads {
         out.extend(self.bad.say(now_ms));
         let now = crate::desk::waits_on(log);
         out.extend(self.open.values().map(|c| {
-            let at = now.get(&c.id.0).map_or("if nobody waits for it, enter it again".into(), |(what, since)| format!("{what}, {} s so far", now_ms.saturating_sub(*since) / 1000));
+            let at = crate::desk::waits_word(&now, &c.id.0, now_ms).unwrap_or_else(|| "if nobody waits for it, enter it again".into());
             format!("ASKED {} ({}) by {}: no answer yet; {at}", c.id.0, c.tip, c.author)
         }));
         out.extend(self.silent.lines(self.reds.clocks(), now_ms, watch::SILENT_MS).iter().map(|s| format!("SILENT {}: for {} min: {}", s.part, now_ms.saturating_sub(s.since_ms) / 60_000, s.why)));
@@ -1122,7 +1122,7 @@ fn load_landings_ckpt(path: &Path, file: &mut File) -> Option<(u64, Vec<Entry>)>
     let (offset, payload) = log::scan_ckpt_at(&log::landings_checkpoint(path), path, file, &log::fold_stamp("heads::landings"))?;
     let (eol, rest) = payload.iter().position(|b| *b == b'\n').map(|i| (i, &payload[i + 1..]))?;
     let head: LandingsCkptHead = serde_json::from_slice(&payload[..eol]).ok()?;
-    if head.v != 1 {
+    if head.v != 2 {
         return None;
     }
     let (probes_head, probes_tail) = log::read_probes(file, offset).ok()?;
@@ -1152,7 +1152,7 @@ fn save_landings_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut Ca
     state.ckpt_to = read_to;
     let written = (|| -> Result<(), String> {
         let (probes_head, probes_tail) = log::read_probes(file, read_to).map_err(|e| e.to_string())?;
-        let head = LandingsCkptHead { v: 1, head: probes_head, tail: probes_tail };
+        let head = LandingsCkptHead { v: 2, head: probes_head, tail: probes_tail };
         let payload = log::scan_ckpt_payload(&head, &state.rows)?;
         log::save_scan_ckpt_at(&log::landings_checkpoint(path), path, file, read_to, &log::fold_stamp("heads::landings"), &payload)
     })();
@@ -1164,7 +1164,7 @@ fn save_landings_ckpt(path: &Path, file: &mut File, read_to: u64, state: &mut Ca
 fn decode_landings_line(line: &[u8], none: &log::Catalog, passed: &mut Strange) -> Result<Option<Entry>, String> {
     let decoded = match head_of(line) {
         Some((_, "landed")) => landed_of(line),
-        Some((_, "asked" | "taken_out")) => log::whole(line, none, &mut |kind| log::pass(passed, kind)),
+        Some((_, "asked" | "taken_out" | "refused")) => log::whole(line, none, &mut |kind| log::pass(passed, kind)),
         _ => return Ok(None),
     };
     Ok(decoded?.1)
@@ -3236,6 +3236,11 @@ mod tests {
                             reds: Vec::new(),
                         },
                     ),
+                    2100 => Entry::new(
+                        seq,
+                        seq * 1000,
+                        Event::Refused { change: ChangeId("lane/two".into()), author: "dee".into(), why: Refusal::NotAllowed("its own fault".into()), legs: vec![] },
+                    ),
                     _ => Entry::new(seq, seq, Event::Beat { tally: None, part: "behind".into(), round: seq, did: pad.clone(), ended: None }),
                 };
                 writeln!(f, "{}", serde_json::to_string(&e).unwrap()).unwrap();
@@ -3244,7 +3249,7 @@ mod tests {
         assert!(std::fs::metadata(&log_path).unwrap().len() > LANDINGS_CKPT_MIN);
 
         let first = landings(&log_path).unwrap();
-        assert_eq!(first.len(), 3, "Asked + Landed + TakenOut");
+        assert_eq!(first.len(), 4, "Asked + Landed + TakenOut + Refused");
         assert!(log::landings_checkpoint(&log_path).is_file(), "the scan wrote no landings checkpoint");
 
         // Second call on the UNCHANGED >4 MiB log must not re-read the whole file.
@@ -3263,7 +3268,7 @@ mod tests {
             let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
             write!(f, "{}", &line_3201[..line_3201.len() / 2]).unwrap();
         }
-        assert_eq!(landings(&log_path).unwrap().len(), 3, "torn trailing line must not emit partial row");
+        assert_eq!(landings(&log_path).unwrap().len(), 4, "torn trailing line must not emit partial row");
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&log_path).unwrap();
             writeln!(f, "{}", &line_3201[line_3201.len() / 2..]).unwrap();
@@ -3271,8 +3276,8 @@ mod tests {
         let r1 = fleetd_infra::proc::thread_read_bytes().expect("rchar");
         let third = landings(&log_path).unwrap();
         let spent_append = fleetd_infra::proc::thread_read_bytes().expect("rchar").saturating_sub(r1);
-        assert_eq!(third.len(), 4, "delta scan must pick up the completed Landed row");
-        assert_eq!(third[3].seq, 3201);
+        assert_eq!(third.len(), 5, "delta scan must pick up the completed Landed row");
+        assert_eq!(third[4].seq, 3201);
         assert!(
             spent_append < 64 * 1024,
             "delta landings() re-read {spent_append} B after a 1-line append (must be < 64 KiB)"

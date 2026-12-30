@@ -77,6 +77,62 @@ fn transcript_of(record: &Map<String, Value>, session: &str) -> Option<PathBuf> 
     crate::facts::newest_transcript(home, session)
 }
 
+// -- what shows of its work at all --------------------------------------------------------------------------------------
+
+/// Why an agent is silent, where that can be told.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Why {
+    NotRunning,
+    ModelUnreachable,
+    ModelFails,
+}
+
+/// What shows of a seat's work ([`signs`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Signs {
+    /// The newest second it did something: a tool call, words of its own, a turn that ended well.
+    pub worked: Option<f64>,
+    /// Something of its own runs now.
+    pub busy: bool,
+    pub why: Option<Why>,
+    /// The second the model's own failure was written; an older one than the question says nothing of it.
+    pub why_at: Option<f64>,
+}
+
+/// What shows of `seat`'s work, for whoever waits on it: what it DID, never that a turn is open, for a turn whose model is
+/// gone stays open and is written again at each try. None: nothing of it is seen here (it runs on another computer, or its
+/// program leaves no account), and whoever asks guesses nothing.
+pub fn signs(global: &Path, proc_root: &Path, seat: &str, record: &Map<String, Value>, now: f64) -> Option<Signs> {
+    if crate::census::remote_node(&Value::Object(record.clone())).is_some() || crate::guest::gate_file(global, &seat.to_ascii_lowercase()).exists() {
+        return None;
+    }
+    let session = record.get("session").and_then(Value::as_str).filter(|s| !s.trim().is_empty());
+    let mut signs = Signs::default();
+    let store = crate::opencodestore::store_of(global, seat, record);
+    // Whether this program leaves anything here to be seen at all. An OpenCode seat keeps its store; of another, its hooks
+    // or its transcript.
+    let mut seen = store.is_some();
+    if let Some(session) = session {
+        let hooked = crate::gather::hook_times(global, session, now);
+        let wrote = transcript_of(record, session).and_then(|path| std::fs::metadata(path).ok()).map(|m| m.mtime() as f64);
+        seen |= hooked.is_some() || wrote.is_some();
+        let ended = crate::gather::hook_turn_ended(global, session, now);
+        signs.worked = [hooked.and_then(|(call, ..)| call), ended, wrote].into_iter().flatten().reduce(f64::max);
+        if let Some(said) = store.and_then(|store| crate::opencodestore::progress(&store, session).ok()) {
+            signs.worked = [signs.worked, said.worked].into_iter().flatten().reduce(f64::max);
+            (signs.busy, signs.why, signs.why_at) = (said.busy, said.why, said.why_at);
+        }
+    }
+    // Proven gone, never guessed: also where the sweep has cleared the pid and left its note.
+    if crate::duty::proven_ended(proc_root, record) {
+        return Some(Signs { busy: false, why: Some(Why::NotRunning), ..signs });
+    }
+    if let Some(pid) = live_pid(proc_root, record) {
+        signs.busy |= tool_process(proc_root, pid).is_some();
+    }
+    seen.then_some(signs)
+}
+
 /// Signal 1: the seat's own conversation went on after the turn end its hooks recorded.
 fn goes_on(transcript: &Path, ended: f64, now: f64, tail_bytes: u64) -> Option<String> {
     // Only a mid-turn record dated after the turn end: a fold or a resume writes a prompt or a tool result the seat

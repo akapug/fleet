@@ -45,7 +45,20 @@ pub struct LiveBriefing {
 }
 
 /// The briefing's line on what he is needed for: how many, and the newest five.
-pub(crate) fn waiting_line(waiting: Option<&[(bool, String)]>) -> String {
+pub(crate) fn waiting_line(waiting: Option<&[(bool, String)]>, named: &dyn Fn(&str) -> bool) -> String {
+    let (known, waiting) = match waiting {
+        Some(titles) => {
+            let (known, new): (Vec<_>, Vec<_>) = titles.iter().cloned().partition(|(_, title)| named(title));
+            (known, Some(new))
+        }
+        None => (Vec::new(), None),
+    };
+    if !known.is_empty() {
+        let new = waiting.as_deref().filter(|new| !new.is_empty()).map_or_else(|| "nothing new\n".to_owned(), |new| waiting_line(Some(new), &|_| false).replacen("WAITING FOR THE OWNER: ", "", 1));
+        let known: Vec<&str> = known.iter().map(|(_, title)| title.as_str()).collect();
+        return format!("WAITING FOR THE OWNER: {new}He heard these from you earlier in this call and has them: {}. Do not bring them up again, by name or by number. Only when he himself asks what waits for him or what he has to do, name them.\n", known.join("; "));
+    }
+    let waiting = waiting.as_deref();
     let by_hand = |titles: &[(bool, String)]| {
         let to_do: Vec<&str> = titles.iter().take(WAITING_NAMED).filter(|(question, _)| !question).map(|(_, title)| title.as_str()).collect();
         if to_do.is_empty() || titles.iter().all(|(question, _)| !question) { String::new() } else { format!(". Of these a thing to do, not a question: {}", to_do.join("; ")) }
@@ -759,7 +772,7 @@ mod tests {
             let console = crate::http::Console::try_new(global, crate::settings::ConsoleSettings::default(), None, std::sync::Arc::new(crate::signed::SignedIn), std::sync::Arc::new(NoWriter))
                 .unwrap()
                 .with_decisions(decisions);
-            let briefing = waiting_line(console.voice_briefing().waiting.as_deref());
+            let briefing = waiting_line(console.voice_briefing().waiting.as_deref(), &|_| false);
             briefing.lines().find(|line| line.starts_with("WAITING FOR THE OWNER:")).unwrap_or_else(|| panic!("{case}: no line: {briefing}")).to_owned()
         };
         let ask = |id: &str, ts: &str, status: &str, what: &str| json!({"id": id, "ts": ts, "status": status, "ask": what, "do": what, "where": "the shed", "takes": "a minute", "seat": "harbor-neon"});
@@ -770,10 +783,13 @@ mod tests {
         ];
         assert_eq!(line("two", &two, false), "WAITING FOR THE OWNER: 2 things to do, newest first: Tell an agent which gate to paint; Water the pear tree for a sum of money or a sum of money");
         let mixed = [(true, "Paint the gate green or blue".to_owned()), (false, "Water the pear tree".to_owned())];
-        assert_eq!(waiting_line(Some(&mixed)), "WAITING FOR THE OWNER: 1 question to answer and 1 thing to do, newest first: Paint the gate green or blue; Water the pear tree. Of these a thing to do, not a question: Water the pear tree\n");
+        assert_eq!(waiting_line(Some(&mixed), &|_| false), "WAITING FOR THE OWNER: 1 question to answer and 1 thing to do, newest first: Paint the gate green or blue; Water the pear tree. Of these a thing to do, not a question: Water the pear tree\n");
         let many: Vec<(bool, String)> = ["Pick a gate colour.", "Name the robin", "Mend the harbor rail", "Water the pear tree"].iter().map(|t| (false, (*t).to_owned())).collect();
         assert_eq!(waiting_answer(Some(&many)), "Waiting for you: 4 things to do. Pick a gate colour. Name the robin. Mend the harbor rail. Water the pear tree.");
         assert_eq!(waiting_answer(Some(&[])), "Nothing is waiting for you.");
+        let known = waiting_line(Some(&mixed), &|title| title.starts_with("Water"));
+        assert!(known.starts_with("WAITING FOR THE OWNER: 1 question to answer, newest first: Paint the gate green or blue\nHe heard these from you earlier in this call and has them: Water the pear tree."), "{known}");
+        assert!(waiting_line(Some(&mixed), &|_| true).starts_with("WAITING FOR THE OWNER: nothing new\nHe heard these"));
         assert_eq!(line("none", &[], false), "WAITING FOR THE OWNER: none (read just now)");
         assert_eq!(line("unreadable", &[], true), "WAITING FOR THE OWNER: could not be read, and no look-up reads it: say you cannot tell");
         let _ = std::fs::remove_dir_all(&root);

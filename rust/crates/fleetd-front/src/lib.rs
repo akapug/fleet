@@ -5827,9 +5827,7 @@ pub fn run_estate(estate_home: Option<&Path>) -> i32 {
             #[cfg(debug_assertions)]
             startlog::hold_after_ready();
             front.record(&global)?;
-            let unread = settings::unread_entries(&global);
-            startlog::announce_unread_settings(&global, &unread);
-            startlog::welcome(&unread);
+            startlog::announce_startup_unread_settings(&global, &root);
             let store = match early {
                 Some(store) => store,
                 None => fleetd_seats::identity::store::shared::at(&root).map_err(|e| format!("identity store: {}", e.text()))?,

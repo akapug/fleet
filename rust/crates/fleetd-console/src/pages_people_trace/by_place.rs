@@ -183,7 +183,7 @@ fn render_busy_line(house: &House<'_>, nodes_available: bool) -> String {
             return String::new();
         }
         return if house.is_hub {
-            r#"<p class="pl-busy">hub</p>"#.to_owned()
+            r#"<p class="pl-busy">this computer</p>"#.to_owned()
         } else {
             r#"<p class="pl-busy">external machine · not in fab</p>"#.to_owned()
         };
@@ -384,7 +384,7 @@ pub(super) fn draw(
             } else if !node.host.eq_ignore_ascii_case("local") {
                 node.host.to_owned()
             } else {
-                "This hub".to_owned()
+                "This computer".to_owned()
             }
         } else {
             node.host.to_owned()
@@ -412,7 +412,7 @@ pub(super) fn draw(
                     let i = houses.len();
                     hub_idx = Some(i);
                     houses.push(House {
-                        name: "This hub".to_owned(),
+                        name: "This computer".to_owned(),
                         node_anchor: None,
                         is_hub: true,
                         node: None,
@@ -473,7 +473,7 @@ pub(super) fn draw(
                 Some(anchor) => format!(r#"<a href="/nodes#{}">{}</a>"#, esc(&qenc(anchor)), esc(&house.name)),
                 None => esc(&house.name),
             };
-            let hub_badge = if house.is_hub { r#" <span class="pill">hub</span>"# } else { "" };
+            let hub_badge = if house.is_hub { r#" <span class="pill">fleet runs here</span>"# } else { "" };
             let state_badge = match house.node.as_ref().map(|n| n.state) {
                 Some("UP") | None => String::new(),
                 Some("") => r#" <span class="pill warn">state not read</span>"#.to_owned(),
@@ -571,6 +571,7 @@ mod tests {
             chart: &|_| Err(String::new()),
             waits: &|| Ok(Vec::new()),
             nodes: &|| nodes.clone(),
+            village: false,
             owner: "",
             ask_label: "",
             global: None,
@@ -635,7 +636,7 @@ mod tests {
         ));
         let fallback = draw_with(&data, Some(unread_nodes), json!({"tab": "places"}));
         assert!(fallback.contains("Machines not read: fab timed out"), "{fallback}");
-        assert!(fallback.contains(r#"data-place="This hub""#) && fallback.contains("hub-worker") && fallback.contains("quiet-box-seat"), "{fallback}");
+        assert!(fallback.contains(r#"data-place="This computer""#) && fallback.contains("hub-worker") && fallback.contains("quiet-box-seat"), "{fallback}");
         assert!(!fallback.contains("three.js") && !fallback.contains("village"), "Slice 1 loads no village assets");
     }
 

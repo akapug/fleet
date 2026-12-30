@@ -1206,62 +1206,15 @@ type OwnerWordsRow = (String, String, String);
 struct OwnerWordsCacheEntry {
     stamp: FileStamp,
     rows: Arc<[OwnerWordsRow]>,
-    approx_bytes: usize,
-    last_used: u64,
 }
 
-#[derive(Default)]
-struct OwnerWordsCache {
-    tick: u64,
-    bytes: usize,
-    entries: HashMap<(PathBuf, usize), OwnerWordsCacheEntry>,
-}
-
-impl OwnerWordsCache {
-    fn remove_key(&mut self, key: &(PathBuf, usize)) {
-        if let Some(old) = self.entries.remove(key) {
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-    }
-
-    fn evict_over_budget(&mut self, keep: &(PathBuf, usize)) {
-        while self.entries.len() > OWNER_WORDS_CACHE_MAX_FILES || self.bytes > OWNER_WORDS_CACHE_MAX_BYTES {
-            let victim = self
-                .entries
-                .iter()
-                .filter(|(k, _)| *k != keep)
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-                .or_else(|| self.entries.iter().min_by_key(|(_, e)| e.last_used).map(|(k, _)| k.clone()));
-            let Some(victim) = victim else { break };
-            self.remove_key(&victim);
-        }
-    }
-
-    fn insert_entry(&mut self, key: (PathBuf, usize), stamp: FileStamp, rows: Arc<[OwnerWordsRow]>, approx_bytes: usize) {
-        if approx_bytes > OWNER_WORDS_CACHE_MAX_BYTES {
-            self.remove_key(&key);
-            return;
-        }
-        self.remove_key(&key);
-        self.tick = self.tick.wrapping_add(1);
-        let entry = OwnerWordsCacheEntry {
-            stamp,
-            rows,
-            approx_bytes,
-            last_used: self.tick,
-        };
-        self.bytes = self.bytes.saturating_add(approx_bytes);
-        self.entries.insert(key.clone(), entry);
-        self.evict_over_budget(&key);
-    }
-}
+type OwnerWordsCache = crate::byte_cache::ByteCache<(PathBuf, usize), OwnerWordsCacheEntry>;
 
 static OWNER_WORDS_CACHE: OnceLock<Mutex<OwnerWordsCache>> = OnceLock::new();
 
 fn owner_words_cache() -> &'static Mutex<OwnerWordsCache> {
     OWNER_WORDS_CACHE.get_or_init(|| {
-        Mutex::new(OwnerWordsCache::default())
+        Mutex::new(OwnerWordsCache::new(OWNER_WORDS_CACHE_MAX_FILES, OWNER_WORDS_CACHE_MAX_BYTES))
     })
 }
 
@@ -1272,11 +1225,8 @@ fn read_owner_words_rows(record: &Path, max_bytes: usize) -> Result<Arc<[OwnerWo
             let stamp = meta_stamp_of(&meta);
             if stamp.settled() {
                 let mut cache = owner_words_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if cache.entries.get(&key).is_some_and(|e| e.stamp == stamp) {
-                    cache.tick = cache.tick.wrapping_add(1);
-                    let tick = cache.tick;
-                    if let Some(entry) = cache.entries.get_mut(&key) {
-                        entry.last_used = tick;
+                if cache.peek(&key).is_some_and(|e| e.stamp == stamp) {
+                    if let Some(entry) = cache.get(&key) {
                         return Ok(Arc::clone(&entry.rows));
                     }
                 }
@@ -1285,7 +1235,7 @@ fn read_owner_words_rows(record: &Path, max_bytes: usize) -> Result<Arc<[OwnerWo
         }
         _ => {
             if let Some(lock) = OWNER_WORDS_CACHE.get() {
-                lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_key(&key);
+                lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
             }
             None
         }
@@ -1294,7 +1244,7 @@ fn read_owner_words_rows(record: &Path, max_bytes: usize) -> Result<Arc<[OwnerWo
         Ok(read) => read,
         Err(e) => {
             if let Some(lock) = OWNER_WORDS_CACHE.get() {
-                lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove_key(&key);
+                lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
             }
             return Err(match e {
                 crate::backing::ReadError::NotFound => "the file that keeps what you typed is missing".to_owned(),
@@ -1335,7 +1285,7 @@ fn read_owner_words_rows(record: &Path, max_bytes: usize) -> Result<Arc<[OwnerWo
                 owner_words_cache()
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert_entry(key, post, Arc::clone(&rows), approx_bytes);
+                    .insert(key, OwnerWordsCacheEntry { stamp: post, rows: Arc::clone(&rows) }, approx_bytes);
             }
         }
     }

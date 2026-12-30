@@ -408,14 +408,36 @@ pub fn answer(a: &Answering<'_>) -> Value {
 /// How old a seat's slots memo may be and still say its width at a start: a seat back from days away is told its last one.
 const WIDTH_MEMO_S: f64 = 7.0 * 86_400.0;
 const ORCHESTRATOR_LINE: &str = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nTake each ready row to a helper with a brief \u{2014} first the expert whose area it is, then a worker with room; an own helper only for what lies between areas \u{2014} and keep your own calls for choosing, reading results and landing.";
+const ORCHESTRATOR_LINE_HEADLESS: &str = "[fleet seat] You orchestrate up to {width} helpers. Your output is work handed out, read and landed, not files you edit.\nFleet starts a helper for each row of yours whose brief is whole. Your calls are for reading what comes back, answering, landing, closing and completing briefs; start by hand only what no row holds.";
 
-/// What a seat with helper places is, in two lines: said with every start and every compaction that
-/// starts a session, and beside agy's carry. A CLI whose start text does not cross one hears it at its next tool call
-/// (rules/lead_hand.ts). None for a width of 1 or 0, or one nobody measured.
-pub(crate) fn orchestrator_line(global_dir: &Path, _settings: &BTreeMap<String, Value>, seat: &str) -> Option<String> {
+/// Whether `seat` is named `on` in a `<seat>=on|off` words list (last matching word wins, exact name, any case), as
+/// lane-fill's `names` reads it (fleetd-front/src/lib.rs `words_seat_on`). A setting that does not read names nobody.
+fn words_seat_on(value: &Value, seat: &str) -> bool {
+    let Some(words) = value.as_array() else { return false };
+    let mut on = false;
+    for word in words.iter().filter_map(Value::as_str) {
+        if let Some((name, flag)) = word.split_once('=') {
+            if name.trim().eq_ignore_ascii_case(seat.trim()) {
+                on = flag.trim().eq_ignore_ascii_case("on");
+            }
+        }
+    }
+    on
+}
+
+/// Whether lane-fill would start a headless helper for `seat`: `bones.lanefill.enabled` on AND `lanefill.headless_seats` names the seat `=on`.
+fn lane_fill_headless(settings: &BTreeMap<String, Value>, seat: &str) -> bool {
+    settings.get("bones.lanefill.enabled").and_then(Value::as_bool) == Some(true)
+        && words_seat_on(settings.get("lanefill.headless_seats").unwrap_or(&Value::Null), seat)
+}
+
+/// What a seat with helper places is, in two lines: said with every start and every compaction that starts a session, and beside agy's carry.
+pub(crate) fn orchestrator_line(global_dir: &Path, settings: &BTreeMap<String, Value>, seat: &str) -> Option<String> {
     let now = fleetd_infra::time::UtcTimestamp::now()?.as_unix_f64();
     let width = fleetd_tasks::custodyserve::slots_memo(global_dir, seat, now, WIDTH_MEMO_S).0?.get("effective")?.as_i64()?;
-    let said = ORCHESTRATOR_LINE.replace("{width}", &width.to_string());
+    let headless = lane_fill_headless(settings, seat);
+    let template = if headless { ORCHESTRATOR_LINE_HEADLESS } else { ORCHESTRATOR_LINE };
+    let said = template.replace("{width}", &width.to_string());
     (width > 1 && !said.is_empty()).then_some(said)
 }
 

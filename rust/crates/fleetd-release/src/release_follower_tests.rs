@@ -120,6 +120,13 @@
         writeln!(f, "{row}").unwrap();
     }
 
+    fn proof_row_steps(root: &Path, release: &str, at: u64, steps: &[&str]) {
+        use std::io::Write;
+        let row = serde_json::json!({"release": release, "at": at, "exit": 1, "job": "job_1", "end": "red", "steps": steps});
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(root.join(crate::release_follow_proof::RECORD)).unwrap();
+        writeln!(f, "{row}").unwrap();
+    }
+
     /// One staging proof per promoted release and at most the day's number: 41 publish builds in a day came from proving
     /// every landed commit. A release the limit passes over is said once.
     #[test]
@@ -254,6 +261,51 @@
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    #[test]
+    fn the_same_failing_steps_of_red_proofs_page_once_not_once_a_version() {
+        use crate::release_follow_proof::{converge, Of, ReleaseProof};
+        let (root, mut s, [a, b, c]) = proof_estate("dedup");
+        s.release_proof_per_day = 100;
+        let (d, e) = ("d".repeat(40), "e".repeat(40));
+        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, Of::Live(live), now, &mut |_| Ok(()));
+        // red A: pages, and carries its steps as the last page's baseline.
+        step(&a, 1_000);
+        proof_row_steps(&root, &a, 1_500, &["reach"]);
+        assert!(step(&a, 2_000).1.is_some(), "the first red pages");
+        // red A again: the same steps as the last page, no pass between — pages nobody.
+        step(&b, 3_000);
+        proof_row_steps(&root, &b, 3_500, &["reach"]);
+        assert_eq!(step(&b, 4_000).1, None, "the same steps page nobody");
+        // red A+B: a new failing step pages, naming only the new step first.
+        step(&c, 5_000);
+        proof_row_steps(&root, &c, 5_500, &["reach", "seat-a enrols"]);
+        let page = step(&c, 6_000).1.expect("a new failing step pages");
+        assert!(page.1.contains("new failing step(s): seat-a enrols"), "{page:?}");
+        // a pass between ends the comparison: the baseline is cleared.
+        step(&d, 7_000);
+        proof_row(&root, &d, 7_500, "pass");
+        assert_eq!(step(&d, 8_000).1, None, "a pass pages nobody");
+        // red A after the pass: the baseline was cleared, so it pages as today.
+        step(&e, 9_000);
+        proof_row_steps(&root, &e, 9_500, &["reach"]);
+        assert!(step(&e, 10_000).1.is_some(), "a pass between resets the baseline");
+        std::fs::remove_dir_all(root).unwrap();
+
+        // An old row without the list counts as unknown: its red pages as today, never as the same cause.
+        let (root, mut s, [a, b, _]) = proof_estate("dedup-old");
+        s.release_proof_per_day = 100;
+        let (mut host, mut state) = (ProofUnits(Vec::new()), ReleaseProof::default());
+        let mut step = |live: &str, now: u64| converge(&s, &mut host, &mut state, &root, Of::Live(live), now, &mut |_| Ok(()));
+        step(&a, 1_000);
+        proof_row_steps(&root, &a, 1_500, &["reach"]); // a red that carried its steps pages
+        assert!(step(&a, 2_000).1.is_some());
+        step(&b, 3_000);
+        proof_row(&root, &b, 3_500, "red"); // an old row: no steps list
+        assert!(step(&b, 4_000).1.is_some(), "an old row without the list pages as unknown");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// A lost run with the day's starts spent is paged at once, never left to block the next release in silence.
     #[test]
     fn a_release_proof_lost_with_the_day_spent_is_paged_at_once() {
@@ -291,6 +343,26 @@
             assert_eq!(row["end"], end, "{body}: {row}");
             assert_eq!(row["job"] == "job_0123456789abcdef01234567", end == "red", "{row}");
         }
+        write_file(&s.repo.join("go/staging/launch.sh"),
+            "echo '  FAIL zeta-step b as admin    rc=2      22ms step \"x\"'\n\
+             echo '  FAIL alpha-step a as admin    rc=2      46ms step \"y\"'\n\
+             echo '  FAIL alpha-step a as admin    rc=2      47ms step \"y again\"'\n\
+             echo 'proof: release red'; exit 1");
+        std::process::Command::new(&sh[0]).args(&sh[1..]).current_dir(&s.repo).output().unwrap();
+        let rows = std::fs::read_to_string(&record).unwrap();
+        let row: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(row["end"], "red", "{row}");
+        assert_eq!(row["steps"], serde_json::json!(["alpha-step a as admin", "zeta-step b as admin"]), "{row}");
+        // A FAIL line whose error text carries a backslash, a quote or a tab (the timers sweep's why) still writes a
+        // row that parses: the row must stay readable, or a red pages as "no result" instead.
+        write_file(&s.repo.join("go/staging/launch.sh"),
+            "printf '  FAIL timers load error: \"C:\\\\\\\\Program\" tab\\there rc=1      5ms\n'\n\
+             echo 'proof: release red'; exit 1");
+        std::process::Command::new(&sh[0]).args(&sh[1..]).current_dir(&s.repo).output().unwrap();
+        let rows = std::fs::read_to_string(&record).unwrap();
+        let row: serde_json::Value = serde_json::from_str(rows.lines().last().unwrap()).unwrap();
+        assert_eq!(row["end"], "red", "{row}");
+        assert!(row["steps"].is_array() && !row["steps"].as_array().unwrap().is_empty(), "{row}");
         std::fs::remove_dir_all(root).unwrap();
     }
 

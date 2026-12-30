@@ -1233,7 +1233,7 @@ pub(crate) fn draw(data: &PageData, settings: &ConsoleSettings, query: &Map<Stri
         _ if data.state == "unknown" && kpis.is_err() => format!("<p class=\"notice warn\">Not read: {}</p>", esc(&crate::pages_b1::unread_why(data))),
         _ => boxes(doc, &view, &history, &kpis, settings, press, bookings),
     };
-    format!("{}{}", crate::navplan::strip_on("nodes", crate::navplan::Here { route: ROUTE, on: Some(view.tab), keep: &view.keep() }, false), look::sheet(view.tab, &body))
+    format!("{}{}", crate::navplan::strip_on("nodes", crate::navplan::Here { route: ROUTE, on: Some(view.tab), keep: &view.keep(), held: &[] }, false), look::sheet(view.tab, &body))
 }
 
 fn read_pack_vitals(settings: &ConsoleSettings) -> Option<Value> {

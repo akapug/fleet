@@ -69,19 +69,26 @@ impl Rules {
 #[derive(Debug, Clone, Default)]
 pub struct Shown { pub pct: u64, pub peaks: BTreeMap<String, u64> }
 
-/// What a kind's finished runs say of its tmp (`ScratchBook::tmp_learned`): the most its RAM tmps held, and the size of one
-/// it filled within the hold.
+/// What a kind's finished runs say of its tmp (`ScratchBook::tmp_learned`): the most its RAM tmps held, the size of one
+/// it filled within the hold, and `measured_bytes`, the most MEASURED_RUNS or more were read to need, on disk or in RAM.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Learned { pub peak_bytes: Option<u64>, pub filled_mb: Option<u64> }
+pub struct Learned { pub peak_bytes: Option<u64>, pub filled_mb: Option<u64>, pub measured_bytes: Option<u64> }
 
-/// One finished run's RAM tmp as its book sample keeps it.
+/// The finished runs that must have been measured before their figure stands in place of an ask no RAM tmp holds: a tmp
+/// that fills ends its job, which for a job of hours costs hours.
+pub const MEASURED_RUNS: usize = 3;
+/// A job of a kind that runs longer than this takes RAM only when its measured need is at most half of the most.
+const LONG_WALL_S: u64 = 3600;
+
+/// One finished run's tmp as its book sample keeps it. `size_bytes` 0: its tmp was on disk, in its room, and `peak_bytes`
+/// is the most that whole room was read to hold while it ran (a RAM tmp is a mount of the job's own, outside the room).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TmpUse { pub peak_bytes: u64, pub size_bytes: u64, pub full: bool, pub at_ms: u64 }
 
 /// The job's side: the scratch its caller stated (0: none), the memory it is granted, its kind's readings, and what keeps
 /// any RAM tmp from being mounted for it.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct Ask { pub stated_bytes: u64, pub grant_bytes: u64, pub learned: Learned, pub never: Option<&'static str> }
+pub struct Ask { pub stated_bytes: u64, pub grant_bytes: u64, pub learned: Learned, pub never: Option<&'static str>, pub run_s: u64 }
 
 /// The node's side: the per-job size it declares (capabilities.tmp_tmpfs_mb), its RAM (0: unread), what its live jobs' RAM
 /// tmps hold between them, and the memory left for this one (None: unread or unbounded).
@@ -147,16 +154,23 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
     if rules.node_pct == 0 { return JobTmp::disk(format!("{NODE_PCT} is 0")); }
     if room.declared_mb == Some(0) { return JobTmp::disk("the node declares no RAM tmp (capabilities.tmp_tmpfs_mb 0)".to_owned()); }
     if let Some(mb) = ask.learned.filled_mb { return JobTmp::disk(format!("its kind filled a RAM tmp of {mb} MB within {FULL_HOLD_S}")); }
-    let learned = ask.learned.peak_bytes.map_or(0, |p| p.saturating_add(p / 100 * rules.headroom_pct));
-    let need_mb = ask.stated_bytes.max(learned).div_ceil(MIB);
-    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: ask.learned.peak_bytes.map_or(UNSEEN_HOLD_MB.max(ask.stated_bytes.div_ceil(MIB)), |_| learned.div_ceil(MIB).max(128)).min(mb), why, cache: None, pnpm: None };
-    let need_words = if ask.stated_bytes >= learned { "the scratch it asked" } else { "its kind's measured tmp with headroom" };
     let (most, most_words) = match room.declared_mb {
         Some(mb) => (mb, "capabilities.tmp_tmpfs_mb"),
         None => (rules.max_mb, MAX_GB),
     };
+    let raised = |p: u64| p.saturating_add(p / 100 * rules.headroom_pct);
+    // An ask no RAM tmp holds gives way to what finished runs of the kind were measured to need, where that fits.
+    let fits = if ask.run_s > LONG_WALL_S { most / 2 } else { most };
+    let measured = ask.learned.measured_bytes.filter(|_| ask.stated_bytes.div_ceil(MIB) > most).map(raised).filter(|n| n.div_ceil(MIB) <= fits);
+    let stated = if measured.is_some() { 0 } else { ask.stated_bytes };
+    let seen = measured.or_else(|| ask.learned.peak_bytes.map(raised));
+    let learned = seen.unwrap_or(0);
+    let need_mb = stated.max(learned).div_ceil(MIB);
+    let ram = |mb: u64, why: String| JobTmp { ram_mb: mb, hold_mb: seen.map_or(UNSEEN_HOLD_MB.max(stated.div_ceil(MIB)), |b| b.div_ceil(MIB).max(128)).min(mb), why, cache: None, pnpm: None };
+    let need_words = if stated >= learned { "the scratch it asked" } else { "its kind's measured tmp with headroom" };
     if need_mb > most { return JobTmp::disk(format!("{need_mb} MB ({need_words}) is over the {most} MB a RAM tmp may be ({most_words})")); }
-    let want = match room.declared_mb { Some(mb) => mb, None => (ask.grant_bytes / MIB).max(rules.min_mb).max(need_mb).min(most) };
+    // A need read in place of the ask gets the most, so a run larger than those measured has air.
+    let want = match room.declared_mb { Some(mb) => mb, None if measured.is_some() => most, None => (ask.grant_bytes / MIB).max(rules.min_mb).max(need_mb).min(most) };
     // Sized for 4 GiB where there is room; taken with what nearly all hold where there is less.
     let least = need_mb.max(UNSEEN_HOLD_MB.min(rules.min_mb).min(want)).max(1);
     if room.ram_bytes == 0 {
@@ -175,7 +189,7 @@ pub fn choose(rules: &Rules, ask: &Ask, room: &Room) -> JobTmp {
     let (left, left_words) = bounds.into_iter().filter_map(|(mb, w)| mb.map(|mb| (mb, w))).min_by_key(|b| b.0).unwrap_or((want, ""));
     if left < least { return JobTmp::disk(format!("the node has {left} MB {left_words}, under the {least} MB this job's tmp takes at least")); }
     if left < want { return ram(left, format!("the {left} MB {left_words}")); }
-    ram(want, if room.declared_mb.is_some() { "the node's declared size".to_owned() } else { "sized from its memory grant".to_owned() })
+    ram(want, if room.declared_mb.is_some() { "the node's declared size" } else if measured.is_some() { "the most, its kind's finished runs measured under what it asked" } else { "sized from its memory grant" }.to_owned())
 }
 
 /// Why a job whose RAM tmp filled failed, for its reason.
@@ -200,7 +214,7 @@ mod tests {
             assert_eq!(at(Ask { grant_bytes: grant, ..Ask::default() }, roomy()).ram_mb, mb, "{grant}");
         }
         // A known need raises it, and past the most it is disk.
-        let learned = |gib: u64| Ask { learned: Learned { peak_bytes: Some(gib * GIB), filled_mb: None }, ..Ask::default() };
+        let learned = |gib: u64| Ask { learned: Learned { peak_bytes: Some(gib * GIB), ..Learned::default() }, ..Ask::default() };
         assert_eq!(at(learned(8), roomy()).ram_mb, 10_240);
         // The next tmps leave a measured kind what it was measured to hold, and an unmeasured one what nearly all hold.
         let one = at(Ask { grant_bytes: 8 * GIB, ..learned(1) }, roomy());
@@ -231,7 +245,7 @@ mod tests {
         assert_eq!(at(Ask::default(), declared).ram_mb, 8_192);
         assert_eq!(at(Ask::default(), Room { declared_mb: Some(0), ..roomy() }).ram_mb, 0);
         assert_eq!(at(Ask::default(), Room::default()).ram_mb, 0, "RAM nobody read is given to no one");
-        let filled = Ask { learned: Learned { peak_bytes: None, filled_mb: Some(4_096) }, ..Ask::default() };
+        let filled = Ask { learned: Learned { filled_mb: Some(4_096), ..Learned::default() }, ..Ask::default() };
         assert!(at(filled, roomy()).why.contains(FULL_HOLD_S));
     }
 }

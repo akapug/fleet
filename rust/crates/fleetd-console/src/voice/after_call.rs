@@ -243,7 +243,7 @@ fn line_of_his(calls: &[CallRecord], turn: &CallTurn, verb: &str) -> String {
         Some(_) => " (he cut it off)",
         None => "",
     };
-    let his = HisWords { now: plain(&turn.text, AFTER_CALL_HIS_CHARS), before: Vec::new(), fault: None, asked_back: None, adds_to: None, via: turn.via, line: None, back: false, to: None };
+    let his = HisWords { now: plain(&turn.text, AFTER_CALL_HIS_CHARS), before: Vec::new(), fault: None, asked_back: None, beside: None, adds_to: None, via: turn.via, line: None, back: false, to: None };
     let answered = if answer.is_empty() { "I said nothing to it".to_owned() } else { format!("I {verb}: {answer}{cut}") };
     format!("{} PT {}. {answered}", zone.clock_12h((turn.at_ms / 1000) as i64), his.quoted())
 }

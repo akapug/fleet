@@ -191,6 +191,57 @@ pub fn holds(global: &Path, seat: &str, record: &Map<String, Value>, session: &s
     })
 }
 
+/// What "session"'s newest rows show of its work ([`crate::working::signs`]). A message's own row carries no words: what
+/// the model said and each tool it ran are parts of it. A turn whose model does not answer writes the row at each try,
+/// with the error and no part: that is no work.
+pub fn progress(store: &Path, session: &str) -> Result<crate::working::Signs, String> {
+    use crate::working::{Signs, Why};
+    let shown = store.display().to_string();
+    let unread = |e: rusqlite::Error| format!("{shown} did not read ({e})");
+    let read = |data: &str| serde_json::from_str::<Value>(data).map_err(|e| format!("{shown} holds a row that does not read ({e})"));
+    with_cached_db(store, |db| {
+        let mut newest = db
+            .conn
+            .prepare_cached("select id, type, data, time_updated from session_message where session_id = ? and type in ('assistant', 'idle') order by seq desc limit ?")
+            .map_err(unread)?;
+        let rows = newest
+            .query_map(rusqlite::params![session, ROWS_BACK], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, i64>(3)? as f64 / 1000.0))
+            })
+            .map_err(unread)?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(unread)?;
+        let mut parts = db.conn.prepare_cached("select data, time_updated from session_part where message_id = ?").map_err(unread)?;
+        let mut signs = Signs::default();
+        for (n, (id, kind, data, at)) in rows.iter().enumerate() {
+            if n == 0 {
+                let row = read(data)?;
+                let error = [&row["retry"]["error"], &row["error"]].into_iter().find_map(|e| e["type"].as_str());
+                signs.why = error.filter(|e| e.starts_with("provider.")).map(|e| if e == "provider.transport" { Why::ModelUnreachable } else { Why::ModelFails });
+                signs.why_at = signs.why.map(|_| *at);
+            }
+            if kind != "assistant" {
+                continue;
+            }
+            let of_it = parts
+                .query_map([id], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as f64 / 1000.0)))
+                .map_err(unread)?
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(unread)?;
+            for (data, at) in &of_it {
+                signs.worked = [signs.worked, Some(*at)].into_iter().flatten().reduce(f64::max);
+                // A tool that runs writes nothing until it is done; a turn that has ended runs none.
+                let part = read(data)?;
+                signs.busy |= n == 0 && part["type"] == "tool" && matches!(part["state"]["status"].as_str(), Some("pending" | "streaming" | "running"));
+            }
+            if !of_it.is_empty() {
+                break;
+            }
+        }
+        Ok(signs)
+    })
+}
+
 /// The end of "session"'s newest turn in "store": None while a turn runs (or was cut off) and when the session holds none.
 /// Err when the store does not read; an absent one is never made.
 pub fn last_ended(store: &Path, session: &str) -> Result<Option<Ended>, String> {
@@ -242,4 +293,28 @@ pub fn last_ended(store: &Path, session: &str) -> Result<Option<Ended>, String> 
         db.ended.insert(session.to_owned(), result.clone());
         Ok(result)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::working::Why;
+
+    #[test]
+    fn a_retry_is_no_work_and_a_running_tool_is() {
+        let path = std::env::temp_dir().join(format!("opencode-progress-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        // As OpenCode 2.4.4 keeps them: the message without its words, and each thing it did as a part.
+        db.execute_batch("create table session_message (id text primary key, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+            create table session_part (message_id text, session_id text, ordinal integer, type text, call_id text, time_created integer, time_updated integer, data text)").unwrap();
+        let row = |seq: i64, data: &str| db.execute("insert into session_message values (?1, 's', 'assistant', ?1, 0, ?1 * 1000, ?2)", rusqlite::params![seq, data]).unwrap();
+        row(1, r#"{"content":[],"retry":{"attempt":5,"error":{"type":"provider.transport","message":"ECONNREFUSED"}}}"#);
+        let gone = super::progress(&path, "s").unwrap();
+        assert_eq!((gone.worked, gone.busy, gone.why, gone.why_at), (None, false, Some(Why::ModelUnreachable), Some(1.0)));
+        row(2, r#"{"content":[]}"#);
+        db.execute(r#"insert into session_part values ('2', 's', 0, 'tool', 'c1', 0, 3000, '{"type":"tool","state":{"status":"running"}}')"#, []).unwrap();
+        let building = super::progress(&path, "s").unwrap();
+        assert_eq!((building.worked, building.busy, building.why), (Some(3.0), true, None));
+        std::fs::remove_file(&path).unwrap();
+    }
 }

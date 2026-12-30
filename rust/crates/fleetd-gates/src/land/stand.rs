@@ -1642,11 +1642,6 @@ fn repository_of(home: &Path, name: &str) -> Option<PathBuf> {
     named.or(listed)
 }
 
-/// Whether this repository holds `commit` as it stands.
-fn holds(repo: &Path, commit: &str) -> bool {
-    super::git::run(repo, &["cat-file", "-e", &format!("{commit}^{{commit}}")], LOOK_AT, &[]).code == 0
-}
-
 /// fail-open-allow: a repository that does not read, a commit that is not in it, or git that refuses says so in the ask and
 /// the ask goes out with the rest of it; nothing waits on the look but [LOOK_AT].
 fn is_shipped_catalog(path: &str) -> bool {
@@ -1824,10 +1819,22 @@ fn unread_empty_not_a_switch_note(repo: &Path, commits: &[&str]) -> Option<Strin
     format_empty_not_a_switch_note(&hits)
 }
 
+fn holds_both(repo: &Path, base: &Oid, end: &Oid) -> bool {
+    super::git::run(repo, &["rev-list", "--no-walk", base.as_str(), end.as_str()], LOOK_AT, &[]).code == 0
+}
+
 pub(super) fn look_of(home: &Path, name: &str, base: &Oid, end: &Oid, read_target: &Oid) -> String {
     let named = repository_of(home, name);
-    let Some(at) = named.as_deref().filter(|repo| holds(repo, end.as_str())) else {
-        let where_ = named.map_or_else(|| "no repository named".to_owned(), |p| format!("{} holds no {end}", p.display()));
+    let store = desk::store_of(home, name);
+    let chosen = [named.as_deref(), Some(store.as_path())]
+        .into_iter().flatten()
+        .find(|repo| holds_both(repo, base, end));
+    let Some(at) = chosen else {
+        let where_ = match (&named, store.is_dir()) {
+            (Some(p), _) => format!("{} holds no {end}", p.display()),
+            (None, true) => format!("{} holds no {end}", store.display()),
+            (None, false) => "no repository named".to_owned(),
+        };
         return format!("look: not measured ({where_}); then say: fleet land read {read_target} WORDS");
     };
     let plain = [("GIT_CONFIG_GLOBAL", "/dev/null")];
@@ -2190,8 +2197,8 @@ fn waits(home: &Path, name: &str, paper: &Paper) -> Option<String> {
         rows.iter().rev().find_map(|e| if let Event::Asked(c) = &e.event { (c.tip == asked.tip).then(|| c.id.clone()) } else { None })
     }).ok()?; // fail-open-allow: only the words of a wait
     let now = desk::waits_on(&desk::log_of(home, name));
-    Some(match id.as_ref().and_then(|id| now.get(&id.0)) {
-        Some((what, since)) => format!("{what}, {} s so far", Wall.now_ms().saturating_sub(*since) / 1000),
+    Some(match id.as_ref().and_then(|id| desk::waits_word(&now, &id.0, Wall.now_ms())) {
+        Some(what) => what,
         None if id.is_some() => "it is being merged with main".into(),
         None => "the process has not begun with it".into(),
     })
@@ -2222,13 +2229,14 @@ fn waited_while(home: &Path, name: &str, paper: &Paper, wait: Duration, gone: Du
     let started_again = wrote_lately(&log, &dir);
     let idle = match Rows::lock_free(&log) {
         false => String::new(),
-        true if started_again => format!("the landing process of {name} is being started again: the order waits in {}, and nothing is to be done. ", asked.display()),
+        // What ended twice the same way is not "being started again".
+        true if started_again && keeper::broken(home, name).is_none() => format!("the landing process of {name} is being started again: the order waits in {}, and nothing is to be done. ", asked.display()),
         true => match keeper::comes_back(home, name) {
-            Some(said) => format!("the order waits in {}, and nothing is to be done: {said}. ", asked.display()),
+            Some(said) => format!("the order waits in {}; {said}. ", asked.display()),
             None => format!("no process stands for {name}: the order waits in {}. ", asked.display()),
         },
     };
-    let tell = || keeper::comes_back(home, name).map_or_else(|| "Next: tell the seat that keeps the landing process".into(), |said| format!("Nothing is to be done but to read those words if it stays away: {said}"));
+    let tell = || keeper::comes_back(home, name).unwrap_or_else(|| "Next: tell the seat that keeps the landing process".into());
     eprint!("{idle}");
     let from = Instant::now();
     let (mut free_since, mut looked) = ((!idle.is_empty()).then_some(from), from);
@@ -4946,15 +4954,31 @@ mod tests {
             "post-land look must stamp the lane tip, never the merge commit: {merged}");
         assert!(!merged.ends_with(&format!("fleet land read {merge_commit} WORDS")), "{merged}");
 
-        // A tip that is not in the repository: the command is not measured, and the ask says so instead of naming a commit
-        // the reader cannot open.
-        let missing_oid = same_oid("d");
-        let absent = look_of(&home, "toy", &tip, &missing_oid, &missing_oid);
-        let missing = format!("{} holds no {}", repo.display(), "d".repeat(40));
-        assert!(absent == format!("look: not measured ({missing}); then say: fleet land read {} WORDS", "d".repeat(40)), "{absent}");
-        // No repository named at all: the same, and the ask still goes out.
-        let nowhere = look_of(&root.join("no-home"), "toy", &base, &tip, &tip);
-        assert!(nowhere.starts_with("look: not measured (no repository named)"), "{nowhere}");
+        let stale = root.join("mains").join("stale.git");
+        std::fs::create_dir_all(&stale).unwrap();
+        let stale_git = |args: &[&str]| git_at(&stale, args);
+        stale_git(&["init", "-q", "-b", "main"]);
+        stale_git(&["commit", "-q", "--allow-empty", "-m", "an older checkout"]);
+        let store = home.join(desk::DIR).join("toy");
+        std::fs::create_dir_all(&store).unwrap();
+        let bring = |args: &[&str]| git_at(&store, args);
+        bring(&["init", "-q", "--bare"]);
+        bring(&["fetch", "-q", repo.to_str().unwrap(), "+refs/heads/*:refs/heads/*"]);
+        // The landing file names the working copy that has not fetched, as one of seconds ago does.
+        std::fs::write(landing.join("toy.json"), serde_json::json!({"project": {"name": "toy", "url": "/nowhere", "trunk": "main", "secrets": []}, "unread": unread(&stale)}).to_string()).unwrap();
+        let only_store = look_of(&home, "toy", &main_parent, &merge_commit, &tip);
+        assert!(only_store.contains(&format!("-C {} diff {main_parent}..{merge_commit}", store.display())),
+            "the ask must name the store's folder when the working copy holds neither commit: {only_store}");
+        assert!(only_store.ends_with(&format!("; then say: fleet land read {tip} WORDS")), "{only_store}");
+        // Neither holds it: the words of today, and they name the folder that was asked.
+        let absent = same_oid("d");
+        let nowhere = look_of(&home, "toy", &main_parent, &absent, &absent);
+        assert!(nowhere == format!("look: not measured ({} holds no {absent}); then say: fleet land read {absent} WORDS",
+            stale.display()), "{nowhere}");
+        // No repository named and no store either: the same words of today, and the ask still goes out.
+        let no_home = root.join("no-home");
+        let unnamed = look_of(&no_home, "toy", &base, &tip, &tip);
+        assert!(unnamed == format!("look: not measured (no repository named); then say: fleet land read {tip} WORDS"), "{unnamed}");
     }
 
     /// danger: refusal: the words of a reading are words, never another order of this shell

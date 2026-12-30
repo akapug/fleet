@@ -1082,9 +1082,14 @@ impl Start {
             inherited.unwrap_or_else(|| OsStr::new("/bin:/usr/bin")).to_owned()
         };
         let cwd = std::path::Path::new(&self.cwd);
+        let env_home = std::env::var("HOME").ok();
+        let home = self.env.get("HOME").cloned().or(env_home).filter(|h| h.starts_with('/'));
+        let local_bin = home.map(|h| format!("{h}/.local/bin"));
         let found = |program: &str| executable_on_path(program, &path, cwd)
+            .or_else(|| local_bin.as_deref().filter(|_| !program.contains('/'))
+                .and_then(|dir| executable_on_path(program, OsStr::new(dir), cwd)))
             .and_then(|path| path.into_os_string().into_string().ok())
-            .ok_or_else(|| format!("{program:?} is not installed or is not executable on the start's PATH. Install it on the pane host, add its directory to the Fleet service's PATH, or configure the seat with its executable path; no session was started"));
+            .ok_or_else(|| format!("{program:?} is not installed on this computer, or Fleet does not see it. If you installed it while Fleet was running, start fleetd again (or set its full path — configure the seat with its executable path); no session was started"));
         *program = found(program)?;
         // A start that goes through a shell names the agent further on: a missing one ends the pane at once, after the
         // start said it had started.

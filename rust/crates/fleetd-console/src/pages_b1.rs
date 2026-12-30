@@ -463,14 +463,16 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
             let ((qq, qf), cols) = ((qv(query, "q"), qv(query, "files")), &["Expert", "State", "Family", "Built at", "Last used", "Commits since", "Act on it"][..if write { 7 } else { 6 }]);
             let (ql, fl) = (qq.to_ascii_lowercase(), qf.to_ascii_lowercase());
             let (lib, older): (Vec<&Value>, Vec<&Value>) = fa(data, "records").iter().filter(|r| { let h = format!("{} {} {} {}", sv(r, "topic"), sv(r, "seat"), sv(r, "domain"), av(r, "files").iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" ")).to_ascii_lowercase(); (ql.is_empty() || h.contains(&ql)) && (fl.is_empty() || h.contains(&fl)) }).partition(|r| r.get("library").and_then(Value::as_bool).unwrap_or_else(|| !sv(r, "topic").is_empty()));
-            let ebtn = |act: &str, top: &str, lab: &str, verb: &str, conf: &str| format!(r#"<button type="button" class="pill" data-expert-action="{}" data-expert-topic="{}" data-agent-action="expert.{}" data-agent-verb="{}" data-agent-confirm="{}">{}</button>"#, esc(act), esc(top), esc(act), esc(verb), esc(conf), esc(lab));
+            // Each is a crate::press form: the button names the action, the form holds the topic, and only Ask sends the question.
+            let form = |id: &str, topic: &str| crate::press::form("/api/owner/experts", id, &serde_json::json!({"topic": topic}));
+            let ebtn = |act: &str, lab: &str, busy: &str, verb: &str, conf: &str| format!(r#"<button name="action" value="{act}"{} data-busy="{busy}" data-ask="{conf}" data-agent-action="expert.{act}" data-agent-verb="{}" data-agent-confirm="{conf}">{lab}</button>"#, if act == "ask" { "" } else { r#" data-drop="question" formnovalidate"# }, esc(verb), conf = esc(conf));
             let rfn = |r: &Value| {
-                let (t, st, is_lib) = (sv(r, "topic"), sv(r, "state"), r.get("library").and_then(Value::as_bool).unwrap_or_else(|| !sv(r, "topic").is_empty()));
+                let (t, st) = (sv(r, "topic"), sv(r, "state"));
                 let is_cur = r.get("current").and_then(Value::as_bool) != Some(false);
-                let ctrls = if !write { String::new() } else if !is_cur { r#"<span class="sub">a newer row answers this topic</span>"#.into() } else {
-                    let mut c = format!(r#"<span class="expert-ask"><input name="question" aria-label="Question for the {} expert" placeholder="Ask a question">{}</span> {}"#, esc(t), ebtn("ask", t, "Ask", &format!("fleet expert ask {t} QUESTION"), &format!("Ask the {t} expert this question in a fork.")), ebtn("open", t, "Open", &format!("fleet expert open {t}"), &format!("Open the {t} expert and mark it warm.")));
-                    if st == "warm" { c.push(' '); c.push_str(&ebtn("expire", t, "Expire now", &format!("fleet expert expire --topic {t} --apply"), &format!("Archive the {t} expert now."))); }
-                    if is_lib { c.push(' '); c.push_str(&ebtn("rebuild", t, "Rebuild from recipe", &format!("fleet expert rebuild {t}"), &format!("Rebuild the {t} expert from its recipe."))); }
+                let ctrls = if !write { String::new() } else if !is_cur { r#"<span class="sub">a newer row answers this topic</span>"#.into() } else if t.is_empty() { r#"<span class="sub">no topic on its record to ask by</span>"#.into() } else {
+                    let mut c = format!(r#"{}<input name="question" aria-label="Question for the {} expert" placeholder="Ask a question" required> {}"#, form(&format!("expert:{}", sv2(r, "sid", "topic")), t), esc(t), ebtn("ask", "Ask", "Asking…", &format!("fleet expert ask {t} QUESTION"), &format!("Ask the {t} expert this question in a fork.")));
+                    if st == "warm" { c.push(' '); c.push_str(&ebtn("expire", "Expire now", "Expiring…", &format!("fleet expert expire --topic {t} --apply"), &format!("Archive the {t} expert now."))); }
+                    c.push_str(crate::press::END);
                     c
                 };
                 (format!(r#" data-expert="{}""#, esc(sv2(r, "sid", "topic"))), vec![{
@@ -480,7 +482,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                     match names.split_first() { None => "no name on its record".into(), Some((first, more)) => format!("{}<p class=\"sub\">{}</p>", esc(first), esc(&more.join(" "))) }
                 }, esc(st), esc(sv(r, "family")), when(sv(r, "built_at")), when(sv(r, "last_used")), esc(&ou(r, "drift", "not read")), ctrls].into_iter().take(cols.len()).collect::<Vec<_>>())
             };
-            let sw = if write && (!lib.is_empty() || !older.is_empty()) { format!("<p>{}</p>", ebtn("expire-idle", "", "Archive every idle expert now", "fleet expert expire --apply", "Archive every warm expert already past its idle time now.")) } else { String::new() };
+            let sw = if write && (!lib.is_empty() || !older.is_empty()) { format!("{}{}{}", form("expert-idle", ""), ebtn("expire-idle", "Archive every idle expert now", "Archiving…", "fleet expert expire --apply", "Archive every warm expert already past its idle time now."), crate::press::END) } else { String::new() };
             let (shown_lib, lib_nav) = row_window(&lib, query, "lib_page", "/experts", 13);
             let (shown_older, older_nav) = row_window(&older, query, "page", "/experts", 10);
             let oh = if older.is_empty() { String::new() } else {
@@ -488,7 +490,7 @@ pub(crate) fn draw(page: &Page, data: &PageData, query: &Map<String, Value>, wri
                 format!("<details{}><summary>Older session experts <small>{}</small></summary>{older_nav}{}</details>", if open { " open" } else { "" }, older.len(), mktr_a("", cols, shown_older.iter().copied(), rfn))
             };
             let none = if lib.is_empty() && older.is_empty() && !(qq.is_empty() && qf.is_empty()) { r#"<p>No expert matches that.</p>"# } else { "" };
-            format!(r#"<h1>Experts <small>{} in library, {} older</small></h1><p class="sub">An expert is a saved agent session on one subject, kept so that it can be asked again.</p><form class="find"><input name="q" value="{}" placeholder="Find an expert" aria-label="Find an expert"> <input name="files" value="{}" placeholder="by a file it knows" aria-label="By a file it knows"> <button type="submit" class="button">Find</button></form>{none}{said}{sw}<h2>Library</h2>{lib_nav}{}{oh}{}"#, lib.len(), older.len(), esc(qq), esc(qf), if lib.is_empty() { r#"<p class="sub">No expert is in the library.</p>"#.to_owned() } else { mktr_a("", cols, shown_lib.iter().copied(), rfn) }, if fa(data, "records").iter().any(|r| r.get("drift").is_none()) { r#"<p class="sub">Commits since is how many changes the code has had since an expert was built. Not read: no commit or repository is on record for it, or the repository did not answer.</p>"# } else { "" })
+            format!(r#"<h1>Experts <small>{} in library, {} older</small></h1><p class="sub">An expert is a saved agent session on one subject, kept so that it can be asked again.</p><form class="find"><input name="q" value="{}" placeholder="Find an expert" aria-label="Find an expert"> <input name="files" value="{}" placeholder="by a file it knows" aria-label="By a file it knows"> <button type="submit" class="button">Find</button></form>{none}{sw}<h2>Library</h2>{lib_nav}{}{oh}{}"#, lib.len(), older.len(), esc(qq), esc(qf), if lib.is_empty() { r#"<p class="sub">No expert is in the library.</p>"#.to_owned() } else { mktr_a("", cols, shown_lib.iter().copied(), rfn) }, if fa(data, "records").iter().any(|r| r.get("drift").is_none()) { r#"<p class="sub">Commits since is how many changes the code has had since an expert was built. Not read: no commit or repository is on record for it, or the repository did not answer.</p>"# } else { "" })
         }
         "features" => {
             if let Some(pieces) = data.facts.get("pieces").and_then(Value::as_array) {

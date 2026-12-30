@@ -6,7 +6,7 @@ Fleet runs on one machine. This guide is for the other computers around it: the 
 
 Put the machine Fleet runs on and your laptop or phone on one [Tailscale](https://tailscale.com) network: install it on each as its own guide says and sign in to the same tailnet. `tailscale ip -4` prints a machine's address, which starts with `100.`. Below, **A** is the address of the machine Fleet runs on.
 
-The console listens on `127.0.0.1` only until you name a Tailscale address for it. Two settings on that machine: the address the console also listens on, and the tailnet addresses of the devices allowed to read it (your laptop, your phone; each one's `tailscale ip -4`). Replace **LAPTOP** with your laptop's tailnet address and **A** with that machine's:
+The console listens on `127.0.0.1` only until you name a Tailscale address for it, or set `console.lan_name` to a `.local` name for a separate LAN listener on the same port (off by default, requires owner sign-in, and sends your session cookie over plain HTTP; see [Security and privacy](security.md#who-can-reach-it)). For Tailscale, two settings on that machine: the address the console also listens on, and the tailnet addresses of the devices allowed to read it (your laptop, your phone; each one's `tailscale ip -4`). Replace **LAPTOP** with your laptop's tailnet address and **A** with that machine's:
 
 ```sh
 fleet settings set console.tailnet_bind A --because "read the console over Tailscale"

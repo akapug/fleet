@@ -2,7 +2,7 @@
 
 use super::kept_main;
 use fleetd_infra::duty::CliAnswer;
-use fleetd_land::{desk::{branch_of, log_of, store_of, DIR}, heads, kinds::{ChangeId, Landed}, log::{Entry, Event}};
+use fleetd_land::{desk::{self, branch_of, log_of, store_of, DIR}, heads, kinds::{ChangeId, Landed}, log::{Entry, Event}, seams::Time};
 use fleetd_release::release_follower;
 use fleetd_tasks::{fabd_follows, live_estate_root, live_release_commit};
 use std::{collections::BTreeMap, path::Path, sync::mpsc, time::{Duration, Instant}};
@@ -11,6 +11,41 @@ use std::{collections::BTreeMap, path::Path, sync::mpsc, time::{Duration, Instan
 const ASK: Duration = Duration::from_secs(8);
 
 const USAGE: &str = "usage: fleet land where SHA|LANE [SHA|LANE...]\nOne line each: landed as what and when, on main or taken out by what, live since when in which version, on trial since when in which version, or waiting, the tests behind it. Exit 0 all on main, 3 one not yet, 4 one taken out. Reads only, from any folder.";
+
+/// After "handed in, not landed", what the log and the engine say of that very ask, in the order the brief names:
+/// (1) a refusal of it — a `Refused` row after the ask — then ", refused: " and the refusal's first line; the last ask
+///   of this tip is the newest row whose tip is `full`, so the first row after it is the answer to this very ask;
+/// (2) else what the engine says it stands at, the words `fleet land heads` gives, from the one source, "waits up to ...";
+/// (3) neither: nothing new, and today's words stand.
+fn stands_at(home: &Path, name: &str, rows: &[Entry], full: &str) -> String {
+    // The last ask of this very tip: its change and asked_at_ms are what a refusal of it must carry.
+    let Some(Event::Asked(c)) = rows.iter().rev().find_map(|e| match &e.event { Event::Asked(c) if c.tip.as_str() == full => Some(&e.event), _ => None }) else { return String::new() };
+    let log = log_of(home, name);
+    // (1) A refusal of this very ask: the first `Refused` row after the last ask of this tip that carries THIS change's
+    // id, read from the rows this function already has. Another change's refusal (a later lane's) stands after the ask
+    // but is not this one's answer. A re-enter of the lane is a newer question about a different tip, so the scan stops
+    // at the next ask of THIS change: the old ask's refusal window closes there.
+    let last_ask = rows.iter().rposition(|e| matches!(&e.event, Event::Asked(c) if c.tip.as_str() == full));
+    if let Some(ask) = last_ask {
+        let seq = rows[ask].seq;
+        // Scan forward from this tip's ask, but STOP at the next ask of THIS change: a re-enter of the lane is a
+        // newer question about a different tip, and the old ask's refusal window closes there. A refusal of another
+        // change, or of this change before the re-enter, is this ask's answer; one after the re-enter is the new tip's.
+        let mut found = None;
+        for e in rows.iter().filter(|e| e.seq > seq) {
+            match &e.event {
+                Event::Asked(c2) if c2.id == c.id => break,
+                Event::Refused { change, why, .. } if change == &c.id => { found = Some(why.clone()); break; }
+                _ => {}
+            }
+        }
+        if let Some(why) = found {
+            return format!(", refused: {}", fleetd_land::engine::describe_refusal(&why).lines().next().unwrap_or_default());
+        }
+    }
+    // (2) What the engine says it stands at: the words heads gives, from the same source.
+    desk::waits_word(&desk::waits_on(&log), &c.id.0, fleetd_land::seams::Wall.now_ms()).map_or(String::new(), |w| format!(" {w}"))
+}
 
 pub(super) fn say(home: &Path, asked: &[String]) -> CliAnswer {
     if asked.is_empty() || asked.iter().any(|w| w.starts_with('-')) {
@@ -110,7 +145,7 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
             }) {
                 let l = found.2;
                 if l.change != c.id || l.asked_at_ms != c.asked_at_ms {
-                    return Some((3, "not on main: handed in, not landed".into()));
+                    return Some((3, format!("not on main: handed in, not landed{}", stands_at(home, name, rows, full))));
                 }
             }
         }
@@ -121,7 +156,7 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
             Event::Asked(c) => landings.iter().rev().find(|(pos, .., l)| *pos > ask && l.change == c.id && l.asked_at_ms == c.asked_at_ms),
             _ => None,
         }) else {
-            return Some((3, format!("not on main: {}", if last_ask.is_some() { "handed in, not landed" } else { "never handed in" })));
+            return Some((3, format!("not on main: {}", if last_ask.is_some() { format!("handed in, not landed{}", stands_at(home, name, rows, full)) } else { "never handed in".into() })));
         };
         found
     };
@@ -196,6 +231,8 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
         let still = if has { "; the live version still has it" } else { "" };
         return Some((4, format!("taken out of main by {} {} ({because}); it was {landed}{still}", &by.as_str()[..12], ago(out_ms / 1000))));
     }
+    let engine = engine_holds(&global, &store, &l.touched.paths, commit, bound);
+    let engine = engine.map_or_else(String::new, |s| format!(", {s}"));
     let (send, got) = mpsc::channel();
     let log = log_of(home, name);
     let since: Vec<_> = rows[at..].iter().filter_map(|e| match &e.event { Event::Landed(l) => Some(l.place.commit.clone()), _ => None }).collect();
@@ -215,5 +252,43 @@ fn one(home: &Path, name: &str, rows: &[Entry], word: &str, until: Instant) -> O
         Err(_) => "not read yet, ask again in a minute".into(),
     };
     let live = live.map_or_else(String::new, |(_, said)| format!(", {said}"));
-    Some((0, format!("{landed}, on main{live}; tests behind it: {tests}")))
+    Some((0, format!("{landed}, on main{live}{engine}; tests behind it: {tests}")))
+}
+
+const ENGINE_PATHS: [&str; 2] = ["rust/crates/fleetd-land/", "rust/crates/fleetd-gates/src/land/"];
+
+/// Whether the landing engine of its own sha runs a landed change that lies under the engine's own code.
+///
+/// `None` when the change touches none of the engine's paths, or when there is no program folder here (another computer, a
+/// fresh install): no clause. Otherwise one clause after the live or waiting words, by `under(commit, sha)` — whether the
+/// landing commit is an ancestor of the engine's sha, so the engine was built from code that already holds the change:
+/// - true: "the landing engine runs it";
+/// - false: "the landing engine does not run it yet (it runs <12 of engine_sha>)";
+/// - an ancestry git will not answer, or a sha that is not 40 hex: "the landing engine: UNKNOWN".
+///
+/// The engine is a program of its own (`land-engine@NAME`, `_global/land/program/current/fleet-land`), built by hand from a
+/// commit that stands in the file `sha` beside it. A release that holds the change is not the engine holding it. No process
+/// per word: one ancestor question, in the landing's own store.
+fn engine_holds(global: &Path, store: &Path, paths: &fleetd_land::kinds::Names, commit: &str, bound: Duration) -> Option<String> {
+    let is_engine = paths.iter().any(|p| ENGINE_PATHS.iter().any(|pre| p.starts_with(pre)) && !p.contains("/tests/"));
+    if !is_engine {
+        return None;
+    }
+    // The engine of its own sha: `_global/land/program/current/sha`, a file of 40 lower hex digits. A file that is not there
+    // (another computer, a fresh install) names no engine: no clause.
+    let sha = match fleetd_infra::fs::read_regular(&global.join("land").join("program").join("current").join("sha")) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(_) => return Some("the landing engine: UNKNOWN".into()),
+    };
+    if !fleetd_infra::crypto::is_lower_hex(&sha, 40) {
+        return Some("the landing engine: UNKNOWN".into());
+    }
+    // The engine runs the change when the change is an ancestor of the engine's sha: the engine was built from a commit
+    // that already holds it. A sha older than the change, or on another line of descent, does not run it yet.
+    match super::git::ancestor(store, commit, &sha, bound, &[]) {
+        Ok(true) => Some("the landing engine runs it".into()),
+        Ok(false) => Some(format!("the landing engine does not run it yet (it runs {})", &sha[..12])),
+        Err(_) => Some("the landing engine: UNKNOWN".into()),
+    }
 }

@@ -97,7 +97,16 @@ impl Gate {
             return Err(format!("git did not take it: {}", why.trim().chars().take(600).collect::<String>()));
         }
         let commit = self.git(&clone, &["rev-parse", "--verify", &format!("refs/heads/{own}^{{commit}}")], super::LIMIT)?.1;
-        Ok(Reply::said(0, format!("{own} at {commit}\ntest {name} and land {name} take it from here. Nothing of the project changed.\n")))
+        // Who sees the branch after a push: only this gate's clone. Its folder is named from the fleet home on ($FLEET_HOME/...),
+        // never as the host's whole path, so the line an agent on the hub reads holds no path of this machine.
+        let gates = super::gates_dir(&self.global);
+        let fleet = gates.ancestors().nth(2).unwrap_or(self.global.as_path());
+        let shown = clone.strip_prefix(fleet).ok().map(|rest| format!("git fetch $FLEET_HOME/{} refs/heads/{own}", rest.display()));
+        let see = match shown {
+            Some(fetch) => format!("Nobody else sees it yet: land it yourself with land {name}. To show it before that, name this to an agent on the hub: {fetch}."),
+            None => format!("Nobody else sees it yet: land it yourself with land {name}."), // fail-open-allow: the folder does not read from the fleet home; the line that matters stands
+        };
+        Ok(Reply::said(0, format!("{own} at {commit}\ntest {name} and land {name} take it from here. Nothing of the project changed.\n{see}\n")))
     }
 
     /// The one name a branch of this seat has in the gate's clone, with or without the seat before it.

@@ -6,7 +6,7 @@ use super::briefing::LiveDigest;
 use super::call_record::{ItemState, TurnSource};
 use super::front::FrontRuntime;
 use super::heard::{
-    what_he_wants, Wants,
+    what_he_wants, Wants, LONG_TALK,
     asks_for_the_unheard, let_wait, maybe_join_cut_sentence, take_overheard, SaidNear, I_HEAR_YOU, NOT_MEANT_FOR_ME, SHALL_I_PASS_IT_ON, TELL_WHOM, WAS_THAT_FOR_ME,
 };
 use super::her_words::{
@@ -19,7 +19,7 @@ use super::his_words::{
 };
 use super::line::{ends_the_half, straight_line};
 use super::lookups::LookResult;
-use super::look_rounds::{answers_herself, reaches_him, recover_missing_lookup, run_talk_lookup_rounds, search_for, Filler};
+use super::look_rounds::{answers_herself, reaches_him, recover_missing_lookup, run_talk_lookup_rounds, says_it_herself, search_for, Filler};
 use super::names::is_name_of;
 use super::outgoing::{
     execute_talk_asks, execute_talk_pass, resolve_talk_pass, talk_fallback_to_lead, whom_he_means, DUPLICATE_ORDER_WINDOW_MS, FAULT, HisWords,
@@ -45,6 +45,8 @@ const FAULT_LINE_WAIT: Duration = Duration::from_secs(1);
 
 /// With "The fleet lead has it." before it the question stays within the forty words of the challenging tone.
 const MOST_WORDS_ASKED_BACK: usize = 34;
+/// Behind who has his fault: under eight words it is a word of courtesy, and a short one goes before one of up to [`MOST_WORDS_ASKED_BACK`].
+const SHORT_BESIDE: std::ops::RangeInclusive<usize> = 8..=25;
 
 /// An answer of the code's own: on the sheet, then one row for each of its parts. `alone`: no agent is asked beside it, so the
 /// turn's line is written here. Gives back when the first row stood, and the rows.
@@ -218,9 +220,13 @@ pub(super) fn run_talk_turn(
         Some(words) => *judged.get_or_init(|| what_he_wants(&rt.gate, words, cfg)),
         None => Wants::Work,
     };
-    if (wanted || his.fault.is_some()) && wants() != Wants::Work {
+    if (wanted || his.fault.is_some()) && wants().no_work() {
         wanted = false;
         his.fault = None;
+    }
+    // A long talk with work in it goes to the lead even when no listed word stands in it and the model only talks along.
+    if !wanted && !musing && his.fault.is_none() && on_a_guess && effective_utterance.split_whitespace().count() >= LONG_TALK {
+        wanted = wants() == Wants::Work;
     }
     // Nothing of it goes to an agent on a guess, the model's or ours. An answer to what she asked him is said to her.
     let beside = digest.heard.is_some() && policy == PassPolicy::FrontQuestion && hand_kind == HandOn::No && his.fault.is_none() && his.before.is_empty()
@@ -271,7 +277,7 @@ pub(super) fn run_talk_turn(
 
     let my_seq = rt.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
     // By the same words alone the model would find again that they are not for her.
-    let asked = match for_her.filter(|_| wants() != Wants::Work) {
+    let asked = match for_her.filter(|_| wants().no_work()) {
         Some(first) => format!("{first} {effective_utterance}"),
         None if brought.is_some() => format!("{effective_utterance} {utterance}"),
         None => effective_utterance.clone(),
@@ -292,7 +298,7 @@ pub(super) fn run_talk_turn(
     let total_timeout = fleetd_infra::time::safe_duration_secs(TOTAL_STREAM_TIMEOUT_S);
     // "Was that for me?" "Yes.": the words she asked about go to the lead now, once, when there is work in them; the answer to any
     // other is hers.
-    if let Some((_, first)) = yes_to.as_ref().filter(|_| wants() == Wants::Work) {
+    if let Some((_, first)) = yes_to.as_ref().filter(|_| !wants().no_work()) {
         his.before = vec![first.clone()];
         let to = PassCmd { target: "lead".to_owned(), reason: String::new() };
         execute_talk_pass(
@@ -474,7 +480,7 @@ pub(super) fn run_talk_turn(
                     held_ask.push(sent);
                     return;
                 }
-                // Of a fault he hears who has it, and no more.
+                // Of a fault he hears who has it, and behind it one of these.
                 if his.fault.is_some() || (goes_out && (asks_what_he_means(&sent) || offers_to_ask(&sent))) {
                     asked_back.push(sent);
                     return;
@@ -713,7 +719,7 @@ pub(super) fn run_talk_turn(
     let tells_of_it = !held_ask_sentences.is_empty()
         && !(rt.call.lock().unwrap_or_else(|e| e.into_inner()).has_asked() && held_ask_sentences.iter().all(|s| claims_asked_before(s)));
     let mut no_work = false;
-    if (pass.is_some() || !asks.is_empty() || tells_of_it) && his.fault.is_none() && !asks_for_work && !wish && his.adds_to.is_none() && wants() != Wants::Work {
+    if (pass.is_some() || !asks.is_empty() || tells_of_it) && his.fault.is_none() && !asks_for_work && !wish && his.adds_to.is_none() && wants().no_work() {
         no_work = true;
         pass = None;
         asks.clear();
@@ -1030,10 +1036,20 @@ pub(super) fn run_talk_turn(
             && !hold_phrase
             && hand_kind != HandOn::Forbidden
             && (!is_pure_small_talk(&effective_utterance) || has_consent_word(&effective_utterance));
-        if !recovered.asks.is_empty() && may_ask && !plain_question && wants() == Wants::Work {
+        if !recovered.asks.is_empty() && may_ask && !plain_question && !wants().no_work() {
             asks = recovered.asks;
         }
-        if looks.is_empty() && asks.is_empty() && hand_kind == HandOn::Question && !ask_him && !hold_phrase {
+        // She said it was handed on and wrote no line for that: the line makes it true.
+        if let Some(mut order) = recovered.pass.filter(|_| !held_ask_sentences.is_empty() && asks.is_empty() && may_ask && !plain_question && !wants().no_work()) {
+            if order.target == FAULT {
+                his.fault = Some(his.subject().to_owned());
+            } else if policy != PassPolicy::OwnerPass {
+                order.target = "lead".to_owned();
+            }
+            pass = Some(order);
+        }
+        if pass.is_some() {
+        } else if looks.is_empty() && asks.is_empty() && hand_kind == HandOn::Question && !ask_him && !hold_phrase {
             let target = asked_whom(&effective_utterance, &receivers).unwrap_or_else(|| "lead".to_owned());
             asks.push(AskCmd { target, question: effective_utterance.clone() });
         } else if looks.is_empty() && asks.is_empty() && may_ask && hand_kind == HandOn::No && policy == PassPolicy::FrontQuestion && !asks_for_work
@@ -1205,6 +1221,10 @@ pub(super) fn run_talk_turn(
     // Execute `@pass` directive (Contract §5, §0e & §0f hard code guard: ONLY explicit order goes
     // in the owner's name; non-order downgrades to a question from voice-front!).
     if let Some(pass_cmd) = pass {
+        if his.fault.is_some() {
+            let words = |s: &str| s.split_whitespace().count();
+            his.beside = asked_back.drain(..).filter(|s| (*SHORT_BESIDE.start()..=MOST_WORDS_ASKED_BACK).contains(&words(s)) && says_it_herself(s) && !tone.withholds(s)).max_by_key(|s| (SHORT_BESIDE.contains(&words(s)), words(s)));
+        }
         execute_talk_pass(
             store,
             owner_name,

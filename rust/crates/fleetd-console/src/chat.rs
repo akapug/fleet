@@ -543,7 +543,7 @@ fn fold_unread_indexed_rows(
         }
         let mut bits = 1u8;
         *tail_unread += 1;
-        if ownerread::mentions(text, names) {
+        if fleetd_chat::address::mentions_any(text, names) {
             bits |= 2;
             *mentions += 1;
             let from = nonempty_str(row, "from").unwrap_or("?");
@@ -2065,7 +2065,7 @@ impl ChatPage {
         };
         match typed.from.from {
             SentFrom::Device | SentFrom::Phone => kept,
-            SentFrom::Hub => "It does not count as your typed word: this is the hub's own address, where no device is known. Send it from your own phone or laptop, signed in.".into(),
+            SentFrom::Hub => "It does not count as your typed word: it was sent on this computer, where a program could have sent it. Send it from your phone or another computer, signed in.".into(),
         }
     }
 
@@ -3115,7 +3115,7 @@ fn opt_attr(name: &str, val: Option<&str>) -> String {
 fn kind_of(run: &[(usize, &Row)], names: &[String]) -> String {
     let row = run[0].1;
     if fleetd_chat::needs_act::owner_message_with_names(row, names) { return "mine".to_owned(); }
-    if ownerread::mentions(fleetd_infra::chat_lead::heard(row).unwrap_or(""), names) { return "you to-owner".to_owned(); }
+    if fleetd_chat::address::mentions_any(fleetd_infra::chat_lead::heard(row).unwrap_or(""), names) { return "you to-owner".to_owned(); }
     if automatic(row) { "auto".to_owned() } else { String::new() }
 }
 

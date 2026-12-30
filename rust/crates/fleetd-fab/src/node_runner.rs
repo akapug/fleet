@@ -211,10 +211,11 @@ for K in "$@"; do
         [ -z "$PX" ] && [ "${#PL}" -le 19 ] && [ "${#PE}" -le 19 ] && [ "$PE" -gt 0 ] && PIDSMAX="pidsmax-v1 $PL $PE ";;
       esac
     fi
-    # The job's RAM-backed warm target filled mid-build (REMOTE_RUN_SH _fab_target_ram_end): targetramfull-v1 <1|2>.
+    # The job's RAM-backed warm target filled mid-build (REMOTE_RUN_SH _fab_target_ram_end), 1 or 2, or it took its prepared
+    # packages away (3, _pkg_end): targetramfull-v1 <1|2|3>.
     if [ -r "$L/$K.targetramfull" ]; then
       TRF=; read -r -n 8 TRF < "$L/$K.targetramfull" 2>/dev/null
-      case "$TRF" in 1|2) TARGETRAMFULL="targetramfull-v1 $TRF ";; esac
+      case "$TRF" in 1|2|3) TARGETRAMFULL="targetramfull-v1 $TRF ";; esac
     fi
     if [ -e "$L/$K.docker" ]; then
       DR=; DB=; EXTRA=; read -r -n 64 DR DB EXTRA < "$L/$K.docker" 2>/dev/null
@@ -447,7 +448,8 @@ pub struct TerminalResources {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub view: Option<crate::job_view::Outside>,
     /// The job's cgroup refused new tasks at its `pids.max` bound (`pidsmax-v1`, the run's `.pidsmax`); None when never met.
     #[serde(default, skip_serializing_if = "Option::is_none")] pub pids_max: Option<PidsMaxHit>,
-    /// The job's RAM-backed warm target filled mid-build (`targetramfull-v1`, `.targetramfull`: 1=df>=95%, 2=log ENOSPC).
+    /// What fab lent the job ended it (`targetramfull-v1`, `.targetramfull`): its layer or warm target in RAM filled mid-build (1=df>=95%,
+    /// 2=log ENOSPC), or it took its prepared packages away (3, crate::pkg_base).
     #[serde(default, skip_serializing_if = "Option::is_none")] pub target_ram_full: Option<u8>,
 }
 
@@ -617,7 +619,7 @@ pub fn parse_lookup_row(line: &str) -> Option<LookupObservation> {
     });
     let target_ram_full = consume_tag(tail, "targetramfull-v1", 1).and_then(|(v, n)| {
         tail = n;
-        match v.first().copied() { Some("1") => Some(1), Some("2") => Some(2), _ => None }
+        match v.first().copied() { Some("1") => Some(1), Some("2") => Some(2), Some("3") => Some(3), _ => None }
     });
     let cgroup_empty = fixed[4] == "0";
     let terminal_resources = (fixed[2].parse::<i32>().is_ok()
@@ -4631,6 +4633,15 @@ _ct_cap() {  # _CAP: the warm slots under target root $1 ($2 names its disk): jo
       fi
     fi
   fi
+  # It also counts builds at once: one per 2 threads this node's jobs have (the compute slice less the reserve), rounded
+  # up, and one for the job that waits; never under 2 (warm_slots_by_threads is placement's copy). Unread: no cut.
+  if [ -n "$(_gh_cpus 2>/dev/null)" ]; then
+    n=$(_gh_budget); fits=$(( (n + 1) / 2 + 1 )); [ "$fits" -ge 2 ] || fits=2
+    if [ "$fits" -lt "$_CAP" ]; then
+      echo "fabd-node: warm target slots $fits, not $_CAP: the $n threads this node's jobs have run no more builds at once"
+      _CAP=$fits
+    fi
+  fi
   if [ -z "$GATE" ] && [ "$CTR" -gt 0 ]; then  # job.target_slots_reserve: the last slots stay free for gates
     n=$((_CAP - CTR)); [ "$n" -ge 1 ] || n=1; _CAP=$n
   fi
@@ -5306,7 +5317,7 @@ _fab_tmp_end() {  # $1 the job's exit code: .tmpuse "<most bytes held> <size> <1
 }
 _fab_target_ram_end() {  # $1 the job's exit code: .targetramfull (<1=df>=95%, 2=log ENOSPC/SIGBUS>) and empty the full slot
   local F=0 PCT=0 HOW= D="$_NR/hot/target-ram" WHAT="warm target in RAM (${WTS:-$_NR/hot/target-ram})" NEXT="$_NR/hot/target"
-  [ "${LAM:-0}" != 1 ] || { D=$LAR; WHAT="this job's own layer in memory ($LAR)"; NEXT="a layer on this node's disk"; }
+  [ "${LAM:-0}" != 1 ] || { D=$LAR; WHAT="this job's own layer in memory ($LAR)"; NEXT="a layer on this node's disk"; [ -z "$PKG" ] || NEXT="an install of its own"; }
   { [ "${_TRAM_USED:-0}" = 1 ] || [ "${LAM:-0}" = 1 ]; } && [ "$1" != 0 ] && [ ! -e "$_LOG/$ATT.kill-intent" ] || return 0
   PCT=$(df -Pk -- "$D" 2>/dev/null | awk 'NR==2 && $2 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+$/ && $2 > 0 { printf "%d\n", int($3 * 100 / $2) }')
   case "$PCT" in ''|*[!0-9]*) PCT=0;; esac
@@ -5564,7 +5575,7 @@ _ct_cache_home() {
 _cb_name() { { _ct_fixed "$1"; cat -- "${RUSTUP_HOME:-$_L/.rustup}/settings.toml" 2>/dev/null; } | sha256sum | cut -c1-16; }
 _cb_can() {  # a filler that can lay no folder here says so before it builds
   local _CAP; _ct_cap "$_NR/hot/target" "hot disk" > /dev/null
-  [ "$_CAP" -ge 3 ] || { echo "fabd-node: no shared folder can be made: this node's disk holds $_CAP warm folders of a project; one to read, one to make and one for the jobs that take none are 3"; return 1; }
+  [ "$_CAP" -ge 3 ] || { echo "fabd-node: no shared folder can be made: this node holds $_CAP warm folders of a project; one to read, one to make and one for the jobs that take none are 3"; return 1; }
   command -v python3 >/dev/null 2>&1 || { echo "fabd-node: no shared folder can be made: no python3 here"; return 1; }
 }
 _cb_open() {  # 0: this job builds in its own layer over the newest base of its name; 1: as without one, saying why where a base stands
@@ -5607,20 +5618,35 @@ _cb_mark() {  # base $1 (its lease path) stands, of the name $2 and commit $3: s
   printf 'fab-base 1 %s %s %s\n' "$2" "${EPOCHSECONDS:-$(date +%s)}" "${3:--}" > "$1.base.tmp" && mv -f -- "$1.base.tmp" "$1.base"
 }
 _cb_settled() { local h v a x s; read -r h v a x x s < "$1" 2>/dev/null && [ "$h $v $s" = "fab-stamps 3 settled" ] && [ "$a" = "$ATT" ]; }
-# What the next base takes of a filler's layer: all but test programs, incremental data, a tool's own cache, the ninth copy of a
-# unit, and a build script's output that names this job's own room.
+# What the next base takes of a filler's layer: all but test programs, incremental data, a tool's own cache, the copies of a unit from
+# more than eight fillers back (what one filler builds is asked for: a project may build one crate with a dozen sets of features),
+# a build script's output that names this job's own room, and, past $2 bytes (0: no bound), the oldest of the units that have a newer copy.
 _CB_PLAN='
-import os
+import os, re
 def plan(merged, upper, base, args):
-    units = []; drop = []
+    units = []; drop = []; more = {}
     def names_room(run):
         try: return any(args[0].encode() in open(os.path.join(run, x), "rb").read() for x in os.listdir(run) if os.path.isfile(os.path.join(run, x)))
         except OSError: return False
+    def unit(rel, kind, at):
+        names = [x for x in os.listdir(at) if x != "invoked.timestamp" and not x.endswith(".json") and not x.startswith(("dep-", "output-"))]
+        units.append((rel, kind + " " + " ".join(sorted(names)), names, max([os.lstat(os.path.join(at, x)).st_mtime for x in names] or [0])))
     for top, ds, fs in os.walk(merged):
         rel = os.path.relpath(top, merged); s = rel.split("/")
-        if len(s) >= 4 and s[-3] == "build" and "fingerprint" in ds:
-            names = [x for x in os.listdir(os.path.join(top, "fingerprint")) if x != "invoked.timestamp" and not x.endswith(".json") and not x.startswith(("dep-", "output-"))]
-            units.append((rel, "/".join(s[:-1]) + " " + " ".join(sorted(names)), names, max([os.lstat(os.path.join(top, "fingerprint", x)).st_mtime for x in names] or [0])))
+        if ".fingerprint" in ds:  # the layout up to cargo 1.98: a unit is its fingerprint, its files in deps and examples, and its build folder, by one hash
+            by = {}
+            for d in ("deps", "examples"):
+                for x in os.listdir(os.path.join(top, d)) if d in ds else ():
+                    h = re.search(r"-([0-9a-f]{16})(?:[.]|$)", x)
+                    if h: by.setdefault(h[1], []).append(rel + "/" + d + "/" + x)
+            for x in os.listdir(os.path.join(top, ".fingerprint")):
+                u = rel + "/.fingerprint/" + x; h = x[-16:]; b = rel + "/build/" + x
+                more[u] = by.get(h, []) + [b]
+                unit(u, rel + "/" + x[:-17], os.path.join(merged, u))
+                if names_room(os.path.join(merged, b)): drop.append(u)
+            drop.append(rel + "/incremental"); ds[:] = []
+        elif len(s) >= 4 and s[-3] == "build" and "fingerprint" in ds:
+            unit(rel, "/".join(s[:-1]), os.path.join(top, "fingerprint"))
             if names_room(os.path.join(top, "run")): drop.append(rel)
             ds[:] = []
         elif rel == ".": gone = [x for x in ds if x == "tmp" or x.startswith(".")]; drop += gone; ds[:] = [x for x in ds if x not in gone]
@@ -5628,10 +5654,25 @@ def plan(merged, upper, base, args):
             if s[-1] == "incremental": drop.append(rel)
             ds[:] = []
     kinds = {}
-    for rel, kind, names, _ in sorted(units, key=lambda u: -u[3]):
-        kinds[kind] = kinds.get(kind, 0) + 1
-        if not names or kinds[kind] > 8 or any(x.startswith(("test-", "example-", "bench-")) for x in names): drop.append(rel)
-    return drop
+    for rel, kind, names, at in sorted(units, key=lambda u: -u[3]):
+        fills, since = kinds.get(kind, (0, at + 7200))
+        if since - at > 3600: fills, since = fills + 1, at
+        kinds[kind] = fills, since
+        if not names or fills > 8 or any(x.startswith(("test-", "example-", "bench-")) for x in names): drop.append(rel)
+    gone = set(drop); kept = [u for u in units if u[0] not in gone]; most = int(args[1]); new = {}
+    for u in kept: new[u[1]] = max(new.get(u[1], 0), u[3])
+    def size(rel):
+        n = 0
+        for f in [rel] + more.get(rel, []):
+            f = os.path.join(merged, f)
+            for x in [f] if os.path.isfile(f) else [os.path.join(t, x) for t, _, fs in os.walk(f) for x in fs]: n += os.lstat(x).st_size
+        return n
+    if most:
+        held = {u[0]: size(u[0]) for u in kept}; total = sum(held.values())
+        for rel, kind, _, at in sorted(kept, key=lambda u: u[3]):
+            if total <= most: break
+            if at < new[kind]: drop.append(rel); total -= held[rel]
+    return drop + [f for u in drop for f in more.get(u, ())]
 '
 _cb_old() {  # the folders of this job's name older than the newest go, once no job reads them; its own hold is dropped already
   local T="$_NR/hot/target" L S n x at name new=0 all= R
@@ -5680,7 +5721,7 @@ _cb_next() {  # a filler that ended clean: its layer into the project's next sha
   [ -n "$D" ] || { _cb_no "every warm folder of this project is in use"; return 1; }
   rm -f -- "$L.base" "$L.bytes" "$L.stamps" "$L.census" "$L.plan"*; printf '%s\n' "$ATT" > "$L"
   if { [ ! -L "$S" ] || rm -f -- "$S"; } && rm -rf --one-file-system -- "$S" && mkdir -m 700 -- "$S"; then
-    got=$(_lay_fold "$S" "$_CB_PLAN" "$ATT" 2>"$_CBM.said"); R=$?
+    got=$(_lay_fold "$S" "$_CB_PLAN" "$ATT" "$((CTG * 805306368))" 2>"$_CBM.said"); R=$?
   else R=1; fi
   b=-; [ "$R" != 0 ] || b=$(_ct_bytes "$S")
   read -r commit 2>/dev/null < "$WDIR/.git/HEAD"; [[ "$commit" =~ ^[0-9a-f]{40,64}$ ]] || commit=-
@@ -5888,6 +5929,7 @@ _fab_pids_end
 _fab_oom_end "$RC"
 _fab_tmp_end "$RC"
 _fab_target_ram_end "$RC"
+_pkg_end "$RC"
 _fab_file_too_large_end "$RC"
 # What the job left running ends with it: this one cgroup's kill, then its folder, which goes once it is empty.
 if [ -n "$_JC" ]; then
@@ -6707,13 +6749,21 @@ printf '%s\n' "$WT"
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct SlotSettings { slots_max: BTreeMap<String, u32>, reserve: u32, wait_max_s: u64, poll_ms: u64, measure_s: u64, floor_mb: u64, keep_per_crate: u64, keep_generations: u64, stamp_mtimes: bool }
 
-/// The warm slots an ordinary job may lease on a node whose hot disk holds `disk_total` bytes (REMOTE_RUN_SH _ct_lease: the
-/// cap its disk allows, less job.target_slots_reserve). A gate may take the reserved ones too; placement never counts on it.
-pub(crate) fn warm_slots_on(config: &FabConfig, host: &str, slot_max_gb: u64, disk_total: u64) -> u64 {
+/// The warm slots an ordinary job may lease on `node` (REMOTE_RUN_SH _ct_lease: the cap its disk and its threads allow, less
+/// job.target_slots_reserve). A gate may take the reserved ones too; placement never counts on it.
+pub(crate) fn warm_slots_on(config: &FabConfig, node: &NodeRecord, slot_max_gb: u64) -> u64 {
     let s = SlotSettings::from_fab_config(config);
     let bound = crate::compiler_use::SlotMaxBound { gb: slot_max_gb, setting: "job.target_slot_max_gb" };
-    crate::compiler_use::slot_cap(s.slots_max(host), bound, (disk_total > 0).then_some(disk_total), Some(s.floor_mb)).slots
+    let disk_total = node.disk_total_bytes;
+    let fits = crate::compiler_use::slot_cap(s.slots_max(&node.host), bound, (disk_total > 0).then_some(disk_total), Some(s.floor_mb)).slots;
+    warm_slots_by_threads(fits, node.total_cores, crate::engine::JobEngine::node_reserve_threads(node))
         .saturating_sub(u64::from(s.reserve)).max(1)
+}
+
+/// `cap` cut as REMOTE_RUN_SH _ct_cap cuts it by the threads a node's jobs have; `total` 0 is unread.
+fn warm_slots_by_threads(cap: u64, total: u32, reserve: u32) -> u64 {
+    if total == 0 { return cap; }
+    cap.min((u64::from(total.saturating_sub(reserve)).div_ceil(2) + 1).max(2))
 }
 
 /// job.target_slots_max as fabd.json gives it: a number for every node (`*`), or a node's own words.
@@ -12055,7 +12105,7 @@ echo "$RC" > "$_LOG/$ATT.exit"; [ -z "$LAB" ] || {{ _lay_drop; _cb_old; }}; exit
         let bed = SharedBed::new("shared");
         bed.write("vendor/dep/.cargo-checksum.json", "{}"); bed.write("keep.txt", "same\n");
         for v in ["v1", "v2", "v3"] { bed.write("own/lib.rs", v); bed.commit(v); }
-        let one = "unit own aaaaaaaaaaaaaaaa lib-own v1; unit own cccccccccccccccc test-lib-own t; unit dep bbbbbbbbbbbbbbbb lib-dep d; mkdir -p \"$T/.fab-cache\"; unit room eeeeeeeeeeeeeeee run-build-script-build r; echo \"/x/$ATT/wt\" > \"$T/debug/build/room/eeeeeeeeeeeeeeee/run/stdout\"";
+        let one = "unit own aaaaaaaaaaaaaaaa lib-own v1; unit own cccccccccccccccc test-lib-own t; unit dep bbbbbbbbbbbbbbbb lib-dep d; mkdir -p \"$T/.fab-cache\"; unit room eeeeeeeeeeeeeeee run-build-script-build r; echo \"/x/$ATT/wt\" > \"$T/debug/build/room/eeeeeeeeeeeeeeee/run/stdout\"; O=\"$T/cli/debug\"; mkdir -p \"$O/incremental/i\" \"$O/deps\"; for u in own-1111111111111111/lib-own own-2222222222222222/test-lib-own room-3333333333333333/run-build-script-build; do mkdir -p \"$O/.fingerprint/${u%/*}\" \"$O/build/${u%/*}\"; echo x > \"$O/.fingerprint/$u\"; echo \"${u#*/} $ATT\" > \"$O/deps/${u%/*}.d\"; done; echo \"$ATT\" > \"$O/build/room-3333333333333333/output\"";
 
         // A filler that failed, and one that left something running: no folder.
         let (rc, said) = bed.job("att_f1", true, "v1", &format!("{one}; exit 101"));
@@ -12072,6 +12122,10 @@ echo "$RC" > "$_LOG/$ATT.exit"; [ -z "$LAB" ] || {{ _lay_drop; _cb_old; }}; exit
         assert!(rc == 0 && said.contains("makes the first shared folder") && said.contains("shared folder here is now repo.1"), "{said}");
         assert_eq!((bed.bases(), bed.held("repo.1", "own/aaaaaaaaaaaaaaaa"), bed.held("repo.1", "own/cccccccccccccccc"), bed.held("repo.1", "room/eeeeeeeeeeeeeeee")), (vec!["repo.1.base".to_owned()], "v1\n".into(), String::new(), String::new()), "{said}");
         assert!(!bed.root.join("node/hot/target/repo.1/.fab-cache").exists());
+        // The older layout of cargo, in a folder of its own: the same units stay out, with all their files.
+        let old = |p: &str| bed.root.join("node/hot/target/repo.1/cli/debug").join(p).exists();
+        assert_eq!([".fingerprint/own-1111111111111111/lib-own", "deps/own-1111111111111111.d", ".fingerprint/own-2222222222222222", "deps/own-2222222222222222.d", "build/room-3333333333333333", "deps/room-3333333333333333.d", "incremental"].map(old),
+            [true, true, false, false, false, false, false]);
         // Another commit: it reads the folder, knows what of it is stale, and writes beside it.
         let lane = format!("{FRESH}unit own aaaaaaaaaaaaaaaa lib-own v2; unit out dddddddddddddddd lib-out o; echo more >> \"$T/debug/build/dep/bbbbbbbbbbbbbbbb/out/f\"");
         bed.age();
@@ -12940,6 +12994,27 @@ _ct_finish; exec {{WTFD}}>&-; cd "$WTS"; echo obj/*; cat closed replace
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "/custom/fonts.conf");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ct_cap_counts_the_builds_a_nodes_threads_can_run_at_once() {
+        let root = std::env::temp_dir().join(format!("fleetd-fab-nr-cap-cores-{}", std::process::id()));
+        let cap = shell_fn(REMOTE_RUN_SH, "_ct_cap");
+        // _gh_cpus stands for the compute slice's cpuset; 1 TiB of disk unless a line says less.
+        let script = format!(
+            "{GATE_HOLD_SH}{cap}_gh_cpus() {{ printf '%s' \"$CPUS\"; }}\n\
+             df() {{ echo 1B-blocks; echo \"$SZ\"; }}\nSZ=$((1024 * 1073741824)); CTG=12; CTS=job.target_slot_max_gb; CTF=24576; CTR=0; GATE=; WTV=\n\
+             at() {{ CPUS=$1; RESV=$2; CTN=$3; _ct_cap {r} 'hot disk' >/dev/null; echo \"$1/$2/$3=$_CAP\"; }}\n\
+             at 0-7 1 10; at 0-7 0 10; at 0-127 4 20; at 0-47 2 14; at '' 1 10; at 0-1 0 10; at 0-7 8 10; at 0-7 0 3\n\
+             SZ=$((36 * 1073741824)); at 0-127 0 10\n",
+            r = shell_quote(root.to_str().unwrap()));
+        let out = Command::new("bash").args(["-c", &script]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(),
+            ["0-7/1/10=5", "0-7/0/10=5", "0-127/4/20=20", "0-47/2/14=14", "/1/10=10", "0-1/0/10=2", "0-7/8/10=2", "0-7/0/3=3", "0-127/0/10=1"]);
+        // Placement counts the same: threads, reserve, the cap the disk left.
+        assert_eq!([(8, 1, 10), (8, 0, 10), (128, 4, 20), (48, 2, 14), (0, 1, 10), (2, 0, 10), (8, 8, 10), (8, 0, 3), (128, 0, 1)]
+            .map(|(total, reserve, cap)| super::warm_slots_by_threads(cap, total, reserve)), [5, 5, 20, 14, 10, 2, 2, 3, 1]);
     }
 
     #[test]

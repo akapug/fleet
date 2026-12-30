@@ -4,6 +4,7 @@
 //! state update writes atomically via `fleetd_infra::fs::replace_atomic` under `LockGuard`.
 
 use crate::decisions::DecisionStore;
+use crate::owner_writes_b2::{ask_seat_verb, said_refused};
 use crate::owner_reads::{
     burn_family_names, cap_day_end, cap_day_moment, config_backups_dir, find_codex_member, format_utc_min,
     has_parent_dir, inspect_home_auth, is_project_modules_json, load_accounts_doc, load_accounts_state,
@@ -457,53 +458,66 @@ fn post_cwd(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
     })
 }
 
-// writes: fleet's own
 fn post_experts(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {
+    use fleetd_seats::experts;
     let action = trim_s(payload.get("action"));
-    if !matches!(action, "ask" | "open" | "expire" | "rebuild" | "expire-idle") {
-        return Err(e400("action is one of ask, open, expire, rebuild, expire-idle"));
+    if !matches!(action, "ask" | "expire" | "expire-idle") {
+        return Err(e400("action is one of ask, expire, expire-idle"));
     }
-    if action == "expire-idle" {
-        // The one idle pass over the registry this page reads, the same the clock and `fleet expert expire` use.
-        use fleetd_seats::experts;
-        let bg_host = crate::owner_reads::read_settings_map(store).map_err(e503)?.get("experts.claude_bg_host").and_then(Value::as_bool) == Some(true);
-        let expiry = experts::Expiry { idle_s: experts::IDLE_EXPIRE_S, lock_wait_s: experts::LOCK_WAIT_S, bg_host };
-        let found = experts::expire_idle(store.global_dir(), expiry, true, None, now_epoch() as f64).map_err(|e| e503(e.to_string()))?;
-        let expired: Vec<&str> = found.iter().filter(|e| e["archived"] == true).filter_map(|e| e["topic"].as_str()).collect();
-        let kept = found.len() - found.iter().filter(|e| e["archived"] == true).count();
-        let said = match (expired.len(), kept) {
-            (0, 0) => "None was idle long enough to archive.".to_owned(),
-            (n, 0) => format!("Archived {n} idle expert{}.", if n == 1 { "" } else { "s" }),
-            (n, k) => format!("Archived {n}; {k} could not be stopped and stayed."),
-        };
-        return Ok(json!({"ok": true, "action": action, "expired": expired, "said": said}));
+    // One topic: a comma would ask, and pay for, several.
+    let topic = (action != "expire-idle").then(|| trim_s(payload.get("topic")));
+    if topic.is_some_and(|t| t.is_empty() || t.len() > 200 || t.starts_with('-') || t.contains(',') || t.bytes().any(|b| b < 0x20)) {
+        return Err(e400("topic is an expert's topic: one line with no comma, never starting with -"));
     }
-    let reg_path = store.global_dir().join(".state/experts/registry.json");
-    let topic = trim_s(payload.get("topic"));
-    if topic.is_empty() || topic.len() > 200 || topic.starts_with('-') || topic.bytes().any(|b| b < 0x20) {
-        return Err(e400("topic is an expert's topic: one line, never starting with - or a space"));
-    }
-    if action == "ask" {
+    if let ("ask", Some(topic)) = (action, topic) {
+        // `fleet expert ask`, run as him: it forks the expert's session and answers the ask's id at once.
         let q = plain_text(payload.get("question"), 4000).ok_or_else(|| e400("question is required, at most 4000 chars, never starting with -"))?;
-        let id = rand_hex6();
-        write_json_atomic(&store.global_dir().join(format!(".state/experts/asks/{id}.json")),
-            &json!({"id": id, "topic": topic, "question": q, "by": store.owner_name(), "created_at": now_iso(), "status": "queued"}))?;
-        return Ok(json!({"ok": true, "id": id, "action": "ask", "topic": topic, "said": format!("Queued ask {id} for expert {topic}.")}));
+        let (rc, said) = ask_seat_verb(store, &["expert", "ask", topic, q.as_str(), "--json"], "Not asked")?;
+        let id = first_json(&said).filter(|_| rc == 0).and_then(|v| v["ask_id"].as_str().map(str::to_owned));
+        let Some(id) = id else { return Err(said_refused(store, &["expert", "ask", topic], ("Not asked", true), &said)) };
+        return Ok(json!({"ok": true, "action": action, "topic": topic, "ask_id": id, "at": format!("/experts?ask={}", crate::pages_b2::qenc(&id)),
+            "said": format!("Asked the {topic} expert. Its answer stands at the top of this page once it is ready.")}));
     }
-    edit_json_obj(store, &reg_path, |reg| {
-        let ts = now_iso();
-        if action == "expire" {
-            let obj = reg.get_mut(topic).and_then(Value::as_object_mut).ok_or_else(|| e400(format!("no expert named {topic}")))?;
-            obj.insert("state".into(), json!("archived"));
-            obj.insert("archived_at".into(), json!(ts));
-        } else {
-            let obj = reg.entry(topic.to_owned()).or_insert_with(|| json!({"topic": topic})).as_object_mut().ok_or_else(|| e503("malformed expert entry"))?;
-            obj.insert("state".into(), json!("warm"));
-            obj.insert("idle".into(), json!(false));
-            obj.insert((if action == "rebuild" { "rebuild_requested_at" } else { "last_opened_at" }).into(), json!(ts));
+    // The one pass over the registry this page reads, as the clock and `fleet expert expire [--topic]` run it.
+    let bg_host = crate::owner_reads::read_settings_map(store).map_err(e503)?.get("experts.claude_bg_host").and_then(Value::as_bool) == Some(true);
+    let expiry = experts::Expiry { idle_s: experts::IDLE_EXPIRE_S, lock_wait_s: experts::LOCK_WAIT_S, bg_host };
+    let found = experts::expire_idle(store.global_dir(), expiry, true, topic, now_epoch() as f64).map_err(|e| e503(e.to_string()))?;
+    let expired: Vec<&str> = found.iter().filter(|e| e["archived"] == true).filter_map(|e| e["topic"].as_str()).collect();
+    let kept = found.len() - found.iter().filter(|e| e["archived"] == true).count();
+    if let Some(topic) = topic {
+        if let Some(why) = found.iter().find_map(|e| e["cleanup_error"].as_str()) {
+            return Err(said_refused(store, &["expert", "expire", "--topic", topic], ("Not archived", true), why));
         }
-        Ok(json!({"ok": true, "action": action, "topic": topic, "said": format!("Expert {topic}: {action} accepted.")}))
-    })
+        if expired.is_empty() { return Err(e409(format!("Not done: there is no warm expert of {topic}."), "conflict")); }
+        return Ok(json!({"ok": true, "action": action, "expired": expired, "said": format!("Archived the {topic} expert.")}));
+    }
+    let said = match (expired.len(), kept) {
+        (0, 0) => "None was idle long enough to archive.".to_owned(),
+        (n, 0) => format!("Archived {n} idle expert{}.", if n == 1 { "" } else { "s" }),
+        (n, k) => format!("Archived {n}; {k} could not be stopped and stayed."),
+    };
+    Ok(json!({"ok": true, "action": action, "expired": expired, "said": said}))
+}
+
+/// The JSON a verb printed first; its notes may follow it.
+fn first_json(said: &str) -> Option<Value> { serde_json::Deserializer::from_str(said).into_iter().next()?.ok() }
+
+/// The Experts page at `?ask=ID`: what `fleet expert ask --status ID` reads, above the library.
+pub(crate) fn expert_answer(store: &DecisionStore, id: &str) -> String {
+    let shown = |words: &str| crate::seat_refusal::plain(words, true).0;
+    let (topic, words) = match ask_seat_verb(store, &["expert", "ask", "--status", id, "--json"], "Not read") {
+        Ok((rc, said)) => match first_json(&said).filter(|_| rc == 0) {
+            Some(rec) => (rec["topic"].as_str().map(str::to_owned), match rec["status"].as_str() {
+                Some("done") => rec["answer"].as_str().unwrap_or("").to_owned(),
+                Some("running") => "The expert is still at work. Load this page again in a minute.".to_owned(),
+                _ => format!("No answer: {}", shown(rec["error"].as_str().unwrap_or("the ask ended without one"))),
+            }),
+            None => (None, format!("Not read: {}", shown(&said))),
+        },
+        Err((_, body)) => (None, body["error"].as_str().unwrap_or("Not read.").to_owned()),
+    };
+    let of = topic.map(|t| format!(" of the {t} expert")).unwrap_or_default();
+    format!(r#"<div class="press"><h3>The answer{}</h3><output>{}</output></div>"#, crate::render::esc(&of), crate::render::esc(&words))
 }
 
 fn post_force_move(store: &DecisionStore, payload: &Map<String, Value>) -> WriteRes {

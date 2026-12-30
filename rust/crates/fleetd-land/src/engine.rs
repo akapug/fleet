@@ -2670,7 +2670,7 @@ impl Engine<'_> {
                     crate::words::ReenterEnd::Conflict { paths }
                 }
                 Ok(Some(Entered::Refused(why))) => {
-                    let said = describe_reenter_refusal(&why);
+                    let said = describe_refusal(&why);
                     (self.say)(&format!("could not put {} back after {} went out: {said}", landed.change.0, guilty.0));
                     crate::words::ReenterEnd::Refused { why: said }
                 }
@@ -2703,7 +2703,8 @@ fn named_since(rows: &[Entry], landed: &Landed) -> Option<(String, String, bool)
     named
 }
 
-fn describe_reenter_refusal(why: &Refusal) -> String {
+/// The first line of a refusal, as one word a reader can hold: what the change was refused for, and nothing else.
+pub fn describe_refusal(why: &Refusal) -> String {
     match why {
         Refusal::Conflict { paths, .. } => {
             if paths.is_empty() { "it clashes".into() } else { format!("it clashes in {}", paths.join(", ")) }
@@ -2713,7 +2714,13 @@ fn describe_reenter_refusal(why: &Refusal) -> String {
                 let job = if proof.job.is_empty() { String::new() } else { format!(" ({})", proof.job) };
                 format!("it does not build without it{job}")
             }
-            Check::Secrets => "the look for secrets refused it".into(),
+            Check::Secrets => {
+                // The whole of `scripts/land-secrets-check` refused it, not the leak scan alone: that script's own last
+                // lines name the leg (test-size, outside-writers, danger-tests, export-decides, guard-birth, gofmt, the
+                // tree checks). Its job is named as the types arm above names its own, and nothing of the log is read here.
+                let job = if proof.job.is_empty() { String::new() } else { format!(", its log says which: {}", proof.job) };
+                format!("the tree check refused it (secrets, source rules, test size or format){job}")
+            }
             Check::Test(t) => format!("the test {t} failed"),
             Check::Lints => "lints failed".into(),
         },

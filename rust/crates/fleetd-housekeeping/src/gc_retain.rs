@@ -52,6 +52,7 @@ pub struct Ctx<'a> {
     pub roster: &'a RosterFn,
     pub now: f64,
     pub home: PathBuf,
+    pub(crate) pack_look: crate::gc_packs::PackLook,
     listings: RefCell<HashMap<PathBuf, Vec<String>>>,
     cursors: RefCell<Option<Vec<Cursor>>>,
     live: RefCell<Option<Result<Live, String>>>,
@@ -66,7 +67,7 @@ impl<'a> Ctx<'a> {
                roster: &'a RosterFn, now: f64, home: PathBuf) -> Self {
         Ctx { settings, global_dir: global_dir.to_path_buf(), chat_dir: chat_dir.to_path_buf(),
               fab_global: fab_global.to_path_buf(), liveness, roster, now, home,
-              listings: RefCell::default(), cursors: RefCell::default(), live: RefCell::default(),
+              pack_look: Default::default(), listings: RefCell::default(), cursors: RefCell::default(), live: RefCell::default(),
               roster_rows: RefCell::default(), retired: RefCell::default(), gone: RefCell::default() }
     }
 

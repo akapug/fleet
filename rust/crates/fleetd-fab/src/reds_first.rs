@@ -362,7 +362,8 @@ fn exit_proves(argv: &[String]) -> bool {
 /// or whose own pipe kept names out of the log.
 fn answered(job: &JobRecord, asked: &[CargoTest]) -> bool {
     let Some((runs, cut)) = read(&job.command) else { return false };
-    let red = red_tests(job).len();
+    // Only cargo's own names say which cargo tests a run left red.
+    let red = red_tests(job).iter().filter(|t| !matches!(t, RedTest::Python { .. })).count();
     let ended = match job.state {
         JobState::Succeeded => exit_proves(&job.command) && !job.extra.contains_key("reason") && job.extra.get("tests_ran").and_then(Value::as_u64).is_some_and(|n| n > 0),
         _ => (1..MAX_RED_TESTS).contains(&red) && runs.len() == 1 && !cut,

@@ -2,7 +2,8 @@
 //! Fleet's owner (`OWNER`) on to the console's ONE push (`fleetd-actuators::notify_cli::owner_push`
 //! -> `HubLeg` -> `fleetd-console/src/push.rs::PushHub`), with the same voice-call quiet hold,
 //! retry cooldown, `notify.phone_kinds` / `console.push_enabled` / `notify.phone` / `alive.notifications`
-//! switches, and durable once-per-row memory across restarts. Zero syscalls while `chat.shared_rooms` is empty.
+//! switches, and durable once-per-row memory across restarts. It is also the clock of the shared rooms: once an hour it
+//! ends the questions nobody answered in their project's time. Zero syscalls while `chat.shared_rooms` is empty.
 
 use fleetd_bones::clock::{Body, Ctx, Input, Mount, Outcome};
 use fleetd_infra::fs::open_no_follow;
@@ -22,6 +23,8 @@ const RETRY_DEFAULT_S: u64 = 300;
 const CALL_HOLD_STEP_S: f64 = 10.0;
 const MAX_WAIT_S: f64 = 300.0;
 const MAX_TELL_AGE_S: f64 = 86_400.0;
+/// How often the questions nobody answered are looked through.
+const OLD_CALLS_S: f64 = 3600.0;
 /// Minutes a voice call stays open after quiet; formerly `console.voice_quiet_end_min`.
 const VOICE_QUIET_END_MIN: u64 = 3;
 
@@ -87,16 +90,27 @@ struct SharedPush {
     state_root: PathBuf,
     shared: Arc<fleetd_chat::fleets::Shared>,
     last_attempt: HashMap<String, f64>,
+    old_calls_at: f64,
 }
 
 impl Body for SharedPush {
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
+        let now = fleetd_bones::clock::now_utc().as_unix_f64();
+        if !self.shared.home.projects().is_empty() {
+            // A clock set back does not hold it up.
+            if (now - self.old_calls_at).abs() >= OLD_CALLS_S {
+                self.old_calls_at = now;
+                if let Err(why) = self.shared.home.end_old_calls((now * 1000.0) as u64) {
+                    eprintln!("{PASS}: old questions stay open: {why}");
+                }
+            }
+            ctx.wake_in(safe_duration_secs(OLD_CALLS_S));
+        }
         let pending = self.shared.home.pending_owner_tells();
         if pending.is_empty() {
             self.last_attempt.clear();
             return Outcome::Unchanged;
         }
-        let now = fleetd_bones::clock::now_utc().as_unix_f64();
         let retry = retry_s(&self.global);
         let pages: Vec<String> = pending.iter().map(|t| t.page()).collect();
         let ref_set: HashSet<&str> = pages.iter().map(String::as_str).collect();
@@ -203,6 +217,7 @@ pub fn mount(
                     state_root: state_root.to_path_buf(),
                     shared,
                     last_attempt: HashMap::new(),
+                    old_calls_at: 0.0,
                 }),
             },
         )

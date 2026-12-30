@@ -9,7 +9,7 @@ use fleetd_room::{call_word, called, Actor, ActorSort, Answer, By, Caller, CardA
 /// What an approved window, which reads his pages and is not his own device, is told.
 const HIS_PAGE: &str = "Write in a shared room, and answer its cards, on your own phone or laptop. This window only reads them. Nothing was sent.";
 /// Said where the rules refuse him what they would take from a device of his.
-pub(crate) const HIS_DEVICE: &str = "The room does not take this from the hub's own address: do it on your phone or laptop, signed in. Nothing was sent.";
+pub(crate) const HIS_DEVICE: &str = "The room does not take this from this computer: do it on your phone or another computer, signed in. Nothing was sent.";
 /// The most new messages of a room that are counted.
 const NEW: usize = 100;
 /// A call without an end is said to have no answer from then on.
@@ -167,7 +167,7 @@ impl Rooms {
         let new: Vec<String> = rows.iter().filter(|e| e.n > read && !his(e)).filter_map(|e| words(e, looks)).collect();
         Some(News {
             read: true, last: rows.iter().rev().find_map(|e| Some((e.at, line(e, &shown(p, names, &e.actor), &words(e, looks)?)))),
-            unread: new.len(), mentions: new.iter().filter(|said| ownerread::mentions(said, names)).count(), more: before(&got),
+            unread: new.len(), mentions: new.iter().filter(|said| fleetd_chat::address::mentions_any(said, names)).count(), more: before(&got),
         })
     }
 
@@ -248,7 +248,7 @@ impl Rooms {
         let who = |e: &Entry| shown(p, names, &e.actor);
         let mut under = calls(&rows, &name_of);
         let mut drawn: Vec<(&Entry, String, &str)> = rows.iter().filter(|e| thread.is_some() || e.adds.root.is_none()).filter_map(|e| Some((e, words(e, &looks)?))).map(|(e, said)| {
-            let kind = if his(e) { "mine" } else if ownerread::mentions(&said, names) { "you to-owner" } else { "" };
+            let kind = if his(e) { "mine" } else if fleetd_chat::address::mentions_any(&said, names) { "you to-owner" } else { "" };
             (e, said, kind)
         }).filter(|(.., kind)| !tome || *kind == "you to-owner").collect();
         // A thread keeps its root message at index 0 and bounds only the replies behind it.
@@ -493,12 +493,20 @@ fn calls<'a>(rows: &'a [Entry], name_of: &impl Fn(&str) -> Option<&'a str>) -> B
             match item {
                 WorkItem::Queued { id, agent_id } => { if let Some(name) = name_of(agent_id) { open.insert(id, (at.n, e.at, name, None)); } }
                 WorkItem::Accepted { id, .. } => { if let Some(call) = open.get_mut(id) { call.3 = Some(e.said.body.as_deref().map(clip).filter(|b| !b.is_empty())); } }
-                WorkItem::Closed { id, .. } => { open.remove(id); }
+                WorkItem::Closed { id, .. } => {
+                    // The kind of the row that closes tells the two cases apart, never its words: an agent that answered
+                    // leaves the call as it is; one that closed it without an answer is said to have not answered here.
+                    if let Some((n, _, name, _)) = open.remove(id) {
+                        if !matches!(e.said.kind, Kind::Message | Kind::Answer) {
+                            under.entry(n).or_default().push(json!({"note": format!("{name} did not answer")}));
+                        }
+                    }
+                }
                 WorkItem::Refused { .. } => {
                     let note = item.not_called(|ms| crate::outward::pacific(ms as f64 / 1000.0));
                     under.entry(at.n).or_default().push(json!({ "note": note }));
                 }
-                WorkItem::Other(_) => {}
+                WorkItem::Told { .. } | WorkItem::Other(_) => {}
             }
         }
     }

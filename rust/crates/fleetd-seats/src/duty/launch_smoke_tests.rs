@@ -588,8 +588,11 @@ fn assert_spawn_refuses_missing_argv0(flag: Option<&str>) {
     let unchanged = tree(&e.user) == before;
     assert_eq!((rc, places, starts, unchanged), (1, 0, 0, true),
         "{words:?}: expected refusal without placement, start, or filesystem changes: {text}");
-    for word in [&missing, "not installed", "PATH", "Install it", "no session was started"] {
+    for word in [&missing, "not installed on this computer", "start fleetd again", "no session was started"] {
         assert!(text.contains(word), "{words:?}: refusal must name {word}: {text}");
+    }
+    for word in ["pane host", "Fleet service"] {
+        assert!(!text.contains(word), "{words:?}: refusal must not name {word}: {text}");
     }
 }
 
@@ -664,6 +667,64 @@ fn spawn_looks_up_the_agent_a_shell_start_runs() {
         ". /x/env && nowhere-agent", "nowhere-agent '&&'", ""] {
         assert_eq!(pin(&mut start(&["/bin/sh", "-c", line])), Ok(()), "{line}");
     }
+}
+
+#[test]
+fn spawn_finds_a_program_installed_into_local_bin_after_the_front_started() {
+    let e = Estate::new("arc");
+    let name = "agent-fixture";
+    let home = e.user.join("home");
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join(name);
+    fs::write(&exe, "not executable yet").unwrap();
+    let host_path = std::ffi::OsStr::new("/bin:/usr/bin");
+    let mut start = crate::recipe::Start { argv: vec![name.into()], cwd: e.wt.to_string_lossy().into_owned(),
+        env: BTreeMap::from([("HOME".into(), home.to_string_lossy().into_owned())]), ..Default::default() };
+    // Nothing executable of that name yet: the new words, never the old PATH/pane-host ones.
+    let err = start.pin_pane_program(Some(host_path)).unwrap_err();
+    for word in [name, "is not installed on this computer", "start fleetd again", "no session was started"] {
+        assert!(err.contains(word), "the refusal must name {word}: {err}");
+    }
+    for word in ["pane host", "Fleet service", "PATH"] {
+        assert!(!err.contains(word), "the refusal must not name {word}: {err}");
+    }
+    // A word that names a path is never looked up in .local/bin, even with the program sitting there.
+    start.argv[0] = format!("./{name}");
+    assert!(start.pin_pane_program(Some(host_path)).is_err());
+    // Installed while the front ran: the next start finds it by its full path.
+    stub_agent(&exe);
+    start.argv[0] = name.into();
+    start.pin_pane_program(Some(host_path)).unwrap();
+    assert_eq!(start.argv[0], exe.to_str().unwrap());
+    // A program the PATH holds still wins over the .local/bin copy.
+    let other = e.user.join("host-bin");
+    fs::create_dir(&other).unwrap();
+    stub_agent(&other.join(name));
+    start.argv[0] = name.into();
+    start.pin_pane_program(Some(other.as_os_str())).unwrap();
+    assert_eq!(start.argv[0], other.join(name).to_str().unwrap());
+}
+
+#[test]
+fn spawn_of_a_seat_whose_program_is_only_in_local_bin_starts_it_by_full_path() {
+    let mut e = Estate::new("arc");
+    e.duty.program_path = Some("/bin:/usr/bin".into());
+    let home = e.user.join("home");
+    let bin = home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    let exe = bin.join("claude");
+    stub_agent(&exe);
+    let register = e.duty.register();
+    let mut rec = register.get_map(PREFLIGHT_SEAT).unwrap().unwrap();
+    rec.insert("claude_exe".into(), json!("claude"));
+    rec.insert("launch_env".into(), json!({"HOME": home.to_string_lossy()}));
+    record::put_map(&register, PREFLIGHT_SEAT, &mut rec).unwrap();
+    let (rc, text) = e.words(&["seat", "spawn", PREFLIGHT_SEAT, "--no-first-turn"]);
+    assert_eq!(rc, 0, "{text}");
+    let starts = e.host.starts.lock().unwrap();
+    assert_eq!(starts.len(), 1, "{text}");
+    assert!(starts[0].line.contains(exe.to_str().unwrap()), "the pane runs the full path it was found at: {}", starts[0].line);
 }
 
 /// A seat whose pane is on another node is not judged by the programs of this one.

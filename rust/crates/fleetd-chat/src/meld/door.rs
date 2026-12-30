@@ -1199,17 +1199,6 @@ impl Door<'_> {
 
     // ------------------------------------------------------------------------------------------- norms and the meeting
 
-    fn team_norms(&self) -> meeting::Norms {
-        let s = self.poster.settings;
-        meeting::Norms {
-            style: Some(s.text(meeting::STYLE)),
-            stall_m: Some(s.int(meeting::STALL)),
-            abandon_h: Some(meeting::ABANDON_AFTER_H),
-            quote: Some(meeting::QUOTE_RULE),
-            ..meeting::Norms::default()
-        }
-    }
-
     /// `_team_norms` for a coordinate meld: the meeting style and quote rule still stamp, but the stall/abandon bounds
     /// are the kind's own (30 m / 24 h) and the ` kind=coordinate` mark rides the NORMS stamp.
     fn coordinate_norms(&self) -> meeting::Norms {
@@ -1225,8 +1214,7 @@ impl Door<'_> {
     }
 
     fn seed_norms(&self, seed: &str) -> meeting::Norms {
-        let fallback = if meeting::norms_search(seed).is_some() { meeting::Norms::default() } else { self.team_norms() };
-        meeting::read_norms(seed, &fallback)
+        seed_norms(seed, self.poster.settings)
     }
 
     fn review_tip(&self, st: &St) -> Option<String> {
@@ -2052,18 +2040,6 @@ impl Door<'_> {
         PyJson::Object(vec![("seat".into(), PyJson::str(name)), ("family".into(), PyJson::Str(or_unknown(fam))), ("model".into(), PyJson::Str(or_unknown(model)))])
     }
 
-    fn reach(&self, seat: &str) -> Result<bool, String> {
-        let now = crate::readop::now_epoch() as f64;
-        if self.poster.rests_whole(seat, now) {
-            return Err(format!("{seat} is resting"));
-        }
-        match self.poster.wake_verdict(seat, now) {
-            Some((verdict, _)) if verdict == crate::beacons::DEAF => Err(format!("{seat} has no live beacon")),
-            Some((verdict, _)) => Ok(verdict == crate::beacons::BUSY),
-            None => Ok(false),
-        }
-    }
-
     /// `_invite`: the seed and the invite row, signed by the convener's client.
     #[allow(clippy::too_many_arguments)]
     fn invite(&self, peers: &str, topic: &str, into: Option<&str>, ring: Option<&str>, tip: Option<&str>, ask: Option<&str>, converging: bool, blind: bool, blind_window: Option<i64>, topic_tag: Option<&str>, coordinate: bool, share: Option<&str>) -> R<(String, Answer)> {
@@ -2103,7 +2079,7 @@ impl Door<'_> {
             format!("meld-{epoch}-{}", if cut.is_empty() { "topic" } else { cut })
         }, str::to_string);
         let shown: Vec<String> = invited.iter().map(|p| safe(p)).collect();
-        let team = if coordinate { self.coordinate_norms() } else { self.team_norms() };
+        let team = if coordinate { self.coordinate_norms() } else { team_norms(self.poster.settings) };
         let window = blind.then(|| blind_window.unwrap_or(converge::DEFAULT_WINDOW_S));
         let mut norms = meeting::stamp(&team, tip, ask, converging, window);
         if let Some(tag) = topic_tag {
@@ -2140,8 +2116,9 @@ impl Door<'_> {
             row += &stale.iter().map(|l| format!(" || {l}")).collect::<String>();
         }
         let mut wake = Vec::new();
+        let now = crate::readop::now_epoch() as f64;
         for (p, d) in invited.iter().zip(&shown) {
-            let reach = if ring.is_some() { Ok(false) } else { self.reach(p) };
+            let reach = if ring.is_some() { Ok(false) } else { stallwake::reach(self.poster, p, now) };
             wake.push(if self.poster.membership(p) != "JOINED" {
                 t("wake_unrostered", &[c.as_slice(), &[kv("peer", d)]].concat())
             } else if let Err(why) = &reach {
@@ -2968,7 +2945,13 @@ pub struct OwedMeld {
     pub waited_m: i64,
 }
 
-fn status_team(settings: &crate::settings::Settings) -> meeting::Norms {
+/// `meld._seed_norms`: a seed's own norms, the team's where it stamps none.
+fn seed_norms(seed: &str, settings: &crate::settings::Settings) -> meeting::Norms {
+    let fallback = if meeting::norms_search(seed).is_some() { meeting::Norms::default() } else { team_norms(settings) };
+    meeting::read_norms(seed, &fallback)
+}
+
+fn team_norms(settings: &crate::settings::Settings) -> meeting::Norms {
     meeting::Norms {
         style: Some(settings.text(meeting::STYLE)),
         stall_m: Some(settings.int(meeting::STALL)),
@@ -3055,7 +3038,7 @@ pub fn invite_ref(text: &str) -> Option<(i64, String)> {
 /// `owed_melds` would. Some(false) is a live meeting; None is a room, epoch or seat part that cannot be read —
 /// the caller keeps its reminder either way (fail-safe toward reminding).
 pub fn meeting_ended(store: &ChatStore, settings: &crate::settings::Settings, seat: &str, room: &str, epoch: Option<i64>, now: i64) -> Option<bool> {
-    let m = seat_meeting(store, &status_team(settings), seat, room, epoch, now)?;
+    let m = seat_meeting(store, &team_norms(settings), seat, room, epoch, now)?;
     Some(matches!(m.life.state.as_str(), "agreed" | "abandoned" | "closed") || ended(store, &m.room, m.epoch))
 }
 
@@ -3084,7 +3067,7 @@ pub fn owed_melds(store: &ChatStore, settings: &crate::settings::Settings, seat:
         })
         .filter(|room| !room.is_empty() && is_meld_room(room) && moved_within(store, room, window))
         .collect();
-    let team = status_team(settings);
+    let team = team_norms(settings);
     let mut out = Vec::new();
     for room_name in rooms {
         let Some(m) = seat_meeting(store, &team, seat, &room_name, None, now) else { continue };
@@ -4362,5 +4345,47 @@ mod prod_panic_audit2_tests {
         eprintln!("[METRIC owed_melds_5x_non_meld] warm_rchar={warm_rchar}");
         let _ = std::fs::remove_dir_all(&dir);
         assert!(warm_rchar < 128 * 1024, "5x owed_melds with stray non-meld .meldread read {warm_rchar} B (expected < 128 KiB)");
+    }
+
+    #[test]
+    fn an_invite_to_a_seat_that_has_not_begun_is_warned_unrostered() {
+        let dir = std::env::temp_dir().join(format!(
+            "fleet-meld-invite-reach-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let chat = dir.join("chat");
+        let global = dir.join("global");
+        std::fs::create_dir_all(&chat).unwrap();
+        std::fs::create_dir_all(global.join("seats")).unwrap();
+        std::fs::write(chat.join(".roster.json"), json!({"tester": {"project": "fleet"}, "other": {"project": "fleet"}}).to_string()).unwrap();
+        // newseat's record exists (it is registered) but it never joined: no roster row, no beacon — NOT-BEGUN.
+        std::fs::write(global.join("seats").join("newseat.json"), json!({"seat": "newseat"}).to_string()).unwrap();
+        let store = ChatStore::new(&chat, &global);
+        let settings = crate::settings::Settings::new(&global);
+        let wake = crate::wait::WakePlane::new();
+        let poster = Poster::new(&store, &settings, &wake, crate::postop::Caller {
+            name: "tester".into(),
+            public_key_hex: String::new(),
+            principal_id: None,
+            project_id: None,
+        });
+        let review = |_: &str, _: &[String]| BTreeMap::new();
+        let out = answer(
+            &store,
+            &poster,
+            Request {
+                via: "meld",
+                args: ["invite", "newseat", "settle the queue"].iter().map(|s| (*s).to_string()).collect(),
+                body: None,
+                client: json!({}),
+                session: None,
+            },
+            &review,
+        );
+        let text = fleetd_infra::pyjson::dumps(&out);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(out.get("rc"), Some(&PyJson::int(0)), "{text}");
+        assert!(text.contains("NOT on the chat roster"), "{text}");
     }
 }

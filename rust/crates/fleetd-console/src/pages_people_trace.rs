@@ -19,6 +19,7 @@ use std::path::Path;
 
 mod by_place;
 mod team;
+mod village;
 pub(crate) mod team_press;
 
 const STALE_TURN_S: u64 = 3600;
@@ -55,6 +56,12 @@ const SEAT_TONES: &[(&str, &str)] = &[
 /// as a team ([`team`]). The menu's Agents row (crate::navplan::ROWS) draws them, followed by the other pages it holds.
 pub(crate) const TABS: [(&str, &str); 3] = [("agents", "Agents"), ("places", "By place"), ("team", "Team")];
 
+pub(crate) fn tabs(village: bool) -> Vec<(&'static str, &'static str)> {
+    let mut out: Vec<(&'static str, &'static str)> = TABS.iter().copied().collect();
+    if village { out.push(("village", "Village")); }
+    out
+}
+
 const SPARK_BARS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 
 /// Read age in seconds from `data.facts` (`age_s` or `read_at`), defaulting to `0` for a fresh read.
@@ -82,7 +89,7 @@ pub(crate) fn read_waits(chart: &mut Value, global: &std::path::Path, chat_dir: 
 #[cfg(test)]
 pub(crate) fn draw(data: &PageData, door: Option<&str>, query: &Map<String, Value>) -> String {
     let zone = fleetd_infra::time::Zone::local();
-    let reads = SeatsReads { tasks: &|| Err(crate::home_work::TASKS_NOT_BOUND.to_owned()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Err("not bound here".into()), waits: &|| Err(String::new()), nodes: &|| None, owner: "", ask_label: "", global: None };
+    let reads = SeatsReads { tasks: &|| Err(crate::home_work::TASKS_NOT_BOUND.to_owned()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Err("not bound here".into()), waits: &|| Err(String::new()), nodes: &|| None, village: false, owner: "", ask_label: "", global: None };
     draw_seats_page(data, Hand { door, can_dm: false, can_picture: false, signed_in: false, missing: None, press: false }, query, &zone, &reads)
 }
 
@@ -104,6 +111,7 @@ pub struct SeatsReads<'a> {
     pub waits: &'a dyn Fn() -> Result<Vec<(String, String)>, String>,
     /// The cached `/nodes` reading for the By place tab (`None` when unbound; lazy so other tabs never read it).
     pub nodes: &'a dyn Fn() -> Option<PageData>,
+    pub village: bool,
     /// The person's name, and the label of a task row that carries what they asked for (`console.owner_ask_label`).
     pub owner: &'a str,
     pub ask_label: &'a str,
@@ -120,9 +128,9 @@ pub fn draw_seats_page(
     reads: &SeatsReads<'_>,
 ) -> String {
     let age_s = page_age_s(data);
-    let on = look::tab_on(&TABS, query);
+    let on = look::tab_on(&tabs(reads.village), query);
     let one = qstr(query, "seat");
-    let mut out = format!(r#"<section class="panel" data-view="seats">{}"#, crate::navplan::strip_on("seats", crate::navplan::Here { route: "/seats", on: one.is_empty().then_some(on), keep: "" }, true));
+    let mut out = format!(r#"<section class="panel" data-view="seats">{}"#, crate::navplan::strip_on("seats", crate::navplan::Here { route: "/seats", on: one.is_empty().then_some(on), keep: "", held: if reads.village {&[("village", "Village")]} else {&[]} }, true));
     if data.state == "unknown" {
         let why = data.sources.first().and_then(|s| s.why.as_deref()).unwrap_or("source unreadable");
         let _ = write!(out, r#"<p class="notice warn"><span class="pill warn">not read</span> {} <small>read {} ago</small></p></section>"#, esc(why), ago_words(age_s));
@@ -167,6 +175,8 @@ pub fn draw_seats_page(
         }
     } else if on == "places" {
         by_place::draw(data, &all_rows, (hand, query), reads, now_s, &mut body);
+    } else if on == "village" && reads.village {
+        village::draw(&mut body);
     } else if on == "team" {
         team::draw(&all_rows, (hand, query), zone, reads, now_s, &mut body);
     } else {
@@ -708,7 +718,9 @@ fn stuck_why(r: &AgentRow<'_>, zone: &fleetd_infra::time::Zone) -> Option<String
     }
     if is_proven_down(&r.state) {
         let word = fleetd_seats::state::shown(&r.state).to_ascii_lowercase();
-        return Some(if r.reason.is_empty() { word } else { format!("{word}: {}", clip(&r.reason, 80)) });
+        // The line of one nobody stopped is long and ours: a page says it in its own words (seat_rest::stopped).
+        let reason = crate::seat_rest::stopped(&r.reason).filter(|_| r.reason.starts_with("meant to be awake ")).unwrap_or_else(|| r.reason.clone());
+        return Some(if reason.is_empty() { word } else { format!("{word}: {}", clip(&reason, 120)) });
     }
     if let Some(health) = r.caps.iter().find(|c| c.key == "health" && c.dot == "bad") {
         return Some(clip(&health.reading, 100));
@@ -1090,7 +1102,7 @@ pub(crate) fn seen(data: &PageData) -> Vec<Seen> {
     }).collect()
 }
 
-pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<String, Value>, statuses: impl FnOnce(&[(&str, &str, &str)]) -> Vec<Value>, zone: &fleetd_infra::time::Zone, global: &Path) -> Vec<look_home::Going> {
+pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<String, Value>, statuses: impl FnOnce(&[(&str, &str, &str)]) -> Vec<Value>, zone: &fleetd_infra::time::Zone, global: &Path, hand: Hand<'_>) -> Vec<look_home::Going> {
     let now_s = now_unix_s();
     let rows: Vec<Option<AgentRow<'_>>> = seats.iter().map(|(seat, _)| {
         rows_of(data, "records").iter().find(|r| pick(r, &["seat"]) == *seat).map(|r| parse_agent_row(data, r, now_s, zone))
@@ -1126,6 +1138,8 @@ pub(crate) fn going_of(data: &PageData, seats: &[(String, bool)], places: &Map<S
             age: at.filter(|_| words.is_some()).map(age),
             words: words.unwrap_or_else(|| said["why"].as_str().unwrap_or("its words were not read").to_owned()),
             trouble: row.as_ref().and_then(|r| trouble_of(r, now_s, zone)),
+            // The one press the Agents page has for it (look_seats::acts), for the reader whose page Home is.
+            acts: row.as_ref().filter(|r| hand.signed_in && r.state.eq_ignore_ascii_case(fleetd_seats::state::CRASHED)).map_or_else(String::new, |r| look_seats::act(&r.seat, "resume", "Resume", hand)),
             idle: row.as_ref().and_then(|r| look_seats::places(places.get(&r.seat)?, r.running, now_s, zone)).filter(|p| p.warn).map(|p| p.said),
             promises,
             said: ends,
@@ -1643,7 +1657,7 @@ mod tests {
             let mut d = PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
             d.facts.insert("records".into(), json!([{"seat": "seat-a", "state": state, "reason": reason, "last_seen_at": 1_797_000_000.0}]));
             let hand = super::Hand { door: Some("/owner/"), can_dm: true, can_picture: false, signed_in: true, missing: None, press: false };
-            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| json!({"lines": []}), places: &Ok(Map::new()), pressed: &|_| started.then_some(Pressed::Waiting { fresh: true }), chart: &|_| Err(String::new()), waits: &|| Ok(Vec::new()), nodes: &|| None, owner: "", ask_label: "", global: None };
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| json!({"lines": []}), places: &Ok(Map::new()), pressed: &|_| started.then_some(Pressed::Waiting { fresh: true }), chart: &|_| Err(String::new()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "", ask_label: "", global: None };
             super::draw_seats_page(&d, hand, json!({"seat": "seat-a"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
         };
         for state in ["Asleep", "Unknown"] {
@@ -1658,7 +1672,7 @@ mod tests {
         let hand = super::Hand { door: Some("/owner/"), can_dm: true, can_picture: false, signed_in: true, missing: None, press: false };
         let mut d = PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
         d.facts.insert("records".into(), json!([{"seat": "seat-a", "state": "Listening"}]));
-        let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| Some(Pressed::Done { said: "seat-a restarted, 58 s.".into(), fresh: true }), chart: &|_| Err(String::new()), waits: &|| Ok(Vec::new()), nodes: &|| None, owner: "", ask_label: "", global: None };
+        let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| Some(Pressed::Done { said: "seat-a restarted, 58 s.".into(), fresh: true }), chart: &|_| Err(String::new()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "", ask_label: "", global: None };
         let done = super::draw_seats_page(&d, hand, json!({"seat": "seat-a"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads);
         assert!(done.contains(r#"data-done="seat-a" data-said="seat-a restarted, 58 s.""#) && !done.contains("data-starting"), "{done}");
         d.facts.insert("records".into(), json!([{"seat": "seat-a", "state": "Restarting"}]));
@@ -1685,7 +1699,7 @@ mod tests {
         let draw = |state: &str, fresh: bool| {
             let mut d = PageData::ready(vec![crate::backing::SourceReport::ready("seat records", std::path::Path::new("/state/seats"), true, 0)], Map::new());
             d.facts.insert("records".into(), json!([{"seat": "seat-a", "state": state}]));
-            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| Some(Pressed::Done { said: "seat-a started, 18 s.".into(), fresh }), chart: &|_| Err(String::new()), waits: &|| Ok(Vec::new()), nodes: &|| None, owner: "", ask_label: "", global: None };
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| Some(Pressed::Done { said: "seat-a started, 18 s.".into(), fresh }), chart: &|_| Err(String::new()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "", ask_label: "", global: None };
             super::draw_seats_page(&d, hand, json!({"seat": "seat-a"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
         };
         for state in ["Asleep", "Saved only", "Gone", "Unknown", "Not started"] {
@@ -1728,7 +1742,7 @@ mod tests {
         let office = |seat: &str, place: &str| json!({"name": seat, "place": place, "state": "another word"});
         let chart = json!({"chief": {"name": null}, "lead": office("garden-planner", "lead"), "lead_says": null, "stands_in": "nobody", "counts": {}, "wish": "This week: <more> water (sam, 12-27)",
             "agents": [office("garden-water", "worker"), office("kitchen-timer", "worker")]});
-        let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, owner: "sam", ask_label: "", global: None };
+        let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "sam", ask_label: "", global: None };
         let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false };
         let page = |ask: Value| super::draw_seats_page(&data, hand, ask.as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads);
         let team = page(json!({"tab": "team", "project": "garden"}));
@@ -1768,7 +1782,7 @@ mod tests {
         let page = |state: &str| {
             let mut data = estate();
             data.facts.insert("records".into(), json!([{"seat": "garden-lead", "state": state, "project": "garden", "last_turn_age": 6}, {"seat": "garden-hand", "state": state, "project": "garden", "dots": {"beacon": {"verdict": "DEAF"}}}]));
-            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, owner: "sam", ask_label: "", global: None };
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "sam", ask_label: "", global: None };
             let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false };
             super::draw_seats_page(&data, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
         };
@@ -1781,7 +1795,7 @@ mod tests {
         let resumed = json!({"dots": {"beacon": {"verdict": "RESTING"}}, "last_turn_age": 1200});
         assert_eq!(super::state_shown("Not listening", &resumed), "Deaf", "task/26230: the rest is over and nothing listens, whatever the last beacon pass stored");
         assert!(page("Not listening").contains(r#">Deaf</span>"#) && page("Not listening").contains("Messages do not reach it."), "the hub's alarm and the page say one word");
-        { let mut d = estate(); d.facts.insert("records".into(), json!([{"seat": "garden-lead", "state": "On another computer", "silent": "silent since 12-27", "project": "garden"}])); let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, owner: "sam", ask_label: "", global: None }; let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false }; let h = super::draw_seats_page(&d, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads); assert!(h.contains("Its lead went silent on another computer and nobody stands in."), "task/25980: one that went silent on another computer is out"); }
+        { let mut d = estate(); d.facts.insert("records".into(), json!([{"seat": "garden-lead", "state": "On another computer", "silent": "silent since 12-27", "project": "garden"}])); let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "sam", ask_label: "", global: None }; let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in: true, missing: None, press: false }; let h = super::draw_seats_page(&d, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads); assert!(h.contains("Its lead went silent on another computer and nobody stands in."), "task/25980: one that went silent on another computer is out"); }
     }
 
     #[test]
@@ -1796,7 +1810,7 @@ mod tests {
         let chart = json!({"chief": {"name": null}, "lead": office("garden-planner", "lead"), "lead_says": null, "stands_in": "nobody", "counts": {},
             "agents": [office("garden-water", "worker")], "waited": {"garden-planner": super::team::waiting(&reading)}});
         let read = |signed_in: bool| {
-            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, owner: "sam", ask_label: "", global: None };
+            let reads = super::SeatsReads { tasks: &|| Ok(Vec::new()), open_rows: &|| None, lane: &|_| Value::Null, places: &Ok(Map::new()), pressed: &|_| None, chart: &|_| Ok(chart.clone()), waits: &|| Ok(Vec::new()), nodes: &|| None, village: false, owner: "sam", ask_label: "", global: None };
             let hand = super::Hand { door: None, can_dm: false, can_picture: false, signed_in, missing: None, press: false };
             super::draw_seats_page(&data, hand, json!({"tab": "team", "project": "garden"}).as_object().unwrap(), &fleetd_infra::time::Zone::utc(), &reads)
         };

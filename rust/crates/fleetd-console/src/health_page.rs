@@ -251,7 +251,7 @@ impl<'a> Ops<'a> {
 fn uopt_of(v: &Value) -> Option<u64> { v.as_u64().or_else(|| v.as_f64().filter(|f| f.is_finite() && *f >= 0.0).map(|f| f as u64)) }
 fn arr_field_of(v: &Value) -> &[Value] { v.as_array().map_or(&[], Vec::as_slice) }
 fn part_name(p: &Value) -> String {
-    match sv(p, "role") { "gui" => "the hub's window".to_owned(), "daemon" => "a program that holds agents' windows open".to_owned(), "client" => format!("the window on {}", sopt(p, "host").unwrap_or("another computer")), r => r.to_owned() }
+    match sv(p, "role") { "gui" => "the window on the computer fleet runs on".to_owned(), "daemon" => "a program that holds agents' windows open".to_owned(), "client" => format!("the window on {}", sopt(p, "host").unwrap_or("another computer")), r => r.to_owned() }
 }
 fn orca_tone(color: &str) -> (&'static str, &'static str) {
     match color { "green" => ("ok", "CURRENT"), "red" => ("bad", "BEHIND"), _ => ("warn", "CHECK") }
@@ -328,7 +328,7 @@ fn findings(data: &PageData, ops: &Ops<'_>) -> (Vec<String>, Vec<String>) {
     if let Some(why) = claims_why.filter(|_| ready.is_some()) { dark.push(format!("the claims book did not read: {}", esc(why))); }
     if ask.is_none() {
         for c in arr_field(ops.get("orca"), "parts").iter().filter(|p| sv(p, "role") == "client" && sv(p, "color") == "red") {
-            wrong.push(format!("Orca on {} runs {}, which cannot type into the hub's window: bring both to one release", esc(sopt(c, "host").unwrap_or("a client")), esc(sopt(c, "version").unwrap_or("an unread release"))));
+            wrong.push(format!("Orca on {} runs {}, which cannot type into the window on the computer fleet runs on: bring both to one release", esc(sopt(c, "host").unwrap_or("a client")), esc(sopt(c, "version").unwrap_or("an unread release"))));
         }
     }
 

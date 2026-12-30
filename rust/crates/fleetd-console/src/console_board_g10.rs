@@ -118,7 +118,7 @@ fn drain_faults(m: &fleetdrain::Manifest, cur_boot: &str, prev: &str, btime: u64
     let mut fail = |bad: bool, why: String| if bad { fails.push(why) };
     fail(m.dry, "a dry run, which parks nothing".into());
     fail(m.phase != "done", format!("phase {:?}, not done", m.phase));
-    fail(m.scope.is_some(), "a scoped drain, not the whole hub".into());
+    fail(m.scope.is_some(), "a scoped drain, not the whole computer".into());
     match m.boot_id.as_deref().filter(|b| !b.is_empty()) {
         None => fail(true, "the drain's boot is unrecorded".into()),
         Some(b) if b == cur_boot => fail(true, format!("drained on this boot {b:.8}: no power-down since")),
@@ -218,20 +218,20 @@ pub(crate) fn drain_reading(global: &Path, proc_root: &Path) -> Value {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "(name unread)".to_owned());
     let failed = |said: String, why: String| {
-        let value = format!("hub {hub}: {said}; {}", worker_receipts(global));
+        let value = format!("computer {hub}: {said}; {}", worker_receipts(global));
         DRAIN.say(json!(value), json!(false), &basis, Some(why))
     };
     let read = match fleetdrain::read_latest(global) {
         Reader::Absent => {
-            let why = format!("never run: no whole-hub drain receipt at {}", latest.display());
+            let why = format!("never run: no receipt of a whole-computer drain at {}", latest.display());
             Ok(failed(why.clone(), why))
         }
-        Reader::Unknown(why) => Err(format!("hub drain custody UNKNOWN: {why}")),
+        Reader::Unknown(why) => Err(format!("drain custody UNKNOWN: {why}")),
         Reader::Read(m) => current_boot(proc_root).and_then(|(cur, btime)| {
             let fails = drain_faults(&m, &cur, &prev_boot(global, btime)?, btime);
             Ok(if fails.is_empty() {
                 let value = format!(
-                    "hub {hub}: fleet drain epoch {} by {} ({} seats parked, boot {:.8}) before the power-down that began boot {cur:.8}; {}",
+                    "computer {hub}: fleet drain epoch {} by {} ({} seats parked, boot {:.8}) before the power-down that began boot {cur:.8}; {}",
                     m.epoch,
                     m.by,
                     m.members.len(),

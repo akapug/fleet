@@ -10,6 +10,7 @@ use super::his_words::{
     redirects_to, tells_a_fault, wants_it_handed_on, wishes_for_the_voice, HandOn, PassPolicy,
 };
 use super::line::{line_of, seat_rests};
+use super::look_rounds::reaches_him;
 use super::lookups::{match_active_agent_name, LookResult};
 use super::parser::{AskCmd, PassCmd};
 use super::projects::{
@@ -54,6 +55,8 @@ pub(super) struct HisWords {
     pub(super) fault: Option<String>,
     /// The question he hears behind "The lead has it.", when he words what he wants as a wish under the challenging tone.
     pub(super) asked_back: Option<String>,
+    /// What the model said itself of the fault he tells: he hears it behind who has it.
+    pub(super) beside: Option<String>,
     /// The row this is an addition to: he answers what he was asked back on it.
     pub(super) adds_to: Option<String>,
     /// Which way all of these words came in.
@@ -91,7 +94,7 @@ impl HisWords {
             (HandOn::No, PassPolicy::FrontQuestion) if !told.is_empty() && wants_it_handed_on(now) => Some(told.join(" ")),
             _ => None,
         };
-        Self { now: now.to_owned(), before, fault, asked_back: None, adds_to: None, via: digest.via, line: None, back: false, to }
+        Self { now: now.to_owned(), before, fault, asked_back: None, beside: None, adds_to: None, via: digest.via, line: None, back: false, to }
     }
 
     /// The words that carry the subject.
@@ -675,10 +678,14 @@ pub(super) fn execute_talk_pass(
     }
 
     if his.fault.is_some() || his.asked_back.is_some() || of_voice {
-        // One short sentence: who has it. Of a wish the question to him stands behind it.
+        // One short sentence: who has it. Of a wish the question to him stands behind it, of a fault what she says of it herself.
         let msg = format!("{} has it. {}", spoken_seat_label(store, &cfg.lead, actual_name), his.asked_back.as_deref().unwrap_or(""));
         let msg = msg.trim_end().to_owned();
         say_front_spoken(store, cfg, digest, rt, started, row1_ms, spoken_log, &msg);
+        let still_his_turn = || rt.turn_seq.load(Ordering::SeqCst) == my_seq && reaches_him(store, rt, digest)() && !rt.held_for_owner.0.lock().unwrap_or_else(|e| e.into_inner()).0;
+        if let Some(hers) = his.beside.as_ref().filter(|_| still_his_turn()) {
+            say_front_spoken(store, cfg, digest, rt, started, row1_ms, spoken_log, hers);
+        }
     } else if diverted_to_lead && !req_clean.is_empty() && !req_clean.eq_ignore_ascii_case("lead") {
         let gave = if downgrade_to_front_question { "asked" } else { "passed it to" };
         let msg = if let Some(why) = &resolved.stand_in {

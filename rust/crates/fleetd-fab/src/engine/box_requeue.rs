@@ -98,6 +98,9 @@ impl JobEngine {
     pub(super) fn node_end(terminal: Option<&TerminalResources>, host: &str, target_ram_full: bool) -> Option<String> {
         if let Some(stop) = Self::box_stopped(terminal) { return Some(Self::box_stop_reason(stop, host)); }
         if let Some(k) = terminal.filter(|r| r.cgroup_empty).and_then(|r| r.oom.as_ref()) { return Some(Self::oom_reason(k, host)); }
+        if Self::lent_packages_end(terminal) {
+            return Some(format!("infra:lent_packages on {host}: it took away the prepared packages fab lent it. It is no verdict on the job"));
+        }
         if target_ram_full {
             return Some(format!("infra:target_ram_full on {host}: warm target in RAM filled mid-build. It is no verdict on the job"));
         }
@@ -221,17 +224,30 @@ impl JobEngine {
         true
     }
 
-    /// An attempt whose RAM-backed warm target (`<hot>/target-ram`) filled mid-build runs again on the same node using
-    /// NVMe `<hot>/target` (`target_ram_fallback = true`): never a red job.
+    /// Whether the prepared packages it was lent ended the attempt: it took them away, and their mount stays (crate::pkg_base).
+    fn lent_packages_end(terminal: Option<&TerminalResources>) -> bool { terminal.is_some_and(|r| r.target_ram_full == Some(3)) }
+
+    /// An attempt that lost what fab lent it runs again on the same node without it (`target_ram_fallback = true`), never a red job: its
+    /// RAM-backed warm target (`<hot>/target-ram`) or its layer in RAM filled mid-build, or it took its prepared packages away. A
+    /// test that did that and ended 0 runs again too: `(rm -rf node_modules && install && test) | tail` tested nothing.
     pub(super) fn try_target_ram_full_requeue(snap: &mut StoreSnapshot, req: &ExecutionRequest, output: &ExecutionOutput, config: &FabConfig, ts: u64) -> bool {
+        let term = snap.attempts.get(&req.attempt_id)
+            .and_then(|a| a.extra.get("terminal_resources"))
+            .and_then(|r| serde_json::from_value::<TerminalResources>(r.clone()).ok());
+        let packages = Self::lent_packages_end(term.as_ref());
         let eligible = snap.jobs.get(&req.job_id).is_some_and(|job| job.current_attempt_id.as_deref() == Some(&req.attempt_id)
             && !job.state.is_terminal() && job.state != JobState::CancelRequested
+            && (output.exit_code != 0 || packages && job.extra.get("kind").and_then(serde_json::Value::as_str).is_none_or(|k| k == "TEST"))
             && job.attempt_count < config.max_job_attempts.max(2)
             && job.extra.get("target_ram_fallback").and_then(serde_json::Value::as_bool) != Some(true));
         if !eligible { return false; }
-        let reason = format!("infra:target_ram_full on {} (exit {}): warm target in RAM filled mid-build; falling back to NVMe target", req.host, output.exit_code);
-        Self::back_to_queue(snap, req, Some(output.exit_code), Some(output.log_path.as_str()), &reason, ("target_ram_full", json!({ "from": req.host, "exit": output.exit_code })), "TARGET_RAM_FULL_REPLACED",
-            json!({ "outcome": "TARGET_RAM_FULL_REPLACED", "job_id": req.job_id, "from": req.host, "exit_code": output.exit_code }), false, config, ts);
+        let (key, outcome, reason) = if packages {
+            ("lent_packages", "LENT_PACKAGES_REPLACED", format!("infra:lent_packages on {} (exit {}): it took away the prepared packages fab lent it; it runs again and installs its own", req.host, output.exit_code))
+        } else {
+            ("target_ram_full", "TARGET_RAM_FULL_REPLACED", format!("infra:target_ram_full on {} (exit {}): warm target in RAM filled mid-build; falling back to NVMe target", req.host, output.exit_code))
+        };
+        Self::back_to_queue(snap, req, Some(output.exit_code), Some(output.log_path.as_str()), &reason, (key, json!({ "from": req.host, "exit": output.exit_code })), outcome,
+            json!({ "outcome": outcome, "job_id": req.job_id, "from": req.host, "exit_code": output.exit_code }), false, config, ts);
         if let Some(job) = snap.jobs.get_mut(&req.job_id) {
             job.extra.insert("target_ram_fallback".to_owned(), json!(true));
         }

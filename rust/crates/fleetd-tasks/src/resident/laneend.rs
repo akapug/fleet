@@ -6,8 +6,7 @@ use fleetd_bones::clock::{hold, Body, Ctx, Input, JsonlCursor, Mount, Outcome};
 use fleetd_bones::kernel::{Answer, Breach, Obligation};
 use fleetd_bones::lane_passes::{laneend_wake_text, LaneEndState, LANE_END_PREFIX};
 use fleetd_bones::{Bones, Opener};
-use fleetd_infra::tail::{stat_key, StatKey};
-use serde_json::{json, Map, Value};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -22,25 +21,7 @@ pub type LaneRead = Arc<dyn Fn() -> Result<BTreeMap<String, Result<Vec<Value>, S
 type Held = Arc<Mutex<LaneEndState>>;
 
 const DEFAULT_LOOK_S: f64 = 120.0;
-
-struct Knobs {
-    enabled: bool,
-    after_min: f64,
-    retry_s: f64,
-    look_s: f64,
-}
-
-impl Knobs {
-    fn of(v: &Map<String, Value>) -> Result<Knobs, String> {
-        use crate::settings::{number, switch};
-        Ok(Knobs {
-            enabled: switch(v, "bones.laneend.enabled", true)?,
-            after_min: number(v, "bones.laneend.after_min", 10.0, 0.0, 10_080.0)?,
-            retry_s: number(v, "bones.laneend.retry_s", 60.0, 1.0, 86_400.0)?,
-            look_s: number(v, "bones.laneend.look_s", DEFAULT_LOOK_S, 1.0, 86_400.0)?,
-        })
-    }
-}
+const AFTER_MIN: f64 = 10.0;
 
 fn at(epoch: f64) -> SystemTime {
     super::safe_system_time(epoch)
@@ -93,11 +74,8 @@ struct Tick {
     tracked_rows: BTreeSet<String>,
     /// Per-input byte-offset cursors for `wants()` to skip unrelated JSONL appends in O(delta).
     cursors: BTreeMap<PathBuf, JsonlCursor>,
-    knobs_loaded: bool,
     synced: bool,
     last_unread: bool,
-    last_enabled: bool,
-    settings_key: Option<StatKey>,
 }
 
 impl Tick {
@@ -120,14 +98,8 @@ impl Body for Tick {
         let Some(cursor) = self.cursors.get_mut(Path::new(path)) else {
             return true;
         };
-        if !self.knobs_loaded || self.last_unread {
+        if self.last_unread {
             return true;
-        }
-        if stat_key(&self.root.join("settings.json")).ok().flatten() != self.settings_key {
-            return true;
-        }
-        if !self.last_enabled {
-            return false;
         }
         if !self.synced {
             return true;
@@ -144,23 +116,7 @@ impl Body for Tick {
 
     fn run(&mut self, ctx: &mut Ctx) -> Outcome {
         let now = secs(ctx.now);
-        let settings_key = stat_key(&self.root.join("settings.json")).ok().flatten();
-        let knobs = match Knobs::of(&values(&self.root)) {
-            Ok(k) => k,
-            Err(why) => {
-                ctx.wake_in(Duration::from_secs_f64(DEFAULT_LOOK_S)); // duration-secs-f64-allow: compile-time constant DEFAULT_LOOK_S
-                self.last_unread = true;
-                return Outcome::Failed(why);
-            }
-        };
-        ctx.wake_in(super::safe_duration(knobs.look_s));
-        self.knobs_loaded = true;
-        self.last_enabled = knobs.enabled;
-        self.settings_key = settings_key;
-        if !knobs.enabled {
-            self.last_unread = false;
-            return Outcome::Unchanged;
-        }
+        ctx.wake_in(Duration::from_secs_f64(DEFAULT_LOOK_S)); // duration-secs-f64-allow: compile-time constant DEFAULT_LOOK_S
         let (_, cursor_spent) = fleetd_bones::clock::Spent::of(|| {
             for (path, cursor) in &mut self.cursors {
                 cursor.sync(path);
@@ -226,15 +182,10 @@ impl Body for Tick {
 struct OpenRow {
     proj: Held,
     opener: Opener,
-    root: PathBuf,
 }
 
 impl Body for OpenRow {
     fn run(&mut self, _ctx: &mut Ctx) -> Outcome {
-        let knobs = match Knobs::of(&values(&self.root)) {
-            Ok(k) => k,
-            Err(why) => return Outcome::Failed(why),
-        };
         let due: Vec<_> = hold(&self.proj).lanes.iter().filter(|(_, r)| r.state.as_deref() == Some("open"))
             .map(|(lane, r)| (lane.clone(), r.clone())).collect();
         let mut failed = Vec::new();
@@ -245,7 +196,7 @@ impl Body for OpenRow {
             let ob = Obligation {
                 id: format!("{LANE_END_PREFIX}{lane}"),
                 owner: row.seat.clone(),
-                deadline: at(row.ended_at.unwrap_or(row.at) + knobs.after_min * 60.0),
+                deadline: at(row.ended_at.unwrap_or(row.at) + AFTER_MIN * 60.0),
                 remedy: REMEDY.into(),
                 args: json!({"seat": row.seat, "lane": lane, "row": named, "label": row.label}),
                 why: format!("{}'s lane {shown} ended with {named} still open", row.seat),
@@ -284,7 +235,9 @@ impl Body for Query {
 }
 
 fn wake(proj: &Held, root: &std::path::Path, tell: &Tell, b: &Breach) -> Answer {
-    let retry = super::safe_duration(Knobs::of(&values(root)).map_or(60.0, |k| k.retry_s));
+    let retry = super::safe_duration(
+        crate::settings::number(&values(root), "bones.laneend.retry_s", 60.0, 1.0, 86_400.0).unwrap_or(60.0),
+    );
     let arg = |k: &str| b.args.get(k).and_then(Value::as_str).unwrap_or("");
     let known = hold(proj).lanes.get(arg("lane")).is_some_and(|h| h.state.as_deref() != Some("unknown"));
     if !known {
@@ -310,7 +263,7 @@ pub fn mount(bones: &Bones, read: LaneRead, rows: Rows, tell: Tell, inputs: Vec<
     };
     crate::books::register(bones.state_root(), "lane-end", &reader);
     bones.project("lane-end", 8, mount(Vec::new(), false, doc, Box::new(Query(reader))))?;
-    let sub = OpenRow { proj: Arc::clone(&proj), opener: bones.opener(), root: root.clone() };
+    let sub = OpenRow { proj: Arc::clone(&proj), opener: bones.opener() };
     bones.mount(SUB, mount(vec![Input::Job(TICK.into())], false, "each finished lane with an open row opens lane-end/<lane> on its seat", Box::new(sub)))?;
     let cursors: BTreeMap<PathBuf, JsonlCursor> = inputs.iter().map(|p| (p.clone(), JsonlCursor::default())).collect();
     let tick = Tick {
@@ -321,11 +274,8 @@ pub fn mount(bones: &Bones, read: LaneRead, rows: Rows, tell: Tell, inputs: Vec<
         seen: BTreeMap::new(),
         tracked_rows: BTreeSet::new(),
         cursors,
-        knobs_loaded: false,
         synced: false,
         last_unread: false,
-        last_enabled: true,
-        settings_key: None,
     };
     bones.mount(TICK, mount(inputs.into_iter().map(Input::File).collect(), true, "each seat's finished lanes and their named rows", Box::new(tick)))
 }

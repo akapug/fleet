@@ -143,7 +143,7 @@ pub(super) fn straight_line(store: &ChatStore, owner_name: &str, words: String, 
             let call = rt.call.lock().unwrap_or_else(|e| e.into_inner());
             (talk_prefix(digest, &call, &rt.names.get(store, &cfg.lead).spoken, cfg.tone), call.status_now(digest))
         };
-        let his = HisWords { now: words.to_owned(), before: Vec::new(), fault: None, asked_back: None, adds_to: None, via: digest.via, line: Some(line.clone()), to: None, back: false };
+        let his = HisWords { now: words.to_owned(), before: Vec::new(), fault: None, asked_back: None, beside: None, adds_to: None, via: digest.via, line: Some(line.clone()), to: None, back: false };
         let to = PassCmd { target: line.seat.clone(), reason: String::new() };
         execute_talk_pass(
             store, owner_name, &his, digest, cfg, rt, my_seq, started, &mut None, &[said], &prefix, &status, &to, &[], false, &mut Vec::new(), &[],

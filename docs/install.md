@@ -4,7 +4,7 @@ Start with the [Quickstart](../README.md#quickstart). This page has the rest: ot
 
 ## 1. Install
 
-You need Linux x86-64 or an Apple silicon Mac, with Git 2.41 or newer (Fleet installs with an older one, but landing a change may not work), curl, tar, gzip, `sha256sum` (`shasum` on macOS) and OpenSSH (`ssh-keygen`), but no compiler. On Linux ARM64 (`aarch64`) or an Intel Mac (`x86_64`), the installer stops with `no prebuilt archive` and changes nothing: [build from source](build-from-source.md) there. `uname -sm` names yours.
+You need Linux x86-64 or an Apple silicon Mac, with Git 2.41 or newer (Fleet installs with an older one, but landing a change may not work), curl, tar, gzip, `sha256sum` (`shasum` on macOS) and OpenSSH (`ssh-keygen`), but no compiler. On Linux ARM64 (`aarch64`) or an Intel Mac (`x86_64`), the installer stops with `no prebuilt archive` and changes nothing: [build from source](build-from-source.md) there. `uname -sm` names yours. Only to join a room on another computer or a website, or to keep secrets in Fleet, you also need [age](https://github.com/FiloSottile/age): `sudo apt install age`, or `brew install age` (we ran 1.2.1 and 1.4.0).
 
 Install, set the three variables and start the server:
 
@@ -43,14 +43,14 @@ Put the three `export` lines into the startup file that the installer names too.
 `fleet seat add app-claude --approve-start` takes the project, folder and chat room from the folder you are in. It prints [what it chose](which-agent-runs-best-where.md#what-fleet-chooses-for-you) and the flag that changes it; with `--dry-run` it only prints. A seat is a named agent; its name is the project and the maker of its model: `app-claude`, or `app-qwen` for a Qwen model in any program. Once the project has a second Claude agent, that one is named after its area, like `app-review-claude`. With Codex signed in (`codex login`), `fleet seat add app-codex` uses your own Codex login with no key or proxy needed, and `fleet seat spawn app-codex` starts it. Fleet looks for the program on your own `PATH` first, then on the server's, then in `~/.local/bin` and the usual install folders, so `add` finds one you installed after `fleetd` started. If the start then says it is not installed, start `fleetd` again from a terminal that finds it. Our own release checks ran this wiring against a stand-in agent rather than a real Codex sign-in, so the first `codex login` run is the real test. Look at two things:
 
 - **Its key**, which proves to Fleet who it is. `ENROLLED`: it has one. If the key **is owed** (not made yet), run the command that `add` names. With more than one project, also run the `fleet team set` command it names: it lets the agent land here.
-- **Its model.** Claude agents start on Opus; `fleet seat add` says which version. For another, add `--model MODEL`, a full name in that form. For all agents: `fleet settings set seat.start_model MODEL --because "my plan"`.
+- **Its model.** Claude agents start on Opus; `fleet seat add` says which version. For another, add `--model MODEL`, a full name in that form. For Claude agents that have no model of their own (not other agent programs, non-Claude model families, or seats pinned by `--model`, `fleet seat model`, `seat.model_optouts`, or `seat.models_by_name`): `fleet settings set seat.start_model MODEL --because "my plan"`.
 
-**Somebody else pays for this project?** `fleet projects account app --sign-in --apply` gives it a Claude account of its own: somebody of that project types `/login` in the window of the first of its agents to start, and none of its agents runs on yours. With `--api-key` in place of `--sign-in` it asks for an API key instead; Fleet keeps that key encrypted, for which [age](https://github.com/FiloSottile/age) has to be installed.
+**Somebody else pays for this project?** `fleet projects account app --sign-in --apply` gives it a Claude account of its own: somebody of that project types `/login` in the window of the first of its agents to start, and none of its local Claude Code agents starts on yours. This covers local Claude Code seats without a custom `--endpoint` (not other CLIs or remote seats), and agents already running are not stopped — they switch at their next start or `fleet seat relaunch`. With `--api-key` in place of `--sign-in` it asks for an API key instead; under the default `tool_secrets.backend` (`age`), Fleet keeps that key encrypted, for which [age](https://github.com/FiloSottile/age) has to be installed (the `file` backend stores unencrypted files instead).
 
 ### Look at the agent
 
 - **`spawn` refuses because of folder trust?** `fleet seat add` had no `--approve-start`. Give the same line again with `--approve-start --replace`.
-- **It sits idle?** Type `/login`: it has settings of its own, without your sign-in. Then paste its first message, the one after `--first-turn`.
+- **It sits idle waiting to sign in?** If the agent started on a fresh folder of its own (or an unsigned project account) rather than an already signed-in shared home, type `/login`, then paste its first message, the one after `--first-turn`.
 - **In Orca**, `fleet seat where app-claude` prints a handle. Put it in place of `HANDLE` in `orca-ide terminal switch --terminal HANDLE`.
 - **Without a browser:** `fleet chat read --room app`.
 
@@ -88,7 +88,7 @@ You ring from your phone's own calling app and talk to the voice of the Voice pa
 
 - Linux for Fleet, with `python3` 3.12 or later, `node` 22.13 or later (the first on `fleetd`'s `PATH`) and the library `libopus.so.0`.
 - [Tailscale](https://tailscale.com) on the computer and on the phone. Calls go over that private network alone.
-- Three servers: a model that answers (OpenAI-compatible chat completions), one that writes down speech (OpenAI-compatible `/v1/audio/transcriptions`) and one that speaks ([Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI)'s `/v1/audio/speech`, answering in WAV). [What leaves the machine](security.md#voice-calls) says what each one gets.
+- Three servers: a model that answers (OpenAI-compatible chat completions, using the model name you set in `console.voice_front_model`), one that writes down speech (OpenAI-compatible `/v1/audio/transcriptions`; Fleet sends `model` as `nemo-parakeet-tdt-0.6b-v3`) and one that speaks ([Kokoro-FastAPI](https://github.com/remsky/Kokoro-FastAPI)'s `/v1/audio/speech`, answering in WAV; Fleet sends `model` as `kokoro`). [What leaves the machine](security.md#voice-calls) says what each one gets.
 - A calling app on the phone. We tried [baresip](https://github.com/juha-h/baresip) **96.1.7** on Android, from the [Play Store](https://play.google.com/store/apps/details?id=com.tutpro.baresip), [F-Droid](https://f-droid.org/packages/com.tutpro.baresip/) or its [GitHub release](https://github.com/juha-h/baresip-studio/releases/tag/96.1.7). iPhone is untried, and so is every other SIP app. To check a file from GitHub, run `apksigner verify --print-certs app-release.apk` (from the Android SDK's build tools) on a computer: the SHA-256 digest of the certificate is `fecc79c20ab725b9b78bb16a75ba9a04092822cf52ba32e4a437170a68020602`, as the app's [README](https://github.com/juha-h/baresip-studio#readme) says. Fleet ships no calling app of its own. Where `_global/fleet-call/` in Fleet's folder holds a `FleetCall.apk` (a build of baresip, package `net.fleet.call`, that takes the set-up link), its `LICENSE.txt` and a one-line `version.txt`, **Calls** offers that one to a signed-in device first. Its set-up link is offered on the page's `https` address alone: each call is signed by that browser.
 
 **On the computer:**
@@ -106,7 +106,7 @@ fleet settings set console.voice_tts kokoro --because "my voice"
 fleet settings set console.voice_kokoro_url http://127.0.0.1:8880/v1/audio/speech --because "my voice"
 ```
 
-   `parakeet` and `kokoro` name the way Fleet talks to a server, not the model behind it.
+   `parakeet` and `kokoro` choose how Fleet talks to those servers, and Fleet sends fixed model names in the requests (`nemo-parakeet-tdt-0.6b-v3` to the transcription server and `kokoro` to the speech server), so each server must accept or ignore that name.
 4. Restart `fleetd`.
 
 **On the phone:**

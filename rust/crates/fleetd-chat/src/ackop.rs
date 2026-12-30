@@ -1003,7 +1003,7 @@ impl Acker<'_> {
             return true;
         }
         // Match unread delivery: a name inside a code example never reaches the asker.
-        if !crate::needs_act::mentions_any(fleetd_infra::chat_lead::heard(row).unwrap_or_default(), std::slice::from_ref(&asker)) {
+        if !crate::address::mentions_any(fleetd_infra::chat_lead::heard(row).unwrap_or_default(), std::slice::from_ref(&asker)) {
             return false;
         }
         // A mention only counts when the asker can read the room: a DM lane must belong to the asker

@@ -349,7 +349,7 @@ pub fn record(settings: &Settings, st: &mut DoorbellState, ev: &WakeEvent, seat:
             || needs_act::named_report(settings, row, &ev.room, names)));
     if quiet { entry.insert("quiet".into(), json!(true)); }
     if is_fyi { entry.insert("fyi".into(), json!(true)); }
-    else if kind == "addressed" && pointed(settings, row, names) { entry.insert("pointed".into(), json!(true)); }
+    else if kind == "addressed" && (pointed(settings, row, names) || crate::post::from_a_room_elsewhere(row) && crate::pending::names_seat(row, fleetd_infra::chat_lead::heard(row).unwrap_or_default(), names)) { entry.insert("pointed".into(), json!(true)); }
     if sent_ahead(row) { entry.insert("ahead".into(), json!(true)); }
     if hold_row(settings, row, &ev.room, names) { entry.insert("hold".into(), json!(true)); }
     if needs_act::never_waits(row, &ev.room) { entry.insert("nowait".into(), json!(true)); }

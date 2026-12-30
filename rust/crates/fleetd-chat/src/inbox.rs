@@ -310,16 +310,7 @@ pub(crate) fn is_invite(row: &Row, names: &[String]) -> bool {
 
 impl Pending<'_> {
     pub(crate) fn owner_names(&self) -> Vec<String> {
-        let names: Vec<String> = self.settings.words("chat.owner_names").iter().map(|n| n.trim().to_lowercase()).filter(|n| !n.is_empty()).collect();
-        if !names.is_empty() {
-            return names;
-        }
-        for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-            if let Some(v) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
-                return vec![v.to_lowercase()];
-            }
-        }
-        vec!["owner".into()]
+        crate::needs_act::owner_names(&self.settings)
     }
 
     /// inbox._next: the one step that clears a row from the list.

@@ -20,6 +20,7 @@ use fleetd_land::kinds::{Change, Fault, Oid, Refusal};
 use fleetd_land::project::Kept;
 use fleetd_land::speed::{SpeedSamples, LAND_WINDOW, OUT_WINDOW, ROUND_WINDOW, WEEK_MS};
 use fleetd_land::watch::Silent;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -68,6 +69,14 @@ const SLOW_LOOKS: u32 = 2;
 /// A told speed spell is retold only after the metric has been well for this long (fault 1).
 const HOUR_MS: u64 = 3_600_000;
 const TOLD_PARTS_INCOMPLETE: u64 = 3;
+const KEPT_MAIN: &str = "_global/.state/land-main-last.json";
+const KEPT_MAIN_VERSION: u32 = 1;
+/// Maximum age of a kept disk reading served before the first live look after start: older is UNKNOWN.
+const KEPT_MAIN_MAX_AGE_S: f64 = 1800.0;
+/// Maximum clock-skew tolerance ahead of `now` for a kept reading; further in the future is invalid -> UNKNOWN.
+const KEPT_MAIN_MAX_FUTURE_S: f64 = 60.0;
+/// Bounded read/write cap for the kept snapshot on disk.
+const KEPT_MAIN_MAX_BYTES: u64 = 1 << 20;
 
 pub type Held = Arc<Mutex<Stands>>;
 
@@ -135,6 +144,36 @@ impl NotTested {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeptMain {
+    version: u32,
+    looked_at: f64,
+    projects: BTreeMap<String, KeptProject>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeptProject {
+    rank: u8,
+    state: String,
+    head: String,
+    first: String,
+    more: Vec<String>,
+    fact: Value,
+    #[serde(default)]
+    reds: Vec<KeptRed>,
+    #[serde(default)]
+    still: bool,
+    #[serde(default)]
+    not_tested: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct KeptRed {
+    test: String,
+    name: String,
+    line: String,
+}
+
 /// What the watch holds of every project whose settings lie beside a log.
 #[derive(Debug, Default)]
 pub struct Stands {
@@ -144,6 +183,8 @@ pub struct Stands {
     lane_reds: BTreeMap<String, lane_reds::Of>,
     /// Settled `*.json` files in `_global/land` proven not to carry a `"project"` field, skipped without re-reading.
     non_project_json: HashMap<PathBuf, FileStamp>,
+    /// Last live `fleet q main` reading loaded from disk on startup; cleared once the first live look completes.
+    kept: Option<KeptMain>,
 }
 
 type StartsCache = (FileStamp, Result<Vec<String>, String>, Option<String>);
@@ -545,6 +586,264 @@ impl Stands {
             }
         }
         self.looked = Some(now);
+        self.kept = None;
+    }
+
+    fn kept_main_path(fleet_home: &Path) -> PathBuf {
+        fleet_home.join(KEPT_MAIN)
+    }
+
+    /// Loads a previously persisted `fleet q main` reading from disk at startup.
+    /// Missing, unreadable, oversized, or structurally invalid files leave `self.kept = None` (UNKNOWN).
+    pub fn load_kept(&mut self, fleet_home: &Path) {
+        let path = Self::kept_main_path(fleet_home);
+        // fail-open-allow: a missing, unreadable, oversized, or corrupt kept reading falls back to UNKNOWN
+        let Ok((bytes, _)) = fleetd_infra::fs::read_no_follow(&path, KEPT_MAIN_MAX_BYTES, false) else {
+            self.kept = None;
+            return;
+        };
+        let Ok(doc) = serde_json::from_slice::<KeptMain>(&bytes) else {
+            self.kept = None;
+            return;
+        };
+        let valid = doc.version == KEPT_MAIN_VERSION
+            && doc.looked_at.is_finite()
+            && doc.looked_at > 0.0
+            && !doc.projects.is_empty()
+            && doc.projects.values().all(|p| {
+                matches!(p.state.as_str(), "red" | "green" | "unknown" | "not_tested")
+                    && !p.first.is_empty()
+                    && p.fact.is_object()
+            });
+        self.kept = valid.then_some(doc);
+    }
+
+    /// Persists the current live `fleet q main` reading atomically so a restart serves it with its age
+    /// until the first live look completes.
+    fn save_kept(&self, fleet_home: &Path, now: f64, bar: NotTestedBar, bars: MainBars) {
+        let Some(looked_at) = self.looked else { return };
+        let path = Self::kept_main_path(fleet_home);
+        if self.projects.is_empty() {
+            let _ = std::fs::remove_file(&path);
+            return;
+        }
+        let projects: BTreeMap<String, KeptProject> = self
+            .projects
+            .iter()
+            .map(|(name, f)| (name.clone(), self.project_reading(name, f, now, bar, bars)))
+            .collect();
+        let snapshot = KeptMain { version: KEPT_MAIN_VERSION, looked_at, projects };
+        let Ok(bytes) = serde_json::to_vec(&snapshot) else { return };
+        if bytes.len() as u64 > KEPT_MAIN_MAX_BYTES {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            if let Err(why) = fleetd_infra::fs::create_private_dirs(parent) {
+                eprintln!("{}: main reading dir not created: {why}", parent.display());
+                return;
+            }
+        }
+        if let Err(why) = fleetd_infra::fs::replace_atomic(&path, &bytes, fleetd_infra::fs::ReplaceOptions { mode: 0o600 }) {
+            eprintln!("{}: main reading not kept, the next start begins unread: {why}", path.display());
+        }
+    }
+
+    /// Renders one project's live `fleet q main` reading, shared between live queries and snapshot persistence.
+    fn project_reading(&self, name: &str, f: &Follow, now: f64, bar: NotTestedBar, bars: MainBars) -> KeptProject {
+        // The head is the newest commit that landed, an undo's too: `lands` keeps no landing of
+        // its own for one, and the answers said of it are of that commit.
+        let head = f.head_short();
+        let (still, mut reds) = (f.still(now), f.watch.reds.open.clone());
+        reds.sort_by_key(|r| r.since_ms);
+        let told = f.watch.red_lint.as_ref()
+            .filter(|r| f.lint_told_only.as_ref() == Some(&r.newest_job))
+            .and(f.lint_finding.as_ref());
+        let check = f.watch.red_lint.as_ref().filter(|_| told.is_none()).map(|r| {
+            let at = r.first.as_str().get(..12).unwrap_or_default();
+            let now = r.newest_commit.as_str().get(..12).unwrap_or_default();
+            let next = f.watch.beats.lints_next().map_or_else(String::new, |n| format!("; {n}"));
+            (r.since_ms, format!("the check behind main is RED since {at}; newest answer: job {} at {now}{next}", r.newest_job))
+        });
+        let since = |at_ms: u64, project: &str| format!("main of {project} is RED since {} ({:.0} min)", clock_day_hm(Some(s(at_ms))), (now - s(at_ms)) / 60.0);
+        // The older of the two: a test that turned red a minute ago makes no day-old red of the check young.
+        let since_ms = reds.first().map(|r| r.since_ms).into_iter().chain(check.as_ref().map(|(at_ms, _)| *at_ms)).min();
+        let not_tested = (since_ms.is_none() && still.is_empty()).then(|| f.not_tested(now, bar)).flatten();
+        let state = if since_ms.is_some() {
+            "red"
+        } else if !still.is_empty() {
+            "unknown"
+        } else if not_tested.is_some() {
+            "not_tested"
+        } else {
+            "green"
+        };
+        let mut fact = serde_json::json!({"project": name, "state": state, "since": since_ms.map(s), "tests": reds.len(), "check": check.is_some(),
+            "detail": reds.iter().map(|r| r.test.to_string()).collect::<Vec<_>>()});
+        if let Some(nt) = &not_tested {
+            fact["not_tested_since"] = nt.since.as_ref().map(|c| c.as_str().get(..12).unwrap_or_default()).into();
+            fact["not_tested_landings"] = nt.landings.into();
+        }
+        let cut = f.watch.round.as_ref().filter(|(_, _, ended)| ended.answered < ended.asked);
+        if let Some((_, t, _)) = cut {
+            fact["round_due_streak"] = f.watch.round_due_streak.max(1).into();
+            fact["round_due"] = t.due.into();
+        }
+        let due_round = cut.map(|(_, _, ended)| {
+            let n = f.watch.round_due_streak.max(1);
+            format!("; the last {n} round(s) ended at their time limit, {} test(s) without an answer", ended.asked - ended.answered)
+        });
+        let first = match reds.first() {
+            Some(red) => (0u8, format!("{}: {} test(s) of {name}, main at {head}{}", since(since_ms.unwrap_or(red.since_ms), name), reds.len(), due_round.as_deref().unwrap_or(""))),
+            None if check.is_some() => check.as_ref().map(|(at_ms, said)| {
+                let finding = f.lint_finding.as_ref().map_or_else(String::new, |w| format!("{w}: "));
+                (0u8, format!("{}: {finding}{said}; no test of {name} is red; main at {head}", since(*at_ms, name)))
+            }).unwrap_or_default(),
+            None if !still.is_empty() => (1u8, format!("main of {name} is UNKNOWN at {head}: its landing system stands still, so nothing tests it")),
+            None => match &not_tested {
+                Some(nt) => (1u8, format!("{}: no test of {name} is red{}", nt.lead(name, head), f.round_said(now, false))),
+                None => {
+                    // A main in its usual round: green, with what that round has not seen and how old it is.
+                    let behind = f.untested().filter(|_| f.watch.round.is_some()).map(|(n, first)| {
+                        let noun = if n == 1 { "landing" } else { "landings" };
+                        format!("; {n} {noun} since that round, the oldest {} min ago", ms(now).saturating_sub(first) / 60_000)
+                    });
+                    (2u8, format!("main of {name} is green at {head}: no listed test of it is red{}{}", f.round_said(now, true), behind.unwrap_or_default()))
+                }
+            },
+        };
+        let first = match told {
+            Some(words) => {
+                fact["told"] = words.clone().into();
+                (first.0, format!("{}; only told: {words}", first.1))
+            }
+            None => first,
+        };
+        let [red, unknown, covered] = f.day(now);
+        // Spells, not episodes: overlapping red spans of the last day (each test's mended and open
+        // spans, and the red check behind main) join into one spell; a spell over 15 min is counted apart.
+        let (end, begin) = (ms(now), f.watch.from.map_or(ms(now), |from| from.max(ms(now - DAY_S))));
+        let (spells, over15) = f.window_spells(&reds, check.as_ref(), begin, end);
+        let day = format!("over 24h: red {red} min in {spells} spell(s), {over15} of them over 15 min, unknown {unknown} min, covered {covered} of 1440 min; bars 24h: {}, prev 24h: {}",
+            f.window_bars(&reds, check.as_ref(), begin, end, now, &bars),
+            f.window_bars(&reds, check.as_ref(), ms(now - 2.0 * DAY_S), ms(now - DAY_S), now, &bars));
+        let kept_reds: Vec<KeptRed> = reds
+            .iter()
+            .map(|r| KeptRed { test: r.test.to_string(), name: r.test.name().to_owned(), line: red_line(r, now) })
+            .collect();
+        let still_flag = !still.is_empty();
+        // Beside red tests it has a line of its own.
+        let check = check.filter(|_| !reds.is_empty()).map(|(_, said)| said);
+        let more = still.into_iter().chain(kept_reds.iter().map(|r| r.line.clone())).chain(check).map(|l| format!("  {l}"));
+        (fact["line"], fact["red_min"], fact["covered_min"], fact["spells"], fact["spells_over_15"]) =
+            (first.1.clone().into(), red.into(), covered.into(), spells.into(), over15.into());
+        let lanes = self.lane_reds.get(name).map(|of| lane_reds::said(of, ms(now)));
+        let lanes = lanes.map(|(line, row)| {
+            fact["lane_jobs"] = row;
+            line
+        });
+        KeptProject {
+            rank: first.0,
+            state: state.to_owned(),
+            head: head.to_owned(),
+            first: first.1,
+            more: lanes.into_iter().chain([day]).chain(more).collect(),
+            fact,
+            reds: kept_reds,
+            still: still_flag,
+            not_tested: not_tested.is_some(),
+        }
+    }
+
+    /// Serves `fleet q main` from the pre-restart disk snapshot while `self.looked` is `None`.
+    /// Returns `None` when the snapshot is too old or invalid, falling back to `main UNKNOWN`.
+    fn kept_main_lines(kept: &KeptMain, args: &[String], now: f64) -> Option<Result<Vec<String>, String>> {
+        let age_s = now - kept.looked_at;
+        if !age_s.is_finite() || age_s > KEPT_MAIN_MAX_AGE_S || kept.looked_at > now + KEPT_MAIN_MAX_FUTURE_S {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "bounded to 0..=KEPT_MAIN_MAX_AGE_S")]
+        let age_min = (age_s.max(0.0) / 60.0).round() as u64;
+        let age_note = format!("read {age_min} min ago, before the last start");
+        let json = args.iter().any(|a| a == "--json");
+        let (mut parsed, mut words) = (Vec::new(), args.iter().filter(|a| *a != "--json"));
+        let here = || kept.projects.keys().cloned().collect::<Vec<_>>().join(", ");
+        while let Some(word) = words.next() {
+            match word.as_str() {
+                "--project" => match words.next() {
+                    None => return Some(Err(format!("--project takes a name; the ones here are {}", here()))),
+                    Some(name) if kept.projects.contains_key(name) => parsed.push(name),
+                    Some(name) => return Some(Err(format!("no landing system of {name} stands here; the ones here are {}", here()))),
+                },
+                option if option.starts_with("--") => return Some(Err(format!("no option {option}; fleet q main [PROJECT...] [TEST...] [--json]"))),
+                _ => parsed.push(word),
+            }
+        }
+        let (named, tests): (Vec<&String>, Vec<&String>) = parsed.iter().copied().partition(|a| kept.projects.contains_key(*a));
+        let among = || kept.projects.iter().filter(|(name, _)| named.is_empty() || named.contains(name));
+        let mut said = Vec::new();
+        for (_, p) in among().filter(|_| tests.is_empty()) {
+            // Never read a pre-restart green snapshot as "green now": past tense + age on the lead line,
+            // and JSON state `"stale_green"` so no naive JSON reader mistakes it for live green.
+            let aged_first = if p.state == "green" {
+                format!("{} ({age_note})", p.first.replacen(" is green ", " was green ", 1))
+            } else {
+                format!("{} ({age_note})", p.first)
+            };
+            let mut fact = p.fact.clone();
+            fact["line"] = aged_first.clone().into();
+            fact["stale"] = json!(true);
+            fact["read_at"] = json!(kept.looked_at);
+            fact["read_age_min"] = json!(age_min);
+            fact["age_note"] = age_note.clone().into();
+            if p.state == "green" {
+                fact["state"] = json!("stale_green");
+                fact["last_state"] = json!("green");
+            }
+            said.push(((p.rank, aged_first), p.more.clone(), fact));
+        }
+        if said.is_empty() {
+            if parsed.is_empty() {
+                if json {
+                    return Some(Ok(vec!["[]".into()]));
+                }
+                return Some(Err("main UNKNOWN: no landing system stands here for that".into()));
+            }
+            let words: Vec<&str> = tests.iter().map(|a| a.as_str()).collect();
+            let mut hits = Vec::new();
+            for (name, p) in among() {
+                for r in &p.reds {
+                    if words.iter().any(|w| r.test.contains(*w) || r.name.contains(*w)) {
+                        hits.push(format!("{name}: {} ({age_note})", r.line));
+                    }
+                }
+            }
+            if hits.is_empty() {
+                let where_at = |p: &KeptProject| {
+                    if p.still {
+                        format!("UNKNOWN at {}: the landing system stands still", p.head)
+                    } else if p.not_tested {
+                        format!("NOT TESTED at {}: no test has answered its landings", p.head)
+                    } else {
+                        format!("at {}", p.head)
+                    }
+                };
+                let where_at = match among().collect::<Vec<_>>().as_slice() {
+                    [] => "a main where nothing has landed yet".to_owned(),
+                    [(_, p)] => format!("main {}", where_at(p)),
+                    many => many.iter().map(|(name, p)| format!("{name} {}", where_at(p))).collect::<Vec<_>>().join(", "),
+                };
+                return Some(Err(format!("no open red matches {}, {where_at} ({age_note})", words.join(" "))));
+            }
+            if json {
+                return Some(Ok(vec![Value::Array(hits.into_iter().map(Value::String).collect()).to_string()]));
+            }
+            return Some(Ok(hits));
+        }
+        said.sort_by_key(|((rank, _), ..)| *rank);
+        if json {
+            return Some(Ok(vec![Value::Array(said.into_iter().map(|(.., fact)| fact).collect()).to_string()]));
+        }
+        Some(Ok(said.into_iter().flat_map(|((_, first), more, _)| std::iter::once(first).chain(more)).collect()))
     }
 
     /// What this watch says of itself: nothing it holds counts when it does not look.
@@ -600,6 +899,13 @@ impl Stands {
 
     pub fn main_lines_with(&self, args: &[String], now: f64, bar: NotTestedBar, bars: MainBars) -> Result<Vec<String>, String> {
         if let Some(why) = self.asleep(now) {
+            if self.looked.is_none() {
+                if let Some(kept) = &self.kept {
+                    if let Some(out) = Self::kept_main_lines(kept, args, now) {
+                        return out;
+                    }
+                }
+            }
             return Err(format!("main UNKNOWN: {why}"));
         }
         let json = args.iter().any(|a| a == "--json");
@@ -617,93 +923,8 @@ impl Stands {
         let among = || self.projects.iter().filter(|(name, _)| named.is_empty() || named.contains(name));
         let mut said = Vec::new();
         for (name, f) in among().filter(|_| tests.is_empty()) {
-            // The head is the newest commit that landed, an undo's too: `lands` keeps no landing of
-            // its own for one, and the answers said of it are of that commit.
-            let head = f.head_short();
-            let (still, mut reds) = (f.still(now), f.watch.reds.open.clone());
-            reds.sort_by_key(|r| r.since_ms);
-            let told = f.watch.red_lint.as_ref()
-                .filter(|r| f.lint_told_only.as_ref() == Some(&r.newest_job))
-                .and(f.lint_finding.as_ref());
-            let check = f.watch.red_lint.as_ref().filter(|_| told.is_none()).map(|r| {
-                let at = r.first.as_str().get(..12).unwrap_or_default();
-                let now = r.newest_commit.as_str().get(..12).unwrap_or_default();
-                let next = f.watch.beats.lints_next().map_or_else(String::new, |n| format!("; {n}"));
-                (r.since_ms, format!("the check behind main is RED since {at}; newest answer: job {} at {now}{next}", r.newest_job))
-            });
-            let since = |at_ms: u64, project: &str| format!("main of {project} is RED since {} ({:.0} min)", clock_day_hm(Some(s(at_ms))), (now - s(at_ms)) / 60.0);
-            // The older of the two: a test that turned red a minute ago makes no day-old red of the check young.
-            let since_ms = reds.first().map(|r| r.since_ms).into_iter().chain(check.as_ref().map(|(at_ms, _)| *at_ms)).min();
-            let not_tested = (since_ms.is_none() && still.is_empty()).then(|| f.not_tested(now, bar)).flatten();
-            let state = if since_ms.is_some() {
-                "red"
-            } else if !still.is_empty() {
-                "unknown"
-            } else if not_tested.is_some() {
-                "not_tested"
-            } else {
-                "green"
-            };
-            let mut fact = serde_json::json!({"project": name, "state": state, "since": since_ms.map(s), "tests": reds.len(), "check": check.is_some(),
-                "detail": reds.iter().map(|r| r.test.to_string()).collect::<Vec<_>>()});
-            if let Some(nt) = &not_tested {
-                fact["not_tested_since"] = nt.since.as_ref().map(|c| c.as_str().get(..12).unwrap_or_default()).into();
-                fact["not_tested_landings"] = nt.landings.into();
-            }
-            let cut = f.watch.round.as_ref().filter(|(_, _, ended)| ended.answered < ended.asked);
-            if let Some((_, t, _)) = cut {
-                fact["round_due_streak"] = f.watch.round_due_streak.max(1).into();
-                fact["round_due"] = t.due.into();
-            }
-            let due_round = cut.map(|(_, _, ended)| {
-                let n = f.watch.round_due_streak.max(1);
-                format!("; the last {n} round(s) ended at their time limit, {} test(s) without an answer", ended.asked - ended.answered)
-            });
-            let first = match reds.first() {
-                Some(red) => (0, format!("{}: {} test(s) of {name}, main at {head}{}", since(since_ms.unwrap_or(red.since_ms), name), reds.len(), due_round.as_deref().unwrap_or(""))),
-                None if check.is_some() => check.as_ref().map(|(at_ms, said)| {
-                    let finding = f.lint_finding.as_ref().map_or_else(String::new, |w| format!("{w}: "));
-                    (0, format!("{}: {finding}{said}; no test of {name} is red; main at {head}", since(*at_ms, name)))
-                }).unwrap_or_default(),
-                None if !still.is_empty() => (1, format!("main of {name} is UNKNOWN at {head}: its landing system stands still, so nothing tests it")),
-                None => match &not_tested {
-                    Some(nt) => (1, format!("{}: no test of {name} is red{}", nt.lead(name, head), f.round_said(now, false))),
-                    None => {
-                        // A main in its usual round: green, with what that round has not seen and how old it is.
-                        let behind = f.untested().filter(|_| f.watch.round.is_some()).map(|(n, first)| {
-                            let noun = if n == 1 { "landing" } else { "landings" };
-                            format!("; {n} {noun} since that round, the oldest {} min ago", ms(now).saturating_sub(first) / 60_000)
-                        });
-                        (2, format!("main of {name} is green at {head}: no test of it is red{}{}", f.round_said(now, true), behind.unwrap_or_default()))
-                    }
-                },
-            };
-            let first = match told {
-                Some(words) => {
-                    fact["told"] = words.clone().into();
-                    (first.0, format!("{}; only told: {words}", first.1))
-                }
-                None => first,
-            };
-            let [red, unknown, covered] = f.day(now);
-            // Spells, not episodes: overlapping red spans of the last day (each test's mended and open
-            // spans, and the red check behind main) join into one spell; a spell over 15 min is counted apart.
-            let (end, begin) = (ms(now), f.watch.from.map_or(ms(now), |from| from.max(ms(now - DAY_S))));
-            let (spells, over15) = f.window_spells(&reds, check.as_ref(), begin, end);
-            let day = format!("over 24h: red {red} min in {spells} spell(s), {over15} of them over 15 min, unknown {unknown} min, covered {covered} of 1440 min; bars 24h: {}, prev 24h: {}",
-                f.window_bars(&reds, check.as_ref(), begin, end, now, &bars),
-                f.window_bars(&reds, check.as_ref(), ms(now - 2.0 * DAY_S), ms(now - DAY_S), now, &bars));
-            // Beside red tests it has a line of its own.
-            let check = check.filter(|_| !reds.is_empty()).map(|(_, said)| said);
-            let more = still.into_iter().chain(reds.iter().map(|r| red_line(r, now))).chain(check).map(|l| format!("  {l}"));
-            (fact["line"], fact["red_min"], fact["covered_min"], fact["spells"], fact["spells_over_15"]) =
-                (first.1.clone().into(), red.into(), covered.into(), spells.into(), over15.into());
-            let lanes = self.lane_reds.get(name).map(|of| lane_reds::said(of, ms(now)));
-            let lanes = lanes.map(|(line, row)| {
-                fact["lane_jobs"] = row;
-                line
-            });
-            said.push((first, lanes.into_iter().chain([day]).chain(more).collect::<Vec<_>>(), fact));
+            let reading = self.project_reading(name, f, now, bar, bars);
+            said.push(((reading.rank, reading.first), reading.more, reading.fact));
         }
         // A word that is no project is looked for in the names of the open reds of the projects left (contains);
         // each found one is its red line. None found: "no open red matches WORD, main at HEAD", which is true for a
@@ -1846,6 +2067,12 @@ impl RedLints {
 
 impl Watch {
     pub(super) fn new(held: &Held, binds: &Binds, conf: &Conf, room: Option<Arc<dyn RoomPost>>) -> Self {
+        {
+            let mut stands = hold(held);
+            if stands.looked.is_none() {
+                stands.load_kept(&binds.fleet_home);
+            }
+        }
         Self { held: Arc::clone(held), binds: binds.clone(), conf: conf.clone(), room, told: HashMap::new(), lints: HashMap::new(), log_of: job_log(&binds.fleet_home), blame_of: blame_in_store(&binds.fleet_home), unsigned: (0, None), left: HashMap::new(), slow: HashMap::new(), not_tested: HashMap::new(), parts_incomplete: HashMap::new(), lane_reds: Default::default(), requests: HashMap::new() }
     }
 
@@ -1916,6 +2143,7 @@ impl Watch {
             fleetd_bones::clock::note_spent("tell_not_tested", || self.tell_not_tested(not_tested)),
             fleetd_bones::clock::note_spent("look_requests", || self.look_requests(ms(now))),
         ];
+        hold(&self.held).save_kept(&self.binds.fleet_home, now, bar, conf.bars());
         let failed: Vec<String> = all.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
     }
@@ -3132,7 +3360,7 @@ mod tests {
         ]);
         hold(&held).look(&home.0, at(6));
         let first = hold(&held).main_lines(&[], at(6)).unwrap().remove(0);
-        assert_eq!(first, "main of toy is green at bbbbbbbbbbbb: no test of it is red, 1 of 2 have answered there; no whole round has ended yet", "{first}");
+        assert_eq!(first, "main of toy is green at bbbbbbbbbbbb: no listed test of it is red, 1 of 2 have answered there; no whole round has ended yet", "{first}");
 
         // Two's pass on a's inputs holds for b though it never ran there; the round behind ends clean.
         let did = format!("head {}: 2 passed, 0 failed, 0 not answered in 1 core s; 0 due, 0 late, 0 red", oid('b'));
@@ -3145,7 +3373,7 @@ mod tests {
         ]);
         hold(&held).look(&home.0, at(8));
         let first = hold(&held).main_lines(&[], at(8)).unwrap().remove(0);
-        assert!(first.starts_with("main of toy is green at bbbbbbbbbbbb: no test of it is red, 2 of 2 have answered there; whole round last ended at bbbbbbbbbbbb ("), "{first}");
+        assert!(first.starts_with("main of toy is green at bbbbbbbbbbbb: no listed test of it is red, 2 of 2 have answered there; whole round last ended at bbbbbbbbbbbb ("), "{first}");
         assert!(first.contains("): 2 asked and 2 answered, green"), "{first}");
         assert!(first.contains(" PT"), "{first}");
     }
@@ -4926,5 +5154,96 @@ LEG clippy ended 0 after 68 s
         add(&[listed(11), beat(12, 12), beat(13, 13), beat(14, 14)]);
         watch.round(at(15)).unwrap();
         assert_eq!(said().len(), 3, "a newer commit that listed ends the spell too: {:?}", said());
+    }
+
+    #[test]
+    fn q_main_keeps_last_reading_with_age_over_restart_until_first_live_look() {
+        let home = Home::new("kept-main-17483");
+        let mut rows = beats_at(9);
+        rows.extend([landed("lane/a", 'a', 'e', 8), answered('a', 'e', "failed", 9)]);
+        home.log(1, &rows);
+
+        let binds = binds_of(&home.0);
+        let conf = Conf::read(&|_| None);
+        let held1 = Held::default();
+        let mut watch1 = Watch::new(&held1, &binds, &conf, None);
+        watch1.round(at(10)).unwrap();
+
+        let snap = home.0.join("_global/.state/land-main-last.json");
+        assert!(snap.is_file(), "watch round must persist the last main reading atomically at {}", snap.display());
+
+        // (a) Restart 4 minutes later: before the first live look, `fleet q main` serves the kept red reading + age.
+        let held2 = Held::default();
+        let mut watch2 = Watch::new(&held2, &binds, &conf, None);
+        let plain = hold(&held2).main_lines(&[], at(14)).expect("kept reading 4 min old must answer");
+        assert!(plain[0].starts_with("main of toy is RED"), "{}", plain[0]);
+        assert!(plain[0].contains("read 4 min ago, before the last start"), "age must be on the lead line: {}", plain[0]);
+        assert!(plain.iter().any(|l| l.contains("RED p suite m::it_holds")), "must hold its reds: {plain:?}");
+
+        // Test-name query on kept snapshot also carries the age.
+        let by_test = hold(&held2).main_lines(&["m::it_holds".to_owned()], at(14)).expect("test query on kept red");
+        assert!(by_test[0].contains("RED p suite m::it_holds") && by_test[0].contains("read 4 min ago, before the last start"), "{by_test:?}");
+
+        // JSON carries stale markers and aged line.
+        let json_out = hold(&held2).main_lines(&["--json".to_owned()], at(14)).expect("kept json");
+        let parsed: Vec<Value> = serde_json::from_str(&json_out[0]).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0]["state"], json!("red"));
+        assert_eq!(parsed[0]["stale"], json!(true));
+        assert_eq!(parsed[0]["read_age_min"], json!(4));
+        assert!(parsed[0]["line"].as_str().unwrap().contains("read 4 min ago, before the last start"));
+
+        // Invariant 3: incidents / gates / lands / waits MUST NOT read the kept disk snapshot before first live look.
+        assert_eq!(hold(&held2).still(at(14)).0, None, "land-still incident must stay UNKNOWN before first look");
+        assert_eq!(hold(&held2).main_red(at(14), 1.0).0, None, "main-red incident must stay UNKNOWN before first look");
+        assert!(hold(&held2).lands(&[], at(14)).is_err(), "q lands must stay UNKNOWN before first look");
+        assert!(hold(&held2).waits(at(14)).is_err(), "q waits must stay UNKNOWN before first look");
+        assert!(hold(&held2).flaked().is_empty(), "flaked must stay empty before first look");
+
+        // (b) Too-old kept reading (> 30 min) -> UNKNOWN as today.
+        let too_old = hold(&held2).main_lines(&[], at(45)).unwrap_err();
+        assert!(too_old.contains("main UNKNOWN") && too_old.contains("has not looked yet"), "{too_old}");
+
+        // (c) After first live look completes -> live reading replaces the kept snapshot (no age suffix).
+        let mut cured = beats_at(15);
+        cured.push(answered('a', 'e', "passed", 15));
+        home.log(1 + rows.len() as u64, &cured);
+        watch2.round(at(16)).unwrap();
+        let live = hold(&held2).main_lines(&[], at(16)).unwrap();
+        assert!(live[0].starts_with("main of toy is green at"), "{}", live[0]);
+        assert!(!live[0].contains("before the last start"), "live reading must replace kept snapshot: {}", live[0]);
+
+        // (d) Kept GREEN reading after another restart: MUST say age on the same line and NEVER read as "green now" or JSON "green".
+        let held3 = Held::default();
+        let _watch3 = Watch::new(&held3, &binds, &conf, None);
+        let kept_green = hold(&held3).main_lines(&[], at(20)).expect("kept green 4 min old must answer");
+        assert!(kept_green[0].starts_with("main of toy was green at"), "must use past tense: {}", kept_green[0]);
+        assert!(kept_green[0].contains("read 4 min ago, before the last start"), "{}", kept_green[0]);
+        assert!(!kept_green[0].contains("is green") && !kept_green[0].contains("green now"), "{}", kept_green[0]);
+        let kept_green_json: Vec<Value> = serde_json::from_str(&hold(&held3).main_lines(&["--json".to_owned()], at(20)).unwrap()[0]).unwrap();
+        assert_eq!(kept_green_json[0]["state"], json!("stale_green"), "JSON state must never be live green: {}", kept_green_json[0]);
+        assert_eq!(kept_green_json[0]["stale"], json!(true));
+        assert_eq!(kept_green_json[0]["read_age_min"], json!(4));
+
+        // (e) Corrupt / unreadable / missing snapshot files -> UNKNOWN as today.
+        std::fs::write(&snap, b"{not valid json").unwrap();
+        let held_corrupt = Held::default();
+        let _w_corrupt = Watch::new(&held_corrupt, &binds, &conf, None);
+        let err = hold(&held_corrupt).main_lines(&[], at(20)).unwrap_err();
+        assert!(err.contains("main UNKNOWN") && err.contains("has not looked yet"), "{err}");
+
+        // Future timestamp -> UNKNOWN.
+        std::fs::write(&snap, json!({"version": 1, "looked_at": at(25), "projects": {"toy": {"rank": 2, "state": "green", "head": "aaaa", "first": "main of toy is green", "more": [], "fact": {}}}}).to_string()).unwrap();
+        let held_future = Held::default();
+        let _w_future = Watch::new(&held_future, &binds, &conf, None);
+        let err = hold(&held_future).main_lines(&[], at(20)).unwrap_err();
+        assert!(err.contains("main UNKNOWN") && err.contains("has not looked yet"), "{err}");
+
+        // Missing file -> UNKNOWN.
+        std::fs::remove_file(&snap).unwrap();
+        let held_missing = Held::default();
+        let _w_missing = Watch::new(&held_missing, &binds, &conf, None);
+        let err = hold(&held_missing).main_lines(&[], at(20)).unwrap_err();
+        assert!(err.contains("main UNKNOWN") && err.contains("has not looked yet"), "{err}");
     }
 }

@@ -1,0 +1,495 @@
+/* The Pack Commons — warm, paper-and-clay UI over the 3D village.
+   No external fonts/CDN: system UI stack only. Offline law honored. */
+
+.vl {
+  /* Warm 12-color palette (mirrors house.js PALETTE in CSS-land). */
+  --clay:   #c06b3e;
+  --amber:  #d98e4a;
+  --wheat:  #e7b75f;
+  --brick:  #b5532f;
+  --umber:  #8c4a32;
+  --cream:  #e9d7a8;
+  --cedar:  #a3613c;
+  --terra:  #cf7d4d;
+  --walnut: #7d4a2e;
+  --honey:  #dba65b;
+  --chestnut:#9c5a3c;
+  --sand:   #eac98e;
+
+  --ink:    #2b2018;
+  --paper:  #f4e6c8;
+  --panel:  rgba(43, 32, 24, 0.92);
+  --panel-2:rgba(60, 44, 32, 0.96);
+  --glow:   #ffe7a3;
+}
+
+.vl, .vl * { box-sizing: border-box; }
+
+.vl-stage {
+  position: relative;
+  width: 100%;
+  height: min(74vh, 680px);
+  min-height: 400px;
+  overflow: hidden;
+  border-radius: 12px;
+  background: #f0d9a8;
+  color: var(--ink);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+
+#village-canvas {
+  position: absolute;
+  inset: 0;
+}
+#village-canvas canvas { display: block; }
+
+/* ---- HUD ---- */
+#hud {
+  position: absolute;
+  top: 0; left: 0; right: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px;
+  pointer-events: none; /* let orbit drag through the bar */
+  z-index: 10;
+}
+#hud-title {
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--ink);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.4);
+}
+#hud-title .mark { color: var(--brick); margin-right: 4px; }
+#hud-title small {
+  font-weight: 500;
+  opacity: 0.7;
+  margin-left: 6px;
+  font-size: 13px;
+}
+#hud-clock {
+  font-variant-numeric: tabular-nums;
+  font-size: 13px;
+  background: rgba(244, 230, 200, 0.75);
+  border: 1px solid rgba(124, 74, 46, 0.3);
+  border-radius: 8px;
+  padding: 4px 10px;
+}
+
+/* ---- the square board ---- */
+.vl .board {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  width: 280px;
+  max-height: 42%;
+  overflow: auto;
+  background: var(--panel);
+  color: var(--paper);
+  border: 1px solid rgba(231, 183, 95, 0.35);
+  border-radius: 12px;
+  padding: 12px 14px;
+  z-index: 9;
+  box-shadow: 0 8px 30px rgba(0, 0, 0, 0.35);
+  font-size: 13px;
+}
+.board-head {
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  font-size: 11px;
+  color: var(--wheat);
+  margin-bottom: 8px;
+}
+#square-notices { list-style: none; margin: 0; padding: 0; }
+#square-notices li {
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(231, 183, 95, 0.12);
+}
+#square-notices li:last-child { border-bottom: none; }
+#square-notices li.quiet { opacity: 0.7; font-style: italic; }
+.notice-intent {
+  display: inline-block;
+  background: var(--brick);
+  color: var(--paper);
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 11px;
+  margin-right: 6px;
+}
+.notice-sender { font-weight: 600; color: var(--sand); }
+.notice-line { margin-top: 2px; }
+.weather {
+  margin-top: 8px;
+  font-size: 11px;
+  font-style: italic;
+  opacity: 0.75;
+  color: var(--sand);
+}
+
+/* ---- error ribbon: loud, never silent ---- */
+#error-ribbon {
+  position: absolute;
+  top: 52px; left: 50%;
+  transform: translateX(-50%);
+  max-width: 80%;
+  background: #7a1f12;
+  color: #ffe;
+  border: 1px solid #c0432a;
+  border-radius: 10px;
+  padding: 10px 16px;
+  font-size: 13px;
+  z-index: 30;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.4);
+}
+
+/* ---- overlays (house panel + reading nook) ---- */
+.vl .overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(20, 14, 9, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 40;
+  backdrop-filter: blur(2px);
+}
+.overlay-card {
+  position: relative;
+  width: min(880px, 92vw);
+  max-height: 86vh;
+  background: var(--panel-2);
+  color: var(--paper);
+  border: 1px solid rgba(231, 183, 95, 0.4);
+  border-radius: 16px;
+  padding: 22px 24px;
+  overflow: auto;
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
+}
+.nook-card {
+  width: min(1040px, 94vw);
+  height: 88vh;
+  display: flex;
+  flex-direction: column;
+}
+.overlay-close {
+  position: absolute;
+  top: 12px; right: 14px;
+  width: 30px; height: 30px;
+  border-radius: 50%;
+  border: 1px solid rgba(231, 183, 95, 0.4);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--paper);
+  font-size: 18px;
+  line-height: 1;
+  cursor: pointer;
+}
+.overlay-close:hover { background: var(--brick); }
+
+.panel-head { margin-bottom: 14px; padding-right: 36px; }
+.panel-head h2 {
+  margin: 0;
+  font-size: 24px;
+  color: var(--wheat);
+  letter-spacing: 0.01em;
+}
+.panel-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  opacity: 0.78;
+}
+
+.panel-body {
+  display: grid;
+  grid-template-columns: 1fr 1.3fr;
+  gap: 22px;
+}
+@media (max-width: 680px) {
+  .panel-body { grid-template-columns: 1fr; }
+}
+.panel-col h3 {
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--honey);
+  margin: 14px 0 6px;
+}
+.panel-col h3:first-child { margin-top: 0; }
+
+.roster, .reservations, .shelf {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.roster li, .reservations li {
+  padding: 6px 8px;
+  border-radius: 8px;
+  margin-bottom: 4px;
+  background: rgba(0, 0, 0, 0.18);
+}
+.roster .who, .reservations .who { font-weight: 600; color: var(--sand); }
+.dim { opacity: 0.6; }
+.small { font-size: 11px; }
+.empty { opacity: 0.6; font-style: italic; padding: 6px 0; }
+
+/* bookshelf — spines */
+.shelf { display: flex; flex-direction: column; gap: 4px; }
+.spine {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  cursor: pointer;
+  background:
+    linear-gradient(90deg,
+      hsl(var(--spine-hue, 30) 45% 32%) 0,
+      hsl(var(--spine-hue, 30) 40% 26%) 6px,
+      rgba(0,0,0,0.2) 6px);
+  border: 1px solid rgba(231, 183, 95, 0.12);
+  transition: transform 0.08s ease, border-color 0.08s ease;
+}
+.spine:hover, .spine:focus {
+  transform: translateX(3px);
+  border-color: var(--wheat);
+  outline: none;
+}
+.spine-harness {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  color: var(--wheat);
+  min-width: 42px;
+}
+.spine-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+.spine-meta {
+  display: flex;
+  gap: 8px;
+  font-size: 11px;
+  opacity: 0.7;
+  white-space: nowrap;
+}
+.spine-date { font-variant-numeric: tabular-nums; }
+
+/* reading nook iframe */
+#nook-frame {
+  flex: 1;
+  width: 100%;
+  border: none;
+  border-radius: 10px;
+  background: #fff;
+  margin-top: 12px;
+}
+
+.vl .hidden { display: none !important; }
+
+
+.vl .board.shut { display: none !important; }
+.vl-stage.feed-narrow .board, body.feed-narrow .board { width: min(320px, calc(100% - 32px)); max-height: 54%; }
+.vl-stage.feed-narrow .board.feed-open, body.feed-narrow .board.feed-open { bottom: 60px; } /* raised so its corner button stays usable */
+
+/* ---- the librarian: search box in the HUD + results board ---- */
+#search-box { flex: 0 1 320px; margin: 0 auto 0 24px; }
+#search-input {
+  width: 100%; max-width: 340px;
+  background: rgba(43,32,24,0.55); color: var(--paper);
+  border: 1px solid rgba(231,183,95,0.35); border-radius: 999px;
+  padding: 7px 16px; font: inherit; font-size: 14px; outline: none;
+}
+#search-input::placeholder { color: rgba(233,215,168,0.5); }
+#search-input:focus { border-color: var(--wheat); background: rgba(43,32,24,0.8); }
+#search-results {
+  position: absolute; top: 64px; right: 18px; width: 360px; max-height: 70%;
+  overflow-y: auto; z-index: 30;
+}
+#search-results .board-head { display: flex; justify-content: space-between; align-items: center; }
+.board-x {
+  background: none; border: none; color: var(--paper); opacity: 0.6;
+  font-size: 18px; cursor: pointer; line-height: 1; padding: 0 2px;
+}
+.board-x:hover { opacity: 1; color: var(--wheat); }
+
+/* ---- doorbell (the one interactive write: wake-on-LAN) ---- */
+.doorbell {
+  margin-top: 10px; background: linear-gradient(180deg, var(--wheat), var(--amber));
+  color: var(--ink); border: none; border-radius: 999px;
+  padding: 8px 16px; font: inherit; font-weight: 600; font-size: 13px;
+  cursor: pointer; box-shadow: 0 2px 10px rgba(0,0,0,0.3);
+}
+.doorbell:hover:not(:disabled) { filter: brightness(1.08); }
+.doorbell:disabled { opacity: 0.7; cursor: default; }
+
+/* ---- whisper (message a remote neighbour on the ember channel) ---- */
+.panel-whisper {
+  margin-top: 12px; padding: 10px 12px; border-radius: 12px;
+  background: rgba(16, 28, 40, 0.55); border: 1px solid rgba(58, 110, 165, 0.5);
+}
+.whisper-head { font-weight: 600; font-size: 13px; margin-bottom: 7px; }
+.whisper-in {
+  width: 100%; box-sizing: border-box; margin-bottom: 8px;
+  background: rgba(8, 16, 24, 0.7); border: 1px solid rgba(58, 110, 165, 0.6);
+  border-radius: 8px; color: inherit; padding: 8px 10px; font: inherit; font-size: 13px;
+}
+.whisper-go {
+  background: var(--sky, #2f6a9a); color: #eaf6ff; border: 0; border-radius: 8px;
+  padding: 7px 15px; cursor: pointer; font: inherit; font-size: 13px; font-weight: 600;
+}
+.whisper-go:hover { filter: brightness(1.08); }
+.whisper-hint { margin-top: 8px; opacity: 0.75; font-size: 11.5px; }
+.whisper-out { margin-top: 8px; font-size: 12.5px; }
+.whisper-ok { color: #9be7a0; }
+.whisper-err { color: #ff9a8a; }
+
+/* ---- realtime ticker: live tool-calls (bottom-right), newest on top ---- */
+#ticker {
+  position: absolute; left: auto; right: 18px; bottom: 18px; width: 290px; max-height: 46%;
+  overflow: hidden; z-index: 20; transition: opacity 0.6s ease;
+}
+#ticker.idle { opacity: 0.55; }
+#ticker-list { list-style: none; margin: 0; padding: 0; }
+.tick {
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 2px; font-size: 13px; color: var(--paper);
+  opacity: 0; transform: translateX(14px); transition: opacity 0.35s ease, transform 0.35s ease;
+  border-bottom: 1px solid rgba(231,183,95,0.08);
+}
+.tick.in { opacity: 1; transform: none; }
+.tick:nth-child(n+8) { opacity: 0.5; }   /* older entries fade back */
+.tick:nth-child(n+12) { opacity: 0.28; }
+.tick-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; box-shadow: 0 0 6px currentColor; }
+.tick-who { color: var(--wheat); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 150px; }
+.tick-tool { margin-left: auto; color: var(--paper); font-family: ui-monospace, monospace; font-size: 12px; opacity: 0.85; }
+
+/* ---- chat dock: talk to a live agent (bottom-center, above the village) ---- */
+#chat-toggle {
+  background: rgba(43,32,24,0.55); color: var(--paper);
+  border: 1px solid rgba(231,183,95,0.35); border-radius: 999px;
+  padding: 6px 14px; font: inherit; font-size: 13px; cursor: pointer; margin-left: 10px;
+}
+#chat-toggle:hover { border-color: var(--wheat); background: rgba(43,32,24,0.8); }
+#chat-dock {
+  position: absolute; left: 50%; transform: translateX(-50%); bottom: 18px;
+  width: 380px; max-width: 92%; max-height: 64%; z-index: 40;
+  display: flex; flex-direction: column;
+}
+#chat-dock .board-head { display: flex; justify-content: space-between; align-items: center; }
+#chat-who { font-weight: 600; }
+#chat-picker {
+  width: 100%; margin: 8px 0; background: rgba(43,32,24,0.6); color: var(--paper);
+  border: 1px solid rgba(231,183,95,0.3); border-radius: 8px; padding: 6px 8px; font: inherit; font-size: 13px;
+}
+#chat-log {
+  flex: 1; overflow-y: auto; min-height: 140px; max-height: 40vh;
+  display: flex; flex-direction: column; gap: 6px; padding: 4px 2px;
+}
+.chat-line { padding: 6px 10px; border-radius: 12px; font-size: 13px; line-height: 1.35; max-width: 85%; word-wrap: break-word; white-space: pre-wrap; }
+.chat-line.them { background: rgba(60,44,32,0.85); color: var(--paper); align-self: flex-start; border-bottom-left-radius: 3px; }
+.chat-line.me   { background: linear-gradient(180deg, var(--wheat), var(--amber)); color: var(--ink); align-self: flex-end; border-bottom-right-radius: 3px; }
+.chat-line.sys  { background: none; color: rgba(233,215,168,0.55); font-style: italic; font-size: 12px; align-self: center; padding: 2px; }
+#chat-form { display: flex; gap: 6px; margin-top: 8px; }
+#chat-input {
+  flex: 1; background: rgba(43,32,24,0.6); color: var(--paper);
+  border: 1px solid rgba(231,183,95,0.3); border-radius: 999px; padding: 7px 14px; font: inherit; font-size: 14px; outline: none;
+}
+#chat-input:focus { border-color: var(--wheat); }
+#chat-input:disabled { opacity: 0.5; }
+#chat-send {
+  background: linear-gradient(180deg, var(--wheat), var(--amber)); color: var(--ink);
+  border: none; border-radius: 999px; padding: 7px 14px; font-size: 15px; cursor: pointer; font-weight: 700;
+}
+
+/* HUD has pointer-events:none (orbit-drag passes through) — re-enable its interactive kids. */
+#search-box, #search-input, #chat-toggle, #land-toggle { pointer-events: auto; }
+
+/* push-to-talk mic in the chat dock */
+#chat-mic {
+  background: rgba(43,32,24,0.6); color: var(--paper);
+  border: 1px solid rgba(231,183,95,0.3); border-radius: 999px;
+  padding: 7px 12px; font-size: 15px; cursor: pointer; flex: 0 0 auto;
+}
+#chat-mic:hover { border-color: var(--wheat); }
+#chat-mic.rec { background: #b5532f; border-color: #e0744a; animation: micpulse 1s ease-in-out infinite; }
+@keyframes micpulse { 50% { opacity: 0.55; } }
+
+/* ---- navigation guide (RPG controls; toggle with H) ---- */
+#nav-guide {
+  position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%);
+  background: rgba(43,32,24,0.86); color: var(--paper);
+  border: 1px solid rgba(231,183,95,0.35); border-radius: 12px;
+  padding: 10px 16px; z-index: 25; font-size: 13px; line-height: 1.7; text-align: center;
+  box-shadow: 0 8px 30px rgba(0,0,0,0.4); pointer-events: none; transition: opacity 0.5s ease;
+}
+#nav-guide.hidden { opacity: 0; pointer-events: none; }
+#nav-guide b { color: var(--wheat); letter-spacing: 0.04em; }
+#nav-guide span {
+  display: inline-block; background: rgba(231,183,95,0.18); color: var(--wheat);
+  border-radius: 5px; padding: 1px 7px; font-weight: 700; font-family: ui-monospace, monospace; margin: 0 1px;
+}
+
+
+#roster-note {
+  position: absolute; left: 14px; bottom: 14px; z-index: 24;
+  background: rgba(28,22,16,0.82); color: #ffd98a;
+  border: 1px solid rgba(231,183,95,0.35); border-radius: 8px;
+  padding: 4px 10px; font-size: 11.5px; pointer-events: none;
+  box-shadow: 0 6px 20px rgba(0,0,0,0.35);
+}
+#roster-note.hidden { display: none; }
+
+/* ---- the land: the box map board (boxmap.js / land.js, docs/48). Unknown is drawn apart from idle; maint is booked ---- */
+#land { left: 16px; top: 84px; bottom: auto; width: 340px; max-height: calc(58% - 108px); z-index: 11; }
+#land .board-head { display: flex; justify-content: space-between; align-items: center; }
+#land-toggle { margin-left: 8px; background: var(--panel-2); color: var(--wheat); border: 1px solid rgba(231, 183, 95, 0.35);
+  border-radius: 8px; padding: 2px 8px; cursor: pointer; font: inherit; }
+.land-banner { border-radius: 8px; padding: 6px 8px; margin-bottom: 8px; font-size: 12px; }
+.land-banner.degraded { background: #7a1f12; color: #ffe; border: 1px solid #c0432a; font-weight: 700; }
+.land-banner.warn { background: rgba(217, 142, 74, 0.25); border: 1px solid var(--amber); }
+.land-generated { font-size: 11px; opacity: 0.7; margin-bottom: 6px; }
+.land-box { border-left: 4px solid var(--wheat); padding: 6px 8px; margin-bottom: 8px; background: rgba(255, 255, 255, 0.04); border-radius: 6px; }
+.land-box header small, .land-box small { opacity: 0.7; }
+.land-state { border-radius: 5px; padding: 0 6px; font-size: 11px; background: var(--cedar); }
+.land-box.state-up .land-state { background: #3f6b3a; }
+.land-box.state-maint { border-left-color: var(--amber); }
+.land-box.state-maint .land-state { background: var(--amber); color: var(--ink); }
+.land-box.state-asleep { opacity: 0.75; border-left-color: #5a5f73; }
+.land-box.state-asleep .land-state { background: #5a5f73; }
+.land-box.state-down { border-left-color: #c0432a; }
+.land-box.state-down .land-state { background: #7a1f12; }
+/* unknown: hatched and blue-grey, so it never reads as an idle or a dead box */
+.land-box.state-unknown { border-left: 4px dashed #8fa3c0;
+  background: repeating-linear-gradient(135deg, rgba(143, 163, 192, 0.10) 0 6px, transparent 6px 12px); }
+.land-box.state-unknown .land-state { background: #8fa3c0; color: var(--ink); }
+.land-box ul { list-style: none; margin: 4px 0 0; padding: 0; font-size: 12px; }
+.land-purpose { opacity: 0.8; font-style: italic; }
+.land-serving .health-down { color: #ff9b85; }
+.land-serving .health-unknown, .land-booking .purpose-unknown { color: #b9c7dc; font-style: italic; }
+.land-booking .purpose-idle { opacity: 0.65; }
+.land-booking .purpose-research, .land-booking .purpose-gaming, .land-booking .purpose-build { color: var(--honey); }
+.land-box ul.land-models { margin: 2px 0 2px 10px; font-size: 11px; }
+.land-models .quality-FAIL { color: #ff9b85; }
+.land-models .quality-UNKNOWN { color: #b9c7dc; }
+.land-stale { font-size: 11px; color: var(--amber); margin-top: 4px; }
+.land-unknown { font-size: 11px; color: #b9c7dc; margin-top: 4px; }
+
+
+@media (max-width: 560px) {
+  #hud-title, #hud-clock { display: none; }
+  #search-box { margin-left: 8px; }
+  #legend-btn { top: 78px !important; }
+  #legend { top: 112px !important; max-width: 212px !important; }
+  /* Same no-cover rule as wide screens, against the feed-narrow board geometry
+     (bottom:60px, max-height:54vh when open): top edge >= 46vh - 60px; keep 8px clear. */
+  #land { width: min(320px, calc(100vw - 32px)); max-height: calc(46vh - 152px); }
+  
+  #nav-guide { font-size: 11px; line-height: 1.55; padding: 6px 10px; bottom: 58px; max-width: 94vw; }
+  #nav-guide .ng-kb { display: none; }
+  #roster-note { bottom: 96px; left: 10px; font-size: 10.5px; }
+}

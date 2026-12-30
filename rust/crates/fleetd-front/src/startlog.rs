@@ -118,13 +118,73 @@ pub fn console_url() -> Option<&'static str> {
 }
 
 /// Beneath `<global>/.state/`: records the version + unread-settings fingerprint last emitted to stderr so a
-/// service/upgrade start announces dropped/retired keys once on first start of a new version without spamming restarts.
+/// service/upgrade start announces dropped/retired keys once on first start of a new version without spamming restarts
+/// or re-reading catalogs/registries on every unchanged restart.
 const SETTINGS_UPGRADE_SEEN: &str = "settings-upgrade-seen.json";
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+struct FileStamp {
+    path: String,
+    exists: bool,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: u32,
+}
 
 #[derive(serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 struct SettingsUpgradeSeen {
     version: String,
     keys: Vec<fleetd_store::settings::products::UnreadEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stamps: Vec<FileStamp>,
+}
+
+fn file_stamp(path: &std::path::Path) -> FileStamp {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(m) => FileStamp {
+            path: path.to_string_lossy().into_owned(),
+            exists: true,
+            len: m.len(),
+            mtime_sec: m.mtime(),
+            mtime_nsec: m.mtime_nsec() as u32,
+        },
+        Err(_) => FileStamp {
+            path: path.to_string_lossy().into_owned(),
+            exists: false,
+            len: 0,
+            mtime_sec: 0,
+            mtime_nsec: 0,
+        },
+    }
+}
+
+fn startup_settings_stamps(global: &std::path::Path, fab_home: &std::path::Path) -> Vec<FileStamp> {
+    let fab_global = fab_home.join("_global");
+    vec![
+        file_stamp(&global.join(crate::settings::SETTINGS_FILE)),
+        file_stamp(&fab_global.join(crate::settings::SETTINGS_FILE)),
+        file_stamp(&global.join("registry.json")),
+        file_stamp(&fab_global.join("registry.json")),
+    ]
+}
+
+fn write_upgrade_seen_marker(global: &std::path::Path, marker: &SettingsUpgradeSeen) {
+    let state_dir = global.join(".state");
+    let marker_path = state_dir.join(SETTINGS_UPGRADE_SEEN);
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        // fail-open-allow: failing to create .state never stops the start
+        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&state_dir);
+    }
+    if let Ok(bytes) = serde_json::to_vec(marker) {
+        // fail-open-allow: failing to persist the dedupe marker never stops the start
+        let _ = fleetd_infra::fs::replace_atomic(
+            &marker_path,
+            &bytes,
+            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
+        );
+    }
 }
 
 /// Stable version identifier for the running binary/release: `<package_version>:<commit|dir>` from the running
@@ -156,6 +216,50 @@ pub fn running_version_id() -> String {
     }
 }
 
+/// Startup entrypoint for unread-settings announcement and hand-start welcome.
+pub fn announce_startup_unread_settings(global: &std::path::Path, state_root: &std::path::Path) {
+    if fleetd_infra::hand_start::log().is_some() {
+        let unread = crate::settings::unread_entries_at(global, state_root);
+        let all = unread.all();
+        announce_unread_settings(global, &all);
+        welcome_products(&unread.fleet, &unread.fab);
+        return;
+    }
+    let fab_home = fleetd_store::registry_bindings::resolve_fab_home(state_root, global);
+    let version = running_version_id();
+    let stamps = startup_settings_stamps(global, &fab_home);
+    let marker_path = global.join(".state").join(SETTINGS_UPGRADE_SEEN);
+    // fail-open-allow: absent, corrupt, or unreadable upgrade-seen marker falls back to scanning; never fails start
+    let seen = fleetd_infra::fs::read_regular(&marker_path)
+        .ok()
+        .and_then(|raw| fleetd_infra::json::decode::<SettingsUpgradeSeen>(&raw).ok());
+    if let Some(prev) = &seen {
+        if prev.version == version && prev.stamps == stamps {
+            return;
+        }
+    }
+    let unread = crate::settings::unread_entries_with_fab(global, &fab_home);
+    let all = unread.all();
+    let already_announced = seen
+        .as_ref()
+        .is_some_and(|prev| prev.version == version && prev.keys == all);
+    if !already_announced {
+        if let Some(notice) = fleetd_store::settings::products::format_unread_notice(&all) {
+            let line = format!("fleetd: {notice}\n");
+            // fail-open-allow: a log that does not take the line never stops the start, and never panics it as `eprintln!` would
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+        }
+    }
+    write_upgrade_seen_marker(
+        global,
+        &SettingsUpgradeSeen {
+            version,
+            keys: all,
+            stamps,
+        },
+    );
+}
+
 /// On first start of a version (or when the set of unread keys/values changes), emit one clear line to stderr
 /// naming every dropped/retired set key with its old and new value, and persist the marker in `<global>/.state/`.
 /// Works for BOTH service/upgrade starts (`hand_start::log().is_none()`) and hand-starts (where stderr is `fleetd.log`).
@@ -176,35 +280,23 @@ pub fn announce_unread_settings_for_version(
     let Some(notice) = fleetd_store::settings::products::format_unread_notice(entries) else {
         return false;
     };
-    let state_dir = global.join(".state");
-    let marker_path = state_dir.join(SETTINGS_UPGRADE_SEEN);
+    let marker_path = global.join(".state").join(SETTINGS_UPGRADE_SEEN);
     let current = SettingsUpgradeSeen {
         version: version.to_owned(),
         keys: entries.to_vec(),
+        stamps: Vec::new(),
     };
     // fail-open-allow: absent, corrupt, or unreadable upgrade-seen marker falls back to emitting the notice; never fails start
     let seen = fleetd_infra::fs::read_regular(&marker_path)
         .ok()
         .and_then(|raw| fleetd_infra::json::decode::<SettingsUpgradeSeen>(&raw).ok());
-    if seen.as_ref() == Some(&current) {
+    if seen.as_ref().is_some_and(|s| s.version == current.version && s.keys == current.keys) {
         return false;
     }
     let line = format!("fleetd: {notice}\n");
     // fail-open-allow: a log that does not take the line never stops the start, and never panics it as `eprintln!` would
     let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        // fail-open-allow: failing to create .state never stops the start
-        let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&state_dir);
-    }
-    if let Ok(bytes) = serde_json::to_vec(&current) {
-        // fail-open-allow: failing to persist the dedupe marker never stops the start
-        let _ = fleetd_infra::fs::replace_atomic(
-            &marker_path,
-            &bytes,
-            fleetd_infra::fs::ReplaceOptions { mode: 0o600 },
-        );
-    }
+    write_upgrade_seen_marker(global, &current);
     true
 }
 
@@ -212,18 +304,34 @@ pub fn announce_unread_settings_for_version(
 /// next, and the file every other line went to (`fleetd_infra::hand_start`). Any other start says nothing here.
 /// `unread`: settings of theirs this release does not read (`settings::unread_entries`).
 pub fn welcome(unread: &[fleetd_store::settings::products::UnreadEntry]) {
+    welcome_products(unread, &[]);
+}
+
+/// As [`welcome`], keeping Fleet and Fab unread counts separate so the diff hint names whichever product(s) hold them.
+pub fn welcome_products(
+    fleet: &[fleetd_store::settings::products::UnreadEntry],
+    fab: &[fleetd_store::settings::products::UnreadEntry],
+) {
     use fleetd_infra::hand_start::{log, show};
     let Some(log) = log() else { return };
     show("Fleet is running. Leave this terminal open; Ctrl-C stops it.");
     if let Some(url) = console_url() {
         show(&format!("fleetd: console {url}"));
     }
-    if !unread.is_empty() {
+    let total = fleet.len() + fab.len();
+    if total > 0 {
+        let diff_hint = match (!fleet.is_empty(), !fab.is_empty()) {
+            (true, true) => "`fleet settings diff` and `fab settings diff` name them",
+            (false, true) => "`fab settings diff` names them",
+            _ => "`fleet settings diff` names them",
+        };
         show(&format!(
-            "{} of your settings no longer change anything in this version: `fleet settings diff` names them",
-            unread.len()
+            "{total} of your settings no longer change anything in this version: {diff_hint}"
         ));
-        if let Some(notice) = fleetd_store::settings::products::format_unread_notice(unread) {
+        let mut all = Vec::with_capacity(total);
+        all.extend_from_slice(fleet);
+        all.extend_from_slice(fab);
+        if let Some(notice) = fleetd_store::settings::products::format_unread_notice(&all) {
             show(&notice);
         }
     }
@@ -320,7 +428,7 @@ mod hardening_tests {
         )
         .unwrap();
 
-        let entries = crate::settings::unread_entries(&global);
+        let entries = crate::settings::unread_entries_with_fab(&global, &root.join(".fab")).all();
         assert_eq!(entries.len(), 1, "credhome keys must never be included: {entries:?}");
         assert_eq!(entries[0].key, "foo.old");
         assert_eq!(entries[0].project.as_deref(), Some("alpha"));
@@ -331,6 +439,55 @@ mod hardening_tests {
             assert!(!seen_raw.contains(noise), "marker must not contain {noise}: {seen_raw}");
         }
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fab_unread_entries_and_edge_cases() {
+        let root = std::env::temp_dir().join(format!("fleet-startlog-fab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (fleet_home, fab_home) = (root.join(".fleet"), root.join(".fab"));
+        let (global, fab_global) = (fleet_home.join("_global"), fab_home.join("_global"));
+        std::fs::create_dir_all(&global).unwrap();
+        std::fs::write(global.join("settings.json"), serde_json::json!({"seats.pane_host": "tmux"}).to_string()).unwrap();
+
+        // Absent fab dir, empty {}, corrupt JSON, and same-dir alias (FAB_HOME == FLEET_HOME) are silent.
+        assert!(crate::settings::unread_entries_with_fab(&global, &fab_home).all().is_empty());
+        assert!(!announce_unread_settings_for_version(&global, "0.1.13", &[]));
+        std::fs::create_dir_all(&fab_global).unwrap();
+        for body in ["{}", "{not json"] {
+            std::fs::write(fab_global.join("settings.json"), body).unwrap();
+            assert!(crate::settings::unread_entries_with_fab(&global, &fab_home).all().is_empty());
+        }
+        assert!(crate::settings::unread_entries_with_fab(&global, &fleet_home).all().is_empty());
+
+        // Registered project + host retired key; live fab key, cross-read fleet key, and unregistered sibling ignored.
+        for d in [fab_home.join("alpha"), fab_home.join("unregistered")] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(
+            global.join("registry.json"),
+            serde_json::json!({"version": 1, "projects": {"alpha": {"name": "alpha", "path": "/work/alpha"}}}).to_string(),
+        ).unwrap();
+        std::fs::write(
+            fab_global.join("settings.json"),
+            serde_json::json!({"work.spare_rooms": 4, "storage.work_mount_uuid": "live-uuid", "settings.temporary_hours": 12}).to_string(),
+        ).unwrap();
+        std::fs::write(fab_home.join("alpha/settings.json"), serde_json::json!({"work.old_lane_h": 5}).to_string()).unwrap();
+        std::fs::write(fab_home.join("unregistered/settings.json"), serde_json::json!({"noise.key": true}).to_string()).unwrap();
+
+        let unread = crate::settings::unread_entries_with_fab(&global, &fab_home);
+        assert!(unread.fleet.is_empty(), "{:?}", unread.fleet);
+        assert_eq!(unread.fab.len(), 2, "{:?}", unread.fab);
+        assert_eq!((unread.fab[0].key.as_str(), unread.fab[0].project.as_deref(), unread.fab[0].had.as_str()), ("work.spare_rooms", None, "4"));
+        assert!(unread.fab[0].now.contains("inlined at 12"), "{}", unread.fab[0].now);
+        assert_eq!((unread.fab[1].key.as_str(), unread.fab[1].project.as_deref(), unread.fab[1].had.as_str()), ("work.old_lane_h", Some("alpha"), "5"));
+
+        let all = unread.all();
+        assert!(announce_unread_settings_for_version(&global, "0.1.12", &all));
+        assert!(!announce_unread_settings_for_version(&global, "0.1.12", &all));
+        assert!(announce_unread_settings_for_version(&global, "0.1.13", &all));
+        assert!(!announce_unread_settings_for_version(&global, "0.1.13", &all));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

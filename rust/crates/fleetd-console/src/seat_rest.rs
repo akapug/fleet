@@ -46,6 +46,15 @@ pub(crate) fn plain(phrase: &str) -> Option<String> {
 /// Why an agent whose program does not run stands still ([`fleetd_seats::state`]'s "[stop; ]saved, ...") in the words of a
 /// page: what happened, when, by whom, and what Resume does. None when `reason` is no such line.
 pub(crate) fn stopped(reason: &str) -> Option<String> {
+    // One that should run and does not (fleetd_seats::state's CRASHED line): the same words as one nobody stopped.
+    if let Some((_, note)) = reason.strip_prefix("meant to be awake (").and_then(|r| r.split_once("and its program is dead")) {
+        return match note.strip_prefix("; ") {
+            None => Some("Its program ended; nobody stopped it through fleet.".to_owned()),
+            Some("saved with its settings kept, so a wake restores it exactly") => stopped("saved, and the settings it ran with are kept"),
+            Some("saved, but a wake lands on today's defaults") => stopped("saved, but its settings are not kept"),
+            Some(kept) => stopped(kept),
+        };
+    }
     let at = ["saved, ", "nothing is saved to resume"].iter().filter_map(|w| reason.rfind(w)).max()?;
     let (stop, kept) = reason.split_at(at);
     let ended = "the expert's time ran out";

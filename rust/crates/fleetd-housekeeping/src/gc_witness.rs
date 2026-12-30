@@ -23,7 +23,7 @@ pub fn of(step: &str, ctx: &Ctx, live: bool, idle_days: Option<f64>) -> Option<S
         "retire-rooms" => retire_rooms(ctx, idle_days)?,
         "pack-index" => {
             let repos = crate::gc_work::repos(ctx.settings, &ctx.global_dir, &ctx.fab_global).ok()?;
-            crate::gc_packs::witness(&repos.roots, &crate::gc_loop::run_git).ok()?
+            crate::gc_packs::witness(&repos.roots, &|repo, args| ctx.pack_look.git(repo, args)).ok()?
         }
         _ => return None,
     };

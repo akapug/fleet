@@ -183,6 +183,10 @@ pub struct Agent {
     pub runs_on: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_by: Option<String>,
+    /// It reads by itself what is answered to it, so an answer is no work for it ([`WorkItem::Told`]). The home says so
+    /// of an agent that runs on no Fleet: a Fleet's agent hears an answer by that work alone.
+    #[serde(default, deserialize_with = "only_true", skip_serializing_if = "std::ops::Not::not")]
+    pub reads_answers: bool,
 }
 
 /// The team that may read. `version` as in [`Part`].
@@ -208,12 +212,19 @@ pub struct Work {
     pub fleet_id: String,
     /// Its Fleet has it on its own disk.
     pub accepted: bool,
+    /// When it was asked for, or accepted (ms); 0 on work from before this stood with it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub at: u64,
     /// How many agents called one another in a row up to this: 0 when a person called, or answered a card.
     #[serde(default)]
     pub steps: u32,
     /// The agents that wait for what comes of this, the nearest last. Each is told once, and that takes it off.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub back: Vec<String>,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// A question that still waits for its answer; row `n` shows it.
@@ -283,7 +294,14 @@ pub const THREAD_REPLY: Rule = Rule {
     allowed: Allowed::Words(&["last_agent", "named_only"]),
     default: "last_agent",
 };
-pub const RULES: &[Rule] = &[WHO_MAY_CALL, AGENT_CALLS_IN_A_ROW, THREAD_REPLY];
+/// How many hours a call waits for its answer, from when it was asked or accepted. Then it is over, with a row that says so
+/// and calls nobody ([`Op::EndOldWork`]). 0: it waits for good.
+pub const CALL_ENDS_AFTER_HOURS: Rule = Rule {
+    name: "call_ends_after_hours",
+    allowed: Allowed::UpTo(8760),
+    default: "168",
+};
+pub const RULES: &[Rule] = &[WHO_MAY_CALL, AGENT_CALLS_IN_A_ROW, THREAD_REPLY, CALL_ENDS_AFTER_HOURS];
 
 /// What the owner set; a rule not named here holds its default.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -550,6 +568,10 @@ pub enum WorkItem {
         id: String,
         agent_id: String,
     },
+    /// The answer to what this agent asked: it reads it by itself, and nothing is owed.
+    Told {
+        agent_id: String,
+    },
     /// The project's rule did not let this caller call.
     Refused {
         agent_id: String,
@@ -762,6 +784,9 @@ pub enum Op {
         what: Signal,
     },
     Move(Move),
+    /// The home's own act, by its clock: ends what waited longer than [`CALL_ENDS_AFTER_HOURS`], for one room in one row.
+    /// It asks again until it hears [`Answer::Same`].
+    EndOldWork,
     RuleBook(Page),
     SetRule {
         request_id: String,

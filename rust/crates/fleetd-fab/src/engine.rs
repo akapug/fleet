@@ -6400,6 +6400,9 @@ impl JobEngine {
             let snap = store.snapshot();
             let policy = self.reserves_policy(snap);
             if policy.lend && policy.is_game_hold(hold) {
+                if snap.jobs.get(needs.exclude_key).is_some_and(shared_fill::is_filler) {
+                    return Err(QueueBlocker::for_node(format!("{} is in game mode (a game hold): fabd's own {} waits for its end", node.host, shared_fill::FILL_KEY), &node.host, min_cores, 0, Vec::new()));
+                }
                 let (jobs, mem) = self.live_job_ids(snap).iter(snap)
                     .filter(|j| j.assigned_host.as_deref() == Some(node.host.as_str()) && j.job_id != needs.exclude_key)
                     .fold((1u32, needs.mem_need.max(needs.mem_ask)), |(n, m), j| (n.saturating_add(1), m.saturating_add(Self::memory_need_of(j))));
@@ -7610,8 +7613,12 @@ impl JobEngine {
         let limit_bytes = own_limit.into_iter().chain(light.map(|p| p.job_memory_max_bytes)).min();
         let declared_mb = declared_tmp_tmpfs_mb(node).filter(|&mb| mb > 0 || !(needs.tmp_ask.spilled && crate::node_gc::memory_backed(node)));
         let stated_bytes = if needs.tmp_ask.spilled && learned.peak_bytes.is_some() { 0 } else { needs.tmp_ask.scratch_ask_bytes };
+        // What its kind's runs took, longest, once enough were measured; else the wall it declared, often far longer.
+        let took_ms: Vec<u64> = needs.finish.and_then(|f| Some(snap.wall_samples.of_kind(f.project, f.repo, f.kind?).iter().map(|s| s.actual_ms).filter(|&ms| ms > 0).collect())).unwrap_or_default();
+        let run_s = took_ms.iter().max().filter(|_| took_ms.len() >= job_tmp::MEASURED_RUNS).map(|ms| ms.div_ceil(1000))
+            .or_else(|| needs.finish.and_then(|f| f.wall_s)).unwrap_or(0);
         let mut tmp = job_tmp::choose(&rules,
-            &Ask { stated_bytes, grant_bytes: needs.mem_ask.max(needs.mem_need), learned, never },
+            &Ask { stated_bytes, grant_bytes: needs.mem_ask.max(needs.mem_need), learned, never, run_s },
             &Room { declared_mb, ram_bytes: node.memory_total_bytes, held_mb, free, limit_bytes });
         if needs.tmp_ask.pnpm {
             tmp.test_packages(node_runner::DEFAULT_JOB_TMP_MIN_MB, free.is_some() && node.memory_total_bytes > 0);
@@ -7682,7 +7689,7 @@ impl JobEngine {
                         Some(compiler_use::IdleSlots { at_ms: s.at_ms, bytes: idle.iter().filter_map(|(name, &bytes)| Some((index(name)?, bytes))).collect(),
                             leased: s.held.into_iter().filter(|(name, _)| !idle.contains_key(name)).filter_map(|(name, attempt)| Some((attempt, index(&name)?))).collect() })
                     });
-                let slots = self.next_slots(snap, job_id, key, host, node_runner::warm_slots_on(&self.config, host, *slot_max_gb, node.disk_total_bytes), idle.as_ref());
+                let slots = self.next_slots(snap, job_id, key, host, node_runner::warm_slots_on(&self.config, node, *slot_max_gb), idle.as_ref());
                 let base = || {
                     let read = read.as_ref().filter(|r| r.base.as_ref().is_some_and(|b| !b.is_empty()) && Self::shared_base_on(snap, &key.project, host))?;
                     slot_pick::likely_warm(book.slot_terms(key, host), &crate::probe::SlotNow { idle: read.base.clone(), ..Default::default() }, repo_key, self.warm_pick_pct(snap)?, ask, cold)
@@ -8205,6 +8212,11 @@ impl JobEngine {
             if !host.is_empty() { sample.host = host.to_owned(); }
             sample.cargo = r.cargo.filter(|ran| *ran || job.state == JobState::Succeeded);
             sample.tmp = r.tmp.as_ref().map(|t| crate::job_tmp::TmpUse { peak_bytes: t.peak_bytes, size_bytes: t.size_bytes, full: t.full, at_ms });
+            // A tmp on disk is in the room (unless its env names another), so a room read while the run ran holds it. A
+            // failed run may have stopped early.
+            let on_disk = job.state == JobState::Succeeded && sample.scratch_peak && !sample.unmetered && !job.env.contains_key("TMPDIR")
+                && crate::job_tmp::JobTmp::of(job, job.current_attempt_id.as_deref()).is_some_and(|t| t.ram_mb == 0);
+            sample.tmp = sample.tmp.or_else(|| sample.scratch_bytes.filter(|_| on_disk).map(|peak_bytes| crate::job_tmp::TmpUse { peak_bytes, size_bytes: 0, full: false, at_ms }));
             sample.slot_use = r.slot.as_ref().filter(|_| r.scratch_target == Some(ScratchTarget::LeasedSlot)).map(|s| compiler_use::SlotUse {
                 host: host.to_owned(), index: s.index,
                 room_bytes: room,
@@ -8704,7 +8716,8 @@ impl JobEngine {
                 let Some(node) = snap.nodes.get(host) else { continue };
                 let here: Vec<&JobRecord> = live.iter(snap).filter(|j| j.assigned_host.as_deref() == Some(host.as_str())).collect();
                 let list = loans.entry(host.clone()).or_default();
-                for j in here.iter().filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running) && self.restartable(snap, j)) {
+                for j in here.iter().filter(|j| matches!(j.state, JobState::Dispatched | JobState::Running) && (shared_fill::is_filler(j) || self.restartable(snap, j))) {
+                    if shared_fill::is_filler(j) { sent_back.insert(j.job_id.clone(), format!("a game holds {host}: fabd's own {} waits for its end", shared_fill::FILL_KEY)); }
                     if let Some(l) = list.iter_mut().find(|l| l.job == j.job_id) {
                         if let std::collections::btree_map::Entry::Vacant(e) = l.kinds.entry(Kind::Game) { e.insert(j.allocated_cores); l.least = true; }
                         continue;
@@ -8713,11 +8726,11 @@ impl JobEngine {
                     list.push(Loan { job: j.job_id.clone(), att: j.current_attempt_id.clone(), kinds: BTreeMap::from([(Kind::Game, j.allocated_cores)]), least: true,
                         restartable: true, held: j.allocated_cores, started, running: j.state == JobState::Running, yielding: yielding_of(j), past_width: false });
                 }
-                let going = |l: &&Loan| l.yielding.is_some();
+                let going = |l: &&Loan| l.yielding.is_some() || sent_back.contains_key(&l.job);
                 let need_of = |id: &str| here.iter().find(|j| j.job_id == id).map_or(0, |j| Self::memory_need_of(j));
                 let mut jobs = u32::try_from(here.len()).unwrap_or(u32::MAX).saturating_sub(u32::try_from(list.iter().filter(going).count()).unwrap_or(0));
                 let mut mem = here.iter().map(|j| Self::memory_need_of(j)).sum::<u64>().saturating_sub(list.iter().filter(going).map(|l| need_of(&l.job)).sum());
-                let mut open: Vec<&Loan> = list.iter().filter(|l| l.running && l.least && l.yielding.is_none() && l.kinds.contains_key(&Kind::Game)).collect();
+                let mut open: Vec<&Loan> = list.iter().filter(|l| l.running && l.least && !going(l) && l.kinds.contains_key(&Kind::Game)).collect();
                 open.sort_by(|a, b| b.started.cmp(&a.started).then(a.job.cmp(&b.job)));
                 for l in open {
                     let Some(why) = policy.game_over(jobs, mem, node.memory_total_bytes) else { break };
@@ -9646,7 +9659,9 @@ impl JobEngine {
         // fabd's two fillers: of a Cargo folder, and of a project's packages (crate::pkg_base).
         let pkg_fill = filler && job.command.get(1).map(String::as_str) == Some(shared_fill::PACKAGES_FILL);
         let fill = filler && !pkg_fill;
-        if pkg_fill || !shared_fill::removes_packages(&job.command) && shared_fill::packages_on(snap, &job.project, &host).is_some() {
+        // One that took them away, or filled its layer in memory, was sent back once (box_requeue) and installs its own.
+        let own_packages = job.extra.get("target_ram_fallback").and_then(Value::as_bool) == Some(true) || shared_fill::removes_packages(&job.command);
+        if pkg_fill || !own_packages && shared_fill::packages_on(snap, &job.project, &host).is_some() {
             env.insert(PACKAGES_ENV.to_owned(), if pkg_fill { "fill" } else { "use" }.to_owned());
         }
         if fill || Self::reads_shared(job) && Self::shared_base_on(snap, &job.project, &host) {
@@ -10968,12 +10983,12 @@ impl JobEngine {
                             .and_then(|a| serde_json::from_value::<TerminalResources>(a.extra.get("terminal_resources")?.clone()).ok());
                         // A log-only RAM hint must not hide a test failure beside ENOSPC, even when no retry remains.
                         let target_ram_full = terminal.as_ref().and_then(|r| r.target_ram_full)
-                            .is_some_and(|code| code == 1 || (code == 2 && full_disk_end.is_some()));
+                            .is_some_and(|code| code != 2 || full_disk_end.is_some());
                         let own_oom = terminal.as_ref().is_some_and(Self::job_memory_limit);
                         let pids_max_hit = terminal_read.as_ref().and_then(|r| r.pids_max.clone());
                         let requeued = !own_oom && ((output.cancelled && Self::try_yield_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts))
                             || (pids_max_hit.is_none() && (
-                                (output.exit_code != 0 && !output.cancelled && !output.overrun
+                                (!output.cancelled && !output.overrun
                                     && target_ram_full && Self::try_target_ram_full_requeue(guard.snapshot_mut(), &exec_req, &output, &config, ts))
                                 || (allow_disk_requeue && disk_full_hit.as_deref().is_some_and(|line| {
                                     Self::try_disk_full_requeue(guard.snapshot_mut(), &exec_req, &output, line, executor.as_ref(), &config, ts)
@@ -14822,6 +14837,54 @@ mod overflow_spill_tests {
         assert_eq!([word(4 * gib), word(4 * gib - 1), word(gib - 1)], [Some(format!("idle {}", 16 * gib)), Some(format!("idle {}", 19 * gib)), Some("idle 0".into())]);
         ScratchVolume::stamp(guard.snapshot_mut().jobs.get_mut("gate").unwrap(), "att-gate", Some(arm));
         assert_eq!(engine.disk_claims_on_host(guard.as_ref(), "n").0, 10 * gib);
+    }
+
+    #[test]
+    fn a_kind_measured_small_gets_a_ram_tmp_though_it_asks_more_than_one_may_be() {
+        use super::{active_job_index_tests::*, *};
+        let gib = 1u64 << 30;
+        let store: Arc<Mutex<Box<dyn FabStore>>> = Arc::new(Mutex::new(Box::new(MemStore::new(StoreSnapshot::new("dom", 1, "inst".into()), Arc::new(AtomicBool::new(false))))));
+        let node = make_node("n", 16);
+        // `runs` succeeded runs of one kind, each with its tmp on disk and `room` MiB read while it ran, then what the next gets.
+        let next = |tag: &str, runs: u32, room: u64, wall_s: u64, filled: bool| {
+            let engine = JobEngine::new(test_config(tag), Arc::clone(&store), Arc::new(NoopExecutor));
+            let mut job = make_job("ran", "p", "builder", JobState::Succeeded, Some("n"), 1);
+            job.current_attempt_id = Some("att".into());
+            crate::job_tmp::JobTmp::default().stamp(&mut job, "att");
+            job.extra.insert("disk_hw".into(), json!({ "attempt": "att", "room": room << 20, "total": room << 20 }));
+            for run in 0..runs {
+                job.job_id = format!("ran-{run}");
+                // It cleans up: what it leaves at its end says nothing.
+                let end = serde_json::from_value(json!({ "scratch_bytes": 1024, "unmetered": false })).unwrap();
+                let (key, sample) = JobEngine::terminal_sample(&engine.config, &job, &end, "n", now_ms()).unwrap();
+                engine.scratch_book.lock().unwrap().learn_terminal(key, sample);
+            }
+            let key = JobEngine::book_key(&job);
+            if filled { engine.scratch_book.lock().unwrap().learn_tmp_full(&key, crate::job_tmp::TmpUse { peak_bytes: gib, size_bytes: gib, full: true, at_ms: now_ms() }); }
+            let needs = PlacementNeeds { finish: Some(FinishOf { project: &key.project, repo: &key.repo, kind: Some(&key.kind), family: None, tests: None, follow: false, wall_s: Some(wall_s), bound: true, retry: false }), ..PlacementNeeds::from_scratch(64 * gib, false) };
+            let guard = store.lock().unwrap();
+            engine.job_tmp_on(guard.as_ref(), &node, &needs, true, None, None)
+        };
+        let small = next("small", 3, 3_600, 18_000, false);
+        assert_eq!((small.ram_mb, small.hold_mb), (16_384, 4_500), "the full most, and its measured need kept for it: {small:?}");
+        for (tag, runs, room, wall_s, filled) in [("large", 3, 16_000, 600, false), ("unseen", 0, 0, 600, false), ("twice", 2, 3_600, 600, false), ("long", 3, 7_000, 3_601, false), ("filled", 3, 3_600, 600, true)] {
+            let tmp = next(tag, runs, room, wall_s, filled);
+            assert_eq!(tmp.ram_mb, 0, "{tag}: {tmp:?}");
+        }
+        assert_eq!(next("short", 3, 7_000, 3_600, false).ram_mb, 16_384, "a job of an hour may need the whole most");
+        // What the kind's runs took stands before the wall it declared, once three were measured.
+        let key = JobEngine::book_key(&make_job("ran", "p", "builder", JobState::Succeeded, Some("n"), 1));
+        for (tag, took_s, wall_s, ram_mb) in [("ran-short", &[900, 3_600, 60][..], 7_200, 16_384), ("ran-long", &[60, 3_601, 60], 600, 0), ("ran-twice", &[60, 60], 7_200, 0)] {
+            let mut guard = store.lock().unwrap();
+            guard.snapshot_mut().wall_samples = Default::default();
+            for (i, &s) in took_s.iter().enumerate() {
+                guard.snapshot_mut().wall_samples.push(crate::store::WallSample { host: "n".into(), project: key.project.clone(), repo: key.repo.clone(), actual_ms: s * 1000, expected_ms: None,
+                    finished_ms: i as u64 + 1, kind: Some(key.kind.clone()), family: None, cores: Some(1), used_cores: None, memory_bytes: None });
+            }
+            drop(guard);
+            let tmp = next(tag, 3, 7_000, wall_s, false);
+            assert_eq!(tmp.ram_mb, ram_mb, "{tag}: {tmp:?}");
+        }
     }
 
     /// The arm a spilled attempt's target takes reads back as placement stamped it, and the runner hears only a warm one.

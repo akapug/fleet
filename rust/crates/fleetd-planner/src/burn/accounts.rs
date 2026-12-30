@@ -4,48 +4,6 @@ use std::os::unix::fs::MetadataExt;
 
 pub(super) const ACCOUNT_WINDOWS: [&str; 2] = ["5h", "7d"];
 
-pub(super) fn account_key(label: &str) -> Option<String> {
-    let norm = label.trim().to_lowercase();
-    if norm.is_empty() {
-        return None;
-    }
-    let hex = fleetd_infra::crypto::sha256_hex(norm.as_bytes());
-    let prefix = hex.get(..6)?;
-    Some(format!("acct:{prefix}"))
-}
-
-pub(super) fn substitute_acct_keys(cause: &str, names: &BTreeMap<String, String>) -> String {
-    if names.is_empty() || !cause.contains("acct:") {
-        return cause.to_string();
-    }
-    let bytes = cause.as_bytes();
-    let mut out = String::with_capacity(cause.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 11 <= bytes.len()
-            && &bytes[i..i + 5] == b"acct:"
-            && bytes[i + 5..i + 11]
-                .iter()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
-        {
-            if let Some(handle) = cause.get(i..i + 11) {
-                if let Some(replacement) = names.get(handle) {
-                    out.push_str(replacement);
-                    i += 11;
-                    continue;
-                }
-            }
-        }
-        if let Some(ch) = cause[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
-}
-
 pub(super) fn clean_email(v: &str) -> Option<String> {
     let email = v.trim().to_lowercase();
     let mut parts = email.split('@');
@@ -195,7 +153,6 @@ pub(super) fn anthropic_account_block(
     cfg: &BurnCfg,
     fold: Result<&NativeState, String>,
     now: f64,
-    names: &mut BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
     let empty = NativeState::default();
     let state = fold.unwrap_or(&empty);
@@ -253,11 +210,6 @@ pub(super) fn anthropic_account_block(
     }
 
     let rows: Vec<AcctRow> = best_money.into_values().map(|(_, r)| r).collect();
-    for r in &rows {
-        if let Some(k) = account_key(&r.account) {
-            names.insert(k, r.account.clone());
-        }
-    }
 
     // native_homes(r, fold, user_home)
     let mut homes: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -330,7 +282,6 @@ pub(super) fn codex_account_block(
     state_dir: &Path,
     cfg: &BurnCfg,
     now: f64,
-    names: &mut BTreeMap<String, String>,
 ) -> Option<Vec<String>> {
     let payload = read_state_json(state_dir, "codex-pool-budget.json")?;
     let Py::Object(_) = &payload else { return None };
@@ -375,17 +326,6 @@ pub(super) fn codex_account_block(
             set_field(pairs, "plan_proven", Py::Bool(proven));
         }
         rows.push(row);
-    }
-
-    for row in &rows {
-        let src = py_str(row.get("account"))
-            .filter(|v| !v.is_empty())
-            .or_else(|| py_str(row.get("email")).filter(|v| !v.is_empty()));
-        if let Some(acct_src) = src {
-            if let Some(k) = account_key(&acct_src) {
-                names.insert(k, codex_label(row));
-            }
-        }
     }
 
     if rows.len() <= 1 {
@@ -441,126 +381,20 @@ pub(super) fn account_blocks(
     cfg: &BurnCfg,
     fold: Result<&NativeState, String>,
     now: f64,
-) -> (BTreeMap<String, Vec<String>>, BTreeMap<String, String>) {
+) -> BTreeMap<String, Vec<String>> {
     let mut blocks = BTreeMap::new();
-    let mut names = BTreeMap::new();
-    if let Some(anth) = anthropic_account_block(cfg, fold, now, &mut names) {
+    if let Some(anth) = anthropic_account_block(cfg, fold, now) {
         blocks.insert(NATIVE_FAMILY.to_string(), anth);
     }
-    if let Some(codex) = codex_account_block(fleet_global, state_dir, cfg, now, &mut names) {
+    if let Some(codex) = codex_account_block(fleet_global, state_dir, cfg, now) {
         blocks.insert(CODEX_FAMILY.to_string(), codex);
     }
-    (blocks, names)
+    blocks
 }
 
-pub(super) fn render_flags(
-    unread_why: impl FnOnce() -> String,
-    cfg: &BurnCfg,
-    snap: Option<&Py>,
-    accounts: &BTreeMap<String, Vec<String>>,
-    names: &BTreeMap<String, String>,
-    now: f64,
-) -> Vec<String> {
-    let Some(snap) = snap else {
-        return vec![format!(
-            "fleet burn: NOT MEASURED — no fresh burn-flag snapshot: {}. The writer is the POSTING watchdog pass, not the bare status read: `fleet proxywatch --post`.",
-            unread_why()
-        )];
-    };
-    let mut flags: BTreeMap<String, Py> = BTreeMap::new();
-    if let Some(Py::Object(fams)) = snap.get("families") {
-        for (k, fl) in fams {
-            let fam = k.clone();
-            flags.insert(fam, with_pacing(cfg, fl, now));
-        }
-    }
-    let over = overall_pacing(snap.get("overall"), &flags);
-    let colour = py_str(over.get("colour")).unwrap_or_default();
-    let fam_via = py_str(over.get("family"))
-        .filter(|f| !f.is_empty())
-        .map(|f| format!(" via {f}"))
-        .unwrap_or_default();
-    let until = fmt_when(py_num(over.get("until")), now);
-    let scope = py_str(over.get("scope")).unwrap_or_default();
-    let cap = py_num(over.get("capacity")).map(|c| (c as i64).to_string()).unwrap_or_else(|| "None".to_string());
-    let mut out = vec![
-        format!("OVERALL {colour}{fam_via} — {until} ({scope} scope) — capacity {cap} project(s)"),
-        format!("  {:<11} {:<7} {:<9} {:<11} {}", "family", "colour", "axis", "changes", "why"),
-    ];
-    let mut unread: Vec<String> = Vec::new();
-    for (family, fl) in &flags {
-        if py_str(fl.get("colour")).as_deref() == Some("GREY")
-            && py_str(fl.get("cause_id")).as_deref() == Some("money:no-reader")
-            && py_str(fl.get("provenance")).as_deref() == Some("unmeasured")
-            && py_str(fl.get("declared_unmeasured")).filter(|v| !v.is_empty()).is_none()
-        {
-            unread.push(family.clone());
-        }
-    }
-    for (family, fl) in &flags {
-        if unread.contains(family) {
-            continue;
-        }
-        let walled = fl.get("dated_wall").filter(|w| matches!(w, Py::Object(_)));
-        let col = py_str(fl.get("colour")).unwrap_or_default();
-        let disp_col = if walled.is_some() { "WALLED" } else { col.as_str() };
-        let axis_s = py_str(fl.get("axis")).filter(|a| !a.is_empty()).unwrap_or_else(|| "-".to_string());
-        let disp_axis = if walled.is_some() { "window" } else { axis_s.as_str() };
-        let ch = fmt_when(py_num(fl.get("expires_at")), now);
-        let raw_cause = py_str(fl.get("cause")).unwrap_or_default();
-        let cause = substitute_acct_keys(&raw_cause, names);
-        out.push(format!("  {family:<11} {disp_col:<7} {disp_axis:<9} {ch:<11} {cause}"));
-
-        let say = fl.get("behaviour").and_then(|b| py_str(b.get("say"))).unwrap_or_default();
-        let mut marks: Vec<String> = Vec::new();
-        if walled.is_some() {
-            marks.push(say.clone());
-        }
-        if col == "ORANGE"
-            || fl.get("pacing_exemption").and_then(|p| py_str(p.get("state"))).as_deref() == Some("unknown")
-        {
-            marks.push(say);
-        }
-        let prov = py_str(fl.get("provenance")).unwrap_or_default();
-        if prov == "owner-declared" {
-            marks.push("DECLARED by the owner, not measured".to_string());
-        }
-        if prov == "derived" {
-            marks.push("DERIVED from a proxy measure, not a direct reading".to_string());
-        }
-        if py_str(fl.get("money_provenance")).as_deref() == Some("certified-local") {
-            marks.push("money CERTIFIED by the seat that runs the local hardware, not a vendor measurement".to_string());
-        }
-        if truthy(fl.get("declared_ignored")) {
-            marks.push("an owner declaration is OUTRANKED by this measured reading and did not apply".to_string());
-        }
-        if let Some(du) = py_str(fl.get("declared_unmeasured")).filter(|v| !v.is_empty()) {
-            marks.push(format!(
-                "the owner DECLARED this family unmeasured ({du}); a declared GREY is a coverage statement and is not ranked against a reading"
-            ));
-        }
-        if truthy(fl.get("capped_by_coverage")) {
-            let cov = fl.get("coverage");
-            let u = cov.and_then(|c| py_num(c.get("unread"))).unwrap_or(0.0) as i64;
-            let t = cov.and_then(|c| py_num(c.get("total"))).unwrap_or(0.0) as i64;
-            let uwhy = cov
-                .and_then(|c| py_str(c.get("unread_why")))
-                .filter(|v| !v.is_empty())
-                .unwrap_or_else(|| "no reason recorded".to_string());
-            marks.push(format!("GREEN unreachable: {u} of {t} accounts unread ({uwhy})"));
-        } else if matches!(fl.get("abundance_read"), Some(Py::Bool(false))) {
-            marks.push("GREEN not claimed: no abundance reading exists on this host yet".to_string());
-        }
-        for mark in marks {
-            out.push(format!("      {mark}"));
-        }
-        if let Some(block) = accounts.get(family) {
-            out.extend(block.iter().cloned());
-        }
-    }
-    if !unread.is_empty() {
-        let (grey_say, _, _) = behaviour_for("GREY");
-        out.push(format!("  GREY        no money reader yet for {} — {grey_say}", unread.join(", ")));
-    }
-    out
+pub(super) fn account_lines(blocks: &BTreeMap<String, Vec<String>>) -> Vec<String> {
+    blocks
+        .iter()
+        .flat_map(|(family, block)| std::iter::once(format!("  {family} accounts:")).chain(block.iter().cloned()))
+        .collect()
 }

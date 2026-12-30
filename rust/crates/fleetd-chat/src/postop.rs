@@ -33,24 +33,7 @@ fn no(text: impl Into<String>) -> Refused {
     Refused { text: text.into(), rc: 2 }
 }
 
-/// machine.owner_names: the setting, else the login.
-pub(crate) fn owner_names(settings: &Settings) -> Vec<String> {
-    let names: Vec<String> = settings
-        .words("chat.owner_names")
-        .iter()
-        .map(|n| n.trim().to_lowercase())
-        .filter(|n| !n.is_empty())
-        .collect();
-    if !names.is_empty() {
-        return names;
-    }
-    for var in ["LOGNAME", "USER", "LNAME", "USERNAME"] {
-        if let Some(v) = std::env::var(var).ok().filter(|v| !v.is_empty()) {
-            return vec![v.to_lowercase()];
-        }
-    }
-    vec!["owner".into()]
-}
+pub(crate) use crate::needs_act::owner_names;
 
 pub(crate) fn valid_row_id(id: &str) -> bool {
     fleetd_infra::crypto::is_lower_hex_range(id, 12, 64)

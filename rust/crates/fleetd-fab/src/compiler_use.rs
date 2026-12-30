@@ -655,12 +655,15 @@ impl ScratchBook {
         }
     }
 
-    /// What a kind's runs say of its tmp (job_tmp::choose): the most its kept RAM tmps held (with placement.learned_scratch
-    /// on), and the size of one it filled no more than `hold_ms` ago.
+    /// What a kind's runs say of its tmp (job_tmp::choose): the most its kept RAM tmps held, the most
+    /// job_tmp::MEASURED_RUNS or more of its kept runs were read to need wherever their tmp was (both with
+    /// placement.learned_scratch on), and the size of one it filled no more than `hold_ms` ago.
     pub fn tmp_learned(&self, project: &str, repo: &str, kind: &str, now_ms: u64, hold_ms: u64) -> Learned {
         let filled = self.tmp_full.get(&(project.to_owned(), repo.to_owned(), kind.to_owned())).filter(|t| now_ms.saturating_sub(t.at_ms) < hold_ms);
-        let peak_bytes = self.kind_rows(project, repo, kind).flat_map(|r| &r.samples).filter_map(|s| s.tmp).map(|t| t.peak_bytes).max();
-        Learned { peak_bytes: peak_bytes.filter(|_| self.policy.learned_scratch), filled_mb: filled.map(|t| t.size_bytes / MIB) }
+        let tmps = || self.kind_rows(project, repo, kind).flat_map(|r| &r.samples).filter_map(|s| s.tmp).filter(|_| self.policy.learned_scratch);
+        let peak_bytes = tmps().filter(|t| t.size_bytes > 0).map(|t| t.peak_bytes).max();
+        let measured_bytes = tmps().map(|t| t.peak_bytes).max().filter(|_| tmps().count() >= crate::job_tmp::MEASURED_RUNS);
+        Learned { peak_bytes, filled_mb: filled.map(|t| t.size_bytes / MIB), measured_bytes }
     }
 
     pub fn same_mode(sample: &Sample, metric: Metric, target: ScratchTarget) -> bool {

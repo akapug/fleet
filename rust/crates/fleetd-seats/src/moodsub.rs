@@ -52,6 +52,10 @@ const DEFAULT_RECHECK_MESSAGE: &str = "The cure for pain:%(slug)s is in live rel
 const MEASURED: &str = ".measured";
 /// How long a seat's last `.measured` reading keeps the seat live (12h).
 const LIVE_MEASURED_S: f64 = 43_200.0;
+const ASK_WINDOW_S: f64 = 86_400.0;
+/// How many agents' asks `fleet q mood` names by name: the most ignored, then the most owed.
+const TOLD_SHOWN: usize = 5;
+const ASKS_SHOWN: usize = 8;
 
 /// Check-in staleness window: `mood.ask_every_s` + 1h grace (4h under the 3h default), falling back to
 /// `LIVE_MEASURED_S` when asks are off (`mood.ask_every_s <= 0`).
@@ -622,6 +626,25 @@ pub struct Flagged {
     pub pains: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AskFate {
+    /// Every ask the mark holds, however old.
+    pub asked: usize,
+    /// An ask with a check-in of the seat's own after it and before the next one.
+    pub answered: usize,
+    /// An unanswered ask under [`ASK_WINDOW_S`] old: the seat has had its day and no more, so it is still owed.
+    pub open: usize,
+    /// An unanswered ask of a day old or more, with no rest or sleep at the ask: the seat had its day and did not
+    /// answer. An ask under [`ASK_WINDOW_S`] old is open, however many turns its seat has taken since.
+    pub ignored: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AskRow {
+    pub fate: AskFate,
+    pub told: Vec<serde_json::Value>,
+}
+
 /// A live seat whose check-in is stale while the mood-ask rung's marks (`<key>.asked`) went unanswered: the ask is delivered inside the seat's prompt and nothing else escalates it.
 #[derive(Clone, Debug)]
 pub struct AskStale {
@@ -636,6 +659,7 @@ pub struct MoodState {
     pub said: Vec<(Value, f64)>,
     /// The last 24 hours' mood asks of each agent asked, one that rests, sleeps or is walled left out.
     pub asked: BTreeMap<String, Vec<f64>>,
+    pub fates: BTreeMap<String, AskRow>,
     pub counts: BTreeMap<i64, i64>,
     pub pain_seats: BTreeMap<String, Vec<String>>,
     /// When each `(slug, seat)` of `pain_seats` last named its pain: the check-in that carries the word.
@@ -881,11 +905,49 @@ fn refresh_with_cache(global: &Path, state_root: Option<&Path>, s: &Setting, now
     st.live.sort_by(|a, b| (a.checkin_at.is_some(), a.checkin_at.unwrap_or(0.0)).partial_cmp(&(b.checkin_at.is_some(), b.checkin_at.unwrap_or(0.0)))
         .unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.seat.cmp(&b.seat)));
     for seat in listed.iter().filter_map(|n| n.strip_suffix(".asked"))
-        .filter(|seat| !held_aside(global, seat, now) && !is_test(seat)) {
-        let mut asks = cache.asked_times(&mdir, Some(&listed_set), seat);
-        asks.retain(|a| now - a <= 86_400.0);
+        .filter(|seat| !held_aside(global, seat, now) && !is_test(seat) && crate::record::record_exists(seats_root, seat)) {
+        let mut all = cache.asked_times(&mdir, Some(&listed_set), seat);
+        if all.is_empty() {
+            continue;
+        }
+        all.sort_by(f64::total_cmp);
+        let mut fate = AskFate::default();
+        let mut asked_in_day = Vec::new();
+        for (i, ask) in all.iter().enumerate() {
+            let next = all.get(i + 1).copied().unwrap_or(f64::INFINITY);
+            // Answered: a check-in of the seat's own after the ask and before the next one, as the ledger spells it
+            // (a seat's own `.json` is its last check-in, and its own history row is the one that follows it).
+            let answered = history.iter()
+                .any(|(_, (row, at))| row.get("seat").and_then(Value::as_str).is_some_and(|s| s.eq_ignore_ascii_case(seat))
+                                      && *at >= *ask && *at < next)
+                || cache.own_report_direct(&mdir, seat).is_some_and(|(report, is_system)| {
+                    !is_system && report.at >= *ask && report.at < next
+                });
+            let fate_row = if answered {
+                fate.answered += 1;
+                "answered"
+            } else if now - *ask < ASK_WINDOW_S {
+                // Younger than a day it is still owed: the brief's own reading (an ask under 24 h with no answer is
+                // open), and a seat that has finished its turn is not thereby called ignoring.
+                fate.open += 1;
+                "open"
+            } else if held_aside(global, seat, now)
+                || rest_at(global, seat).is_some_and(|rest| *ask <= rest) {
+                fate.open += 1;
+                "owed: at rest"
+            } else {
+                fate.ignored += 1;
+                "ignored"
+            };
+            asked_in_day.push((ask, fate_row));
+        }
+        fate.asked = all.len();
+        asked_in_day.sort_by(|a, b| (b.1 == "ignored").cmp(&(a.1 == "ignored")).then_with(|| b.0.total_cmp(a.0)));
+        let told: Vec<_> = asked_in_day.iter().take(ASKS_SHOWN)
+            .map(|(at, why)| json!({"at": (*at).round(), "why": why})).collect();
+        st.fates.insert(seat.to_owned(), AskRow { fate, told });
+        let asks = all.iter().copied().filter(|a| now - a <= ASK_WINDOW_S).collect::<Vec<_>>();
         if !asks.is_empty() {
-            asks.sort_by(f64::total_cmp);
             st.asked.insert(seat.to_owned(), asks);
         }
     }
@@ -2628,7 +2690,7 @@ impl Body for Projection {
         // Print EVERY field the subscription's key reads (counts, pain seats, low ratings, flagged seats, unanswered
         // asks): a fold where only an omitted field moved once answered Unchanged and never woke `fire`.
         let rel = live_release(&self.shared.global, &self.shared.seams.setting).map(|(c, _)| c);
-        let print = format!("{:?}|{:?}|{:?}|{:?}|{:?}|{rel:?}", st.counts, st.pain_seats, st.low_ratings, st.flagged, st.ask_stale);
+        let print = format!("{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{rel:?}", st.counts, st.pain_seats, st.low_ratings, st.flagged, st.ask_stale, st.fates);
         if self.last.as_deref() == Some(print.as_str()) {
             return Outcome::Unchanged;
         }
@@ -2675,6 +2737,16 @@ impl Shared {
     fn number(&self, st: &MoodState, now: f64) -> Value {
         const WINDOW_S: f64 = 86_400.0;
         let (mut asked, mut answered) = (0u64, 0u64);
+        let (mut open, mut ignored) = (0u64, 0u64);
+        let told: Vec<Value> = st.fates.iter().filter(|(seat, _)| !self.cannot_answer(seat, now))
+            .map(|(seat, row)| {
+                let fate = row.fate;
+                (asked, answered, open, ignored) =
+                    (asked + fate.asked as u64, answered + fate.answered as u64, open + fate.open as u64, ignored + fate.ignored as u64);
+                json!({"seat": seat, "asked": fate.asked, "answered": fate.answered, "open": fate.open,
+                       "ignored": fate.ignored, "asks": row.told})
+            }).collect();
+        let (mut asked_in_window, mut answered_in_window) = (0u64, 0u64);
         let mut programs: BTreeMap<String, (u64, u64)> = BTreeMap::new();
         for (seat, asks) in &st.asked {
             // Answered: a check-in of the seat's own after the ask and before the next one.
@@ -2685,7 +2757,7 @@ impl Shared {
                 .filter(|(i, a)| own.iter().any(|t| *t >= a.floor() && *t <= asks.get(i + 1).copied().unwrap_or(now)))
                 .count() as u64;
             let a = asks.len() as u64;
-            (asked, answered) = (asked + a, answered + n);
+            (asked_in_window, answered_in_window) = (asked_in_window + a, answered_in_window + n);
             let record = crate::record::record_read(&self.state_root, seat).ok().flatten();
             let entry = programs.entry(program_of(record.as_ref())).or_default();
             *entry = (entry.0 + a, entry.1 + n);
@@ -2732,7 +2804,13 @@ impl Shared {
                    "lead_told_at": lead_told_at})
         }).collect();
         let unhappy_now = unhappy.len() as u64;
-        json!({"at": now.round(), "window_s": WINDOW_S, "asked": asked, "answered": answered, "rated": rated, "fives": fives,
+        let mut told = told;
+        told.sort_by(|a, b| b["ignored"].as_u64().unwrap_or(0).cmp(&a["ignored"].as_u64().unwrap_or(0))
+            .then_with(|| b["open"].as_u64().unwrap_or(0).cmp(&a["open"].as_u64().unwrap_or(0)))
+            .then_with(|| a["seat"].as_str().unwrap_or("").cmp(b["seat"].as_str().unwrap_or(""))));
+        told.truncate(TOLD_SHOWN);
+        json!({"at": now.round(), "window_s": WINDOW_S, "asked": asked, "answered": answered, "open": open, "ignored": ignored,
+               "window_asked": asked_in_window, "window_answered": answered_in_window, "told": told, "rated": rated, "fives": fives,
                "fives_share": (rated > 0).then(|| (fives as f64 / rated as f64 * 100.0).round() / 100.0),
                "unhappy_now": unhappy_now,
                "unhappy_without_help": unhelped,
@@ -2757,7 +2835,21 @@ fn number_lines(v: &Value, now: f64) -> Vec<String> {
     } else {
         format!("{unhappy_n} unhappy now (all helped)")
     };
-    let mut out = vec![format!("  last 24 h: asked {}, answered {}; {fives} of {rated} ratings were a 5{pct}; {sad}", n("asked"), n("answered"))];
+    let mut out = vec![format!("  asked {}, answered {}, open {} (owed, no turn since), ignored {}; in the last 24 h: asked {}, answered {}; {fives} of {rated} ratings were a 5{pct}; {sad}",
+                               n("asked"), n("answered"), n("open"), n("ignored"), n("window_asked"), n("window_answered"))];
+    let ignored = v["told"].as_array().into_iter().flatten()
+        .filter(|t| t["ignored"].as_u64().unwrap_or(0) > 0)
+        .map(|t| {
+            let asks = t["asks"].as_array().into_iter().flatten()
+                .filter(|a| a["why"].as_str() == Some("ignored"))
+                .map(|a| ago(now - a["at"].as_f64().unwrap_or(now))).collect::<Vec<_>>();
+            format!("@{} ({} ignored, {} owed{})", t["seat"].as_str().unwrap_or("?"), t["ignored"].as_u64().unwrap_or(0),
+                    t["open"].as_u64().unwrap_or(0),
+                    if asks.is_empty() { String::new() } else { format!(", the asks {} ago", asks.join(", ")) })
+        }).collect::<Vec<_>>();
+    if !ignored.is_empty() {
+        out.push(format!("  asks ignored: {}", ignored.join(", ")));
+    }
     for u in v["unhappy"].as_array().into_iter().flatten() {
         out.push(format!("  unhappy: @{} ({}/5) for {}, helped by @{}: {}", u["seat"].as_str().unwrap_or("?"), u["rating"],
                          ago(now - u["since"].as_f64().unwrap_or(now)), u["helper"].as_str().unwrap_or("nobody"),
@@ -3782,6 +3874,142 @@ mod sub_cache_tests {
         assert_eq!(asked, ["real-seat"], "TEST stand-ins must be excluded from stale mood asks: {asked:?}");
         assert_eq!(st.asked.keys().map(String::as_str).collect::<Vec<_>>(), ["real-seat"],
                    "TEST stand-ins leave number()'s asks too: {:?}", st.asked.keys().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: reached-people: a seat past its day with no answer stands unseen when the number leaves a gap.
+    #[test]
+    fn a_seat_with_no_reading_is_ignored_past_the_day() {
+        let now = 1_798_650_000.0;
+        let root = std::env::temp_dir().join(format!("moodsub-noreading-17683-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mdir = root.join(".state/seat-mood");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        for seat in ["young-seat", "old-seat"] {
+            std::fs::write(root.join(format!("seats/{seat}.json")), json!({"seat": seat, "title": "worker"}).to_string()).unwrap();
+        }
+        // No `.measured` file at all: a seat on another computer, or one whose hooks write no reading.
+        std::fs::write(mdir.join("young-seat.asked"),
+                       json!({"seat": "young-seat", "at": now - 3600.0, "asks": [now - 3600.0]}).to_string()).unwrap();
+        std::fs::write(mdir.join("old-seat.asked"),
+                       json!({"seat": "old-seat", "at": now - 100_000.0, "asks": [now - 100_000.0]}).to_string()).unwrap();
+
+        let setting: Setting = Arc::new(|_k: &str| Value::Null);
+        let shared = Shared::new(&root, &root, None, Seams { setting, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default());
+        let st = shared.refresh(now);
+        let fate = |seat: &str| { let f = st.fates[seat].fate; (f.asked, f.answered, f.open, f.ignored) };
+        assert_eq!(fate("young-seat"), (1, 0, 1, 0), "an ask under the day is still owed: {:?}", st.fates);
+        assert_eq!(fate("old-seat"), (1, 0, 0, 1), "past the day with no answer and no rest, it is ignored: {:?}", st.fates);
+        let said = number_lines(&shared.number(&st, now), now).join("\n");
+        assert!(said.contains("@old-seat"), "the ignored agent is named with the age of its ask: {said}");
+        assert!(!said.contains("@young-seat"), "an ask under the day is not named as ignoring: {said}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: reached-people: an agent woken in its sleep is not there to answer, so its asks are owed, never ignoring.
+    #[test]
+    fn an_ask_before_the_seats_wake_is_owed_not_ignored() {
+        let now = 1_798_650_000.0;
+        let root = std::env::temp_dir().join(format!("moodsub-wake-15813-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mdir = root.join(".state/seat-mood");
+        std::fs::create_dir_all(&mdir).unwrap();
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        std::fs::write(root.join("seats/asleep-seat.json"),
+                       json!({"seat": "asleep-seat", "title": "worker", "started_at": now - 3600.0}).to_string()).unwrap();
+        // Asked 5 h ago, while the seat was asleep: it woke an hour ago and has taken a turn since.
+        std::fs::write(mdir.join("asleep-seat.asked"),
+                       json!({"seat": "asleep-seat", "at": now - 18_000.0, "asks": [now - 18_000.0]}).to_string()).unwrap();
+        std::fs::write(mdir.join("asleep-seat.measured"),
+                       json!({"state": "flowing", "score": 0, "cause": "none", "seat": "asleep-seat", "at": now - 600.0}).to_string()).unwrap();
+
+        let setting: Setting = Arc::new(|_k: &str| Value::Null);
+        let shared = Shared::new(&root, &root, None, Seams { setting, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default());
+        let st = shared.refresh(now);
+        let fate = st.fates["asleep-seat"].fate;
+        assert_eq!((fate.asked, fate.answered, fate.ignored, fate.open), (1, 0, 0, 1),
+                   "an ask at or before the seat's last wake fell into a sleep it was not there to answer");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// danger: reached-people: an agent asked and never answered stands unseen when the number leaves a gap.
+    #[test]
+    fn the_mood_number_tells_an_ignored_ask_from_one_still_open() {
+        let now = 1_798_650_000.0;
+        let root = std::env::temp_dir().join(format!("moodsub-told-17683-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mdir = root.join(".state/seat-mood");
+        std::fs::create_dir_all(&mdir).unwrap();
+        let rest_dir = root.join(".state/seat-rest");
+        std::fs::create_dir_all(&rest_dir).unwrap();
+        std::fs::create_dir_all(root.join("seats")).unwrap();
+        for seat in ["told-answered", "told-open", "told-ignored", "told-resting"] {
+            std::fs::write(root.join(format!("seats/{seat}.json")), json!({"seat": seat, "title": "worker"}).to_string()).unwrap();
+        }
+        let marks = |seat: &str, asks: &[f64]| {
+            std::fs::write(mdir.join(format!("{seat}.asked")),
+                          json!({"seat": seat, "at": asks.last().copied().unwrap_or(now), "asks": asks}).to_string()).unwrap();
+        };
+        // A rest that still stands: the seat is not there to answer, so its silence is no ignoring.
+        let resting = |seat: &str, at: f64| {
+            std::fs::write(rest_dir.join(format!("{seat}.json")),
+                           json!({"v": 1, "seat": seat, "by": "owner", "because": "away", "at": at, "until": Value::Null}).to_string()).unwrap();
+        };
+        // Four agents, one of each kind: answered, owed, ignored, and resting.
+        marks("told-answered", &[now - 7200.0, now - 3600.0]);
+        marks("told-open", &[now - 36_000.0, now - 7200.0]);
+        marks("told-ignored", &[now - 90_000.0, now - 7200.0]);
+        marks("told-resting", &[now - 90_000.0, now - 7200.0]);
+        resting("told-resting", now - 86_400.0);
+        // The ledger holds the answer with its time: an answer row is what makes an ask answered.
+        let answers = [
+            // Both asks answered: 30 minutes after the first, an hour after the second.
+            ("told-answered", now - 5400.0),
+            ("told-answered", now - 1800.0),
+            // Asked 10 h ago and answered 9 h ago; asked again 2 h ago with no answer, so that ask is owed.
+            ("told-open", now - 32_400.0),
+        ];
+        std::fs::write(root.join(".state/seat-mood.jsonl"),
+                       answers.iter().map(|(seat, at)| format!("{}\n", json!({"seat": seat, "word": "steady", "at": at})))
+                           .collect::<String>()).unwrap();
+
+        let setting: Setting = Arc::new(|_k: &str| Value::Null);
+        let shared = Shared::new(&root, &root, None, Seams { setting, relaunch: None, tell: None, rows: None, lands: None, stood_down: None }, MoodDoors::default());
+        let st = shared.refresh(now);
+        let number = shared.number(&st, now);
+        let told = |seat: &str| number["told"].as_array().into_iter().flatten()
+            .find(|t| t["seat"].as_str() == Some(seat)).cloned().unwrap_or(Value::Null);
+        assert_eq!(told("told-answered")["asked"], json!(2));
+        assert_eq!(told("told-answered")["answered"], json!(2), "a check-in of its own after the ask answers it");
+        assert_eq!(told("told-answered")["open"], json!(0));
+        assert_eq!(told("told-open")["open"], json!(1), "asked 2 h ago with no answer: the ask is still owed");
+        assert_eq!(told("told-open")["ignored"], json!(0));
+        assert_eq!(told("told-ignored")["ignored"], json!(1),
+                   "25 h old with no answer: ignored, and named, while the 2 h ask of the same seat is still owed");
+        assert_eq!(told("told-ignored")["open"], json!(1));
+        let why = |seat: &str| st.fates[seat].told.iter()
+            .map(|a| (a["at"].as_f64().unwrap_or(0.0) as u64, a["why"].as_str().unwrap_or("?").to_owned())).collect::<Vec<(u64, String)>>();
+        assert_eq!(why("told-ignored"),
+                   vec![(now as u64 - 90_000, "ignored".to_owned()), (now as u64 - 7200, "open".to_owned())],
+                   "every ask is shown with what became of it: {:?}", why("told-ignored"));
+        assert!(!st.fates.contains_key("told-resting"),
+                "a seat at rest is not there to answer, so it is never counted as ignoring: {:?}", st.fates.keys());
+        assert!(number["told"].as_array().is_none_or(|t| !t.iter().any(|row| row["seat"].as_str() == Some("told-resting"))),
+                "a seat at rest leaves the number, as before: {number}");
+        assert_eq!(number["asked"], json!(6), "every ask the ledger holds, not only the last 24 h");
+        assert_eq!(number["answered"], json!(3));
+        assert_eq!(number["open"], json!(2));
+        assert_eq!(number["ignored"], json!(1));
+        assert_eq!(number["window_asked"], json!(5), "the two the number knew, over the last 24 h alone (the ask 25 h old is out of it)");
+        assert_eq!(number["window_answered"], json!(3));
+        assert_eq!(number["asked"], number["answered"].as_u64().unwrap() + number["open"].as_u64().unwrap() + number["ignored"].as_u64().unwrap(),
+                   "asked is answered plus open plus ignored, so the number cannot leave a gap");
+        let said = number_lines(&number, now).join("\n");
+        assert!(said.contains("ignored 1"), "{said}");
+        assert!(said.contains("@told-ignored"), "the agents whose asks were ignored are named: {said}");
+        assert!(said.contains("1d"), "the age of the ignored ask is said: {said}");
+        assert!(!said.contains("@told-open"), "an ask still owed is not named as ignored: {said}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -12,8 +12,39 @@ pub const WRITE: [&str; 2] = ["multi-pack-index", "write"];
 
 pub type Git<'a> = &'a dyn Fn(&Path, &[&str]) -> Result<String, String>;
 
+const COMMON: [&str; 3] = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+
+/// One step's witness and its scan both need the common directory. Reuse Git's answer
+/// once for unchanged primary checkouts only. Never memoize errors, pack contents or writes.
+#[derive(Default)]
+pub(crate) struct PackLook(std::cell::RefCell<std::collections::HashMap<PathBuf, [fleetd_infra::filecache::FileStamp; 3]>>);
+
+impl PackLook {
+    pub(crate) fn git(&self, repo: &Path, args: &[&str]) -> Result<String, String> {
+        use fleetd_infra::filecache::FileStamp;
+        if args != COMMON { return crate::gc_loop::run_git(repo, args); }
+        let dot = repo.join(".git");
+        let stamp = || {
+            let dir = fs::symlink_metadata(&dot).ok()?;
+            if !dir.is_dir() || !matches!(fs::symlink_metadata(dot.join("commondir")), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+                return None;
+            }
+            Some([FileStamp::from_meta(&dir), FileStamp::of_file(&dot.join("config"))?, FileStamp::of_file(&dot.join("HEAD"))?])
+        };
+        let Some(before) = stamp() else { return crate::gc_loop::run_git(repo, args) };
+        if self.0.borrow_mut().remove(repo) == Some(before) {
+            return Ok(dot.to_string_lossy().into_owned());
+        }
+        let answer = crate::gc_loop::run_git(repo, args)?;
+        if Path::new(answer.trim()) == dot && stamp() == Some(before) {
+            self.0.borrow_mut().insert(repo.to_owned(), before);
+        }
+        Ok(answer)
+    }
+}
+
 pub fn pack_dir(repo: &Path, git: Git) -> Result<PathBuf, String> {
-    let common = git(repo, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let common = git(repo, &COMMON)?;
     Ok(PathBuf::from(common.trim()).join("objects").join("pack"))
 }
 

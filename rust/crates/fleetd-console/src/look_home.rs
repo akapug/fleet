@@ -38,6 +38,8 @@ pub(crate) struct Going {
     pub open: Option<String>,
     /// Why it cannot go on, and since when; drawn.
     pub trouble: Option<String>,
+    /// The press that starts it again, drawn, where its program ended and nobody stopped it.
+    pub acts: String,
     /// The helper places it leaves free while tasks wait, where that is so.
     pub idle: Option<String>,
     pub promises: Vec<(String, String)>,
@@ -106,6 +108,7 @@ pub(crate) fn going(agents: &[Going], seats: &serde_json::Value) -> String {
         let words = if a.words.is_empty() { String::new() } else { format!("<span{class}>{}</span>", esc(&a.words)) };
         let _ = write!(out, "<div class=\"go\">{}<a class=\"open\" href=\"{door}#write\"><b>{}</b><small>{age}</small>{words}</a>{}", a.mood, esc(&a.seat), a.answer());
         if let Some(why) = &a.trouble { let _ = write!(out, "<p class=\"bad\">{why}</p>"); }
+        if !a.acts.is_empty() { let _ = write!(out, "<p class=\"ag-act\">{}</p>", a.acts); }
         if let Some(idle) = &a.idle { let _ = write!(out, "<p class=\"idle\">{}</p>", esc(idle)); }
         if !a.promises.is_empty() {
             let items: Vec<String> = a

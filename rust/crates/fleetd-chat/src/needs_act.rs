@@ -200,9 +200,7 @@ pub fn stalebot_sweep(row: &Row) -> bool {
 
 /// `declared_fyi`: the poster TYPED it FYI past its leading mentions/tags.
 pub fn declared_fyi(row: &Row) -> bool {
-    let Some(text) = text_of(row) else { return false };
-    let lead = lead_tokens(text);
-    has_tag(&lead, "FYI") || text[lead.len()..].starts_with(FYI_LEAD)
+    text_of(row).is_some_and(crate::address::declared_fyi)
 }
 
 /// `own_fyi_declaration`: the poster's OWN `[FYI]` tag, not a pasted lead.
@@ -317,7 +315,7 @@ pub fn friction_report(row: &Row, names: &[String]) -> Option<bool> {
     let body = text[lead.len()..].strip_prefix(FYI_LEAD)?;
     if !friction_body(body) { return None; }
     if let Some(owner) = owner_of(body) { return Some(names_match(&owner, names.iter())); }
-    Some(lead.is_empty() || mentions_any(text, names))
+    Some(lead.is_empty() || crate::address::mentions_any(text, names))
 }
 
 /// `_FRICTION` (`(?:fleet friction|seat pain): .*\btask/\d+`, DOTALL): the pilot's report body.
@@ -368,7 +366,7 @@ fn stamped_elsewhere(settings: &Settings, row: &Row, names: &[String]) -> bool {
         return false;
     }
     addrs.iter().all(|a| a.as_object().is_some_and(|a| addr_resolved(a, false) && !addr_matches(a, names)))
-        && !mentions_any(text, names)
+        && !crate::address::mentions_any(text, names)
 }
 
 /// Does `text` (outside code spans and quotes) ask `role` directly: `@<role>` / `@<role>s`, or when the row's
@@ -380,7 +378,7 @@ fn asks_role(clean: &str, raw_text: &str, role: &str) -> bool {
         return false;
     }
     let plural = format!("{role}s");
-    if mentions(clean, &role) || mentions(clean, &plural) {
+    if crate::address::mentions(clean, &role) || crate::address::mentions(clean, &plural) {
         return true;
     }
     if !crate::address::addressed_tokens(raw_text).is_empty() {
@@ -453,14 +451,14 @@ pub fn for_seat_at_boundary(settings: &Settings, row: &Row, room: &str, names: &
     let Some(text) = text_of(row) else {
         return !fleetd_infra::chat_lead::is_foreign(row);
     };
-    if mentions_any(text, names)
+    if crate::address::mentions_any(text, names)
         || crate::deliverable::parent_addressed(row, names)
         || is_broadcast(settings, row, text)
     {
         return true;
     }
     let clean = strip_code_spans(text);
-    if mentions(&clean, "here") {
+    if crate::address::mentions(&clean, "here") {
         return true;
     }
     let named = |w: &str| names_match(w.trim_end_matches('.'), names.iter());
@@ -468,38 +466,6 @@ pub fn for_seat_at_boundary(settings: &Settings, row: &Row, room: &str, names: &
         return true;
     }
     role.is_some_and(|r| asks_role(&clean, text, r))
-}
-
-/// `mentions_any(text, names)`: does the text @-name one of `names`, outside code spans?
-pub fn mentions_any(text: &str, names: &[String]) -> bool {
-    if text.is_empty() || names.is_empty() { return false; }
-    let clean = strip_code_spans(text);
-    names.iter().any(|n| !n.is_empty() && mentions(&clean, n))
-}
-
-pub fn mentions(clean: &str, seat: &str) -> bool {
-    if clean.is_empty() || seat.is_empty() { return false; }
-    let t: Vec<char> = clean.chars().collect();
-    let seat_low = seat.to_lowercase();
-    let want_len = seat_low.chars().count();
-    let child = !seat.contains('/');
-    (0..t.len()).any(|i| {
-        if t[i] != '@' || t.len() < i + 1 + want_len { return false; }
-        if t[i + 1..i + 1 + want_len].iter().collect::<String>().to_lowercase() != seat_low { return false; }
-        let mut end = i + 1 + want_len;
-        // `(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?`: a child address is the same seat's.
-        if child && t.get(end) == Some(&'/') && t.get(end + 1).is_some_and(char::is_ascii_alphanumeric) {
-            end += 1;
-            while t.get(end).is_some_and(|c| is_ident_char(*c)) { end += 1; }
-        }
-        // `(?![A-Za-z0-9_/`-]|\.[A-Za-z0-9_`-])`: a full stop ends a sentence, not a name.
-        match t.get(end) {
-            None => true,
-            Some(&c) if c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '\u{60}' | '-') => false,
-            Some('.') => !t.get(end + 1).is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\u{60}' | '-')),
-            _ => true,
-        }
-    })
 }
 
 /// `addresses`: does the row ADDRESS this seat? A DM to it, a reply, a reaction, an @mention, an @all, an addressee stamp.
@@ -514,7 +480,7 @@ pub fn addresses(settings: &Settings, row: &Row, names: &[String]) -> bool {
         let Some(a) = a.as_object() else { return true };
         if addr_matches(a, names) { return true; }
     }
-    mentions_any(text, names)
+    crate::address::mentions_any(text, names)
 }
 
 /// `sealed_form`: RING, FILE or LEAVE for a row whose door sealed its form; `None` for every other row.
@@ -584,7 +550,7 @@ fn clear_ask(_settings: &Settings, text: &str, names: &[String]) -> bool {
         words.imperative(&first, rest)
     };
     let clean = strip_code_spans(text);
-    if !mentions_any(text, names) { return opens_with_verb(&clean); }
+    if !crate::address::mentions_any(text, names) { return opens_with_verb(&clean); }
     clean.match_indices('@').any(|(at, _)| {
         let after = clean[at + 1..].split('@').next().unwrap_or_default();
         let this = &clean[at..at + 1 + after.len()];
@@ -653,7 +619,7 @@ fn only_spoken(sentence: &str, names: &[String]) -> bool {
     sentence.match_indices('@').all(|(at, _)| {
         let tail = sentence[at + 1..].split('@').next().unwrap_or_default();
         let this = &sentence[at..at + 1 + tail.len()];
-        if !names.iter().any(|n| mentions(this, n)) {
+        if !names.iter().any(|n| crate::address::mentions(this, n)) {
             return true;
         }
         let after = sentence[at + 1..].trim_start_matches(|c| is_ident_char(c) || c == '/');
@@ -693,7 +659,7 @@ pub fn spoken_about(row: &Row, names: &[String]) -> bool {
     !lead.is_empty()
         && !lead.iter().any(|t| crate::address::is_broadcast(&format!("@{t}")))
         && !crate::address::lead_names_match(&lead, names)
-        && mentions_any(text, names)
+        && crate::address::mentions_any(text, names)
         && !order_beside(&clean, names)
         && crate::ownerorder::sentences(&clean).iter().all(|s| only_spoken(s, names))
 }
@@ -742,7 +708,7 @@ pub fn named_report(settings: &Settings, row: &Row, room: &str, names: &[String]
     let Some(text) = text_of(row) else { return false };
     !room.starts_with(crate::store::DM_PREFIX)
         && may_hold(settings, row, names)
-        && (mentions_any(text, names) || crate::deliverable::pair_row(settings, row, room, names))
+        && (crate::address::mentions_any(text, names) || crate::deliverable::pair_row(settings, row, room, names))
         && !crate::store::is_service_name(settings, &from_str(row))
         && only_tells(settings, row, room, names)
 }
@@ -915,28 +881,6 @@ mod tests {
             "a fact is filed for the seat it addresses"
         );
         assert!(!needs_act(&s, &fact, &names()));
-    }
-
-    #[test]
-    fn a_mention_is_a_whole_name() {
-        assert!(mentions("@seat-b go", "seat-b"));
-        assert!(
-            !mentions("@seat-b2 go", "seat-b"),
-            "a longer name is another seat"
-        );
-        assert!(!mentions("@seat-b-extra go", "seat-b"));
-        assert!(
-            mentions("tell @seat-b. now", "seat-b"),
-            "a full stop ends a sentence, not a name"
-        );
-        assert!(
-            !mentions("tell @seat-b.keeper now", "seat-b"),
-            "a dotted child is another name"
-        );
-        assert!(
-            mentions("@seat-b/child go", "seat-b"),
-            "a child address is the canonical parent's"
-        );
     }
 
     #[test]

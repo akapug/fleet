@@ -12,6 +12,11 @@ const button = (text, press) => {
   b.style.cssText = "font:inherit;background:none;cursor:pointer;margin:8px 8px 0 0";
   return b;
 };
+const link = (text, href) => {
+  const a = Object.assign(document.createElement("a"), { className: "button", href, textContent: text, rel: "noreferrer" });
+  a.style.cssText = "margin:8px 8px 0 0";
+  return a;
+};
 const show = (text, ...presses) => {
   if (over() || chat()) return;
   away();
@@ -35,5 +40,8 @@ addEventListener("beforeinstallprompt", (e) => {
 if (/iPhone|iPod|iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1)) {
   const elsewhere = !/Safari\//.test(ua) || /CriOS|FxiOS|EdgiOS|OPiOS|GSA|FBAN|FBAV|Instagram/.test(ua);
   show((elsewhere ? "Open this page in Safari. Then press " : "Press ") + HOME_STEPS + ".");
+} else if (!window.isSecureContext) {
+  const secure = document.body.dataset.secure;
+  if (secure) show("This address is not secure, so your browser cannot add fleet from it.", link("Open the secure page", secure + location.pathname + location.search));
 }
 })();

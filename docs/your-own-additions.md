@@ -45,7 +45,7 @@ fleet store add premise "my-rule | Run the tests before you say a change works. 
   --source "me, today: run the tests before you say a change works"
 ```
 
-`--source` says whose word the rule is and when; without it `add` refuses, and nothing is written.
+`--source` says whose word the rule is and when; for a new premise, under the default `store.premise_warrant` (`refuse`), `add` refuses without it and nothing is written (when `store.premise_warrant` is set to `report`, the premise is written with a note instead, and updating an existing premise is not refused).
 
 That writes `~/.fleet/_global/premises/prior-my-rule.md`, and it stays through an update. An agent, or you, reads it with
 `fleet store get premise:my-rule`. On a fresh install Fleet does not show it to agents by itself: `inject.enabled`, which

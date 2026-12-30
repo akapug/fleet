@@ -62,7 +62,7 @@ impl OwnerRow {
             line: m.get("place").and_then(|p| Some((PathBuf::from(p.get("file")?.as_str()?), p.get("offset")?.as_u64()?))),
             console: m.get("place").and_then(|p| p.get("room")).and_then(Value::as_str).map(str::to_owned),
             device: match m.get("device").and_then(Value::as_str) {
-                Some(d) if d == SentFrom::Hub.word() => Some("the hub itself".to_owned()),
+                Some(d) if d == SentFrom::Hub.word() => Some("the computer fleet runs on".to_owned()),
                 _ => m.get("device_name").and_then(Value::as_str).map(str::to_owned),
             },
             private: fleetd_infra::ownerwords::private(m),

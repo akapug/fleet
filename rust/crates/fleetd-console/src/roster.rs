@@ -5,6 +5,7 @@ use crate::backing::{
     open_read, read_cached_append_tail_bytes, read_cached_bounded_bytes, read_tail_unheld, settled_dir_stamp,
     settled_file_stamp, FileStamp, PageData, ReadError,
 };
+use crate::byte_cache::ByteCache;
 use crate::seat_walk::{ChildCensus, RosterSources};
 use fleetd_chat::store::{seat_key, ChatStore};
 use fleetd_infra::time::UtcTimestamp;
@@ -778,30 +779,34 @@ struct CachedRulesFile {
     file_len: u64,
     events: VecDeque<RuleEvent>,
     trailing: Option<RuleEvent>,
-    last_used: u64,
-    approx_bytes: usize,
 }
 
 impl CachedRulesFile {
-    fn recompute_approx_bytes(&mut self, path: &Path) {
+    fn approx_bytes(&self, path: &Path) -> usize {
         let ev_bytes: usize = self.events.iter().map(RuleEvent::approx_bytes).sum();
         let tr_bytes = self.trailing.as_ref().map_or(0, RuleEvent::approx_bytes);
-        self.approx_bytes = path
+        path
             .as_os_str()
             .len()
             .saturating_add(ev_bytes)
             .saturating_add(tr_bytes)
-            .saturating_add(std::mem::size_of::<Self>());
+            .saturating_add(std::mem::size_of::<Self>())
     }
 }
 
-#[derive(Default)]
 struct RulesFileCache {
-    tick: u64,
-    bytes: usize,
-    files: HashMap<PathBuf, CachedRulesFile>,
+    cache: ByteCache<PathBuf, CachedRulesFile>,
     /// The always-on rules of a store by the state of all its files ([`always_rows`]).
     always: HashMap<u64, Vec<AlwaysRow>>,
+}
+
+impl RulesFileCache {
+    fn new(max_files: usize, max_bytes: usize) -> Self {
+        Self {
+            cache: ByteCache::new(max_files, max_bytes),
+            always: HashMap::new(),
+        }
+    }
 }
 
 /// A live always-on rule: its id, when it was written, the project it is for (`*`: every one) and until when it holds.
@@ -831,51 +836,7 @@ fn always_rows(global_dir: &Path, project: Option<&str>, now: f64) -> Vec<Always
 
 impl RulesFileCache {
     fn remove_path(&mut self, path: &Path) {
-        if let Some(old) = self.files.remove(path) {
-            self.bytes = self.bytes.saturating_sub(old.approx_bytes);
-        }
-    }
-
-    fn evict_over_budget(&mut self, keep: Option<&Path>) {
-        while self.files.len() > RULES_CACHE_MAX_FILES || self.bytes > RULES_CACHE_MAX_BYTES {
-            let oldest = self
-                .files
-                .iter()
-                .filter(|(k, _)| keep.is_none_or(|p| k.as_path() != p))
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-                .or_else(|| {
-                    self.files
-                        .iter()
-                        .min_by_key(|(_, e)| e.last_used)
-                        .map(|(k, _)| k.clone())
-                });
-            let Some(victim) = oldest else { break };
-            self.remove_path(&victim);
-        }
-    }
-
-    fn insert_entry(&mut self, path: PathBuf, entry: CachedRulesFile) {
-        if entry.approx_bytes > RULES_CACHE_MAX_BYTES {
-            self.remove_path(&path);
-            return;
-        }
-        self.remove_path(&path);
-        while self.files.len() >= RULES_CACHE_MAX_FILES
-            || self.bytes.saturating_add(entry.approx_bytes) > RULES_CACHE_MAX_BYTES
-        {
-            let Some(oldest) = self
-                .files
-                .iter()
-                .min_by_key(|(_, e)| e.last_used)
-                .map(|(k, _)| k.clone())
-            else {
-                break;
-            };
-            self.remove_path(&oldest);
-        }
-        self.bytes = self.bytes.saturating_add(entry.approx_bytes);
-        self.files.insert(path, entry);
+        self.cache.remove(path);
     }
 }
 
@@ -892,7 +853,7 @@ static RULES_CACHE: OnceLock<Mutex<RulesFileCache>> = OnceLock::new();
 
 fn rules_cache() -> &'static Mutex<RulesFileCache> {
     RULES_CACHE.get_or_init(|| {
-        Mutex::new(RulesFileCache::default())
+        Mutex::new(RulesFileCache::new(RULES_CACHE_MAX_FILES, RULES_CACHE_MAX_BYTES))
     })
 }
 
@@ -1030,7 +991,7 @@ fn read_cached_rules_file(
             let mut guard = rules_cache().lock().unwrap_or_else(|p| p.into_inner());
             let mut hit = false;
             let mut next_resume = None;
-            if let Some(entry) = guard.files.get(path) {
+            if let Some(entry) = guard.cache.peek(path) {
                 if entry.dev == sdev && entry.ino == sino && entry.file_len == slen && entry.mtime == smtime {
                     hit = true;
                 } else if attempt == 0
@@ -1044,10 +1005,7 @@ fn read_cached_rules_file(
                 }
             }
             if hit {
-                guard.tick = guard.tick.saturating_add(1);
-                let tick = guard.tick;
-                if let Some(entry) = guard.files.get_mut(path) {
-                    entry.last_used = tick;
+                if let Some(entry) = guard.cache.get(path) {
                     metrics.cache_hits += 1;
                     fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
                     return;
@@ -1116,29 +1074,27 @@ fn read_cached_rules_file(
         let new_file_len = seek_off.saturating_add(buf.len() as u64);
 
         let mut guard = rules_cache().lock().unwrap_or_else(|p| p.into_inner());
-        guard.tick = guard.tick.saturating_add(1);
-        let tick = guard.tick;
         if let Some(eoff) = incremental {
-            if let Some(entry) = guard.files.get_mut(path) {
+            if let Some(entry) = guard.cache.peek(path) {
                 if entry.dev == fdev && entry.ino == fino && entry.offset == eoff {
-                    let old_bytes = entry.approx_bytes;
-                    entry.events.extend(new_events);
-                    entry.trailing = trailing;
-                    entry.offset = new_offset;
-                    entry.file_len = new_file_len;
-                    entry.mtime = fmtime;
-                    entry.last_used = tick;
-                    trim_rules_entry(entry, floor);
-                    entry.recompute_approx_bytes(path);
-                    let new_bytes = entry.approx_bytes;
-                    fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
-                    guard.bytes = guard.bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-                    guard.evict_over_budget(Some(path));
+                    guard.cache.update_in_place(path, |entry| {
+                        entry.events.extend(new_events);
+                        entry.trailing = trailing;
+                        entry.offset = new_offset;
+                        entry.file_len = new_file_len;
+                        entry.mtime = fmtime;
+                        trim_rules_entry(entry, floor);
+                        entry.approx_bytes(path)
+                    });
+                    if let Some(entry) = guard.cache.get(path) {
+                        fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
+                    }
                     return;
                 }
                 if entry.dev == fdev && entry.ino == fino && entry.file_len >= new_file_len {
-                    entry.last_used = tick;
-                    fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
+                    if let Some(entry) = guard.cache.get(path) {
+                        fold_rules_entry(entry, fallback_seat, floor, now, out, activity);
+                    }
                     return;
                 }
             }
@@ -1153,13 +1109,11 @@ fn read_cached_rules_file(
             file_len: new_file_len,
             events: VecDeque::from(new_events),
             trailing,
-            last_used: tick,
-            approx_bytes: 0,
         };
         trim_rules_entry(&mut entry, floor);
-        entry.recompute_approx_bytes(path);
+        let bytes = entry.approx_bytes(path);
         fold_rules_entry(&entry, fallback_seat, floor, now, out, activity);
-        guard.insert_entry(path.to_path_buf(), entry);
+        guard.cache.insert(path.to_path_buf(), entry, bytes);
         return;
     }
 }

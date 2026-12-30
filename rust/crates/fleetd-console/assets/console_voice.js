@@ -273,8 +273,9 @@ let sttChain=Promise.resolve(),sttPending=0,sttPtt=false,sttGen=0;
 const STT_MIN_PCM=10;
 // A turn under stt_min_speech_ms is a sound, or one word of his: "stop" measured 175 ms, and such turns were
 // thrown away unheard while he asked whether he was heard. The ear is asked, and only words that both of its ears
-// heard alike count.
-const unsure=(t,m)=>m.short&&(m.both==null||plainWords(m.both)!==plainWords(t));
+// heard alike count, or a command in what both heard: one ear made "Stop it" of 4 of 51 short stops, and no noise
+// of 829 gave both a command.
+const unsure=(t,m)=>m.short&&(m.both==null||plainWords(m.both)!==plainWords(t)&&!CALLS.test(plainWords(m.both)));
 const STT_REDEEM_MS=cfg.stt_redemption_ms??1000,STT_MIN_SPEECH_MS=cfg.stt_min_speech_ms??250;
 const STT_MAX_REDEEM_MS=Math.max(STT_REDEEM_MS,cfg.stt_max_redemption_ms??2500);
 const STT_WHOLE_MS=Math.min(STT_MAX_REDEEM_MS,Math.max(STT_REDEEM_MS,1200)),STT_SAID_MS=Math.min(STT_MAX_REDEEM_MS,STT_WHOLE_MS+500);

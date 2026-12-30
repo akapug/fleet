@@ -332,8 +332,7 @@ pub(crate) fn cut_report(text: &str) -> (String, String) {
 
 /// Of the sentences [`claims_agent_asked`] finds: one that says what was done before, not what is done now.
 pub(crate) fn claims_asked_before(sentence: &str) -> bool {
-    let lower = sentence.to_lowercase().replace('\u{2019}', "'");
-    ["i asked ", "i've asked ", "i have asked ", "i sent ", "i've sent ", "i passed ", "i've passed ", "i told ", "i've told ", "i let "].iter().any(|p| lower.contains(p))
+    handed_on_by_her(sentence) == Some(true)
 }
 
 /// True when a spoken sentence claims we asked/passed to an agent (Contract §0e #2: hold back
@@ -343,34 +342,49 @@ pub(crate) fn claims_agent_asked(sentence: &str) -> bool {
     for his in ["you were asking ", "you're asking ", "you are asking ", "you asking ", "from you was asking ", "i heard was asking "] {
         lower = lower.replace(his, "");
     }
-    // "I'll tell the lead" is one too; "I'll tell you" and "I'll let you know" are not.
-    const TELLS: &[&str] = &[
-        "i'll tell ", "i will tell ", "i'm telling ", "telling the ", "i told ", "i've told ", "i'll let ", "i will let ", "i've let ", "i let ",
-        "i'll pass ", "i will pass ", "i'll forward ", "i'll send ", "passing it ", "passing this ",
+    // Those with no "I" in them.
+    const PATTERNS: &[&str] = &["telling the ", "passing it ", "passing this ", "asking ", "sent that to ", "sent to ", "sending that to ", "passing that to ", "passed that to "];
+    PATTERNS.iter().any(|p| lower.contains(p)) || handed_on_by_her(&lower).is_some()
+}
+
+/// "I'll flag it", "I have reported that", "let me raise it", "Flagged it.": she says that something is or was handed on.
+/// Some(true): each time as done before. "I'll tell you" hands on nothing, nor does "I have not flagged it" or "Shall I?".
+fn handed_on_by_her(sentence: &str) -> Option<bool> {
+    // The verb, its past and its "-ing".
+    const VERBS: &[[&str; 3]] = &[
+        ["ask", "asked", "asking"], ["tell", "told", "telling"], ["pass", "passed", "passing"], ["forward", "forwarded", "forwarding"],
+        ["send", "sent", "sending"], ["let", "let", "letting"], ["flag", "flagged", "flagging"], ["report", "reported", "reporting"],
+        ["raise", "raised", "raising"], ["escalate", "escalated", "escalating"], ["log", "logged", "logging"], ["file", "filed", "filing"],
+        ["make", "made", "making"],
     ];
-    if TELLS.iter().any(|p| lower.match_indices(p).any(|(at, _)| !lower[at + p.len()..].starts_with("you"))) {
-        return true;
+    const HELPERS: &[&str] = &["will", "ll", "have", "ve", "had", "am", "m", "just", "already", "also", "now", "then", "going", "to", "gonna", "definitely", "certainly", "actually", "been", "went", "ahead", "and"];
+    const NOT_DONE: &[&str] = &["shall", "should", "can", "could", "may", "might", "do", "did", "would", "if"];
+    let mut found = None;
+    for clause in sentence.to_ascii_lowercase().split(['.', '!', '?', ';', ':', ',']) {
+        let words: Vec<&str> = clause.split(|c: char| !c.is_ascii_alphabetic()).filter(|w| !w.is_empty()).collect();
+        for at in 0..words.len() {
+            let (from, by_let) = match () {
+                () if words[at] == "i" && !(at > 0 && NOT_DONE.contains(&words[at - 1])) => (at + 1, false),
+                () if words[at..].starts_with(&["let", "me"]) => (at + 2, true),
+                // "Flagged it.", "Flagging that now."
+                () if at == 0 && words.get(1).is_some_and(|w| ["it", "this", "that"].contains(w)) && VERBS.iter().any(|v| v[1..].contains(&words[0])) => (0, false),
+                () => continue,
+            };
+            let helpers = words[from..].iter().take_while(|w| HELPERS.contains(w)).count();
+            let Some(verb) = words.get(from + helpers) else { continue };
+            let Some((forms, form)) = VERBS.iter().find_map(|forms| Some((forms, forms.iter().position(|f| f == verb)?))) else { continue };
+            let after = &words[from + helpers + 1..];
+            let next = after.first().copied().unwrap_or("");
+            // "I'll tell you", "I'll let you know", "I'll report back", "I reported nothing".
+            if ["you", "nothing", "no", "back"].contains(&next) || next == "me" && forms[0] == "let" || forms[0] == "make" && !after.starts_with(&["a", "note"]) {
+                continue;
+            }
+            let will = by_let || words[from..from + helpers].iter().any(|w| ["will", "ll", "am", "m", "going", "gonna"].contains(w));
+            let before = form == 1 && !will;
+            found = Some(found.unwrap_or(true) && before);
+        }
     }
-    const PATTERNS: &[&str] = &[
-        "i asked ",
-        "i've asked ",
-        "i have asked ",
-        "asking the ",
-        "asking ",
-        "i'm asking ",
-        "i am asking ",
-        "i'll ask ",
-        "i will ask ",
-        "let me ask ",
-        "i sent ",
-        "sent that to ",
-        "sent to ",
-        "sending that to ",
-        "passing that to ",
-        "i passed ",
-        "passed that to ",
-    ];
-    PATTERNS.iter().any(|p| lower.contains(p))
+    found
 }
 
 /// A sentence of hers that promises to come back to him later. She can not: it stands only when an agent has a row that will.
@@ -478,11 +492,21 @@ mod tests {
     // danger: false-green: he hears "I'll let the lead know" and nothing goes out
     #[test]
     fn a_promise_to_tell_somebody_is_held_until_it_is_kept() {
-        for words in ["I'll let the fleet lead know.", "I\u{2019}ll tell them now.", "Telling the lead now.", "I'll pass that on."] {
+        for words in [
+            "I'll let the fleet lead know.", "I\u{2019}ll tell them now.", "Telling the lead now.", "I'll pass that on.", "I'll flag it.", "Let me report that.", "I am raising it now.",
+            "I've escalated it to the lead.", "I logged that.", "I'm going to file it.", "I will make a note of it.", "I have made a note of that.", "Flagged it.", "Flagging that now.", "I've been flagging it.", "I went ahead and reported it.",
+        ] {
             assert!(claims_agent_asked(words), "{words}");
         }
-        for words in ["I'll tell you when it's back.", "I'll let you know.", "All tests are passing now.", "You were asking what to pack for the mountains.", "What were you asking about?"] {
+        for words in [
+            "I'll tell you when it's back.", "I'll let you know.", "All tests are passing now.", "You were asking what to pack for the mountains.", "What were you asking about?",
+            "The report says it rained.", "There is a flag on the page.", "I reported nothing.", "I have not flagged it.", "You flagged it yesterday.", "Shall I flag it?", "I would report it.",
+            "I'll report back when it is done.", "I can file that if you like.",
+        ] {
             assert!(!claims_agent_asked(words), "{words}");
+        }
+        for (words, before) in [("I flagged it.", true), ("I have reported that.", true), ("I'll flag it.", false), ("I asked the lead and I'll flag it.", false)] {
+            assert_eq!(claims_asked_before(words), before, "{words}");
         }
     }
 

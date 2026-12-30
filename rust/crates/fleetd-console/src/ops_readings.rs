@@ -632,7 +632,12 @@ fn own_main(op: Option<&LocalOp>, settings: Option<&Map<String, Value>>) -> Resu
     let mut own = order.find_map(|own| all.iter().find(|m| s(m, "project") == own)).or_else(|| all.iter().min_by_key(|m| s(m, "project"))).cloned().unwrap_or_default();
     // The top of Landed says green or red of whichever project is chosen there, from this same answer.
     if let Some(row) = own.as_object_mut() {
-        row.insert("every".into(), all.iter().map(|m| json!({"project": m["project"], "state": m["state"]})).collect());
+        row.insert(
+            "every".into(),
+            all.iter()
+                .map(|m| json!({"project": m["project"], "state": m["state"], "stale": m["stale"], "read_age_min": m["read_age_min"]}))
+                .collect(),
+        );
     }
     Ok(own)
 }
@@ -645,12 +650,21 @@ pub(crate) fn main_fact(global: &std::path::Path, op: Option<&LocalOp>) -> Value
 /// The one sentence /landed and Home both say of a red main: since when and why. Nothing while it is green, or where no
 /// landing system stands.
 pub(crate) fn main_sentence(main: &Value, now: f64, zone: &fleetd_infra::time::Zone) -> String {
+    let age = main["age_note"].as_str().filter(|s| !s.is_empty());
     let words = match (main["state"].as_str(), main["since"].as_f64()) {
-        (None | Some("green"), _) => return String::new(),
+        (None | Some("green"), _) if main["stale"] != true => return String::new(),
+        (Some("stale_green"), _) | (Some("green"), _) => match age {
+            Some(note) => format!("Main was green ({note})."),
+            None => "Whether main is red is not known.".to_owned(),
+        },
         (Some("red"), Some(since)) => {
             let tests = main["tests"].as_u64().filter(|n| *n > 0).map(|n| if n == 1 { "1 test fails".to_owned() } else { format!("{n} tests fail") });
             let check = (main["check"] == true).then(|| "the check behind main fails".to_owned());
-            format!("Main is red since {}: {}.", crate::look_feed::stamp(since, now, zone), [tests, check].into_iter().flatten().collect::<Vec<_>>().join(" and "))
+            let detail = [tests, check].into_iter().flatten().collect::<Vec<_>>().join(" and ");
+            match age {
+                Some(note) => format!("Main was red since {} ({note}): {detail}.", crate::look_feed::stamp(since, now, zone)),
+                None => format!("Main is red since {}: {detail}.", crate::look_feed::stamp(since, now, zone)),
+            }
         }
         _ => "Whether main is red is not known.".to_owned(),
     };
@@ -765,15 +779,21 @@ pub(crate) fn read_land_readings(src: &Sources, op: Option<&LocalOp>, now: f64, 
     let name = main_q.as_ref().map_or("", |m| s(m, "project"));
     let shown = listed.iter().rev().find(|r| s(r, "land_project") == name).map(|r| s(r, "project")).filter(|n| !n.is_empty());
     let project = shown.unwrap_or(name).to_owned();
-    let day = main_q.as_ref().map(|m| {
-        let min = |key: &str| m[key].as_u64().and_then(|n| u32::try_from(n).ok());
-        min("red_min").zip(min("covered_min"))
-    }).map_err(String::as_str);
+    // A stale kept reading's red minutes are not graded: the numbers are from before the restart, so
+    // treat them as unread and say why (the age), never as a red budget a reader could take as today's.
+    let day = match main_q.as_ref() {
+        Err(why) => Err(why.as_str()),
+        Ok(m) if m["stale"] == true => Err(m["age_note"].as_str().unwrap_or("the reading is from before the last start")),
+        Ok(m) => {
+            let min = |key: &str| m[key].as_u64().and_then(|n| u32::try_from(n).ok());
+            Ok(min("red_min").zip(min("covered_min")))
+        }
+    };
     let mut red = red_budget(day, &bar_map);
     if let Ok(Some((_, covered))) = day { red["of_minutes"] = json!(covered); }
-    let (state, ok) = match main_q.as_ref().map(|m| m["state"].as_str()) {
-        Ok(Some("green")) => (json!("GREEN"), json!(true)),
-        Ok(Some("red")) => (json!("RED"), json!(false)),
+    let (state, ok) = match main_q.as_ref().map(|m| (m["state"].as_str(), m["stale"] == true)) {
+        Ok((Some("green"), false)) => (json!("GREEN"), json!(true)),
+        Ok((Some("red"), _)) => (json!("RED"), json!(false)),
         _ => (Value::Null, Value::Null),
     };
     let main_green = ok.clone();
@@ -1887,6 +1907,52 @@ mod tests {
             .unwrap_or_default();
         assert!(tools.contains(&"Read") && tools.contains(&"ExtraTool"), "added + default words kept: {tools:?}");
         assert!(!tools.contains(&"Write"), "dropped word omitted: {tools:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn stale_kept_main_reading_never_grades_green_now() {
+        let root = std::env::temp_dir().join(format!("fleetd-stale-main-17483-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("settings.json"), r#"{"land.next.projects":["mine={}"]}"#).unwrap();
+        let src = Sources { global: root.clone(), proc_root: "/nonexistent/p".into(), proc_self: "/nonexistent/s".into(), cgroup_root: "/nonexistent/c".into(), home: None };
+        let read = |main: Value| {
+            let op: LocalOp = std::sync::Arc::new(move |_, req| {
+                let lines = match fleetd_infra::duty::words(&req).unwrap_or_default().join(" ").as_str() {
+                    "q main --json" => vec![main.to_string()],
+                    "q lands --json" => vec![json!({"hours": 24.0, "unread_why": "the watch over the landing systems has not looked yet", "landed": 0, "recovery": {"status": "unread"}, "rows": []}).to_string()],
+                    other => return Err(format!("unbound {other}")),
+                };
+                Ok(fleetd_infra::duty::CliAnswer::out(0, lines).to_value())
+            });
+            read_land_readings(&src, Some(&op), 1_800_000_000.0, &[json!({"land_project": "mine", "project": "fleet"})]).0
+        };
+        let stale_green = json!([{
+            "project": "mine", "state": "stale_green", "last_state": "green", "stale": true, "read_age_min": 4,
+            "age_note": "read 4 min ago, before the last start",
+            "line": "main of mine was green at aaaaaaaaaaaa (read 4 min ago, before the last start)",
+            "tests": 0, "check": false, "red_min": 0, "covered_min": 1440
+        }]);
+        let rows = read(stale_green);
+        let main_row = rows.iter().find(|r| r["label"] == json!("main now (fleet q main)")).unwrap();
+        assert!(main_row["value"].is_null() && main_row["ok"].is_null(), "stale green must never grade GREEN now: {main_row}");
+        assert!(s(main_row, "why").contains("read 4 min ago, before the last start"), "{main_row}");
+        let lead = main_sentence(&main_row["main"], 1_800_000_000.0, &fleetd_infra::time::Zone::utc());
+        assert!(lead.contains("Main was green (read 4 min ago, before the last start)."), "{lead}");
+
+        let stale_red = json!([{
+            "project": "mine", "state": "red", "stale": true, "read_age_min": 4,
+            "age_note": "read 4 min ago, before the last start",
+            "line": "main of mine is RED since 12-28 00:00 (4 min) (read 4 min ago, before the last start)",
+            "since": 1_799_999_000.0, "tests": 1, "check": false, "red_min": 4, "covered_min": 1440
+        }]);
+        let rows = read(stale_red);
+        let main_row = rows.iter().find(|r| r["label"] == json!("main now (fleet q main)")).unwrap();
+        assert_eq!(main_row["value"], json!("RED"));
+        assert_eq!(main_row["ok"], json!(false));
+        let lead = main_sentence(&main_row["main"], 1_800_000_000.0, &fleetd_infra::time::Zone::utc());
+        assert!(lead.contains("Main was red since") && lead.contains("read 4 min ago, before the last start"), "{lead}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

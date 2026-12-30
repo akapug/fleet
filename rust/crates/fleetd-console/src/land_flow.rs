@@ -273,9 +273,10 @@ fn tests_behind(facts: &Map<String, Value>, names: &BTreeSet<&str>) -> (&'static
         .filter(|m| m["state"] == "red")
         .map(|m| format!("<li>{}: red</li>", crate::render::esc(m["project"].as_str().unwrap_or("a project"))))
         .collect();
+    let any_stale = mine.iter().any(|m| m["stale"] == true);
     let said = if !red.is_empty() {
-        "red now"
-    } else if !mine.is_empty() && mine.iter().all(|m| m["state"] == "green") {
+        if any_stale { "red (before last start)" } else { "red now" }
+    } else if !mine.is_empty() && !any_stale && mine.iter().all(|m| m["state"] == "green") {
         "green now"
     } else {
         "not known"
@@ -561,5 +562,25 @@ mod tests {
         assert_eq!(counts, [Some(0), Some(1), Some(1)], "{lanes:?}");
         assert_eq!(lanes[1..], [vec!["lane/c@1"], vec!["lane/b@1"]]);
         assert_eq!(way(&home.0, "zeta").0, [Some(0), None, None], "a project with no version record has no number, not 0");
+    }
+
+    #[test]
+    fn tests_behind_never_says_green_now_for_stale_reading() {
+        let mut facts = Map::new();
+        facts.insert(
+            "land_readings".into(),
+            json!([{"main": {"every": [{"project": "fleet", "state": "stale_green", "stale": true, "read_age_min": 4}]}}]),
+        );
+        let (said, _) = tests_behind(&facts, &BTreeSet::new());
+        assert_ne!(said, "green now", "stale green must never say green now");
+        assert_eq!(said, "not known");
+
+        facts.insert(
+            "land_readings".into(),
+            json!([{"main": {"every": [{"project": "fleet", "state": "red", "stale": true, "read_age_min": 4}]}}]),
+        );
+        let (said, red_html) = tests_behind(&facts, &BTreeSet::new());
+        assert_eq!(said, "red (before last start)");
+        assert!(red_html.contains("fleet: red"), "{red_html}");
     }
 }

@@ -34,6 +34,20 @@ pub trait SharedHome: Send + Sync {
         signed_row: &serde_json::Map<String, Value>,
         caller: &crate::postop::Caller,
     ) -> Result<Option<(Vec<String>, serde_json::Map<String, Value>, bool)>, String>;
+    /// Ends the questions here that nobody answered in their project's time (the rule `call_ends_after_hours`), one row for
+    /// each room. No agent and no person is called by it.
+    fn end_old_calls(&self, now: u64) -> Result<(), String> {
+        let home = Caller { id: "fleet".into(), name: "Fleet".into(), sort: Sort::Service, by: By::Key, via: Via::Fleet, caller: None };
+        for project in self.projects() {
+            loop {
+                let request = Request { caller: home.clone(), op: Op::EndOldWork, now, fresh: Shared::fresh()? };
+                if !matches!(self.ask(&project, &request)?, Reply::New(_)) {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
     /// The sentence of a project that a newer Fleet keeps, of which nothing is written here.
     fn shut(&self, _project: &str) -> Option<String> { None }
     /// Register a non-blocking wake callback for committed rows whose `Commit.tell` names `OWNER`.
@@ -227,7 +241,7 @@ impl Shared {
         why: &str,
         strict: bool,
     ) -> Result<Result<Vec<String>, Refusal>, String> {
-        let list = theirs.iter().map(|a| Agent { id: a.id.clone(), name: a.name.clone(), fleet_id: fleet.into(), runs_on: Some(fleet.into()), paid_by: None }).collect();
+        let list = theirs.iter().map(|a| Agent { id: a.id.clone(), name: a.name.clone(), fleet_id: fleet.into(), runs_on: Some(fleet.into()), paid_by: None, reads_answers: false }).collect();
         match self.ask(project, by, Op::Agents(OwnAgents { fleet_id: fleet.into(), list, more: false, strict, reason: why.into() }))? {
             Reply::New(_) | Reply::Said(Answer::Same) => Ok(Ok(self.others(project, fleet, theirs)?)),
             Reply::Said(Answer::No(why)) => Ok(Err(why)),
@@ -511,7 +525,7 @@ mod tests {
                     }
                     Op::Agents(_) => {
                         // By the time Op::Agents runs under project_lock, local seat `alice` has landed.
-                        let alice = Agent { id: "alice".into(), name: "alice".into(), fleet_id: LOCAL_FLEET_ID.into(), runs_on: Some(LOCAL_FLEET_ID.into()), paid_by: None };
+                        let alice = Agent { id: "alice".into(), name: "alice".into(), fleet_id: LOCAL_FLEET_ID.into(), runs_on: Some(LOCAL_FLEET_ID.into()), paid_by: None, reads_answers: false };
                         let setup = fleetd_room::Setup {
                             id: "x".into(), name: "x".into(),
                             audience: fleetd_room::Audience { version: 1, team_id: "x".into(), owners: vec![OWNER.into()], members: vec![], viewers: vec![] },

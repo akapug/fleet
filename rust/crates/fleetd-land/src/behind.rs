@@ -299,13 +299,18 @@ struct Due {
     born: bool,
 }
 
-/// A crate, with indexes in `landed`.
+/// A crate, with indexes in `landed`, oldest first: a round asks them of its head, which may be behind the newest landing.
 struct Crate {
     folder: String,
-    /// The newest landing that changed it.
-    changed: Option<usize>,
-    /// The newest take-out that named it among its parts: that changed it, or a crate it builds against.
-    out: Option<usize>,
+    /// The landings that changed it.
+    changed: Vec<usize>,
+    /// The take-outs that named it among their parts: that changed it, or a crate it builds against.
+    out: Vec<usize>,
+}
+
+/// The newest of these landings, oldest first, that the head at `head_at` holds.
+fn newest_in(landings: &[usize], head_at: usize) -> Option<usize> {
+    landings[..landings.partition_point(|&at| at <= head_at)].last().copied()
 }
 
 /// A change a hunt of one part found guilty, or that went out for its red.
@@ -328,8 +333,8 @@ struct State {
     landed_at: HashMap<Oid, usize>,
     /// Index in `landed` of the newest take-out commit, if any.
     last_out: Option<usize>,
-    /// The newest one with a file in no crate, or that does not say its parts: for the tests that are of no crate.
-    last_out_beside: Option<usize>,
+    /// The take-outs with a file in no crate, or that do not say their parts, oldest first: for the tests that are of no crate.
+    last_out_beside: Vec<usize>,
     /// Index in `landed` of the newest cure landing (re-landing of a taken-out/guilty branch, or an `Ending::Cured` hunt).
     last_cure: Option<usize>,
     /// By part, the changes its hunts found guilty or that went out for its reds: a "failed once" red of a head
@@ -783,21 +788,21 @@ impl State {
         for folder in touched.parts.iter().filter(|p| p.contains('/')) {
             let name = folder.rsplit('/').next().unwrap_or(folder);
             if !self.crates.contains_key(name) {
-                self.crates.insert(name.into(), Crate { folder: folder.clone(), changed: None, out: self.last_out_beside });
+                self.crates.insert(name.into(), Crate { folder: folder.clone(), changed: Vec::new(), out: self.last_out_beside.clone() });
             }
         }
         if out && (touched.parts.is_empty() || touched.paths.is_empty() || touched.paths.iter().any(|p| !self.crates.values().any(|c| under(p, &c.folder)))) {
-            self.last_out_beside = Some(at);
+            self.last_out_beside.push(at);
         }
         let has_crate_manifest = touched.paths.iter().any(|p| self.crates.values().any(|c| p.strip_prefix(&c.folder) == Some("/Cargo.toml")));
         for c in self.crates.values_mut() {
             if touched.paths.is_empty()
                 || touched.paths.iter().any(|p| !(has_crate_manifest && is_workspace_lock(p, &c.folder)) && changes(p, &c.folder))
             {
-                c.changed = Some(at);
+                c.changed.push(at);
             }
             if out && (touched.parts.is_empty() || touched.parts.contains(&c.folder)) {
-                c.out = Some(at);
+                c.out.push(at);
             }
         }
     }
@@ -807,7 +812,7 @@ impl State {
         let span = if self.caught.contains(test) { conf.whole_ms.min(conf.guard_ms) } else { conf.whole_ms };
         now_ms < pass.ended_ms.saturating_add(span) && span > 0
             // A pass further down main can match a digest, but cannot vouch for an earlier head sight unseen.
-            && self.crates.get(test.part()).zip(self.landed_at.get(&pass.commit)).is_some_and(|(c, &at)| at <= head_at && c.changed.is_none_or(|l| l <= at))
+            && self.crates.get(test.part()).zip(self.landed_at.get(&pass.commit)).is_some_and(|(c, &at)| at <= head_at && newest_in(&c.changed, head_at).is_none_or(|l| l <= at))
     }
 
     /// Reads a new listing: which tests are due there, and since when.
@@ -1485,7 +1490,7 @@ impl State {
                 continue;
             }
             // Without [Conf::whole_ms] a take-out ends every pass before it.
-            let taken = if conf.whole_ms > 0 { self.crates.get(test.part()).map_or(self.last_out_beside, |c| c.out) } else { self.last_out };
+            let taken = if conf.whole_ms > 0 { newest_in(self.crates.get(test.part()).map_or(&self.last_out_beside, |c| &c.out), head_at) } else { self.last_out };
             if let Some(out_at) = taken {
                 if !self.landed_at.get(&pass.commit).is_some_and(|&at| at >= out_at) {
                     continue;
@@ -3321,6 +3326,54 @@ mod tests {
         assert_eq!(left(100_000, "go/main.go", &["go"]), "app dep far", "what is of no crate goes by the files in none");
         assert_eq!(left(100_000, dep, &[]), "", "one that does not say its parts may be in any");
         assert_eq!(left(0, dep, &["rust/crates/dep"]), "");
+    }
+
+    /// danger: release: a test wrongly left out hides a bad change that then ships. And a landing after the head is not in the tree the
+    /// round tests: it must not make the head ask what nothing up to it touched.
+    #[test]
+    fn a_landing_after_the_head_touches_nothing_at_the_head() {
+        const APP: &str = "rust/crates/app";
+        const OTHER: &str = "rust/crates/other";
+        let conf = Conf { whole_ms: 100_000, ..parts_conf() };
+        let land = |s: &mut State, n: usize, path: Option<&str>, parts: &[&str], take_out: bool| {
+            let Event::Landed(mut l) = landed_entry(n as u64, n, take_out.then(|| ChangeId("c1".into()))).event.clone() else { unreachable!() };
+            l.touched.parts = parts.iter().map(|p| (*p).to_owned()).collect();
+            l.touched.paths = path.map(str::to_owned).into_iter().collect();
+            s.read(&[Entry::new(n as u64, n as u64, Event::Landed(l))], 1);
+        };
+        // What the runner is sent for the one test of app at the head that is landing `head`, after a pass at landing `pass`.
+        let sent = |s: &State, head: usize| s.carried(head - 1, &conf, 1_000, &HashSet::new()).tests.get(&test_id(1)).map(|w| if w.starts_with(UNTOUCHED) { UNTOUCHED.to_owned() } else { w.clone() });
+        let passed = |s: &mut State, pass: usize| s.answer_at(pass - 1, &test_proof(&test_id(1), &place(pass), Answer::Passed, "d1", "a"), 1);
+        let (left, asked) = (Some(UNTOUCHED.to_owned()), Some("d1".to_owned()));
+        let start = || {
+            let mut s = State::default();
+            land(&mut s, 1, Some("rust/crates/app/src/lib.rs"), &[APP, OTHER], false);
+            passed(&mut s, 1);
+            land(&mut s, 2, Some("rust/crates/other/src/lib.rs"), &[OTHER], false);
+            s
+        };
+        // Changes of the crate after the head, one of them of a landing that does not say its paths.
+        for path in [Some("rust/crates/app/src/lib.rs"), None] {
+            let mut s = start();
+            land(&mut s, 3, path, &[APP], false);
+            land(&mut s, 4, path, &[APP], false);
+            assert_eq!(sent(&s, 2), left, "{path:?}: not in the tested tree");
+            assert_eq!(sent(&s, 3), asked, "{path:?}: the next head holds it");
+            assert_eq!(sent(&s, 4), asked, "{path:?}");
+        }
+        // A take-out after the head ends nothing there; the head that holds it, and every one after, asks.
+        let mut s = start();
+        land(&mut s, 3, Some("rust/crates/app/src/lib.rs"), &[APP], true);
+        assert_eq!(sent(&s, 2), left, "the take-out is not in the tested tree");
+        assert_eq!(sent(&s, 3), None, "a take-out ends the pass");
+        // One at or before the head still ends it, also with a later one after the head.
+        land(&mut s, 4, Some("rust/crates/app/src/lib.rs"), &[APP], true);
+        assert_eq!(sent(&s, 3), None);
+        // A pass further down main than the head is not left out unseen.
+        let mut s = start();
+        land(&mut s, 3, Some("rust/crates/other/src/lib.rs"), &[OTHER], false);
+        passed(&mut s, 3);
+        assert_eq!(sent(&s, 2), asked);
     }
 
     fn land(log: &MemLog, n: usize, parts: &[&str]) -> Place {

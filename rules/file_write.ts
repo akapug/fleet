@@ -768,7 +768,10 @@ function claimedTask(host: Host, common: string, branch: string | null): { reado
   return { task: typeof row.task === "string" ? row.task : "", shut: typeof row.task_shut === "string" ? row.task_shut : "" };
 }
 
-const ASK_GRANT = "Ask the operator to authorize this specific repository path for the task (judge.authorized_write_paths).";
+const ASK_GRANT = "The lead of this project may allow it for one task: fleet settings set judge.authorized_write_paths --add TASK=PATH --because WHY --until TIME. A yes of the owner for such a file holds for the next one too.";
+/** The lead's grant and the owner's standing yes cover `.github/` files; every other protected path (judge.json,
+ * `.judge/`, `gateaudits.json`, `.git/`) keeps the ask-the-operator sentence, which names no grant the lead could give. */
+const ASK_OPERATOR = "Ask the operator to authorize this specific repository path for the task (judge.authorized_write_paths).";
 /** `file_write._authorized`: whether a `judge.authorized_write_paths` word covers this path of `root`. A bare word covers
  * the caller's own checkout (`scope`). A `task=path` word covers a checkout whose live claim names that task: by default
  * (`judge.task_grant_scope = "same-repo"`) only a checkout of the caller's own repository (the same common git directory);
@@ -776,7 +779,8 @@ const ASK_GRANT = "Ask the operator to authorize this specific repository path f
  * repository `scope` stands in, and nothing wider opens. `next` is what the refusal says to do: ask for a grant, make the
  * claim a grant waits for, or why the lane's claim does not open its own. */
 function authorized(host: Host, relative: string, root: string, scope: string): { readonly covers: boolean; readonly next: string } {
-  let claim: { readonly task: string; readonly shut: string } | null = null, next = ASK_GRANT, ours = false;
+  const grant = relative.startsWith(".github/") ? ASK_GRANT : ASK_OPERATOR;
+  let claim: { readonly task: string; readonly shut: string } | null = null, next = grant, ours = false;
   for (const word of words(setting(host, "judge.authorized_write_paths"), "judge.authorized_write_paths")) {
     const eq = word.indexOf("=");
     if (!fnmatch(relative, pyStrip(word.slice(eq + 1)))) continue;
@@ -794,10 +798,16 @@ function authorized(host: Host, relative: string, root: string, scope: string): 
     if (claim.task !== "" && bound === claim.task) {
       if (claim.shut === "") return { covers: true, next: "" };
       next = claim.shut;
-    } else if (claim.task === "" && next === ASK_GRANT) {
+    } else if (claim.task === "" && next === grant) {
       next += " No live claim of this branch names a task: a grant for " + bound + " exists; claim this lane with `fab work claim LANE --task " +
         bound + "`.";
     }
+  }
+  // The grant's TASK=PATH is filled where the refusal is finalized, never inside the loop: the path always, the
+  // task only when a grant word above already resolved the checkout's claim and it names one. claim.shut and the
+  // "No live claim" suffix are other texts; the replacer keeps `$` in a path literal.
+  if (next.startsWith(ASK_GRANT)) {
+    next = next.replace("TASK=PATH", () => (claim?.task || "TASK") + "=" + relative);
   }
   return { covers: false, next };
 }
